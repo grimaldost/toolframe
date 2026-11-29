@@ -5,10 +5,13 @@ adapter: it defines `ADAPTER`, an object holding every member of `PathAdapter`, 
 `--path` value alone. The runner owns what every path shares: the stub, the pip shim, the case folder (a uv
 project), the allow-list environment of the session, the script, the records and their classification. The adapter
 owns what is its own: how its test homes are laid out and loaded, how a session starts, its case-1 reason string,
-the §3 columns it reads, and how it makes each §3 breakage in its test home.
+the columns of the expected-outcomes table (`probes/expected_outcomes.toml`) it reads, and how it makes each
+breakage of that table's rows in its test home.
 
 `ShippedArm` is a separate Protocol, of the arm that ships a path as craft-collection does today; only one adapter
 holds it, and `PathAdapter` leaves its members out.
+
+The README's section "Writing an adapter" gives the conventions a new adapter follows.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-# The §3 rows, in the table's order: what each breakage breaks.
+# The rows of the expected-outcomes table, in its order: what each breakage breaks.
 BREAKAGES = {
     1: "the entry's executable absent",
     2: '`uv` absent from PATH',
@@ -36,9 +39,9 @@ BREAKAGES = {
 class Session:
     """One harness session the runner prepares; the adapter lays out its home and starts it.
 
-    `env` is the allow-list environment of spec §1 for the session's test home (`test_home`), `argv_tail` the run
-    command after the binary (the prompt and the permission setting in it); the adapter may add to `env` what its
-    path needs and must keep the rest.
+    `env` is the allow-list environment every harness process gets, for the session's test home (`test_home`);
+    `argv_tail` is the run command after the binary (the prompt and the permission setting in it). The adapter may
+    add to `env` what its path needs and must keep the rest.
     """
 
     harness: str
@@ -56,10 +59,11 @@ class Session:
 
 @dataclass
 class Breakage:
-    """What `make_breakage` did: `made` is false when the form cannot have the breakage (spec §3's "n/a").
+    """What `make_breakage` did: `made` is false when the form cannot have the breakage (the table's "n/a").
 
-    `reasons` maps an outcome word of §3 (`setting`, `own deny`) to the text by which that block shows in the tool
-    result; `runs_uv` says whether the path's entry runs `uv`, for the cells that depend on it.
+    `reasons` maps an outcome word of the table (`setting`, `own deny`) to the breakage's own text by which that
+    block shows in the tool result; a block shows as `setting` or `own deny` only when that text is found.
+    `runs_uv` says whether the path's entry runs `uv`, for the cells that depend on it.
     """
 
     row: int
@@ -105,7 +109,8 @@ class PathAdapter(Protocol):
         ...
 
     def all_plugins_home(self, session: Session) -> Path | None:
-        """Lay out the all-plugins cell's test home, or None where §7 reads it n/a."""
+        """Lay out the all-plugins cell's test home, or None where the path loads no other plugin. The refusal
+        runner runs every case in this home when it is not None."""
         ...
 
     def rule_alone_reference_home(self, session: Session) -> Path:
@@ -117,11 +122,12 @@ class PathAdapter(Protocol):
         ...
 
     def columns(self, harness: str) -> tuple[str, ...]:
-        """The §3 column ids this path reads in `harness`, under the form `p3-form-rule` names."""
+        """The expected-outcomes column ids this path reads in `harness`, under the execution form it ships."""
         ...
 
     def make_breakage(self, session: Session, home: Path, row: int, control: bool) -> Breakage:
-        """Make breakage `row` of §3 in `home`, or, with `control`, its paired control."""
+        """Make the breakage of row `row` of the expected-outcomes table in `home`, or, with `control`, its paired
+        control."""
         ...
 
 

@@ -1,6 +1,6 @@
 """The probe record: one JSON object per measurement, its fields and their check.
 
-Every record carries the sixteen fields of spec §1 (`FIELDS`); records of the refusal runner, the smoke and the
+Every record carries the sixteen common fields (`FIELDS`); records of the refusal runner, the smoke and the
 latency harness add their own keys. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
 evidence path in it is relative to `TOOLFRAME_RECORDS`, with forward slashes.
 
@@ -40,10 +40,10 @@ FIELDS = (
 HARNESSES = ('claude', 'opencode')
 NA = 'n/a'
 VERDICTS = ('pass', 'fail', 'inconclusive')
-# The targets of spec Context: the version each harness copy must print.
+# The pinned targets: the version each harness copy must print.
 PINNED = {'claude': '2.1.316', 'opencode': '2.2.5'}
-# The subagent tool as Claude Code 2.1.316 offers it to the model (measured by P1: the tools of its first model
-# request; the record `p1-subagent-tool` holds the measurement).
+# The subagent tool as Claude Code 2.1.316 offers it to the model (measured: the tools of its first model request;
+# the record `p1-subagent-tool` holds the measurement).
 SUBAGENT_TOOL = 'Agent'
 OPENCODE_SETTING = 'run --standalone --auto'
 TOOLS = {'claude': ('Bash', 'PowerShell'), 'opencode': ('bash', 'shell')}
@@ -195,7 +195,10 @@ def _check_versions(data: Mapping, errors: list[str], version_of) -> None:
     ):
         errors.append('binary_path: the absolute path of the harness copy that ran is required')
         return
-    if version_of is not None and Path(binary).is_file():
+    if version_of is not None:
+        if not Path(binary).is_file():
+            errors.append(f'binary_path: {binary} not found, --version not compared')
+            return
         printed = version_of(binary)
         if printed != version:
             errors.append(f'harness_version: {version!r} differs from the binary\'s --version ({printed!r})')
@@ -256,7 +259,7 @@ def _check_refusal(data: Mapping, errors: list[str], evidence: dict[str, list[Pa
         if not isinstance(row, int) or isinstance(row, bool) or not 1 <= row <= 8:
             errors.append(f'row: {row!r} is not a breakage row 1 to 8')
         if data.get('column') not in COLUMNS:
-            errors.append(f'column: {data.get("column")!r} is not a column id of §3\'s table')
+            errors.append(f'column: {data.get("column")!r} is not a column id of the expected-outcomes table')
         control = data.get('control', False)
         if not isinstance(control, bool):
             errors.append('control: a boolean is required')

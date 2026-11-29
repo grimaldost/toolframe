@@ -46,7 +46,7 @@ def fake_environ(tmp_path: Path) -> dict:
     }
 
 
-def test_environment_holds_the_spec_variables_inside_the_home(tmp_path):
+def test_environment_holds_the_isolation_variables_inside_the_home(tmp_path):
     environ = fake_environ(tmp_path)
     home = homes.TestHome(tmp_path / 'home').create()
     path = homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ)
@@ -89,7 +89,7 @@ def test_path_starts_with_the_shim_and_can_leave_powershell_out(tmp_path):
     assert with_ps[0] == str(shim) and without[0] == str(shim)
     assert str(tmp_path / 'tools' / 'pwsh') in with_ps
     assert not any('pwsh' in f or 'PowerShell' in f for f in without)
-    assert str(tmp_path / 'tools' / 'uv') not in homes.harness_path(shim, powershell=True, uv=False, environ=environ)
+    assert str(tmp_path / 'tools' / 'uv') not in homes.harness_path(shim, powershell=True, environ=environ)
 
 
 def test_path_refuses_a_folder_holding_pip(tmp_path):
@@ -97,6 +97,100 @@ def test_path_refuses_a_folder_holding_pip(tmp_path):
     (tmp_path / 'tools' / 'git' / 'pip3.exe').write_bytes(b'MZ')
     with pytest.raises(homes.SetupError, match='pip'):
         homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ)
+
+
+@pytest.mark.parametrize(
+    'name', ['claude.exe', 'opencode.exe', 'goose.exe', 'codex.cmd', 'python.exe', 'python3.13.exe', 'py.exe',
+             'pyw.exe', 'pythonw.exe', 'python3'],
+)
+def test_path_refuses_a_folder_holding_a_harness_or_a_python_launcher(tmp_path, name):
+    environ = fake_environ(tmp_path)
+    (tmp_path / 'tools' / 'git' / name).write_bytes(b'MZ')
+    with pytest.raises(homes.SetupError, match='cannot be on a session PATH'):
+        homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ)
+
+
+def test_path_holds_no_folder_of_the_windows_root(tmp_path):
+    environ = fake_environ(tmp_path)
+    (tmp_path / 'Windows' / 'py.exe').write_bytes(b'MZ')
+    folders = homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ).split(os.pathsep)
+    assert str(tmp_path / 'Windows') not in folders
+    assert str(tmp_path / 'Windows' / 'System32') in folders
+
+
+def test_uv_reaches_the_path_as_a_copy_in_a_folder_of_the_run(tmp_path):
+    environ = fake_environ(tmp_path)
+    (tmp_path / 'tools' / 'uv' / 'uvx.exe').write_bytes(b'MZx')
+    (tmp_path / 'tools' / 'uv' / 'python3.14.exe').write_bytes(b'MZ')
+    (tmp_path / 'tools' / 'uv' / 'claude.exe').write_bytes(b'MZ')
+    copy = homes.copy_uv(tmp_path / 'run' / 'uv-bin', environ)
+    assert sorted(p.name for p in copy.iterdir()) == ['uv.exe', 'uvx.exe']
+    assert (copy / 'uvx.exe').read_bytes() == b'MZx'
+    folders = homes.harness_path(tmp_path / 'shim', powershell=True, uv=copy, environ=environ).split(os.pathsep)
+    assert str(copy) in folders
+    assert str(tmp_path / 'tools' / 'uv') not in folders
+    no_uv = homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ).split(os.pathsep)
+    assert str(tmp_path / 'tools' / 'uv') not in no_uv and str(copy) not in no_uv
+
+
+def test_version_env_is_the_full_harness_environment(tmp_path):
+    environ = fake_environ(tmp_path)
+    home = homes.TestHome(tmp_path / 'home').create()
+    path = homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ)
+    for harness in record.HARNESSES:
+        want = homes.harness_env(home, harness=harness, stub_url='http://127.0.0.1:9', path=path, environ=environ)
+        got = homes.version_env(home, harness=harness, stub_url='http://127.0.0.1:9', shim=tmp_path / 'shim',
+                                environ=environ)
+        assert got == want
+
+
+def test_read_version_runs_the_binary_in_the_full_environment(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen['argv'], seen['env'] = argv, kwargs['env']
+        return subprocess.CompletedProcess(argv, 0, stdout='2.2.5 (x)\n', stderr='')
+
+    monkeypatch.setattr(homes, '_start_version_stub', lambda log: _NoStub('http://127.0.0.1:9'))
+    version, _ = homes.read_version(Path('C:/Users/me/bin/opencode.exe'), tmp_path, harness='opencode',
+                                    run=fake_run)
+    assert version == '2.2.5'
+    assert seen['argv'][1:] == ['--version']
+    env = seen['env']
+    for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
+        assert env[name] == 'http://127.0.0.1:9'
+    for name, value in (('NO_PROXY', homes.NO_PROXY), ('UV_OFFLINE', '1'), ('PIP_NO_INDEX', '1'),
+                        ('PIP_REQUIRE_VIRTUALENV', 'true'), ('UV_PYTHON_DOWNLOADS', 'never'),
+                        ('OPENCODE_DISABLE_MODELS_FETCH', '1')):
+        assert env[name] == value, name
+
+
+class _NoStub:
+    def __init__(self, url):
+        self.url = url
+
+    def stop(self):
+        pass
+
+
+def test_real_opencode_db_notes_size_and_time(tmp_path):
+    folder = tmp_path / '.local' / 'share' / 'opencode'
+    folder.mkdir(parents=True)
+    (folder / 'opencode.db').write_bytes(b'x' * 10)
+    before = homes.real_opencode_db(tmp_path)
+    assert set(before) == {'opencode.db', 'opencode.db-wal', 'opencode.db-shm'}
+    assert before['opencode.db']['size'] == 10 and before['opencode.db-wal'] is None
+    assert homes.db_changes(before, homes.real_opencode_db(tmp_path)) == []
+    (folder / 'opencode.db-shm').write_bytes(b'y')
+    assert homes.db_changes(before, homes.real_opencode_db(tmp_path)) == ['opencode.db-shm']
+    os.utime(folder / 'opencode.db', ns=(1, 1))
+    assert 'opencode.db' in homes.db_changes(before, homes.real_opencode_db(tmp_path))
+
+
+def test_held_constant_facts_of_a_session():
+    facts = homes.held_constant('claude', {'TOOLFRAME_PYTHON': 'C:/Users/me/py/python.exe'})
+    assert facts == {'model': homes.CLAUDE_MODEL, 'interpreter': 'C:/Users/me/py/python.exe'}
+    assert homes.held_constant('opencode', {'TOOLFRAME_PYTHON': 'x'})['model'] == homes.OPENCODE_MODEL
 
 
 def test_run_args_end_in_the_permission_setting():

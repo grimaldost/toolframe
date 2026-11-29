@@ -1,4 +1,4 @@
-"""tools/check_probe.py: what it rejects and what it accepts (spec §1, acceptance criterion)."""
+"""tools/check_probe.py: what it rejects and what it accepts."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ from pathlib import Path
 import pytest
 
 from probes import record
-from tests.helpers import HEAD, complete_record, no_version, refusal_record, save
+from tests.helpers import HEAD, complete_record, refusal_record, save
 from tools import check_probe
 
 REPO = Path(__file__).resolve().parents[1]
 
 
-def errors(root: Path, data: dict, version_of=no_version) -> list[str]:
+def errors(root: Path, data: dict, version_of=None) -> list[str]:
     return record.validate(data, records_root=root, version_of=version_of, pinned_head=HEAD)
 
 
@@ -77,6 +77,13 @@ def test_rejects_a_version_other_than_the_binarys(records_root, tmp_path):
     found = errors(records_root, data, version_of=lambda path: '2.1.300')
     assert any('--version' in e for e in found)
     assert errors(records_root, data, version_of=lambda path: '2.1.316') == []
+
+
+def test_rejects_a_binary_path_that_is_not_a_file_when_binaries_are_checked(records_root, tmp_path):
+    data = complete_record(records_root, binary_path=(tmp_path / 'absent' / 'claude.exe').as_posix())
+    found = errors(records_root, data, version_of=lambda path: '2.1.316')
+    assert any('binary_path' in e and 'not found' in e for e in found)
+    assert errors(records_root, data, version_of=None) == []
 
 
 def test_rejects_another_permission_setting_on_a_session_record(records_root):
@@ -181,11 +188,19 @@ def test_rejects_a_failed_refusal_record_without_a_cause(records_root):
     assert errors(records_root, data) == []
 
 
-def test_rejects_a_file_named_for_another_record(records_root):
+def test_rejects_a_file_named_for_another_record(records_root, monkeypatch):
+    monkeypatch.setenv('TOOLFRAME_RECORDS', str(records_root))
     data = complete_record(records_root)
     path = records_root / 'pr01' / 'other--1.json'
     path.write_text(json.dumps(data), encoding='utf-8')
-    assert check_probe.check_file(path, version_of=no_version, pinned_head=HEAD) != []
+    assert check_probe.check_file(path, version_of=None, pinned_head=HEAD) == ['file name: other--1.json is not p1-smoke-claude-test-proxy--1.json']
+
+
+def test_the_checker_reads_the_harness_of_a_binary(monkeypatch):
+    monkeypatch.setenv('TOOLFRAME_OPENCODE_BIN', 'C:/Users/me/bin/oc.exe')
+    assert check_probe.harness_of_binary('C:/Users/me/bin/oc.exe') == 'opencode'
+    assert check_probe.harness_of_binary('C:/Users/me/bin/opencode-2.2.5.exe') == 'opencode'
+    assert check_probe.harness_of_binary('C:/Users/me/bin/claude-2.1.316.exe') == 'claude'
 
 
 def test_cli_exit_codes(records_root, monkeypatch):

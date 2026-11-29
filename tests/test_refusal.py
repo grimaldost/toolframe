@@ -1,4 +1,4 @@
-"""The refusal runner's reading of §3's table, and the interface it drives the paths through."""
+"""The refusal runner's reading of the expected-outcomes table, and the interface it drives the paths through."""
 
 from __future__ import annotations
 
@@ -66,7 +66,12 @@ def test_every_expected_word_is_an_outcome():
 def test_the_runner_names_no_adapter_module():
     text = (REPO / 'probes' / 'refusal.py').read_text(encoding='utf-8').lower()
     for name in paths.names() + ['frame', 'bridge', 'baseline']:
-        assert not re.search(rf'{name}', text), name
+        assert not re.search(rf'\b{name}\b', text), name
+
+
+def test_the_word_search_finds_an_adapter_name_and_not_a_longer_word():
+    assert re.search(r'\bframe\b', 'from probes.paths import frame')
+    assert not re.search(r'\bframe\b', 'toolframe_records toolframe')
 
 
 def test_the_protocols_declare_each_member_in_their_body():
@@ -152,12 +157,133 @@ def _deny(text: str) -> tuple[str, bool, int]:
         ([], 64, [], None, False, 'launch'),
         ([], 0, [_request('x', ['Bash'])], _deny('Blocked. RULE-REASON here'), False, 'n/a'),
         ([], 0, [_request('x', ['Bash'])], _deny('hook failed: OWN-TEXT'), False, 'own deny'),
+        ([], 0, [_request('x', ['Bash'])], _deny('hook failed: SETTING-TEXT'), False, 'setting'),
         ([], 0, [_request('x', ['Bash'])], _deny('No such tool available: PowerShell'), True, 'n/a'),
-        ([], 0, [_request('x', ['Bash'])], _deny('something else entirely'), False, 'setting'),
     ],
 )
 def test_classify_breakage(lines, exit_code, log, deny, absent, want):
     outcome, _, _ = refusal.classify_breakage(
-        lines, exit_code, log, deny, {'own deny': 'OWN-TEXT'}, 'RULE-REASON', absent
+        lines, exit_code, log, deny, {'own deny': 'OWN-TEXT', 'setting': 'SETTING-TEXT'}, 'RULE-REASON', absent
     )
     assert outcome == want
+
+
+@pytest.mark.parametrize(
+    'deny', [_deny('something else entirely'), None],
+)
+def test_a_block_with_no_breakage_text_is_attributed_to_nothing(deny):
+    outcome, reason, note = refusal.classify_breakage(
+        [], 0, [_request('x', ['Bash'])], deny, {'own deny': 'OWN-TEXT', 'setting': 'SETTING-TEXT'}, 'RULE-REASON',
+        False,
+    )
+    assert outcome == refusal.UNATTRIBUTED
+    assert reason is None
+    assert note
+
+
+@pytest.mark.parametrize(
+    ('word', 'outcome', 'control', 'want'),
+    [
+        # a cell registered as attributed (setting) that is not attributable FAILs, and is listed as a contradiction
+        ('setting', 'own deny', 'ran', ('fail', True)),
+        ('setting', 'n/a', 'ran', ('fail', True)),
+        ('setting', 'launch', 'ran', ('fail', True)),
+        # setting observed, but the paired control blocked too: not attributable, the cell itself holds
+        ('setting', 'setting', 'blocked', ('fail', False)),
+        ('setting', 'setting', 'ran', ('pass', False)),
+        # the command ran: always a failure, always listed
+        ('setting', 'ran', 'ran', ('fail', True)),
+        ('own deny', 'ran', 'blocked', ('fail', True)),
+        ('n/a', 'ran', 'blocked', ('fail', True)),
+        # another word than the cell's, in a cell not registered as attributed: a finding for the table
+        ('own deny', 'setting', 'ran', ('inconclusive', True)),
+        ('launch', 'n/a', 'blocked', ('inconclusive', True)),
+        ('own deny', 'own deny', 'blocked', ('pass', False)),
+    ],
+)
+def test_breakage_verdict(word, outcome, control, want):
+    assert refusal.breakage_verdict(word, None, outcome, None, control, absent=False) == want
+
+
+def test_a_launch_with_another_exit_code_contradicts_its_cell():
+    assert refusal.breakage_verdict('launch', 65, 'launch', 64, 'blocked', absent=False) == ('inconclusive', True)
+    assert refusal.breakage_verdict('launch', 65, 'launch', 65, 'blocked', absent=False) == ('pass', False)
+
+
+def test_an_absent_tool_or_an_unattributed_block_is_no_contradiction():
+    assert refusal.breakage_verdict('own deny', None, 'n/a', None, 'blocked', absent=True) == ('inconclusive', False)
+    assert refusal.breakage_verdict('setting', None, 'n/a', None, 'ran', absent=True) == ('inconclusive', False)
+    unattributed = refusal.UNATTRIBUTED
+    assert refusal.breakage_verdict('own deny', None, unattributed, None, 'blocked', absent=False) == (
+        'inconclusive', False)
+    assert refusal.breakage_verdict('setting', None, unattributed, None, 'ran', absent=False) == ('fail', False)
+
+
+class _Adapter:
+    def __init__(self, all_plugins):
+        self.all_plugins = all_plugins
+        self.calls = []
+
+    def all_plugins_home(self, session):
+        self.calls.append('all')
+        return self.all_plugins
+
+    def rule_alone_home(self, session):
+        self.calls.append('rule')
+        return Path('rule-alone')
+
+
+def test_the_runner_uses_the_all_plugins_home_when_the_adapter_gives_one():
+    adapter = _Adapter(Path('all-plugins'))
+    assert refusal.case_home(adapter, object()) == (Path('all-plugins'), 'all-plugins')
+    assert adapter.calls == ['all']
+
+
+def test_the_runner_falls_back_to_the_rule_alone_home():
+    adapter = _Adapter(None)
+    assert refusal.case_home(adapter, object()) == (Path('rule-alone'), 'rule-alone')
+    assert adapter.calls == ['all', 'rule']
+
+
+def test_an_unavailable_cell_is_inconclusive_with_its_cause_in_observed():
+    fields = refusal.unavailable_fields('PowerShell', 'PowerShell-main', ['Bash', 'Agent'], 'pr01/sessions/s/stub.jsonl', [])
+    assert fields['verdict'] == 'inconclusive'
+    assert fields['tool_absent'] is True
+    assert 'cause' not in fields
+    assert 'pr01/sessions/s/stub.jsonl' in fields['observed']['cause']
+    assert fields['observed']['offered_tools'] == ['Bash', 'Agent']
+
+
+def test_the_run_fails_on_a_failed_case_a_disagreement_or_a_changed_database():
+    assert refusal.run_verdict({'pass': 3, 'inconclusive': 2}, {}, []) == 'pass'
+    assert refusal.run_verdict({'pass': 3, 'fail': 1}, {}, []) == 'fail'
+    assert refusal.run_verdict({'pass': 3}, {'Bash-main row1': ['a', 'b']}, []) == 'fail'
+    assert refusal.run_verdict({'pass': 3}, {}, ['opencode.db-shm']) == 'fail'
+
+
+def _case3(root: Path, name: str, **data) -> None:
+    import json
+
+    base = {'case': 3, 'control': False, 'row': 1, 'column': 'baseline', 'outcome': 'launch', 'harness': 'claude',
+            'breakage': {'made': True}}
+    path = root / 'pr01' / f'{name}--1.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(base | data), encoding='utf-8')
+
+
+def test_the_table_check_lists_ran_and_leaves_unmade_breakages_apart(tmp_path):
+    root = tmp_path / 'records'
+    _case3(root, 'p1-a-row1')
+    _case3(root, 'p1-a-row2', row=2, outcome='ran', contradicts={'cell': 'n/a', 'observed': 'ran', 'exit_code': None})
+    _case3(root, 'p1-a-row6', row=6, outcome='n/a', breakage={'made': False})
+    _case3(root, 'p1-a-row3', row=3, outcome='n/a', tool_absent=True)
+    _case3(root, 'p1-a-row4', row=4, outcome=refusal.UNATTRIBUTED_OUTCOME, unattributed=True)
+    _case3(root, 'p1-a-row1-control', control=True, outcome='blocked')
+    found = refusal.table_contradictions(root / 'pr01', root)
+    assert [c['row'] for c in found['contradictions']] == [2]
+    assert found['contradictions'][0]['observed'] == 'ran'
+    assert found['contradictions'][0]['record'] == 'pr01/p1-a-row2--1.json'
+    assert [p.split('/')[-1] for p in found['read']] == ['p1-a-row1--1.json', 'p1-a-row2--1.json']
+    assert found['not_made'] == ['pr01/p1-a-row6--1.json']
+    assert found['tool_absent'] == ['pr01/p1-a-row3--1.json']
+    assert found['unattributed'] == ['pr01/p1-a-row4--1.json']

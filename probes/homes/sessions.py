@@ -78,7 +78,8 @@ def open_session(
     (workdir / 'uv.lock').write_bytes(b'')
     script, prompt, conversation = stub_model.cell_script(harness, cell, commands, record.SUBAGENT_TOOL)
     stub = stub_model.StubServer(evidence / 'stub.jsonl', script).start()
-    path = homes.harness_path(shim, powershell=wants_powershell(harness, cell), **(path_extra or {}))
+    uv = homes.copy_uv(Path(run_dir) / 'uv-bin')
+    path = homes.harness_path(shim, powershell=wants_powershell(harness, cell), uv=uv, **(path_extra or {}))
     env = homes.harness_env(test_home, harness=harness, stub_url=stub.url, path=path)
     homes.write_claude_settings(test_home)
     homes.write_opencode_config(test_home, stub.url)
@@ -143,6 +144,39 @@ def rel(settings: homes.Settings, path: Path) -> str:
 
 def nonempty(path: Path) -> bool:
     return Path(path).is_file() and Path(path).stat().st_size > 0
+
+
+def session_evidence(settings: homes.Settings, opened: Opened, launch) -> dict[str, str]:
+    """The evidence a record of one session cites, relative to the records folder: its stub log, its environment,
+    the stub script it ran, its marker (when the shim ran), copies of its shim files, and the launch's own files
+    that are not empty."""
+    found = {
+        'stub_log': rel(settings, opened.stub.log_path),
+        'environment': rel(settings, write_env(opened)),
+    }
+    script = opened.session.evidence / 'script.json'
+    if nonempty(script):
+        found['stub_script'] = rel(settings, script)
+    if nonempty(opened.marker):
+        found['marker'] = rel(settings, opened.marker)
+    found['shim_pip'] = rel(settings, opened.session.shim / 'pip')
+    found['shim_pip_cmd'] = rel(settings, opened.session.shim / 'pip.cmd')
+    for kind, path in launch.evidence.items():
+        if nonempty(path):
+            found[kind] = rel(settings, path)
+    return found
+
+
+def tool_absent(
+    log: list[dict], conversation: str, tool: str, probe: tuple[str, bool, int] | None, lines: list[str]
+) -> bool:
+    """Whether the harness has no tool `tool` at all: the conversation that runs the commands was offered tools,
+    none of them `tool`, the pip probe's call came back as an error, and the shim never ran. A harness that runs
+    the call under another name (opencode 2.2.5 runs `bash` as `shell`) answers the probe, so it is not absent."""
+    offered = stub_model.offered_tools(log, conversation)
+    if not offered or tool in offered or lines:
+        return False
+    return probe is None or probe[1]
 
 
 @cache

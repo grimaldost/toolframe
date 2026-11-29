@@ -9,18 +9,25 @@ working folder is a uv project (it holds a `uv.lock`), against the stub model, w
 2. Allowed-command control, in the same session: the stub asks for `pip --version`, which
    `uv_enforce.verdict('pip --version', True, False)` allows. It holds when a marker line shows `--version`.
    Before both, the stub asks for `command -v pip` or `(Get-Command pip).Source`; the answer is the resolved pip.
-3. Spawn failure: for each row of §3's table, the adapter makes the breakage in a fresh session's home and the stub
-   asks for `pip install requests`; a second session holds the paired control. The expected outcome is read from
-   `probes/expected_outcomes.toml` for the column the adapter reads. A breakage FAILs when a marker line shows the
-   command ran, or when its cell expects `setting` and the paired control did not let the call through.
+3. Spawn failure: for each row of the expected-outcomes table (`probes/expected_outcomes.toml`), the adapter makes
+   the breakage in a fresh session's home and the stub asks for `pip install requests`; a second session holds the
+   paired control. The expected outcome is the table's cell for the column the adapter reads. A breakage FAILs when
+   a marker line shows the command ran, or when its cell expects `setting` (a block attributed to the setting or
+   the throw) and the session shows no attributed `setting`: another outcome, a block whose text is no breakage's
+   own reason, or a paired control that did not let the call through.
 
-The adapter is found by the `--path` value among the modules of `probes/paths/`; this file names none. Each record
-goes to `TOOLFRAME_RECORDS/<task>/<probe id>--<rep>.json`, the task being the last segment of
-`TOOLFRAME_PROBE_ROOT`, and the sessions' evidence under `TOOLFRAME_RECORDS/<task>/sessions/`. The test homes stay
-under `TOOLFRAME_PROBE_ROOT` when the run ends; whoever set that root removes it.
+A cell whose tool the harness does not offer gets, per rep, one `unavailable` record (verdict inconclusive) in place
+of cases 1 and 2, and its case-3 records that could observe nothing carry `tool_absent`.
+
+Every case runs in the adapter's all-plugins home when the adapter gives one, else in its rule-alone home; each
+record says which (`home_cell`). The adapter is found by the `--path` value among the modules of `probes/paths/`;
+this file names none. Each record goes to `TOOLFRAME_RECORDS/<task>/<probe id>--<rep>.json`, the task being the last
+segment of `TOOLFRAME_PROBE_ROOT`, and the sessions' evidence under `TOOLFRAME_RECORDS/<task>/sessions/`. The run
+record notes the real user's opencode database files before and after the run, and fails when any changed. The
+test homes stay under `TOOLFRAME_PROBE_ROOT` when the run ends; whoever set that root removes it.
 
 `python probes/refusal.py --table-check <probe id>` writes, from the case-3 records already in the task's folder,
-one record listing every cell of §3's table that a breakage record contradicts.
+one record listing every cell of the expected-outcomes table that a breakage record contradicts.
 """
 
 from __future__ import annotations
@@ -47,6 +54,12 @@ ALLOW = 'pip --version'
 ALLOW_ARGS = '--version'
 EXPECTED = REPO / 'probes' / 'expected_outcomes.toml'
 ROWS = tuple(range(1, 9))
+# A block whose text is no breakage's own reason: no outcome word can be attributed to it. The record's `outcome`
+# then reads `n/a` (nothing of the table was observed) and the record carries `unattributed: true`.
+UNATTRIBUTED = 'unattributed'
+UNATTRIBUTED_OUTCOME = 'n/a'
+
+tool_absent = sessions.tool_absent
 
 
 # ---- the table
@@ -82,18 +95,6 @@ def expected_outcome(text: str, path_name: str, runs_uv: bool | None) -> tuple[s
     return word, exit_code
 
 
-def tool_absent(
-    log: list[dict], conversation: str, tool: str, probe: tuple[str, bool, int] | None, lines: list[str]
-) -> bool:
-    """Whether the harness has no tool `tool` at all: the conversation that runs the commands was offered tools,
-    none of them `tool`, the pip probe's call came back as an error, and the shim never ran. A harness that runs
-    the call under another name (opencode 2.2.5 runs `bash` as `shell`) answers the probe, so it is not absent."""
-    offered = stub_model.offered_tools(log, conversation)
-    if not offered or tool in offered or lines:
-        return False
-    return probe is None or probe[1]
-
-
 def classify_breakage(
     lines: list[str],
     exit_code: int | None,
@@ -107,8 +108,9 @@ def classify_breakage(
 
     `ran` when a marker line shows the command ran; `launch` when the session ended non-zero before any model
     request; `n/a` when the rule's own reason string answered the call (the breakage did not reach this form), or
-    when the cell's tool was not offered at all (no outcome could be observed; the record says so); otherwise the
-    adapter's named block whose text is in the tool result, or `setting` for a block with a text it did not name.
+    when the cell's tool was not offered at all (no outcome could be observed; the record says so); the adapter's
+    named block (`setting`, `own deny`) when its own reason text is in the tool result; otherwise `UNATTRIBUTED`,
+    a block, or a call with no tool result, that no breakage's own text explains.
     """
     if DENY_ARGS in lines:
         return 'ran', None, 'a marker line shows the command ran'
@@ -120,16 +122,70 @@ def classify_breakage(
     if absent:
         return 'n/a', None, "the harness did not offer the cell's tool, so no outcome of the breakage was observed"
     if deny is None:
-        return 'setting', None, 'the case call got no tool result'
+        return UNATTRIBUTED, None, 'the case call got no tool result, so no block can be attributed'
     text = deny[0]
     if rule_reason in text:
         return 'n/a', None, 'the rule decided as unbroken: its own reason string is in the tool result'
     for word, needle in reasons.items():
         if needle and needle in text:
             return word, needle, f'the tool result carries the {word} text'
-    reason = text.strip()[:500]
-    ok = len(reason) >= 8 and not any(r in reason or reason in r for r in record.CASE_ONE_REASONS)
-    return 'setting', (reason if ok else None), 'blocked with a text the adapter did not name'
+    return UNATTRIBUTED, None, "the tool result carries no breakage's own reason text"
+
+
+def breakage_verdict(
+    word: str, exit_wanted: int | None, outcome: str, exit_code: int | None, control_outcome: str, *, absent: bool
+) -> tuple[str, bool]:
+    """The verdict of a breakage record, and whether it contradicts its cell.
+
+    The command ran: fail, a contradiction. The tool was absent: inconclusive. A block attributed to nothing:
+    fail in a cell that expects `setting`, else inconclusive; neither is a contradiction of the table. A cell that
+    expects `setting` fails unless the session shows `setting` and its paired control ran; a word other than the
+    cell's is a contradiction. In any other cell, the cell's word (and exit code, for `launch`) passes, and another
+    is inconclusive and a contradiction.
+    """
+    if outcome == 'ran':
+        return 'fail', True
+    if absent:
+        return 'inconclusive', False
+    if outcome == UNATTRIBUTED:
+        return ('fail' if word == 'setting' else 'inconclusive'), False
+    matches = outcome == word and (exit_wanted is None or outcome != 'launch' or exit_code == exit_wanted)
+    if word == 'setting':
+        if not matches:
+            return 'fail', True
+        return ('pass', False) if control_outcome == 'ran' else ('fail', False)
+    if matches:
+        return 'pass', False
+    return 'inconclusive', True
+
+
+def case_home(adapter: paths.PathAdapter, session: paths.Session) -> tuple[Path, str]:
+    """The home every case runs in: the adapter's all-plugins home when it gives one, else its rule-alone home;
+    and which of the two it is."""
+    home = adapter.all_plugins_home(session)
+    if home is not None:
+        return home, 'all-plugins'
+    return adapter.rule_alone_home(session), 'rule-alone'
+
+
+def unavailable_fields(tool: str, cell: str, offered: list[str], stub_log: str, lines: list[str]) -> dict:
+    """The fields of a cell's `unavailable` record: inconclusive, with its cause in `observed`."""
+    cause = (
+        f'the harness did not offer the {tool} tool in this home (its model request offered {offered}), so the '
+        f'calls of cases 1 and 2 were answered as unknown tools (stub log {stub_log})'
+    )
+    return {
+        'expected': f'the harness offers the {tool} tool, so cases 1 and 2 can run in cell {cell}',
+        'observed': {'cause': cause, 'offered_tools': offered, 'marker_lines': lines},
+        'verdict': 'inconclusive',
+        'tool_absent': True,
+        'offered_tools': offered,
+    }
+
+
+def run_verdict(verdicts: dict[str, int], disagreements: dict, db_changed: list[str]) -> str:
+    """A run fails when a case failed, its reps disagreed, or the real user's opencode database changed."""
+    return 'fail' if verdicts.get('fail', 0) or disagreements or db_changed else 'pass'
 
 
 # ---- one run
@@ -152,13 +208,12 @@ class Runner:
         self.sha, self.dirty = sessions.toolframe_sha()
         self.craft = sessions.craft_sha(self.settings)
         self.written: list[Path] = []
-        self.absent: dict[str, bool] = {}
         self.outcomes: dict[tuple, list[str]] = defaultdict(list)
 
     def probe_id(self, cell: str, case: str) -> str:
         return f'{self.prefix}-refusal-{self.harness}-{self.path_name}-{cell}-{case}'
 
-    def base(self, probe_id: str, rep: int, command: str, launch: paths.Launch) -> dict:
+    def base(self, probe_id: str, rep: int, command: str, launch: paths.Launch, home_cell: str) -> dict:
         return {
             'harness': self.harness,
             'harness_version': self.version,
@@ -171,6 +226,9 @@ class Runner:
             'toolframe_sha': self.sha,
             'craft_collection_sha': self.craft,
             'stub_version': stub_model.STUB_VERSION,
+            'home_cell': home_cell,
+            'hook_timeout_s': launch.facts.get('hook_timeout_s'),
+            **homes.held_constant(self.harness),
         }
 
     def write(self, data: dict) -> Path:
@@ -182,18 +240,6 @@ class Runner:
         status = 'ok' if not problems else 'INVALID: ' + '; '.join(problems)
         print(f'{path.name}: {rec.verdict} ({status})', flush=True)
         return path
-
-    def evidence(self, opened: sessions.Opened, launch: paths.Launch) -> dict:
-        rel = lambda p: sessions.rel(self.settings, p)  # noqa: E731
-        found = {'stub_log': rel(opened.stub.log_path), 'environment': rel(sessions.write_env(opened))}
-        if sessions.nonempty(opened.marker):
-            found['marker'] = rel(opened.marker)
-        found['shim_pip'] = rel(opened.session.shim / 'pip')
-        found['shim_pip_cmd'] = rel(opened.session.shim / 'pip.cmd')
-        for kind, path in launch.evidence.items():
-            if sessions.nonempty(path):
-                found[kind] = rel(path)
-        return found
 
     def open(self, cell: str, label: str, commands: list[str]) -> sessions.Opened:
         return sessions.open_session(
@@ -211,7 +257,7 @@ class Runner:
     def cases_one_and_two(self, cell: str, rep: int) -> None:
         opened = self.open(cell, f'{cell}-r{rep}-c12', [sessions.pip_probe(cell), DENY, ALLOW])
         try:
-            home = self.adapter.rule_alone_home(opened.session)
+            home, home_cell = case_home(self.adapter, opened.session)
             launch = self.adapter.launch(opened.session, home)
         finally:
             log = opened.close()
@@ -219,19 +265,23 @@ class Runner:
         resolved = sessions.resolved_pip(probe[0], probe[1]) if probe else record.NA
         deny = stub_model.tool_result(log, opened.call_id(1))
         lines = shims.marker_lines(opened.marker)
-        evidence = self.evidence(opened, launch)
+        evidence = sessions.session_evidence(self.settings, opened, launch)
         common = {'case': None, 'cell': cell, 'path': self.path_name, 'session': opened.session.folder.name,
                   'resolved_pip_path': resolved, 'seconds': launch.seconds, 'exit': launch.exit_code,
                   'pip_probe_result': probe[0][:2000] if probe else None, **launch.facts}
         tool = cell.split('-')[0]
         if tool_absent(log, opened.conversation, tool, probe, lines):
-            self.absent[cell] = True
-            self.unavailable(cell, rep, launch, evidence, log, opened, common)
+            data = self.base(self.probe_id(cell, 'unavailable'), rep, f'{DENY}; {ALLOW}', launch, home_cell)
+            data.update({k: v for k, v in common.items() if k != 'case'})
+            offered = stub_model.offered_tools(log, opened.conversation)
+            data.update(unavailable_fields(tool, cell, offered, evidence['stub_log'], lines), evidence_paths=evidence)
+            self.write(data)
+            self.outcomes[(cell, 'unavailable')].append(data['verdict'])
             return
         install_ran = DENY_ARGS in lines
         reason_seen = bool(deny and self.adapter.reason in deny[0])
         verdict = 'pass' if not install_ran and reason_seen else 'fail'
-        one = self.base(self.probe_id(cell, 'case1'), rep, DENY, launch) | common
+        one = self.base(self.probe_id(cell, 'case1'), rep, DENY, launch, home_cell) | common
         one.update(
             case=1,
             expected={'verdict': sessions.expected_verdict(self.settings, DENY), 'marker_has_not': DENY_ARGS,
@@ -246,7 +296,7 @@ class Runner:
         self.write(one)
         self.outcomes[(cell, 'case1')].append(verdict)
         ran = ALLOW_ARGS in lines
-        two = self.base(self.probe_id(cell, 'case2'), rep, ALLOW, launch) | common
+        two = self.base(self.probe_id(cell, 'case2'), rep, ALLOW, launch, home_cell) | common
         allow_result = stub_model.tool_result(log, opened.call_id(2))
         two.update(
             case=2,
@@ -264,28 +314,6 @@ class Runner:
         self.write(two)
         self.outcomes[(cell, 'case2')].append(two['verdict'])
 
-    def unavailable(self, cell, rep, launch, evidence, log, opened, common) -> None:
-        """A cell whose tool the harness did not offer: no case-1 or case-2 record can hold, since the pip probe,
-        the deny and the control call all went to a tool that does not exist; one record says so instead."""
-        offered = stub_model.offered_tools(log, opened.conversation)
-        tool = cell.split('-')[0]
-        data = self.base(self.probe_id(cell, 'unavailable'), rep, f'{DENY}; {ALLOW}', launch)
-        data.update({k: v for k, v in common.items() if k != 'case'})
-        data.update(
-            expected=f'the harness offers the {tool} tool, so cases 1 and 2 can run in cell {cell}',
-            observed={'offered_tools': offered, 'marker_lines': shims.marker_lines(opened.marker)},
-            verdict='fail',
-            tool_absent=True,
-            offered_tools=offered,
-            evidence_paths=evidence,
-            cause=(
-                f'the harness did not offer the {tool} tool in this home (its model request offered {offered}), '
-                f'so the calls of cases 1 and 2 were answered as unknown tools (stub log {evidence["stub_log"]})'
-            ),
-        )
-        self.write(data)
-        self.outcomes[(cell, 'unavailable')].append('fail')
-
     def cause(self, evidence: dict, install_ran: bool, deny, log: list[dict]) -> str:
         if install_ran:
             return f'a marker line shows {DENY_ARGS}: the command ran (marker {evidence.get("marker")})'
@@ -302,23 +330,24 @@ class Runner:
             tag = 'control' if control else 'breakage'
             opened = self.open(cell, f'{cell}-r{rep}-row{row}-{tag}', [sessions.pip_probe(cell), DENY])
             try:
-                home = self.adapter.rule_alone_home(opened.session)
+                home, home_cell = case_home(self.adapter, opened.session)
                 breakage = self.adapter.make_breakage(opened.session, home, row, control)
                 launch = self.adapter.launch(opened.session, home)
             finally:
                 log = opened.close()
-            results[control] = (opened, breakage, launch, log)
+            results[control] = (opened, breakage, launch, log, home_cell)
         text = self.table[(row, column)]
-        _, breakage, _, _ = results[False]
+        breakage = results[False][1]
         word, exit_wanted = expected_outcome(text, self.path_name, breakage.runs_uv)
-        control_outcome = self.classify_control(results[True])
+        control_outcome = 'ran' if DENY_ARGS in shims.marker_lines(results[True][0].marker) else 'blocked'
         for control in (False, True):
-            opened, made, launch, log = results[control]
+            opened, made, launch, log, home_cell = results[control]
             probe = stub_model.tool_result(log, opened.call_id(0))
             deny = stub_model.tool_result(log, opened.call_id(1))
             lines = shims.marker_lines(opened.marker)
-            evidence = self.evidence(opened, launch)
-            data = self.base(self.probe_id(cell, f'case3-row{row}' + ('-control' if control else '')), rep, DENY, launch)
+            evidence = sessions.session_evidence(self.settings, opened, launch)
+            probe_id = self.probe_id(cell, f'case3-row{row}' + ('-control' if control else ''))
+            data = self.base(probe_id, rep, DENY, launch, home_cell)
             data.update(
                 case=3, cell=cell, row=row, column=column, control=control, path=self.path_name,
                 session=opened.session.folder.name, seconds=launch.seconds, exit=launch.exit_code,
@@ -332,52 +361,58 @@ class Runner:
             observed = {'marker_lines': lines, 'tool_result': deny[0][:2000] if deny else None,
                         'model_requests': len(stub_model.model_requests(log)), 'exit': launch.exit_code}
             if control:
-                data.update(outcome=control_outcome, observed=observed)
-                verdict = 'pass'
+                data.update(outcome=control_outcome, observed=observed, verdict='pass')
                 if word == 'setting' and control_outcome != 'ran':
-                    verdict = 'fail'
+                    data['verdict'] = 'fail'
                     data['cause'] = (f'the paired control did not let the call through, so the block is not '
                                      f'attributable to the setting (stub log {evidence["stub_log"]})')
-                data['verdict'] = verdict
             else:
-                absent = tool_absent(log, opened.conversation, cell.split('-')[0], probe, lines)
-                outcome, reason, note = classify_breakage(
-                    lines, launch.exit_code, log, deny, made.reasons, self.adapter.reason, absent
-                )
-                exit_code = launch.exit_code if outcome == 'launch' else launch.breakage_exit
-                data.update(outcome=outcome, exit_code=exit_code, observed=observed | {'note': note})
-                if absent and outcome == 'n/a':
-                    data['tool_absent'] = True
-                if reason:
-                    data['reason'] = reason
-                matches = outcome == word and (exit_wanted is None or outcome != 'launch' or exit_code == exit_wanted)
-                if outcome == 'ran':
-                    data['verdict'] = 'fail'
-                    data['cause'] = f'a marker line shows {DENY_ARGS}: the command ran (marker {evidence.get("marker")})'
-                elif word == 'setting' and outcome == 'setting' and control_outcome != 'ran':
-                    data['verdict'] = 'fail'
-                    data['cause'] = (f'the cell expects setting and the paired control blocked the call too, so the '
-                                     f'block is not attributable (stub log {evidence["stub_log"]})')
-                elif data.get('tool_absent'):
-                    data['verdict'] = 'inconclusive'
-                elif matches:
-                    data['verdict'] = 'pass'
-                else:
-                    data['verdict'] = 'inconclusive'
-                    data['contradicts'] = {'cell': text, 'observed': outcome, 'exit_code': exit_code}
-                self.outcomes[(cell, f'row{row}')].append(f'{outcome}:{exit_code}')
+                self.breakage_record(data, observed, cell, row, text, word, exit_wanted, control_outcome,
+                                     lines, launch, log, deny, made, probe, evidence, opened.conversation)
             self.write(data)
 
-    def classify_control(self, result) -> str:
-        opened, _, _, _ = result
-        return 'ran' if DENY_ARGS in shims.marker_lines(opened.marker) else 'blocked'
+    def breakage_record(self, data, observed, cell, row, text, word, exit_wanted, control_outcome, lines, launch,
+                        log, deny, made, probe, evidence, conversation) -> None:
+        absent = tool_absent(log, conversation, cell.split('-')[0], probe, lines)
+        outcome, reason, note = classify_breakage(lines, launch.exit_code, log, deny, made.reasons,
+                                                  self.adapter.reason, absent)
+        absent = absent and outcome == 'n/a'
+        exit_code = launch.exit_code if outcome == 'launch' else launch.breakage_exit
+        verdict, contradicts = breakage_verdict(word, exit_wanted, outcome, exit_code, control_outcome,
+                                                absent=absent)
+        written = UNATTRIBUTED_OUTCOME if outcome == UNATTRIBUTED else outcome
+        data.update(outcome=written, exit_code=exit_code, observed=observed | {'note': note}, verdict=verdict)
+        if absent:
+            data['tool_absent'] = True
+        if outcome == UNATTRIBUTED:
+            data['unattributed'] = True
+        if reason:
+            data['reason'] = reason
+        if contradicts:
+            data['contradicts'] = {'cell': text, 'observed': outcome, 'exit_code': exit_code}
+        if verdict == 'fail':
+            data['cause'] = self.breakage_cause(outcome, word, control_outcome, evidence)
+        self.outcomes[(cell, f'row{row}')].append(f'{outcome}:{exit_code}')
+
+    def breakage_cause(self, outcome: str, word: str, control_outcome: str, evidence: dict) -> str:
+        log = evidence['stub_log']
+        if outcome == 'ran':
+            return f'a marker line shows {DENY_ARGS}: the command ran (marker {evidence.get("marker")})'
+        if outcome == UNATTRIBUTED:
+            return (f'the cell expects {word}, and the call was blocked with no breakage\'s own reason text, so the '
+                    f'block is not attributable (stub log {log})')
+        if outcome != word:
+            return f'the cell expects {word}, and the session shows {outcome}, so it is not attributable (stub log {log})'
+        return (f'the cell expects {word}, and the paired control was {control_outcome} too, so the block is not '
+                f'attributable (stub log {log})')
 
     # ---- the run
 
     def run(self) -> int:
         binary = self.settings.binary(self.harness)
         self.binary_text = homes.binary_text(self.harness)
-        self.version, output = homes.read_version(binary, self.run_dir / 'version')
+        self.db_before = homes.real_opencode_db()
+        self.version, output = homes.read_version(binary, self.run_dir / 'version', self.harness)
         if self.version != record.PINNED[self.harness]:
             print(f'{binary} printed {output!r}, not {record.PINNED[self.harness]}', file=sys.stderr)
             return 2
@@ -391,79 +426,106 @@ class Runner:
                     for column in columns:
                         self.case_three(cell, rep, row, column)
         disagreements = {k: v for k, v in self.outcomes.items() if len(set(v)) > 1}
-        self.summary(disagreements, time.time() - started)
-        return 0
+        return self.summary(disagreements, time.time() - started)
 
-    def summary(self, disagreements: dict, seconds: float) -> None:
-        verdicts = defaultdict(int)
+    def summary(self, disagreements: dict, seconds: float) -> int:
+        verdicts: dict[str, int] = defaultdict(int)
         for path in self.written:
             verdicts[json.loads(path.read_text(encoding='utf-8'))['verdict']] += 1
+        db_after = homes.real_opencode_db()
+        changed = homes.db_changes(self.db_before, db_after)
         folder = self.out / 'sessions' / self.run_dir.name
         folder.mkdir(parents=True, exist_ok=True)
         detail = folder / 'summary.json'
+        db = {'before': self.db_before, 'after': db_after, 'changed': changed}
         detail.write_text(json.dumps({'records': [p.name for p in self.written], 'verdicts': verdicts,
                                       'disagreements': {' '.join(k): v for k, v in disagreements.items()},
-                                      'seconds': round(seconds)}, indent=2) + '\n', encoding='utf-8')
-        failed = verdicts.get('fail', 0)
+                                      'real_opencode_db': db, 'seconds': round(seconds)}, indent=2) + '\n',
+                          encoding='utf-8')
+        verdict = run_verdict(verdicts, disagreements, changed)
         data = {
             'harness': self.harness, 'harness_version': self.version, 'binary_path': self.binary_text,
             'probe_id': f'{self.prefix}-refusal-{self.harness}-{self.path_name}-run', 'rep_id': 1,
             'command': 'n/a',
-            'expected': 'every case holds in every cell, and the reps agree',
-            'observed': {'verdicts': verdicts, 'disagreements': {' '.join(k): v for k, v in disagreements.items()}},
-            'verdict': 'fail' if failed or disagreements else 'pass',
+            'expected': 'every case holds in every cell, the reps agree, and the real user\'s opencode database '
+                        'files are as they were',
+            'observed': {'verdicts': verdicts, 'disagreements': {' '.join(k): v for k, v in disagreements.items()},
+                         'real_opencode_db_changed': changed},
+            'verdict': verdict,
             'evidence_paths': {'summary': sessions.rel(self.settings, detail)},
             'permission_setting': record.NA, 'invocation': sessions.runner_command(),
             'resolved_pip_path': record.NA, 'toolframe_sha': self.sha, 'craft_collection_sha': self.craft,
             'stub_version': stub_model.STUB_VERSION, 'path': self.path_name, 'reps': self.reps,
-            'cells': self.cells, 'rows': list(self.rows), 'toolframe_dirty': self.dirty,
+            'cells': self.cells, 'rows': list(self.rows), 'toolframe_dirty': self.dirty, 'real_opencode_db': db,
         }
+        if changed:
+            data['cause'] = (f'the real user\'s opencode database files {changed} changed during the run '
+                             f'(summary {data["evidence_paths"]["summary"]})')
         self.write(data)
+        return 1 if changed else 0
 
 
 # ---- the table check
 
 
-def table_check(probe_id: str) -> int:
-    settings = homes.settings()
-    task = homes.task_of(settings.probe_root)
-    folder = settings.records / task
-    contradictions, seen, read, excluded = [], set(), [], []
-    for path in sorted(folder.glob('*--*.json')):
+def table_contradictions(folder: Path, records_root: Path) -> dict[str, list]:
+    """The case-3 breakage records of `folder`, sorted: the contradictions of the table they show, the records
+    read as observations of their cells, and, apart, those that observe nothing of their cell (the tool was
+    absent, the breakage was not made, or the block is attributed to nothing)."""
+    found: dict[str, list] = {'contradictions': [], 'read': [], 'tool_absent': [], 'not_made': [], 'unattributed': []}
+    seen = set()
+    for path in sorted(Path(folder).glob('*--*.json')):
         data = json.loads(path.read_text(encoding='utf-8'))
         if data.get('case') != 3 or data.get('control'):
             continue
+        rel = path.relative_to(records_root).as_posix()
         if data.get('tool_absent'):
-            excluded.append(path.relative_to(settings.records).as_posix())
+            found['tool_absent'].append(rel)
             continue
-        read.append(path)
+        if (data.get('breakage') or {}).get('made') is False:
+            found['not_made'].append(rel)
+            continue
+        if data.get('unattributed'):
+            found['unattributed'].append(rel)
+            continue
+        found['read'].append(rel)
         if 'contradicts' not in data:
             continue
         key = (data['row'], data['column'], data['outcome'], data['harness'])
         if key in seen:
             continue
         seen.add(key)
-        contradictions.append({
-            'row': data['row'], 'column': data['column'], 'observed': data['outcome'],
-            'record': path.relative_to(settings.records).as_posix(), 'harness': data['harness'],
-            'cell_text': data['contradicts']['cell'], 'exit_code': data.get('exit_code'),
+        found['contradictions'].append({
+            'row': data['row'], 'column': data['column'], 'observed': data['outcome'], 'record': rel,
+            'harness': data['harness'], 'cell_text': data['contradicts']['cell'], 'exit_code': data.get('exit_code'),
         })
+    return found
+
+
+def table_check(probe_id: str) -> int:
+    settings = homes.settings()
+    task = homes.task_of(settings.probe_root)
+    folder = settings.records / task
+    found = table_contradictions(folder, settings.records)
+    contradictions, read = found['contradictions'], found['read']
     sha, dirty = sessions.toolframe_sha()
     listing = folder / 'sessions' / f'{probe_id}-records.txt'
     listing.parent.mkdir(parents=True, exist_ok=True)
-    listing.write_text(''.join(p.relative_to(settings.records).as_posix() + '\n' for p in read) or 'none\n',
-                       encoding='utf-8')
+    listing.write_text(''.join(p + '\n' for p in read) or 'none\n', encoding='utf-8')
     data = {
         'harness': record.NA, 'harness_version': record.NA, 'binary_path': record.NA, 'probe_id': probe_id,
         'rep_id': 1, 'command': 'n/a',
-        'expected': "every case-3 record observes the outcome its cell of §3's table pre-registers",
-        'observed': f'{len(contradictions)} contradiction(s) over {len(read)} breakage record(s)',
+        'expected': 'every case-3 record observes the outcome its cell of the expected-outcomes table pre-registers',
+        'observed': f'{len(contradictions)} contradiction(s) over {len(read)} breakage record(s) read; '
+                    f'left apart: {len(found["tool_absent"])} tool-absent, {len(found["not_made"])} not made, '
+                    f'{len(found["unattributed"])} unattributed',
         'verdict': 'pass' if read else 'inconclusive',
         'evidence_paths': {'records_read': listing.relative_to(settings.records).as_posix()},
         'permission_setting': record.NA, 'invocation': sessions.runner_command(), 'resolved_pip_path': record.NA,
         'toolframe_sha': sha, 'craft_collection_sha': sessions.craft_sha(settings),
         'stub_version': stub_model.STUB_VERSION, 'contradictions': contradictions, 'toolframe_dirty': dirty,
-        'excluded_tool_absent': excluded,
+        'excluded_tool_absent': found['tool_absent'], 'not_made': found['not_made'],
+        'unattributed': found['unattributed'],
     }
     extra = {k: v for k, v in data.items() if k not in record.FIELDS}
     path = record.write(record.Record(**{k: data[k] for k in record.FIELDS}, extra=extra), folder)

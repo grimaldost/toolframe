@@ -1,4 +1,4 @@
-"""P1's facts about the binaries: `python probes/homes/binaries.py` writes three records.
+"""The facts about the binaries: `python probes/homes/binaries.py` writes three records.
 
 - `p1-binaries`: each harness copy's sha256 and `--version`, checked against `BINARIES.json` beside the copies.
 - `p1-subagent-tool`: the subagent tool's name as Claude Code 2.1.316 offers it to the model, read from the tools of
@@ -70,7 +70,8 @@ class Facts:
         for harness in record.HARNESSES:
             binary = self.settings.binary(harness)
             entry = self.manifest[MANIFEST_KEYS[harness]]
-            version, output = homes.read_version(binary, self.run_dir / 'version')
+            version, output = homes.read_version(binary, self.run_dir / 'version', harness,
+                                                 log_path=self.folder / f'version-{harness}-stub.jsonl')
             digest = sha256(binary)
             found[f'{harness}_version'] = version
             found[f'{harness}_sha256'] = digest
@@ -92,7 +93,9 @@ class Facts:
             'expected': {k: {'sha256': self.manifest[v]['sha256'], 'version': self.manifest[v]['version']}
                          for k, v in MANIFEST_KEYS.items()},
             'observed': found | {'problems': problems}, 'verdict': 'fail' if problems else 'pass',
-            'evidence_paths': {'versions': self.rel(evidence), 'manifest': self.rel(manifest_copy)},
+            'evidence_paths': {'versions': self.rel(evidence), 'manifest': self.rel(manifest_copy),
+                               'version_stub_log': [self.rel(self.folder / f'version-{h}-stub.jsonl')
+                                                    for h in record.HARNESSES]},
             'permission_setting': record.NA,
             'invocation': '; '.join(homes.command_line([homes.binary_text(h), '--version']) for h in record.HARNESSES),
             **{k: v for k, v in found.items() if not k.endswith('_path')},
@@ -135,8 +138,10 @@ class Facts:
             'expected': 'the tool of the first model request whose input schema has subagent_type',
             'observed': {'name': name, 'offered_tools': listed, 'init_event_tools': init_tools},
             'verdict': verdict, 'name': name,
-            'evidence_paths': {'stub_log': self.rel(opened.stub.log_path), 'harness_stdout': self.rel(stdout)},
+            'evidence_paths': {'stub_log': self.rel(opened.stub.log_path), 'harness_stdout': self.rel(stdout),
+                               'stub_script': self.rel(opened.session.evidence / 'script.json')},
             'permission_setting': record.permission_setting('claude'), 'invocation': launch.invocation,
+            'hook_timeout_s': None, **homes.held_constant('claude'),
             'note': 'the init event of stream-json lists the same tool under its older name' if init_tools and
                     name and name not in init_tools else '',
         })

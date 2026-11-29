@@ -9,10 +9,11 @@ whose test root is the probe root and builds the run's policy with `kit policy b
 
 A session's home is the one `kit home render --harness <claude-code|opencode> --dir <folder> --endpoint <stub>
 --policy <policy>` writes, and the session runs under `kit run`, which hands the harness kit's own environment:
-kit's allow list, the PATH it is handed (the shim folder first) and the variables its driver sets. The environment
-the runner builds from spec §1's allow list is what kit is handed; kit drops the rest, and each launch reports the
-names kit scrubbed. The baseline loads no plugin but kit's, so its all-plugins cell is n/a, and its no-hook
-reference is the plain §1 test home, started without kit.
+kit's allow list, the PATH it is handed (the shim folder first) and the variables its driver sets. The allow-list
+environment the runner builds for every harness process is what kit is handed; kit drops the rest, and each launch
+reports the names kit scrubbed and the hook timeout of the rendered home (kit's own, 30 s in Claude Code). The
+baseline loads no plugin but kit's, so its all-plugins cell is n/a, and its no-hook reference is the plain test
+home, started without kit.
 """
 
 from __future__ import annotations
@@ -64,6 +65,29 @@ def stage(clone: Path, dest: Path) -> list[str]:
     if not copied:
         raise homes.SetupError('nothing of harness-kit was found in the clone')
     return copied
+
+
+def hook_timeout(home: Path) -> dict:
+    """The hook timeout of a rendered kit home, in seconds, and where it was read: in Claude Code, the timeout of
+    its PreToolUse entry in `settings.json`; in opencode, which sets no timeout on a plugin, the deadline kit's
+    shell keeps (`shell_config.json`). Also that shell deadline, which both harnesses' shells keep."""
+    try:
+        rendered = json.loads((home / 'home.json').read_text(encoding='utf-8'))
+        shell = json.loads(Path(rendered['shell_config']).read_text(encoding='utf-8'))
+    except (OSError, ValueError, KeyError):
+        return {'hook_timeout_s': None, 'hook_timeout_source': 'no rendered kit home was read'}
+    deadline = shell.get('timeout_s')
+    if rendered.get('harness') == 'claude-code':
+        try:
+            settings_value = json.loads(Path(rendered['config_file']).read_text(encoding='utf-8'))
+            timeouts = {h.get('timeout') for e in settings_value['hooks']['PreToolUse'] for h in e['hooks']}
+        except (OSError, ValueError, KeyError, TypeError):
+            timeouts = set()
+        if len(timeouts) == 1:
+            return {'hook_timeout_s': timeouts.pop(), 'hook_timeout_source': 'settings.json PreToolUse timeout',
+                    'shell_deadline_s': deadline}
+    return {'hook_timeout_s': deadline, 'hook_timeout_source': "kit shell's shell_config.json timeout_s",
+            'shell_deadline_s': deadline}
 
 
 def base_policy(probe_root: Path) -> str:
@@ -212,7 +236,7 @@ class Baseline:
         out, err = session.evidence / 'stdout.txt', session.evidence / 'stderr.txt'
         code, seconds = homes.run_process(argv, env=env, cwd=session.workdir, stdout=out, stderr=err, timeout=KIT_TIMEOUT_S)
         evidence = {'harness_stdout': out, 'kit_stderr': err}
-        facts: dict = {'kit_home': 'kit home render', 'kit_staged_files': len(self.copied)}
+        facts: dict = {'kit_home': 'kit home render', 'kit_staged_files': len(self.copied), **hook_timeout(Path(home))}
         runs = sorted(state.glob('runs/*/run.json'))
         if runs:
             run = json.loads(runs[-1].read_text(encoding='utf-8'))

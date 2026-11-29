@@ -2,11 +2,12 @@
 runner they share.
 
 Paths come from the environment, never from the code: `settings()` reads the `TOOLFRAME_*` variables. Every harness
-process gets an environment built from an allow list (`harness_env`): the system names Windows programs need, PATH
-built by `harness_path` (the shim folder first, then the folders of git, the shells and uv, none holding a real pip),
-and the variables of spec §1, which put every home, configuration and temporary folder inside the test home and
-every proxy at the stub. Nothing else passes: no provider key, no `GIT_` credential, no CLAUDE_ALLOW_PIP. APPDATA and
-LOCALAPPDATA stay unmoved, since moving them moves uv's interpreters and cache.
+process, a `--version` call included, gets an environment built from an allow list (`harness_env`): the system names
+Windows programs need, PATH built by `harness_path` (the shim folder first, then the folders of git, the shells, the
+system and a copy of uv's executables made for the run, none holding a real pip, a harness binary or a Python
+launcher), and the isolation variables, which put every home, configuration and temporary folder inside the test
+home and every proxy at the stub. Nothing else passes: no provider key, no `GIT_` credential, no CLAUDE_ALLOW_PIP.
+APPDATA and LOCALAPPDATA stay unmoved, since moving them moves uv's interpreters and cache.
 
 Git Bash prints a path under the user's temporary folder (its `/tmp` mount) as `/tmp/...`, whatever TEMP says, so
 the shim folder of a session lies under the records folder (outside every temporary folder) and the test home under
@@ -68,11 +69,22 @@ SYSTEM_NAMES = (
     'APPDATA',
     'LOCALAPPDATA',
 )
-# Files whose presence on a PATH folder would let a session reach a real pip.
+# Files whose presence on a PATH folder would let a session reach a real pip, a harness other than the pinned
+# copy, or a Python (and through it `python -m pip`).
 PIP_NAMES = re.compile(r'^pip[0-9.]*(\.exe|\.cmd|\.bat|\.ps1)?$', re.IGNORECASE)
+HARNESS_NAMES = re.compile(
+    r'^(claude|opencode|goose|codex|gemini|aider|crush|qwen|cursor-agent|amp|cline|kilo)([-_.][^\\/]*)?'
+    r'(\.exe|\.cmd|\.bat|\.ps1)?$',
+    re.IGNORECASE,
+)
+PYTHON_NAMES = re.compile(r'^(python[0-9.]*w?|py|pyw)(\.exe|\.cmd|\.bat)?$', re.IGNORECASE)
+# uv's executables, copied into a folder of the run, since uv's install folder holds other tools.
+UV_EXECUTABLES = ('uv.exe', 'uvx.exe', 'uv', 'uvx')
+# The real user's opencode database files, under the profile: a run must leave them as they were.
+REAL_OPENCODE_DB = ('opencode.db', 'opencode.db-wal', 'opencode.db-shm')
 # opencode switches that keep a test home's requests at the stub and its skills inside the home: without the
 # first, opencode fetches its model list from the network; without the second, it reads the real user's
-# `.claude/skills` whatever HOME, USERPROFILE and OPENCODE_TEST_HOME say (measured on 2.2.5, P1).
+# `.claude/skills` whatever HOME, USERPROFILE and OPENCODE_TEST_HOME say (measured on 2.2.5).
 OPENCODE_SWITCHES = {'OPENCODE_DISABLE_MODELS_FETCH': '1', 'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS': '1'}
 SECRET_NAME = re.compile(r'(_KEY$|_TOKEN$|_SECRET$|_PASSWORD$|^GH_|^GITHUB_)', re.IGNORECASE)
 
@@ -163,6 +175,19 @@ def has_pip(folder: Path) -> bool:
         return False
 
 
+def forbidden_on_path(folder: Path) -> str | None:
+    """What makes `folder` unfit for a session PATH: a pip, a harness binary or a Python launcher; None if nothing."""
+    try:
+        names = [entry.name for entry in Path(folder).iterdir() if entry.is_file()]
+    except OSError:
+        return None
+    for what, pattern in (('a pip', PIP_NAMES), ('a harness binary', HARNESS_NAMES), ('a Python launcher', PYTHON_NAMES)):
+        hits = sorted(name for name in names if pattern.match(name))
+        if hits:
+            return f'{what} ({", ".join(hits)})'
+    return None
+
+
 def git_command_folder(git: Path | None) -> Path | None:
     """The folder of git to put on a session PATH: Git for Windows' `cmd` folder when the git found lies in its
     install, since opencode finds Git Bash as `bin/bash.exe` two levels above the git it finds (from
@@ -176,52 +201,73 @@ def git_command_folder(git: Path | None) -> Path | None:
 
 
 def tool_folders(environ: Mapping[str, str] | None = None) -> dict[str, Path | None]:
-    """The folders of git, pwsh and uv found on this process's PATH, and the system folders."""
+    """The folders of git and pwsh found on this process's PATH, and the system folders.
+
+    The Windows folder itself is left out: it holds the Python launcher (`py.exe`) where one is installed.
+    """
     environ = os.environ if environ is None else environ
     root = system_root(environ)
     git = git_command_folder(_which('git', environ))
     pwsh = _which('pwsh', environ)
-    uv = _which('uv', environ)
     return {
         'git': git,
         'pwsh': pwsh.parent if pwsh else None,
         'windows_powershell': root / 'System32' / 'WindowsPowerShell' / 'v1.0',
         'system32': root / 'System32',
-        'windows': root,
         'wbem': root / 'System32' / 'Wbem',
-        'uv': uv.parent if uv else None,
     }
+
+
+def copy_uv(dest: Path, environ: Mapping[str, str] | None = None) -> Path:
+    """Copy uv's executables (`uv`, `uvx`) from the folder of the uv found on PATH into `dest`; return `dest`.
+
+    uv's install folder also holds other tools (harnesses, Python launchers), so a session reaches uv through this
+    copy only. A copy that is already there is kept.
+    """
+    uv = _which('uv', environ)
+    if uv is None:
+        raise SetupError('no uv found on PATH to copy for the session PATH')
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in UV_EXECUTABLES:
+        source = uv.parent / name
+        if source.is_file() and not (dest / name).is_file():
+            shutil.copy2(source, dest / name)
+    return dest
 
 
 def harness_path(
     shim: Path,
     *,
     powershell: bool,
-    uv: bool = True,
+    uv: Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    """A session's PATH: the shim folder, then git's, the shells' and uv's folders and the system folders.
+    """A session's PATH: the shim folder, then git's, the shells' and the system folders, then `uv`, a folder that
+    holds a copy of uv's executables (`copy_uv`), when one is given.
 
     With `powershell` false no PowerShell folder is on it, so opencode, which runs `bash` and `shell` calls in one
-    shell, the first of pwsh, powershell and Git Bash it finds, runs them in Git Bash. A folder that holds a pip,
-    pip3 or pip.exe is refused, never skipped.
+    shell, the first of pwsh, powershell and Git Bash it finds, runs them in Git Bash. A folder that holds a pip, a
+    harness binary or a Python launcher is refused, never skipped.
     """
     found = tool_folders(environ)
     names = ['git']
     if powershell:
         names += ['pwsh', 'windows_powershell']
-    names += ['system32', 'windows', 'wbem']
+    names += ['system32', 'wbem']
     if uv:
+        found['uv'] = Path(uv)
         names.append('uv')
     folders = [Path(shim)]
     for name in names:
         folder = found.get(name)
         if folder is None:
-            if name in ('git', 'system32', 'windows'):
+            if name in ('git', 'system32'):
                 raise SetupError(f'no {name} folder found for the session PATH')
             continue
-        if has_pip(folder):
-            raise SetupError(f'{folder} holds a pip and cannot be on a session PATH')
+        what = forbidden_on_path(folder)
+        if what:
+            raise SetupError(f'{folder} holds {what} and cannot be on a session PATH')
         if folder not in folders:
             folders.append(folder)
     return os.pathsep.join(str(f) for f in folders)
@@ -332,7 +378,7 @@ def harness_env(
     extra: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """The allow-list environment of one harness process in `home` (spec §1)."""
+    """The allow-list environment of one harness process in `home`."""
     env = system_env(environ)
     env['PATH'] = path
     env.update(
@@ -369,7 +415,7 @@ def harness_env(
         }
     )
     if harness == 'claude':
-        # Claude Code 2.1.316 offers its PowerShell tool only with this switch (measured, P1).
+        # Claude Code 2.1.316 offers its PowerShell tool only with this switch (measured).
         env['CLAUDE_CODE_USE_POWERSHELL_TOOL'] = '1'
     else:
         env['STUB_API_KEY'] = FAKE_TOKEN
@@ -450,33 +496,56 @@ def run_process(
     return code, round(time.monotonic() - started, 2)
 
 
-def read_version(binary: Path, scratch_parent: Path | None = None) -> tuple[str | None, str]:
-    """The first dotted triple `binary --version` prints, run from an empty scratch home that is removed after;
-    and the output it printed."""
+def version_env(
+    home: TestHome,
+    *,
+    harness: str,
+    stub_url: str,
+    shim: Path,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The environment of a `--version` call: the same allow-list environment as a session's, in `home`."""
+    path = harness_path(shim, powershell=True, environ=environ)
+    return harness_env(home, harness=harness, stub_url=stub_url, path=path, environ=environ)
+
+
+def _start_version_stub(log: Path):
+    from probes import stub_model
+
+    return stub_model.StubServer(log, {}).start()
+
+
+def harness_of(binary: Path | str) -> str:
+    """The harness a binary is a copy of, by its file name."""
+    return 'opencode' if 'opencode' in Path(binary).name.lower() else 'claude'
+
+
+def read_version(
+    binary: Path,
+    scratch_parent: Path | None = None,
+    harness: str | None = None,
+    *,
+    run=subprocess.run,
+    log_path: Path | None = None,
+) -> tuple[str | None, str]:
+    """The first dotted triple `binary --version` prints, and the output it printed.
+
+    The call runs in a scratch test home under `scratch_parent`, removed after, with a stub of its own as its proxy
+    (its log at `log_path` when one is given), in the environment a session of `harness` gets.
+    """
+    harness = harness or harness_of(binary)
     parent = Path(scratch_parent) if scratch_parent else None
     if parent:
         parent.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix='version-', dir=parent))
+    stub = _start_version_stub(Path(log_path) if log_path else scratch / 'stub.jsonl')
     try:
-        home = TestHome(scratch).create()
-        env = system_env()
-        env['PATH'] = str(system_root() / 'System32')
-        for name in ('HOME', 'USERPROFILE', 'OPENCODE_TEST_HOME'):
-            env[name] = str(home.profile)
-        env.update(
-            CLAUDE_CONFIG_DIR=str(home.claude_config),
-            OPENCODE_CONFIG_DIR=str(home.opencode_config),
-            XDG_CONFIG_HOME=str(home.xdg / 'config'),
-            XDG_DATA_HOME=str(home.xdg / 'data'),
-            XDG_STATE_HOME=str(home.xdg / 'state'),
-            XDG_CACHE_HOME=str(home.xdg / 'cache'),
-            OPENCODE_DB=str(home.opencode_db),
-            TEMP=str(home.tmp),
-            TMP=str(home.tmp),
-            DISABLE_AUTOUPDATER='1',
-            OPENCODE_DISABLE_AUTOUPDATE='1',
-        )
-        proc = subprocess.run(
+        home = TestHome(scratch / 'home').create()
+        from probes import shims
+
+        shim = shims.install(scratch / 'shim')
+        env = version_env(home, harness=harness, stub_url=stub.url, shim=shim)
+        proc = run(
             [str(binary), '--version'],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -491,7 +560,41 @@ def read_version(binary: Path, scratch_parent: Path | None = None) -> tuple[str 
         output = (proc.stdout or '') + (proc.stderr or '')
         return record.first_version(proc.stdout or ''), output
     finally:
+        stub.stop()
+        if log_path:
+            from probes import stub_model
+
+            stub_model.ensure_log(Path(log_path))
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+# ---- facts held constant, and the real user's data
+
+
+def held_constant(harness: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """What every session record of `harness` stores of what the runs hold constant: the model and the
+    interpreter."""
+    return {'model': CLAUDE_MODEL if harness == 'claude' else OPENCODE_MODEL, 'interpreter': python_text(environ)}
+
+
+def real_opencode_db(user_home: Path | None = None) -> dict[str, dict | None]:
+    """The size and modification time of the real user's opencode database files, read and never opened for
+    writing; None for a file that does not exist."""
+    folder = (Path(user_home) if user_home else real_user_home()) / '.local' / 'share' / 'opencode'
+    found: dict[str, dict | None] = {}
+    for name in REAL_OPENCODE_DB:
+        try:
+            stat = (folder / name).stat()
+        except OSError:
+            found[name] = None
+            continue
+        found[name] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
+    return found
+
+
+def db_changes(before: Mapping[str, dict | None], after: Mapping[str, dict | None]) -> list[str]:
+    """The database files whose size or modification time changed between the two readings."""
+    return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
 
 
 # ---- what the smoke inspects

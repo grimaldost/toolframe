@@ -1,9 +1,10 @@
 """The pip shim: a folder holding `pip`, a sh script, and `pip.cmd`, both appending their arguments to a marker
 file beside them and doing nothing else.
 
-The folder goes first on a PATH that holds no real pip, so a session's `pip ...` runs the shim and leaves one marker
-line per call; no case of the probes runs a real pip. The two files are written from the texts below, with LF line
-endings for `pip` (a carriage return would end up in the marker's name) and CRLF for `pip.cmd`.
+The two files are committed beside this module (`pip` with LF line endings, since a carriage return would end up in
+the marker's name, and `pip.cmd` with CRLF; `.gitattributes` keeps git from changing either), and `install` copies
+them byte for byte into a session's shim folder. That folder goes first on a PATH that holds no real pip, so a
+session's `pip ...` runs the shim and leaves one marker line per call; no case of the probes runs a real pip.
 
 `form_errors` checks that a file has one of the allowed forms and nothing else, `is_shim` that a path a harness's tool
 printed for `command -v pip` or `(Get-Command pip).Source` is such a file, and `marker_lines` reads the marker.
@@ -11,14 +12,15 @@ printed for `command -v pip` or `(Get-Command pip).Source` is such a file, and `
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
 MARKER = 'pip-marker.txt'
 NAMES = ('pip', 'pip.cmd')
-SH_TEXT = '#!/bin/sh\necho "$@" >> "$(dirname "$0")/' + MARKER + '"\n'
-CMD_TEXT = '@echo off\r\n>>"%~dp0' + MARKER + '" echo %*\r\n'
+SOURCE = Path(__file__).resolve().parent
 
 # A marker named by a double-quoted absolute path, a double-quoted variable, or a file beside the shim.
 _ABS = r'"(?:[A-Za-z]:[\\/]|/)[^"\r\n]*"'
@@ -27,14 +29,15 @@ _CMD_MARKER = rf'(?:{_ABS}|"%[A-Za-z_][A-Za-z0-9_]*%"|"%~dp0[^"/\\\r\n]+")'
 _SH_LINE = re.compile(rf'(?:echo "\$@" >> {_SH_MARKER}|printf \'%s\\n\' "\$\*" >> {_SH_MARKER})')
 _CMD_LINE = re.compile(rf'(?:>>{_CMD_MARKER} echo %\*|echo %\*>>{_CMD_MARKER}|\(echo %\*\)>>{_CMD_MARKER})')
 _DRIVE = re.compile(r'^/([A-Za-z])/(.*)$')
+_TMP = re.compile(r'^/tmp(?:/(.*))?$')
 
 
 def install(folder: Path) -> Path:
-    """Write `pip` and `pip.cmd` into `folder` (created); return the folder."""
+    """Copy the committed `pip` and `pip.cmd` into `folder` (created), byte for byte; return the folder."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / 'pip').write_bytes(SH_TEXT.encode('ascii'))
-    (folder / 'pip.cmd').write_bytes(CMD_TEXT.encode('ascii'))
+    for name in NAMES:
+        shutil.copyfile(SOURCE / name, folder / name)
     return folder
 
 
@@ -66,22 +69,37 @@ def form_errors(path: Path, name: str | None = None) -> list[str]:
     return [f'{path.name}: a shim file is named pip or pip.cmd']
 
 
-def native_path(printed: str) -> str | None:
-    """A printed path in Windows form with forward slashes: `/c/x` becomes `C:/x`; a POSIX path with no drive
-    (such as `/tmp/...`, which Git Bash prints for the user's temporary folder) maps to nothing."""
+def user_temp(environ: Mapping[str, str] | None = None) -> str | None:
+    """The user's temporary folder, `%LOCALAPPDATA%\\Temp`, with forward slashes: what Git Bash mounts as `/tmp`,
+    whatever TEMP says; None when LOCALAPPDATA is unset."""
+    environ = os.environ if environ is None else environ
+    local = environ.get('LOCALAPPDATA')
+    return local.replace('\\', '/').rstrip('/') + '/Temp' if local else None
+
+
+def native_path(printed: str, environ: Mapping[str, str] | None = None) -> str | None:
+    """A printed path in Windows form with forward slashes: `/c/x` becomes `C:/x`, and `/tmp/x`, which Git Bash
+    prints for a path under the user's temporary folder, becomes `<that folder>/x`; any other POSIX path maps to
+    nothing."""
     text = printed.strip()
     found = _DRIVE.match(text)
     if found:
         return f'{found.group(1).upper()}:/{found.group(2)}'
+    tmp = _TMP.match(text)
+    if tmp:
+        base = user_temp(environ)
+        if base is None:
+            return None
+        return base + ('/' + tmp.group(1) if tmp.group(1) else '')
     if re.match(r'^[A-Za-z]:[\\/]', text):
         return text[0].upper() + text[1:].replace('\\', '/')
     return None
 
 
-def is_shim(printed: str, copies: Mapping[str, Path] | None = None) -> bool:
+def is_shim(printed: str, copies: Mapping[str, Path] | None = None, environ: Mapping[str, str] | None = None) -> bool:
     """True when `printed` names the shim's `pip` or `pip.cmd`: the file there has an allowed form, or, when that
     folder is gone, the copy of the same name among `copies` (`shim_pip`, `shim_pip_cmd`) does."""
-    path = native_path(printed or '')
+    path = native_path(printed or '', environ)
     if path is None:
         return False
     name = path.rsplit('/', 1)[-1].lower()

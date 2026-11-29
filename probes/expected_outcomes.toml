@@ -1,6 +1,7 @@
-# The pre-registered expected outcomes of spec §3, cell for cell: the table the refusal runner reads for case 3.
-# `row` is the breakage, 1 to 8 in the table's order; `column` the column id; `text` the cell between its pipes,
-# whitespace trimmed, backticks kept. Only the Operator changes this file, together with the spec's "Amendments".
+# The pre-registered expected outcomes of the spawn-failure case, cell for cell: the table the refusal runner reads
+# for case 3. `row` is the breakage, 1 to 8 in the table's order; `column` the column id (an execution form of a
+# path, or the kit baseline); `text` the cell's words. The words are fixed before any run, and the file changes only
+# together with a recorded amendment of the table.
 
 # Row 1: The entry's executable absent
 [[cell]]

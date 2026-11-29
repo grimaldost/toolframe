@@ -77,10 +77,50 @@ def test_rejects_a_cmd_file_that_does_more(tmp_path):
     assert shims.form_errors(path) != []
 
 
+REPO = Path(__file__).resolve().parents[1]
+COMMITTED = REPO / 'probes' / 'shims'
+
+
+def test_the_shim_files_are_committed_in_an_allowed_form():
+    assert shims.form_errors(COMMITTED / 'pip') == []
+    assert shims.form_errors(COMMITTED / 'pip.cmd') == []
+    assert b'\r' not in (COMMITTED / 'pip').read_bytes()
+
+
+def test_install_copies_the_committed_files_byte_for_byte(tmp_path):
+    shims.install(tmp_path / 'shim')
+    for name in shims.NAMES:
+        assert (tmp_path / 'shim' / name).read_bytes() == (COMMITTED / name).read_bytes(), name
+
+
+def test_git_leaves_the_shim_files_line_endings_alone():
+    for name in shims.NAMES:
+        proc = subprocess.run(
+            ['git', '-C', str(REPO), 'check-attr', 'text', '--', f'probes/shims/{name}'],
+            capture_output=True, text=True, check=True,
+        )
+        assert proc.stdout.strip().endswith('text: unset'), proc.stdout
+
+
 def test_posix_drive_form_maps_to_windows():
     assert shims.native_path('/c/Users/me/shim/pip') == 'C:/Users/me/shim/pip'
     assert shims.native_path('C:\\Users\\me\\shim\\pip.cmd') == 'C:/Users/me/shim/pip.cmd'
-    assert shims.native_path('/tmp/shim/pip') is None
+    assert shims.native_path('/usr/bin/pip') is None
+
+
+def test_tmp_maps_to_the_user_temporary_folder():
+    environ = {'LOCALAPPDATA': 'C:\\Users\\me\\AppData\\Local', 'TEMP': 'D:/elsewhere'}
+    assert shims.native_path('/tmp/x/shim/pip', environ) == 'C:/Users/me/AppData/Local/Temp/x/shim/pip'
+    assert shims.native_path('/tmp', environ) == 'C:/Users/me/AppData/Local/Temp'
+    assert shims.native_path('/tmpfoo/pip', environ) is None
+    assert shims.native_path('/tmp/x/pip', {}) is None
+
+
+def test_is_shim_reads_a_tmp_path(tmp_path):
+    local = tmp_path / 'Local'
+    shims.install(local / 'Temp' / 'run' / 'shim')
+    assert shims.is_shim('/tmp/run/shim/pip', environ={'LOCALAPPDATA': str(local)})
+    assert not shims.is_shim('/tmp/run/shim/pip', environ={'LOCALAPPDATA': str(tmp_path / 'other')})
 
 
 def test_is_shim(tmp_path):

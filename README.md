@@ -14,10 +14,33 @@ isolated test homes, a local stub model, a pip shim, a typed probe record with i
 | `tools/check_probe.py` | Checks record files; exits 1 on any invalid record |
 | `probes/homes/` | Test homes, the allow-list environment of every harness process, the smoke (`smoke.py`) and the binary facts (`binaries.py`) |
 | `probes/stub_model/` | The stub model, scripted per conversation, which is also the test homes' proxy and logs every request |
-| `probes/shims/` | The pip shim: `pip` and `pip.cmd`, which append their arguments to a marker file and do nothing else |
+| `probes/shims/` | The pip shim: `pip` and `pip.cmd`, committed here, which append their arguments to a marker file and do nothing else; each session gets a byte-for-byte copy |
 | `probes/refusal.py` | The refusal runner |
 | `probes/paths/` | The adapters the runner drives each path through; `__init__.py` holds their Protocols |
-| `probes/expected_outcomes.toml` | The pre-registered outcome of each spawn-failure case, per execution form |
+| `probes/expected_outcomes.toml` | The expected-outcomes table: the pre-registered outcome of each spawn-failure case (a row, one way of breaking the rule) per execution form or baseline (a column) |
+
+## The expected-outcomes table
+
+Each cell holds one of these words: `setting` (blocked by the harness's failure setting, such as Claude Code's
+`onFailure: "block"` or a throw in an opencode plugin, and attributed to it against a paired control that lets the
+call through), `own deny` (blocked by the rule's own process, such as an exit 2, and not attributable to the
+setting), `launch` (refused at launch, before any model request), or `n/a` (a breakage the form cannot have). The
+refusal runner reads the cell of each breakage it makes; a record that observes another word carries `contradicts`,
+and `refusal.py --table-check` lists those. A cell that expects `setting` and is not seen attributed fails.
+
+## Writing an adapter
+
+A path is driven only through its adapter, a module of `probes/paths/`:
+
+- The module's name is the path's `--path` value, and it is the word the table's split cells use for it (a cell
+  reading `own deny for the frame, n/a for the bridge` gives `own deny` to the adapter named `frame`).
+- The module defines `ADAPTER`, an object holding every member of `PathAdapter` (`probes/paths/__init__.py`); the
+  runner loads it by the module's name and names no adapter itself.
+- A module whose name starts with `_` or ends in `_setup` is no adapter: `<path>_setup.py` holds the helpers that
+  build a path's test homes.
+- `all_plugins_home` returns None when the path loads no other plugin; otherwise every case runs in that home.
+- `make_breakage` returns a `Breakage` whose `reasons` give the breakage's own text for `setting` and `own deny`;
+  a block whose tool result carries none of them is attributed to nothing.
 
 ## The shared environment
 
@@ -43,17 +66,21 @@ uv run python probes/refusal.py --table-check <probe id>
 ```
 
 Every harness runs only in a test home under `TOOLFRAME_PROBE_ROOT`, against the stub model, with no provider key,
-no git credential and no real pip on its PATH. The runner and the smoke leave the test homes in place when they end;
-whoever set the probe root removes it.
+no git credential and no real pip on its PATH; a `--version` call gets the same environment. No folder on that PATH
+holds a pip, a harness binary or a Python launcher: uv reaches it as a copy of its executables in a folder of the
+run, and the Windows folder, which holds `py.exe`, is left out. The runner and the smoke note the size and time of
+the real user's opencode database files before and after each run and fail it when they changed. They leave the
+test homes in place when they end; whoever set the probe root removes it.
 
 ## Isolation, as measured
 
-- Git Bash mounts the user's temporary folder as `/tmp`, whatever `TEMP` says, so a path under it prints as `/tmp/...`.
-  The shim folder of each session therefore lies under the records folder, never under a temporary folder.
+- Git Bash mounts the user's temporary folder (`%LOCALAPPDATA%\Temp`) as `/tmp`, whatever `TEMP` says, so a path
+  under it prints as `/tmp/...`; the shim check maps `/tmp/` back to that folder. The shim folder of each session
+  lies under the records folder.
 - opencode 2.2.5 reads the user's `~/.claude/skills` whatever `HOME`, `USERPROFILE` and `OPENCODE_TEST_HOME` say, and
   fetches its model list from the network: its test homes set `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS` and
   `OPENCODE_DISABLE_MODELS_FETCH`.
 - opencode 2.2.5 runs a `bash` call as `shell`, in the first of pwsh, powershell and Git Bash it finds, so a `bash`
   cell runs with no PowerShell folder on its PATH.
 - Claude Code 2.1.316 offers its PowerShell tool only with `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`, which the test homes
-  set and kit's launcher does not pass.
+  set and kit's launcher does not pass, so under `kit run` its PowerShell cells are recorded as `unavailable`.

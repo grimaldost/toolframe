@@ -1,14 +1,15 @@
 """Check probe records: `python tools/check_probe.py <record.json> [<record.json> ...]`.
 
 Exits 1 when any record misses a field, carries a verdict outside pass, fail and inconclusive, points at a missing or
-empty evidence file, names a harness version that differs from the pinned target or from the binary's `--version`,
-carries a permission setting other than the Experiment design's on a record of a session the runner drives through
-the harness's run command (any other record carries `n/a` and names the invocation it used), is a refusal record
-whose resolved pip path is not the shim, has a `toolframe_sha` that is not an ancestor of this repository's HEAD, or
-is not named `<probe_id>--<rep_id>.json`; prints one line per problem. Exits 0 when every record is valid.
+empty evidence file, names a harness version that differs from the pinned target or from the binary's `--version`
+(or a binary that is not a file, so its `--version` cannot be compared), carries a permission setting other than the
+fixed one on a record of a session the runner drives through the harness's run command (any other record carries
+`n/a` and names the invocation it used), is a refusal record whose resolved pip path is not the shim, has a
+`toolframe_sha` that is not an ancestor of this repository's HEAD, or is not named `<probe_id>--<rep_id>.json`;
+prints one line per problem. Exits 0 when every record is valid. `--no-binary-check` leaves the binaries alone.
 
 Evidence paths are relative to `TOOLFRAME_RECORDS`, else to the folder above the record's task folder. The pinned
-head is the HEAD of `TOOLFRAME_CRAFT_COLLECTION` when it is set, else the spec's `833b568`.
+head is the HEAD of `TOOLFRAME_CRAFT_COLLECTION` when it is set, else the pinned `833b568`.
 """
 
 from __future__ import annotations
@@ -30,11 +31,21 @@ from probes import homes, record  # noqa: E402 - the repository root is on sys.p
 PINNED_SHORT = '833b568'
 
 
+def harness_of_binary(path: str) -> str:
+    """The harness a binary is a copy of: the one whose `TOOLFRAME_*_BIN` names it, else by its file name."""
+    for harness, name in (('claude', 'TOOLFRAME_CLAUDE_BIN'), ('opencode', 'TOOLFRAME_OPENCODE_BIN')):
+        value = os.environ.get(name)
+        if value and Path(value) == Path(path):
+            return harness
+    return homes.harness_of(path)
+
+
 @cache
 def binary_version(path: str) -> str | None:
+    """The first dotted triple the binary's `--version` prints, run in the allow-list environment of its harness."""
     root = os.environ.get('TOOLFRAME_PROBE_ROOT')
     scratch = Path(root) / 'check-probe-scratch' if root else None
-    version, _ = homes.read_version(Path(path), scratch)
+    version, _ = homes.read_version(Path(path), scratch, harness_of_binary(path))
     return version
 
 
