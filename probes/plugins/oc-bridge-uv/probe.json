@@ -1,0 +1,6 @@
+{
+  "harness": "opencode",
+  "path": "bridge",
+  "form": "uv-run",
+  "column": "oc-bridge"
+}

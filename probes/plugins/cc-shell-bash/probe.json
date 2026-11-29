@@ -1,0 +1,6 @@
+{
+  "harness": "claude",
+  "path": "frame",
+  "form": "shell-git-bash",
+  "column": null
+}

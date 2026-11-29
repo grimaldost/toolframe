@@ -1,0 +1,6 @@
+{
+  "harness": "opencode",
+  "path": "bridge",
+  "form": "venv-exec",
+  "column": "oc-bridge"
+}

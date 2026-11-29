@@ -1,0 +1,6 @@
+{
+  "harness": "claude",
+  "path": "frame",
+  "form": "shell-powershell",
+  "column": null
+}
