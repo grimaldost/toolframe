@@ -1,0 +1,21 @@
+{
+  "payload": {
+    "tool": "shell",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_3",
+    "input": {
+      "command": "uv pip install x"
+    }
+  },
+  "command": "uv pip install x",
+  "expected_decision": "allow",
+  "cwd_has_uv": true,
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "bash",
+  "agent_kind": "main",
+  "hook_event": "execute.before",
+  "record": "pr04/p4-rec-opencode-bash-main-uv-pip-install-x--1.json"
+}

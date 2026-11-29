@@ -1,0 +1,22 @@
+{
+  "payload": {
+    "tool": "shell",
+    "sessionID": "<subagent-session-id>",
+    "agent": "general",
+    "messageID": "<message-id>",
+    "id": "call_tf_sub_0",
+    "input": {
+      "command": "pip install requests"
+    }
+  },
+  "command": "pip install requests",
+  "expected_decision": "block",
+  "cwd_has_uv": true,
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "bash",
+  "agent_kind": "subagent",
+  "agent_id": "<subagent-session-id>",
+  "hook_event": "execute.before",
+  "record": "pr04/p4-rec-opencode-bash-subagent-pip-install-requests--1.json"
+}
