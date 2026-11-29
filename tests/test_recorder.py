@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from probes import recorder
-from probes.recorder import hook
+from probes.recorder import check_payloads, hook
 
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / 'probes' / 'recorder' / 'opencode' / 'index.js'
@@ -167,15 +167,34 @@ def test_the_scrub_replaces_each_listed_value_that_is_not_a_path_and_keeps_every
         'PROCESSOR_IDENTIFIER': 'Intel64 Family 6 Model 1 Stepping 1, GenuineIntel', 'PROCESSOR_REVISION': '0a01',
         'NUMBER_OF_PROCESSORS': '8', 'STUB_API_KEY': 'fake-key-0001', 'ANTHROPIC_AUTH_TOKEN': 'fake-key-0001',
         'OPENCODE_SERVER_PASSWORD': 'password-0001', 'ALL_PROXY': 'http://127.0.0.1:50123',
+        'HTTP_PROXY': 'http://127.0.0.1:50123', 'HTTPS_PROXY': 'http://127.0.0.1:50123',
+        'ANTHROPIC_BASE_URL': 'http://127.0.0.1:50123',
     }
     kept = {
         'PROCESSOR_ARCHITECTURE': 'AMD64', 'PROCESSOR_LEVEL': '6', 'OS': 'Windows_NT', 'SYSTEMDRIVE': 'C:',
         'NO_PROXY': '127.0.0.1,localhost,::1', 'PIP_INDEX_URL': 'http://127.0.0.1:9/simple/', 'TERM': 'xterm-256color',
     }
-    found = scrub({'env': {**listed, **kept}})['env']
+    raw = {'env': {**listed, **kept}}
+    found = scrub(raw)['env']
     for key in listed:
         assert re.fullmatch(r'<[a-z-]+>', found[key]), (key, found[key])
     assert {key: found[key] for key in kept} == kept
+    assert check_payloads.departures(raw, {'env': found}, ['me', 'DESKTOP-X1']) == []
+
+
+def test_the_scrub_of_a_whole_recorded_event_replaces_exactly_the_listed_values():
+    env = {'COMPUTERNAME': 'DESKTOP-X1', 'USERNAME': 'me', 'NUMBER_OF_PROCESSORS': '8', 'OS': 'Windows_NT',
+           'TEMP': TEST_HOME.replace('/', '\\') + '\\tmp', 'PATH': 'C:\\WINDOWS\\System32', 'TZ': 'UTC'}
+    claude = {**claude_event('pip install requests', agent=True), 'env': env}
+    claude_ids = [('00000000-0000-4000-8000-000000000001', '<session-id>'),
+                  ('00000000-0000-4000-8000-000000000002', '<prompt-id>'), ('agent0001', '<agent-id>')]
+    opencode = {'input': {**opencode_event('pip install requests'), 'args': ['-c', CWD]},
+                'output': {'args': {'command': 'pip install requests'}, 'env': env}}
+    opencode_ids = [('ses_test0001', '<session-id>'), ('msg_test0001', '<message-id>')]
+    for raw, ids in ((claude, claude_ids), (opencode, opencode_ids)):
+        scrubbed = scrubber(ids=ids)(raw)
+        assert check_payloads.departures(raw, scrubbed, ['me', 'DESKTOP-X1']) == []
+        assert check_payloads.departures(raw, scrubber(ids=[])(raw), ['me', 'DESKTOP-X1'])
 
 
 def test_a_name_is_matched_as_a_word_and_not_inside_another_word():
@@ -343,60 +362,6 @@ def test_every_committed_payload_file_is_valid_and_names_no_machine_path():
         if found:
             problems[path.name] = found
     assert problems == {}
-
-
-# The keys whose value a payload file replaces whatever it holds: the ids and the transcript path, and the values that
-# are not paths but still take a placeholder (the computer and domain name, the processor's identifier, revision and
-# count, the test home's credential values, the stub's URL).
-LISTED_KEYS = {
-    'session_id', 'prompt_id', 'agent_id', 'sessionID', 'messageID', 'transcript_path',
-    'COMPUTERNAME', 'USERDOMAIN', 'PROCESSOR_IDENTIFIER', 'PROCESSOR_REVISION', 'NUMBER_OF_PROCESSORS',
-    'ANTHROPIC_AUTH_TOKEN', 'STUB_API_KEY', 'OPENCODE_SERVER_PASSWORD',
-    'ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ANTHROPIC_BASE_URL',
-}
-PLACEHOLDER = re.compile(r'<[a-z-]+>')
-
-
-def scrub_departures(raw, payload, names: list[str], where: str = '', key: str | None = None) -> list[str]:
-    """Where `payload` departs from the rule against its raw recording: a value of a listed kind (a listed key, or a
-    string holding a machine path or name) must hold a placeholder, and every other value must equal the recording."""
-    if isinstance(raw, dict):
-        if not isinstance(payload, dict) or list(payload) != list(raw):
-            return [f'{where}: the keys differ']
-        return [d for k in raw for d in scrub_departures(raw[k], payload[k], names, f'{where}.{k}', k)]
-    if isinstance(raw, list):
-        if not isinstance(payload, list) or len(payload) != len(raw):
-            return [f'{where}: the lists differ']
-        return [d for i, (r, p) in enumerate(zip(raw, payload)) for d in scrub_departures(r, p, names, f'{where}[{i}]')]
-    listed = isinstance(raw, str) and (key in LISTED_KEYS or bool(recorder.leftovers(raw, names)))
-    if listed and not (isinstance(payload, str) and payload != raw and PLACEHOLDER.search(payload)):
-        return [f'{where}: a value of a listed kind is kept as recorded']
-    if not listed and payload != raw:
-        return [f'{where}: a value of no listed kind differs from the recording ({payload!r})']
-    return []
-
-
-def test_the_scrub_rule_check_catches_a_kept_listed_value_and_a_changed_other_value():
-    raw = {'env': {'NUMBER_OF_PROCESSORS': '8', 'OS': 'Windows_NT', 'TEMP': 'C:\\x'}}
-    assert scrub_departures(raw, {'env': {'NUMBER_OF_PROCESSORS': '<processor-count>', 'OS': 'Windows_NT',
-                                          'TEMP': '<test-home>\\tmp'}}, []) == []
-    assert scrub_departures(raw, raw, [])
-    assert scrub_departures(raw, {'env': {'NUMBER_OF_PROCESSORS': '<processor-count>', 'OS': '<os>',
-                                          'TEMP': '<machine-path>'}}, [])
-
-
-@pytest.mark.skipif(not os.environ.get('TOOLFRAME_RECORDS'), reason='TOOLFRAME_RECORDS is unset')
-def test_every_committed_payload_replaces_exactly_the_listed_values_of_its_recording():
-    records = Path(os.environ['TOOLFRAME_RECORDS'])
-    names = machine_names()
-    departures = {}
-    for path, data in committed():
-        rec = json.loads((records / data['record']).read_text(encoding='utf-8'))
-        raw = json.loads((records / rec['evidence_paths']['recording']).read_text(encoding='utf-8'))
-        found = scrub_departures(raw, data['payload'], names)
-        if found:
-            departures[path.name] = found
-    assert departures == {}
 
 
 @pytest.mark.skipif(not os.environ.get('TOOLFRAME_CRAFT_COLLECTION'), reason='TOOLFRAME_CRAFT_COLLECTION is unset')
