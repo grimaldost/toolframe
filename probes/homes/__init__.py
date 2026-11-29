@@ -119,6 +119,12 @@ def binary_text(harness: str, environ: Mapping[str, str] | None = None) -> str:
     return environ[VARIABLES['claude_bin' if harness == 'claude' else 'opencode_bin']]
 
 
+def python_text(environ: Mapping[str, str] | None = None) -> str:
+    """The interpreter's path as `TOOLFRAME_PYTHON` gives it."""
+    environ = os.environ if environ is None else environ
+    return environ[VARIABLES['python']]
+
+
 def task_of(probe_root: Path) -> str:
     """The task id (`pr01`) a probe root names by its last segment."""
     return Path(probe_root).name

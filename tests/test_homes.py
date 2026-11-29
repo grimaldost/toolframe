@@ -176,3 +176,8 @@ def test_run_process_retries_a_process_that_failed_to_initialize(tmp_path):
     )
     assert exit_code == 0
     assert out.read_text().strip() == 'second'
+
+
+def test_python_text_is_the_variable_as_written():
+    value = 'C:/Users/me/python/cpython-3.14.3-x/python.exe'
+    assert homes.python_text({'TOOLFRAME_PYTHON': value}) == value

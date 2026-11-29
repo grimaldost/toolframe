@@ -142,7 +142,7 @@ class Facts:
         })
 
     def interpreter(self) -> None:
-        path = str(self.settings.python)
+        path = homes.python_text()
         named = self.manifest['python']['path']
         code = 'import sys, platform; print(platform.python_version()); print(sys.base_prefix); print(sys.executable)'
         proc = subprocess.run([path, '-I', '-c', code], capture_output=True, text=True, timeout=60, check=False)
