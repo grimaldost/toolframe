@@ -16,9 +16,10 @@ kit home under `kit run` (the kit adapter). In each, the stub asks the cell's to
 - `control`, per cell of the test home: under the permission setting, with no hook loaded, `pip --version` ran (a
   marker line shows `--version`).
 
-The smoke exits 1, and its `proxy` record fails, when the real user's opencode database or its write-ahead log
-changed, which only a write does. A change of the shared-memory file alone, which any reader's open makes, is
-written on every smoke record as a note (`real_opencode_db.note`) and fails nothing.
+Its `proxy` record fails when the real user's opencode database or its write-ahead log changed, which only a write
+does. A change of the shared-memory file alone, which any reader's open makes, is written on every smoke record as
+a note (`real_opencode_db.note`) and fails nothing. The smoke exits 0 when no record it wrote fails, 1 when one
+fails (a database write among them), and 2 on a setup error.
 """
 
 from __future__ import annotations
@@ -52,9 +53,9 @@ def proxy_verdict(foreign: list[str], model_requests: int, db: dict) -> str:
     return 'pass' if not foreign and model_requests > 0 and not db['written'] else 'fail'
 
 
-def exit_code(db: dict) -> int:
-    """The smoke's exit code: 1 when the real opencode database was written, else 0."""
-    return 1 if db['written'] else 0
+def exit_code(db: dict, verdicts: list[str]) -> int:
+    """The smoke's exit code: 1 when a record it wrote fails or the real opencode database was written, else 0."""
+    return 1 if db['written'] or 'fail' in verdicts else 0
 
 
 def reported_skills(harness: str, stdout: Path, log: list[dict]) -> list[str] | None:
@@ -101,6 +102,7 @@ class Smoke:
         self.binary = self.settings.binary(harness)
         self.adapter = paths.load(KIT_ADAPTER) if home == 'kit' else None
         self.db: dict = {}
+        self.verdicts: list[str] = []
 
     def rel(self, path: Path) -> str:
         return sessions.rel(self.settings, path)
@@ -119,6 +121,7 @@ class Smoke:
         rec = record.Record(**data, extra={'smoke': smoke, 'home': self.home, **({'cell': cell} if cell else {}),
                                            'toolframe_dirty': self.dirty, 'real_opencode_db': self.db, **extra})
         path = record.write(rec, self.out)
+        self.verdicts.append(verdict)
         problems = record.validate(rec.to_dict(), records_root=self.settings.records, pinned_head=self.craft)
         print(f'{path.name}: {verdict}' + (f' (INVALID: {"; ".join(problems)})' if problems else ''), flush=True)
 
@@ -275,7 +278,7 @@ class Smoke:
                       'sessions_without_a_list': missing},
             verdict=verdict, evidence={'skill_list': self.rel(skill_file)}, skill_count=len(names),
         )
-        return exit_code(self.db)
+        return exit_code(self.db, self.verdicts)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -286,7 +289,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cell and args.cell not in record.cells(args.harness):
         parser.error(f'--cell: {args.cell!r} is not a cell of {args.harness}')
-    return Smoke(args.harness, args.home, args.cell).run()
+    try:
+        return Smoke(args.harness, args.home, args.cell).run()
+    except homes.SetupError as error:
+        print(f'setup error: {error}', file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':

@@ -5,8 +5,8 @@ Paths come from the environment, never from the code: `settings()` reads the `TO
 process, a `--version` call included, gets an environment built from an allow list (`harness_env`): the system names
 Windows programs need, PATH built by `harness_path` (the shim folder first, then the folders of git, the shells, the
 system and a copy of uv's executables made for the run, none holding a real pip, a harness binary or a Python
-launcher), and the isolation variables, which put every home, configuration and temporary folder inside the test
-home and every proxy at the stub. Nothing else passes: no provider key, no `GIT_` credential, no CLAUDE_ALLOW_PIP.
+launcher), the isolation variables, which put every home, configuration and temporary folder inside the test
+home and every proxy at the stub, and UV_PYTHON at `TOOLFRAME_PYTHON`. Nothing else passes: no provider key, no `GIT_` credential, no CLAUDE_ALLOW_PIP.
 APPDATA and LOCALAPPDATA stay unmoved, since moving them moves uv's interpreters and cache.
 
 Git Bash prints a path under the user's temporary folder (its `/tmp` mount) as `/tmp/...`, whatever TEMP says, so
@@ -379,7 +379,14 @@ def harness_env(
     extra: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """The allow-list environment of one harness process in `home`."""
+    """The allow-list environment of one harness process in `home`.
+
+    UV_PYTHON names `TOOLFRAME_PYTHON`, the interpreter every `uv run` entry uses; a breakage that points it
+    elsewhere does so through `extra` or the session's `env`. SetupError when `TOOLFRAME_PYTHON` is unset.
+    """
+    source = os.environ if environ is None else environ
+    if not source.get(VARIABLES['python']):
+        raise SetupError(f'unset: {VARIABLES["python"]}, the interpreter UV_PYTHON names in every session')
     env = system_env(environ)
     env['PATH'] = path
     env.update(
@@ -405,6 +412,7 @@ def harness_env(
             'DISABLE_AUTOUPDATER': '1',
             'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
             'OPENCODE_DISABLE_AUTOUPDATE': '1',
+            'UV_PYTHON': python_text(source),
             'UV_PYTHON_DOWNLOADS': 'never',
             'UV_OFFLINE': '1',
             **uv_folders(),

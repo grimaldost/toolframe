@@ -44,6 +44,7 @@ def fake_environ(tmp_path: Path) -> dict:
         'GIT_ASKPASS': 'x',
         'CLAUDE_ALLOW_PIP': '1',
         'USERNAME': 'me',
+        'TOOLFRAME_PYTHON': 'C:/Users/me/uv/python/cpython-3.14.3-windows-x86_64-none/python.exe',
     }
 
 
@@ -75,6 +76,31 @@ def test_environment_drops_every_name_off_the_allow_list(tmp_path):
     assert {k for k in env if k.startswith('XDG_')} == {
         'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'
     }
+
+
+def test_every_session_environment_names_the_interpreter_for_uv_run(tmp_path):
+    environ = fake_environ(tmp_path)
+    home = homes.TestHome(tmp_path / 'home').create()
+    for harness in record.HARNESSES:
+        env = homes.harness_env(home, harness=harness, stub_url='http://127.0.0.1:9', path='x', environ=environ)
+        assert env['UV_PYTHON'] == environ['TOOLFRAME_PYTHON'], harness
+        assert 'TOOLFRAME_PYTHON' not in env
+
+
+def test_a_breakage_can_still_point_uv_python_elsewhere(tmp_path):
+    environ = fake_environ(tmp_path)
+    home = homes.TestHome(tmp_path / 'home').create()
+    env = homes.harness_env(home, harness='claude', stub_url='http://127.0.0.1:9', path='x', environ=environ,
+                            extra={'UV_PYTHON': 'C:/Users/me/absent/python.exe'})
+    assert env['UV_PYTHON'] == 'C:/Users/me/absent/python.exe'
+
+
+def test_a_session_environment_without_the_interpreter_is_a_setup_error(tmp_path):
+    environ = fake_environ(tmp_path)
+    del environ['TOOLFRAME_PYTHON']
+    home = homes.TestHome(tmp_path / 'home').create()
+    with pytest.raises(homes.SetupError, match='TOOLFRAME_PYTHON'):
+        homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path='x', environ=environ)
 
 
 def test_environment_problems_names_what_breaks_isolation():
@@ -151,6 +177,7 @@ def _fake_version_run(argv, **kwargs):
 
 def test_read_version_can_leave_its_test_home_in_place(tmp_path, monkeypatch):
     monkeypatch.setattr(homes, '_start_version_stub', lambda log: _NoStub('http://127.0.0.1:9'))
+    monkeypatch.setenv('TOOLFRAME_PYTHON', 'C:/Users/me/python/python.exe')
     homes.read_version(Path('C:/Users/me/bin/opencode.exe'), tmp_path / 'kept', harness='opencode',
                        run=_fake_version_run, keep=True)
     left = list((tmp_path / 'kept').iterdir())
@@ -159,6 +186,7 @@ def test_read_version_can_leave_its_test_home_in_place(tmp_path, monkeypatch):
 
 def test_read_version_removes_its_test_home_by_default(tmp_path, monkeypatch):
     monkeypatch.setattr(homes, '_start_version_stub', lambda log: _NoStub('http://127.0.0.1:9'))
+    monkeypatch.setenv('TOOLFRAME_PYTHON', 'C:/Users/me/python/python.exe')
     homes.read_version(Path('C:/Users/me/bin/opencode.exe'), tmp_path / 'gone', harness='opencode',
                        run=_fake_version_run)
     assert list((tmp_path / 'gone').iterdir()) == []
@@ -185,6 +213,7 @@ def test_read_version_runs_the_binary_in_the_full_environment(tmp_path, monkeypa
         return subprocess.CompletedProcess(argv, 0, stdout='2.2.5 (x)\n', stderr='')
 
     monkeypatch.setattr(homes, '_start_version_stub', lambda log: _NoStub('http://127.0.0.1:9'))
+    monkeypatch.setenv('TOOLFRAME_PYTHON', 'C:/Users/me/python/python.exe')
     version, _ = homes.read_version(Path('C:/Users/me/bin/opencode.exe'), tmp_path, harness='opencode',
                                     run=fake_run)
     assert version == '2.2.5'
@@ -194,7 +223,7 @@ def test_read_version_runs_the_binary_in_the_full_environment(tmp_path, monkeypa
         assert env[name] == 'http://127.0.0.1:9'
     for name, value in (('NO_PROXY', homes.NO_PROXY), ('UV_OFFLINE', '1'), ('PIP_NO_INDEX', '1'),
                         ('PIP_REQUIRE_VIRTUALENV', 'true'), ('UV_PYTHON_DOWNLOADS', 'never'),
-                        ('OPENCODE_DISABLE_MODELS_FETCH', '1')):
+                        ('OPENCODE_DISABLE_MODELS_FETCH', '1'), ('UV_PYTHON', 'C:/Users/me/python/python.exe')):
         assert env[name] == value, name
 
 

@@ -30,6 +30,27 @@ def test_no_tracked_file_holds_a_control_character():
     assert found == []
 
 
+def readme_section(title: str) -> str:
+    text = (REPO / 'README.md').read_text(encoding='utf-8')
+    found = re.search(rf'^## {re.escape(title)}\n(.*?)(?=^## |\Z)', text, re.MULTILINE | re.DOTALL)
+    assert found, title
+    return ' '.join(found.group(1).split())
+
+
+def test_an_adapter_is_told_to_report_its_hook_timeout():
+    from probes import paths
+
+    assert 'hook_timeout_s' in paths.Launch.__doc__
+    assert 'hook_timeout_s' in readme_section('Writing an adapter')
+
+
+def test_the_isolation_section_says_the_wsl_launchers_stay_reachable():
+    section = readme_section('Isolation, as measured')
+    assert 'System32' in section
+    assert 'wsl.exe' in section and 'bash.exe' in section
+    assert 'only the scripted commands run' in section
+
+
 def test_the_control_scan_sees_a_backspace(tmp_path):
     assert CONTROL.search(b'rf\'\x08{name}\x08\'')
     assert CONTROL.search(b'line\rmore')

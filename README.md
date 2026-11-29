@@ -41,6 +41,9 @@ A path is driven only through its adapter, a module of `probes/paths/`:
 - `all_plugins_home` returns None when the path loads no other plugin; otherwise every case runs in that home.
 - `make_breakage` returns a `Breakage` whose `reasons` give the breakage's own text for `setting` and `own deny`;
   a block whose tool result carries none of them is attributed to nothing.
+- `launch` reports its entry's hook timeout, in seconds, as `hook_timeout_s` in the facts of the `Launch` it
+  returns. The runner stores it in each session record, and refuses a launch in a home that loads a hook (every
+  home it runs a case in) that leaves it out.
 
 ## The shared environment
 
@@ -52,7 +55,7 @@ The code reads every machine path from these variables and from none written int
 | `TOOLFRAME_PROBE_ROOT` | The folder the test homes go under; its last segment names the task (`pr01`) |
 | `TOOLFRAME_RECORDS` | The folder records go under, `<task>/` per task; records never enter this repository |
 | `TOOLFRAME_CLAUDE_BIN`, `TOOLFRAME_OPENCODE_BIN` | The harness copies, invoked by absolute path |
-| `TOOLFRAME_PYTHON` | The Python interpreter that runs kit and builds every environment |
+| `TOOLFRAME_PYTHON` | The Python interpreter that runs kit and builds every environment, and that UV_PYTHON names in every session |
 
 ## Running
 
@@ -65,10 +68,14 @@ uv run python probes/refusal.py --harness <claude|opencode> --path <adapter> [--
 uv run python probes/refusal.py --table-check <probe id>
 ```
 
+The smoke and the refusal runner exit 0 when no record they wrote fails, 1 when one fails (for the runner, when
+its run record's verdict is `fail`), and 2 on a setup error.
+
 Every harness runs only in a test home under `TOOLFRAME_PROBE_ROOT`, against the stub model, with no provider key,
 no git credential and no real pip on its PATH; a `--version` call gets the same environment. No folder on that PATH
 holds a pip, a harness binary or a Python launcher: uv reaches it as a copy of its executables in a folder of the
-run, and the Windows folder, which holds `py.exe`, is left out. The runner and the smoke note the size and time of
+run, and the Windows folder, which holds `py.exe`, is left out. System32 stays on it, with the WSL launchers it
+holds (see "Isolation, as measured"). The runner and the smoke note the size and time of
 the real user's opencode database files before and after each run, and fail it when the database or its
 write-ahead log changed, which only a write does. A change of the shared-memory file alone, which any reader's open
 makes, is written in the records as a note and fails nothing; whether a harness reads the real database is judged
@@ -87,3 +94,7 @@ and the sessions' work folders built in them; whoever set the probe root removes
   cell runs with no PowerShell folder on its PATH.
 - Claude Code 2.1.316 offers its PowerShell tool only with `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`, which the test homes
   set and kit's launcher does not pass, so under `kit run` its PowerShell cells are recorded as `unavailable`.
+- System32 stays on every session PATH, since Windows programs need it, and it holds the WSL launchers `wsl.exe`
+  and `bash.exe` where WSL is installed. They stay reachable from a harness's shell tool, and through them a Linux
+  environment whose programs and network the allow list does not govern. The isolation does not cover them: only
+  the scripted commands run, and none of them calls a WSL launcher.

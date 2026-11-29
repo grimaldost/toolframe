@@ -79,7 +79,9 @@ class Launch:
     """How a session went: its invocation, the exit code (None on a timeout), and its own evidence files.
 
     `breakage_exit` is the exit code of the broken rule's own process when the adapter knows it; `facts` holds
-    anything else the adapter observed that a record should carry (as extra keys).
+    anything else the adapter observed that a record should carry (as extra keys). An adapter reports its entry's
+    hook timeout, in seconds, as `facts['hook_timeout_s']`; the runner stores it in each session record and refuses
+    a launch, in a home that loads a hook, that leaves it out.
     """
 
     invocation: str

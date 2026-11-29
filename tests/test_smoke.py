@@ -70,8 +70,50 @@ def test_the_proxy_smoke_passes_on_a_shm_change_alone_and_fails_on_a_write():
     assert smoke.proxy_verdict([], 3, written) == 'fail'
     assert smoke.proxy_verdict(['example.com'], 3, clean) == 'fail'
     assert smoke.proxy_verdict([], 0, clean) == 'fail'
-    assert smoke.exit_code(shm_only) == 0
-    assert smoke.exit_code(written) == 1
+    assert smoke.exit_code(shm_only, ['pass']) == 0
+    assert smoke.exit_code(written, ['pass']) == 1
+
+
+def test_the_smoke_exits_1_when_a_record_it_wrote_fails():
+    clean = {'changed': [], 'written': []}
+    assert smoke.exit_code(clean, ['pass', 'inconclusive', 'pass']) == 0
+    assert smoke.exit_code(clean, ['pass', 'fail']) == 1
+    assert smoke.exit_code({'changed': ['opencode.db'], 'written': ['opencode.db']}, ['pass']) == 1
+
+
+def _recording_smoke(tmp_path, monkeypatch):
+    monkeypatch.setenv('TOOLFRAME_CLAUDE_BIN', 'C:/Users/me/bin/claude-2.1.316.exe')
+    records = tmp_path / 'records'
+    out = records / 'pr01'
+    out.mkdir(parents=True)
+    listing = out / 'sessions' / 'home-listing.txt'
+    listing.parent.mkdir(parents=True)
+    listing.write_text('a\nb\n', encoding='utf-8')
+    s = object.__new__(smoke.Smoke)
+    s.__dict__.update(settings=SimpleNamespace(records=records), harness='claude', home='test', prefix='p1',
+                      out=out, version='2.1.316', sha='0' * 40, craft='833b568', dirty=False, db={},
+                      verdicts=[])
+    return s, 'pr01/sessions/home-listing.txt'
+
+
+def test_the_smoke_keeps_the_verdict_of_every_record_it_writes(tmp_path, monkeypatch):
+    s, listing = _recording_smoke(tmp_path, monkeypatch)
+    for name, verdict in (('credential', 'pass'), ('skills', 'fail')):
+        s.record(name, invocation='x', setting='n/a', expected='e', observed='o', verdict=verdict,
+                 evidence={'home_listing': listing})
+    assert s.verdicts == ['pass', 'fail']
+
+
+def test_a_setup_error_of_the_smoke_exits_2(monkeypatch, capsys):
+    from probes import homes
+
+    class Broken:
+        def __init__(self, *args):
+            raise homes.SetupError('unset: TOOLFRAME_RECORDS')
+
+    monkeypatch.setattr(smoke, 'Smoke', Broken)
+    assert smoke.main(['--harness', 'claude', '--home', 'test']) == 2
+    assert 'TOOLFRAME_RECORDS' in capsys.readouterr().err
 
 
 def test_the_kit_home_reads_a_cell_whose_tool_is_absent_as_unavailable():

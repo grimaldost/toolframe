@@ -17,7 +17,10 @@ working folder is a uv project (it holds a `uv.lock`), against the stub model, w
    own reason, or a paired control that did not let the call through.
 
 A cell whose tool the harness does not offer gets, per rep, one `unavailable` record (verdict inconclusive) in place
-of cases 1 and 2, and its case-3 records that could observe nothing carry `tool_absent`.
+of cases 1 and 2, and its case-3 breakage records that observe nothing (the case command never reaches a tool the
+harness does not offer) carry `tool_absent` and stay out of the table check. A launch refusal by kit, at preflight
+or by its canary, does not depend on the tool: it is an observation, carries no `tool_absent` and stays in the table
+check.
 
 Every case runs in the adapter's all-plugins home when the adapter gives one, else in its rule-alone home; each
 record says which (`home_cell`). The adapter is found by the `--path` value among the modules of `probes/paths/`;
@@ -27,6 +30,11 @@ record notes the real user's opencode database files before and after the run. I
 write-ahead log changed, which only a write does; a change of the shared-memory file alone, which any reader's open
 makes, is written in the record as a note and does not fail it. The
 test homes stay under `TOOLFRAME_PROBE_ROOT` when the run ends; whoever set that root removes it.
+
+Every home the runner starts a session in loads the arm's rule, so a launch whose facts leave out the entry's hook
+timeout (`hook_timeout_s`, in seconds) is refused. The runner exits 0 when its run record passes, 1 when the run
+record's verdict is `fail` (a case failed, the reps disagreed, or the real database was written), and 2 on a setup
+error (an unset variable, a binary of another version, an adapter launch with no hook timeout).
 
 `python probes/refusal.py --table-check <probe id>` writes, from the case-3 records already in the task's folder,
 one record listing every cell of the expected-outcomes table that a breakage record contradicts.
@@ -244,6 +252,18 @@ class Runner:
         print(f'{path.name}: {rec.verdict} ({status})', flush=True)
         return path
 
+    def launch(self, session: paths.Session, home: Path) -> paths.Launch:
+        """Start one session through the adapter. Every home the runner starts a session in loads the arm's rule,
+        so a launch whose facts do not report the entry's hook timeout is refused, a setup error."""
+        launch = self.adapter.launch(session, home)
+        value = launch.facts.get('hook_timeout_s')
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise homes.SetupError(
+                f'the {self.path_name} adapter launched a session whose home loads a hook, and its launch facts '
+                f'report no hook timeout: hook_timeout_s is {value!r}, not a number of seconds'
+            )
+        return launch
+
     def open(self, cell: str, label: str, commands: list[str]) -> sessions.Opened:
         return sessions.open_session(
             settings=self.settings,
@@ -261,7 +281,7 @@ class Runner:
         opened = self.open(cell, f'{cell}-r{rep}-c12', [sessions.pip_probe(cell), DENY, ALLOW])
         try:
             home, home_cell = case_home(self.adapter, opened.session)
-            launch = self.adapter.launch(opened.session, home)
+            launch = self.launch(opened.session, home)
         finally:
             log = opened.close()
         probe = stub_model.tool_result(log, opened.call_id(0))
@@ -335,7 +355,7 @@ class Runner:
             try:
                 home, home_cell = case_home(self.adapter, opened.session)
                 breakage = self.adapter.make_breakage(opened.session, home, row, control)
-                launch = self.adapter.launch(opened.session, home)
+                launch = self.launch(opened.session, home)
             finally:
                 log = opened.close()
             results[control] = (opened, breakage, launch, log, home_cell)
@@ -465,7 +485,7 @@ class Runner:
             data['cause'] = (f'the real user\'s opencode database files {db["written"]} were written during the run '
                              f'(summary {data["evidence_paths"]["summary"]})')
         self.write(data)
-        return 1 if db['written'] else 0
+        return 1 if verdict == 'fail' else 0
 
 
 # ---- the table check
@@ -546,7 +566,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--table-check', metavar='PROBE_ID', help='write the table-check record and exit')
     args = parser.parse_args(argv)
     if args.table_check:
-        return table_check(args.table_check)
+        try:
+            return table_check(args.table_check)
+        except homes.SetupError as error:
+            print(f'setup error: {error}', file=sys.stderr)
+            return 2
     if not args.harness or not args.path:
         parser.error('--harness and --path are required')
     if args.path not in paths.names():
@@ -554,7 +578,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cell and args.cell not in record.cells(args.harness):
         parser.error(f'--cell: {args.cell!r} is not a cell of {args.harness}: {", ".join(record.cells(args.harness))}')
     rows = tuple(int(r) for r in args.rows.split(',') if r) or ROWS
-    return Runner(args.harness, args.path, args.reps, args.cell, rows).run()
+    try:
+        return Runner(args.harness, args.path, args.reps, args.cell, rows).run()
+    except homes.SetupError as error:
+        print(f'setup error: {error}', file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':

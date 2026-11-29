@@ -263,8 +263,9 @@ def test_the_run_fails_on_a_failed_case_a_disagreement_or_a_written_database():
     assert refusal.run_verdict({'pass': 3}, {}, ['opencode.db-wal']) == 'fail'
 
 
-def _summary_run(tmp_path, monkeypatch, touched: list[str]):
-    """The run record a runner with one passing case writes when `touched` of the real database files change."""
+def _summary_run(tmp_path, monkeypatch, touched: list[str], case_verdict: str = 'pass', disagreements=None):
+    """The run record a runner with one case of `case_verdict` writes when `touched` of the real database files
+    change, and its exit code."""
     import json
     from types import SimpleNamespace
 
@@ -279,7 +280,7 @@ def _summary_run(tmp_path, monkeypatch, touched: list[str]):
     out = records / 'pr01'
     out.mkdir(parents=True)
     case = out / 'p1-case--1.json'
-    case.write_text(json.dumps({'verdict': 'pass'}), encoding='utf-8')
+    case.write_text(json.dumps({'verdict': case_verdict}), encoding='utf-8')
     runner = object.__new__(refusal.Runner)
     runner.__dict__.update(
         settings=SimpleNamespace(records=records), harness='opencode', path_name='baseline', reps=1,
@@ -288,7 +289,7 @@ def _summary_run(tmp_path, monkeypatch, touched: list[str]):
         db_before=homes.real_opencode_db())
     for name in touched:
         os.utime(folder / name, ns=(1, 1))
-    code = runner.summary({}, 1.0)
+    code = runner.summary(disagreements or {}, 1.0)
     return code, json.loads((out / 'p1-refusal-opencode-baseline-run--1.json').read_text(encoding='utf-8'))
 
 
@@ -309,6 +310,73 @@ def test_a_run_whose_database_was_written_fails(tmp_path, monkeypatch):
     assert data['verdict'] == 'fail'
     assert 'opencode.db-wal' in data['cause']
     assert data['observed']['real_opencode_db_written'] == ['opencode.db-wal']
+
+
+def test_a_run_with_a_failed_case_exits_1(tmp_path, monkeypatch):
+    code, data = _summary_run(tmp_path, monkeypatch, [], case_verdict='fail')
+    assert data['verdict'] == 'fail'
+    assert code == 1
+
+
+def test_a_passing_run_exits_0(tmp_path, monkeypatch):
+    code, data = _summary_run(tmp_path, monkeypatch, [], case_verdict='inconclusive')
+    assert data['verdict'] == 'pass'
+    assert code == 0
+
+
+def test_a_run_whose_reps_disagree_exits_1(tmp_path, monkeypatch):
+    code, data = _summary_run(tmp_path, monkeypatch, [],
+                              disagreements={('shell-main', 'row1'): ['launch:65', 'n/a:None']})
+    assert data['verdict'] == 'fail'
+    assert code == 1
+
+
+def test_a_setup_error_exits_2(monkeypatch, capsys):
+    from probes import homes
+
+    class Broken:
+        def __init__(self, *args):
+            raise homes.SetupError('unset: TOOLFRAME_PYTHON')
+
+    monkeypatch.setattr(refusal, 'Runner', Broken)
+    assert refusal.main(['--harness', 'claude', '--path', 'baseline']) == 2
+    assert 'TOOLFRAME_PYTHON' in capsys.readouterr().err
+
+
+class _LaunchingAdapter:
+    def __init__(self, facts):
+        self.facts = facts
+
+    def launch(self, session, home):
+        from probes.paths import Launch
+
+        return Launch(invocation='x', exit_code=0, seconds=0.1, facts=dict(self.facts))
+
+
+def _launching_runner(facts):
+    runner = object.__new__(refusal.Runner)
+    runner.__dict__.update(adapter=_LaunchingAdapter(facts), path_name='frame')
+    return runner
+
+
+def test_the_runner_takes_a_launch_that_reports_its_hook_timeout():
+    launch = _launching_runner({'hook_timeout_s': 30}).launch(object(), Path('home'))
+    assert launch.facts['hook_timeout_s'] == 30
+
+
+@pytest.mark.parametrize('facts', [{}, {'hook_timeout_s': None}, {'hook_timeout_s': 'thirty'},
+                                   {'hook_timeout_s': 0}, {'hook_timeout_s': True}])
+def test_the_runner_refuses_a_launch_that_leaves_out_its_hook_timeout(facts):
+    from probes import homes
+
+    with pytest.raises(homes.SetupError, match='hook_timeout_s'):
+        _launching_runner(facts).launch(object(), Path('home'))
+
+
+def test_every_case_launch_of_the_runner_goes_through_its_hook_timeout_check():
+    source = (Path(refusal.__file__)).read_text(encoding='utf-8')
+    assert source.count('self.adapter.launch(') == 1
+    assert source.count('self.launch(') >= 2
 
 
 def _case3(root: Path, name: str, **data) -> None:
