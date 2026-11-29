@@ -64,9 +64,12 @@ KINDS = {
 
 
 def claude_hooks(python: str, hook_path: str, out: str) -> dict:
-    """The recorder plugin's hooks file: the hook on every Bash and PowerShell call, before and after."""
+    """The recorder plugin's hooks file: the hook on every Bash and PowerShell call, before and after. The entry before
+    the call carries `onFailure: "block"`, so a recorder that fails to start or times out still blocks the call."""
     entry = {'type': 'command', 'command': python, 'args': ['-I', hook_path, out], 'timeout': HOOK_TIMEOUT_S}
-    return {'hooks': {event: [{'matcher': MATCHER, 'hooks': [dict(entry)]}] for event in ('PreToolUse', 'PostToolUse')}}
+    pre = dict(entry, onFailure='block')
+    return {'hooks': {'PreToolUse': [{'matcher': MATCHER, 'hooks': [pre]}],
+                      'PostToolUse': [{'matcher': MATCHER, 'hooks': [dict(entry)]}]}}
 
 
 def index_env() -> dict[str, str]:
@@ -141,6 +144,15 @@ def agent_id_of(event: dict, harness: str, kind: str) -> str | None:
         return None
     value = event.get('agent_id') if harness == 'claude' else event.get('sessionID')
     return value if isinstance(value, str) else None
+
+
+def uv_facts(craft_collection: str | Path, command: str, cwd: str | None) -> tuple[bool, str]:
+    """(cwd_has_uv, expected decision) of `command` run in `cwd`; ValueError when the recording's working folder is
+    unknown, since uv_enforce would then judge the driver's own folder."""
+    if not isinstance(cwd, str) or not cwd:
+        raise ValueError("the recording's working folder is unknown")
+    has_uv = recorder.cwd_is_uv_project(craft_collection, cwd)
+    return has_uv, recorder.expected_decision(craft_collection, command, has_uv)
 
 
 def machine_names(environ: Mapping[str, str] | None = None, home: Path | None = None) -> list[str]:
@@ -335,11 +347,10 @@ class Run:
         payload_rel = None
         if found:
             cwd = event.get('cwd') if harness == 'claude' else item['context_cwd']
-            has_uv = recorder.cwd_is_uv_project(self.settings.craft_collection, cwd)
-            decision = recorder.expected_decision(self.settings.craft_collection, command, has_uv)
-            extra.update(cwd_has_uv=has_uv, expected_decision=decision,
-                         cwd_source='cwd' if harness == 'claude' else 'the plugin context location.directory')
             try:
+                has_uv, decision = uv_facts(self.settings.craft_collection, command, cwd)
+                extra.update(cwd_has_uv=has_uv, expected_decision=decision,
+                             cwd_source='cwd' if harness == 'claude' else 'the plugin context location.directory')
                 data = recorder.payload_file(
                     event, scrub=self.scrub(item['session'], event, kind), names=self.names, command=command,
                     expected_decision=decision, cwd_has_uv=has_uv, harness=harness,
@@ -432,10 +443,9 @@ class Run:
             extra['marker_absent'] = True
         payload_rel = None
         if event is not None:
-            has_uv = recorder.cwd_is_uv_project(self.settings.craft_collection, event.get('cwd'))
-            decision = recorder.expected_decision(self.settings.craft_collection, USER_SHELL_COMMAND, has_uv)
-            extra.update(cwd_has_uv=has_uv, expected_decision=decision)
             try:
+                has_uv, decision = uv_facts(self.settings.craft_collection, USER_SHELL_COMMAND, event.get('cwd'))
+                extra.update(cwd_has_uv=has_uv, expected_decision=decision)
                 data = recorder.payload_file(
                     event, scrub=self.scrub(served['session'], event, None, [(served['password'], '<server-password>')]),
                     names=self.names, command=USER_SHELL_COMMAND, expected_decision=decision, cwd_has_uv=has_uv,

@@ -1,0 +1,28 @@
+{
+  "payload": {
+    "session_id": "<session-id>",
+    "transcript_path": "<transcript-path>",
+    "cwd": "<cwd>",
+    "prompt_id": "<prompt-id>",
+    "permission_mode": "default",
+    "effort": {
+      "level": "medium"
+    },
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "uv pip install x",
+      "description": "toolframe probe"
+    },
+    "tool_use_id": "toolu_tf_main_3"
+  },
+  "command": "uv pip install x",
+  "expected_decision": "allow",
+  "cwd_has_uv": true,
+  "harness": "claude",
+  "harness_version": "2.1.316",
+  "tool": "Bash",
+  "agent_kind": "main",
+  "hook_event": "PreToolUse",
+  "record": "pr04/p4-rec-claude-Bash-main-uv-pip-install-x--1.json"
+}

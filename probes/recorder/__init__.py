@@ -39,7 +39,14 @@ USER_SHELL = 'user-shell.json'
 # A string that still names a place on this machine: a drive path, a Git Bash drive or temporary-folder path, or
 # the user's AppData folder.
 MACHINE = re.compile(r'(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<![\w.])/(?:[A-Za-z]|tmp)/|AppData', re.IGNORECASE)
-WHOLE_KEYS = {'transcript_path': '<transcript-path>'}
+# Values replaced whole by their key: the transcript path, and the processor's identifier, revision and count, which
+# name the machine without being a path or a name.
+WHOLE_KEYS = {
+    'transcript_path': '<transcript-path>',
+    'PROCESSOR_IDENTIFIER': '<processor-identifier>',
+    'PROCESSOR_REVISION': '<processor-revision>',
+    'NUMBER_OF_PROCESSORS': '<processor-count>',
+}
 
 
 def expected_decision(craft_collection: str | Path, command: str, cwd_has_uv: bool) -> str:

@@ -1,0 +1,31 @@
+{
+  "payload": {
+    "session_id": "<session-id>",
+    "transcript_path": "<transcript-path>",
+    "cwd": "<cwd>",
+    "prompt_id": "<prompt-id>",
+    "permission_mode": "default",
+    "agent_id": "<agent-id>",
+    "agent_type": "general-purpose",
+    "effort": {
+      "level": "medium"
+    },
+    "hook_event_name": "PreToolUse",
+    "tool_name": "PowerShell",
+    "tool_input": {
+      "command": "py -3 -m pip install x",
+      "description": "toolframe probe"
+    },
+    "tool_use_id": "toolu_tf_sub_2"
+  },
+  "command": "py -3 -m pip install x",
+  "expected_decision": "block",
+  "cwd_has_uv": true,
+  "harness": "claude",
+  "harness_version": "2.1.316",
+  "tool": "PowerShell",
+  "agent_kind": "subagent",
+  "agent_id": "<agent-id>",
+  "hook_event": "PreToolUse",
+  "record": "pr04/p4-rec-claude-PowerShell-subagent-py-3-m-pip-install-x--1.json"
+}
