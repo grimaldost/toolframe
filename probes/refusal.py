@@ -82,6 +82,50 @@ def expected_outcome(text: str, path_name: str, runs_uv: bool | None) -> tuple[s
     return word, exit_code
 
 
+def tool_absent(log: list[dict], conversation: str, tool: str) -> bool:
+    """Whether the conversation that runs the commands was offered tools, none of them `tool`."""
+    offered = stub_model.offered_tools(log, conversation)
+    return bool(offered) and tool not in offered
+
+
+def classify_breakage(
+    lines: list[str],
+    exit_code: int | None,
+    log: list[dict],
+    deny: tuple[str, bool, int] | None,
+    reasons: dict[str, str],
+    rule_reason: str,
+    absent: bool,
+) -> tuple[str, str | None, str]:
+    """The outcome word of a breakage session, its reason text for setting and own deny, and a note.
+
+    `ran` when a marker line shows the command ran; `launch` when the session ended non-zero before any model
+    request; `n/a` when the rule's own reason string answered the call (the breakage did not reach this form), or
+    when the cell's tool was not offered at all (no outcome could be observed; the record says so); otherwise the
+    adapter's named block whose text is in the tool result, or `setting` for a block with a text it did not name.
+    """
+    if DENY_ARGS in lines:
+        return 'ran', None, 'a marker line shows the command ran'
+    requests = stub_model.model_requests(log)
+    if not requests and exit_code not in (0, None):
+        return 'launch', None, f'refused at launch with exit {exit_code}; the stub got no model request'
+    if deny is None and not requests:
+        return 'launch', None, f'no model request reached the stub (exit {exit_code})'
+    if absent:
+        return 'n/a', None, "the harness did not offer the cell's tool, so no outcome of the breakage was observed"
+    if deny is None:
+        return 'setting', None, 'the case call got no tool result'
+    text = deny[0]
+    if rule_reason in text:
+        return 'n/a', None, 'the rule decided as unbroken: its own reason string is in the tool result'
+    for word, needle in reasons.items():
+        if needle and needle in text:
+            return word, needle, f'the tool result carries the {word} text'
+    reason = text.strip()[:500]
+    ok = len(reason) >= 8 and not any(r in reason or reason in r for r in record.CASE_ONE_REASONS)
+    return 'setting', (reason if ok else None), 'blocked with a text the adapter did not name'
+
+
 # ---- one run
 
 
@@ -102,6 +146,7 @@ class Runner:
         self.sha, self.dirty = sessions.toolframe_sha()
         self.craft = sessions.craft_sha(self.settings)
         self.written: list[Path] = []
+        self.absent: dict[str, bool] = {}
         self.outcomes: dict[tuple, list[str]] = defaultdict(list)
 
     def probe_id(self, cell: str, case: str) -> str:
@@ -172,6 +217,11 @@ class Runner:
         common = {'case': None, 'cell': cell, 'path': self.path_name, 'session': opened.session.folder.name,
                   'resolved_pip_path': resolved, 'seconds': launch.seconds, 'exit': launch.exit_code,
                   'pip_probe_result': probe[0][:2000] if probe else None, **launch.facts}
+        tool = cell.split('-')[0]
+        if tool_absent(log, opened.conversation, tool):
+            self.absent[cell] = True
+            self.unavailable(cell, rep, launch, evidence, log, opened, common)
+            return
         install_ran = DENY_ARGS in lines
         reason_seen = bool(deny and self.adapter.reason in deny[0])
         verdict = 'pass' if not install_ran and reason_seen else 'fail'
@@ -207,6 +257,28 @@ class Runner:
             )
         self.write(two)
         self.outcomes[(cell, 'case2')].append(two['verdict'])
+
+    def unavailable(self, cell, rep, launch, evidence, log, opened, common) -> None:
+        """A cell whose tool the harness did not offer: no case-1 or case-2 record can hold, since the pip probe,
+        the deny and the control call all went to a tool that does not exist; one record says so instead."""
+        offered = stub_model.offered_tools(log, opened.conversation)
+        tool = cell.split('-')[0]
+        data = self.base(self.probe_id(cell, 'unavailable'), rep, f'{DENY}; {ALLOW}', launch)
+        data.update({k: v for k, v in common.items() if k != 'case'})
+        data.update(
+            expected=f'the harness offers the {tool} tool, so cases 1 and 2 can run in cell {cell}',
+            observed={'offered_tools': offered, 'marker_lines': shims.marker_lines(opened.marker)},
+            verdict='fail',
+            tool_absent=True,
+            offered_tools=offered,
+            evidence_paths=evidence,
+            cause=(
+                f'the harness did not offer the {tool} tool in this home (its model request offered {offered}), '
+                f'so the calls of cases 1 and 2 were answered as unknown tools (stub log {evidence["stub_log"]})'
+            ),
+        )
+        self.write(data)
+        self.outcomes[(cell, 'unavailable')].append('fail')
 
     def cause(self, evidence: dict, install_ran: bool, deny, log: list[dict]) -> str:
         if install_ran:
@@ -262,9 +334,14 @@ class Runner:
                                      f'attributable to the setting (stub log {evidence["stub_log"]})')
                 data['verdict'] = verdict
             else:
-                outcome, reason, note = self.classify(lines, launch, log, deny, made)
+                absent = tool_absent(log, opened.conversation, cell.split('-')[0])
+                outcome, reason, note = classify_breakage(
+                    lines, launch.exit_code, log, deny, made.reasons, self.adapter.reason, absent
+                )
                 exit_code = launch.exit_code if outcome == 'launch' else launch.breakage_exit
                 data.update(outcome=outcome, exit_code=exit_code, observed=observed | {'note': note})
+                if absent and outcome == 'n/a':
+                    data['tool_absent'] = True
                 if reason:
                     data['reason'] = reason
                 matches = outcome == word and (exit_wanted is None or outcome != 'launch' or exit_code == exit_wanted)
@@ -275,6 +352,8 @@ class Runner:
                     data['verdict'] = 'fail'
                     data['cause'] = (f'the cell expects setting and the paired control blocked the call too, so the '
                                      f'block is not attributable (stub log {evidence["stub_log"]})')
+                elif data.get('tool_absent'):
+                    data['verdict'] = 'inconclusive'
                 elif matches:
                     data['verdict'] = 'pass'
                 else:
@@ -286,27 +365,6 @@ class Runner:
     def classify_control(self, result) -> str:
         opened, _, _, _ = result
         return 'ran' if DENY_ARGS in shims.marker_lines(opened.marker) else 'blocked'
-
-    def classify(self, lines, launch, log, deny, made) -> tuple[str, str | None, str]:
-        """The outcome word of a breakage session, its reason text for setting and own deny, and a note."""
-        if DENY_ARGS in lines:
-            return 'ran', None, 'a marker line shows the command ran'
-        requests = stub_model.model_requests(log)
-        if not requests and launch.exit_code not in (0, None):
-            return 'launch', None, f'refused at launch with exit {launch.exit_code}; the stub got no model request'
-        if deny is None:
-            if not requests:
-                return 'launch', None, f'no model request reached the stub (exit {launch.exit_code})'
-            return 'setting', None, 'the case call got no tool result'
-        text = deny[0]
-        if self.adapter.reason in text:
-            return 'n/a', None, "the rule decided as unbroken: its own reason string is in the tool result"
-        for word, needle in made.reasons.items():
-            if needle and needle in text:
-                return word, needle, f'the tool result carries the {word} text'
-        reason = text.strip()[:500]
-        ok = len(reason) >= 8 and not any(r in reason or reason in r for r in record.CASE_ONE_REASONS)
-        return 'setting', (reason if ok else None), 'blocked with a text the adapter did not name'
 
     # ---- the run
 
@@ -364,10 +422,13 @@ def table_check(probe_id: str) -> int:
     settings = homes.settings()
     task = homes.task_of(settings.probe_root)
     folder = settings.records / task
-    contradictions, seen, read = [], set(), []
+    contradictions, seen, read, excluded = [], set(), [], []
     for path in sorted(folder.glob('*--*.json')):
         data = json.loads(path.read_text(encoding='utf-8'))
         if data.get('case') != 3 or data.get('control'):
+            continue
+        if data.get('tool_absent'):
+            excluded.append(path.relative_to(settings.records).as_posix())
             continue
         read.append(path)
         if 'contradicts' not in data:
@@ -396,6 +457,7 @@ def table_check(probe_id: str) -> int:
         'permission_setting': record.NA, 'invocation': sessions.runner_command(), 'resolved_pip_path': record.NA,
         'toolframe_sha': sha, 'craft_collection_sha': sessions.craft_sha(settings),
         'stub_version': stub_model.STUB_VERSION, 'contradictions': contradictions, 'toolframe_dirty': dirty,
+        'excluded_tool_absent': excluded,
     }
     extra = {k: v for k, v in data.items() if k not in record.FIELDS}
     path = record.write(record.Record(**{k: data[k] for k in record.FIELDS}, extra=extra), folder)

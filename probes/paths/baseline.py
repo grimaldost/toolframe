@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from probes import homes
@@ -97,10 +98,14 @@ class Baseline:
 
     def _kit(self, stage_dir: Path, *args: str, env: dict[str, str] | None = None) -> str:
         run_env = env if env is not None else {**homes.system_env(), 'PATH': str(homes.system_root() / 'System32')}
-        proc = subprocess.run(
-            self._kit_argv(stage_dir, *args), capture_output=True, text=True, encoding='utf-8', env=run_env,
-            timeout=120, check=False,
-        )
+        for _ in range(homes.DLL_INIT_RETRIES + 1):
+            proc = subprocess.run(
+                self._kit_argv(stage_dir, *args), capture_output=True, text=True, encoding='utf-8', env=run_env,
+                timeout=120, check=False,
+            )
+            if proc.returncode != homes.DLL_INIT_FAILED:
+                break
+            time.sleep(homes.DLL_INIT_PAUSE_S)
         if proc.returncode != 0:
             raise homes.SetupError(f'kit {args[0]} {args[1] if len(args) > 1 else ""} exited {proc.returncode}: {proc.stderr.strip()}')
         return proc.stdout

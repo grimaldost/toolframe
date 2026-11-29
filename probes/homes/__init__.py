@@ -36,6 +36,9 @@ CLAUDE_MODEL = 'claude-sonnet-5-5'
 OPENCODE_MODEL = 'stub/stub-model'
 OPENCODE_PROVIDER_PACKAGE = '@opencode/ai/providers/openai-compatible'
 SESSION_TIMEOUT_S = 300
+DLL_INIT_FAILED = 0xC0000142
+DLL_INIT_RETRIES = 3
+DLL_INIT_PAUSE_S = 5
 VERSION_TIMEOUT_S = 60
 # The names of the system a Windows program needs, as harness-kit's launcher passes them.
 SYSTEM_NAMES = (
@@ -417,18 +420,27 @@ def run_process(
     stderr: Path,
     timeout: float = SESSION_TIMEOUT_S,
 ) -> tuple[int | None, float]:
-    """Run one process to its end, its output into two files; (exit code or None on timeout, seconds)."""
+    """Run one process to its end, its output into two files; (exit code or None on timeout, seconds).
+
+    A process that Windows could not start (STATUS_DLL_INIT_FAILED, which a machine short of desktop heap gives
+    any new process) never ran, so it is started again, up to `DLL_INIT_RETRIES` times.
+    """
     started = time.monotonic()
-    with open(stdout, 'wb') as out, open(stderr, 'wb') as err:
-        proc = subprocess.Popen(
-            [str(a) for a in argv], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=dict(env), cwd=str(cwd)
-        )
-        try:
-            code: int | None = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_tree(proc)
-            proc.wait(timeout=60)
-            code = None
+    code: int | None = None
+    for attempt in range(DLL_INIT_RETRIES + 1):
+        with open(stdout, 'wb') as out, open(stderr, 'wb') as err:
+            proc = subprocess.Popen(
+                [str(a) for a in argv], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=dict(env), cwd=str(cwd)
+            )
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc)
+                proc.wait(timeout=60)
+                code = None
+        if code != DLL_INIT_FAILED:
+            break
+        time.sleep(DLL_INIT_PAUSE_S)
     return code, round(time.monotonic() - started, 2)
 
 

@@ -292,9 +292,11 @@ def tool_result(log: list[dict], wanted: str) -> tuple[str, bool, int] | None:
     return None
 
 
-def offered_tools(log: list[dict]) -> list[str]:
-    """The tool names of the first model request that offers tools."""
+def offered_tools(log: list[dict], conversation: str | None = None) -> list[str]:
+    """The tool names of the first model request that offers tools, of `conversation` when it is named."""
     for entry in model_requests(log):
+        if conversation is not None and conversation_of(entry['body']) != conversation:
+            continue
         tools = entry['body'].get('tools') or []
         if tools:
             return [str((t.get('function') or t).get('name')) for t in tools if isinstance(t, dict)]

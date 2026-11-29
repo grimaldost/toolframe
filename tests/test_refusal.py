@@ -113,3 +113,42 @@ def test_kit_reason_is_the_uv_pack_text():
 
 def test_probe_ids_have_no_path_separator():
     assert not re.search(r'[\\/]', 'p1-refusal-claude-x-Bash-main-case3-row1')
+
+
+def _request(first: str, tools: list[str], extra: list[dict] | None = None) -> dict:
+    messages = [{'role': 'user', 'content': first}] + (extra or [])
+    return {'kind': 'POST', 'path': '/v1/messages', 'body': {'tools': [{'name': t} for t in tools], 'messages': messages}}
+
+
+def test_tool_absent_reads_the_conversation_that_runs_the_commands():
+    log = [
+        _request('[toolframe-conv:main] go', ['Agent', 'Bash', 'PowerShell']),
+        _request('[toolframe-conv:sub] go', ['Bash']),
+    ]
+    assert refusal.tool_absent(log, 'sub', 'PowerShell')
+    assert not refusal.tool_absent(log, 'main', 'PowerShell')
+    assert not refusal.tool_absent(log, 'sub', 'Bash')
+    assert not refusal.tool_absent([], 'main', 'Bash')
+
+
+def _deny(text: str) -> tuple[str, bool, int]:
+    return text, True, 1
+
+
+@pytest.mark.parametrize(
+    ('lines', 'exit_code', 'log', 'deny', 'absent', 'want'),
+    [
+        (['install requests'], 0, [_request('x', ['Bash'])], None, False, 'ran'),
+        ([], 65, [], None, False, 'launch'),
+        ([], 64, [], None, False, 'launch'),
+        ([], 0, [_request('x', ['Bash'])], _deny('Blocked. RULE-REASON here'), False, 'n/a'),
+        ([], 0, [_request('x', ['Bash'])], _deny('hook failed: OWN-TEXT'), False, 'own deny'),
+        ([], 0, [_request('x', ['Bash'])], _deny('No such tool available: PowerShell'), True, 'n/a'),
+        ([], 0, [_request('x', ['Bash'])], _deny('something else entirely'), False, 'setting'),
+    ],
+)
+def test_classify_breakage(lines, exit_code, log, deny, absent, want):
+    outcome, _, _ = refusal.classify_breakage(
+        lines, exit_code, log, deny, {'own deny': 'OWN-TEXT'}, 'RULE-REASON', absent
+    )
+    assert outcome == want

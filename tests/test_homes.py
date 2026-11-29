@@ -158,3 +158,21 @@ def test_ancestry_check(tmp_path):
 def test_read_version_of_the_claude_copy(tmp_path):
     version, output = homes.read_version(Path(os.environ['TOOLFRAME_CLAUDE_BIN']), tmp_path)
     assert version == record.PINNED['claude'], output
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='the DLL initialization status is a Windows exit code')
+def test_run_process_retries_a_process_that_failed_to_initialize(tmp_path):
+    import sys
+
+    flag = tmp_path / 'seen'
+    code = (
+        'import os, pathlib, sys; p = pathlib.Path(sys.argv[1])\n'
+        'if not p.exists():\n    p.write_text("x"); os._exit(-1073741502)\n'
+        'print("second")'
+    )
+    out, err = tmp_path / 'out.txt', tmp_path / 'err.txt'
+    exit_code, _ = homes.run_process(
+        [sys.executable, '-c', code, str(flag)], env=os.environ, cwd=tmp_path, stdout=out, stderr=err
+    )
+    assert exit_code == 0
+    assert out.read_text().strip() == 'second'
