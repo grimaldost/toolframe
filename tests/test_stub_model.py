@@ -1,0 +1,143 @@
+"""The stub model: scripted per conversation, logging every request, refusing every proxied one."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from probes import stub_model
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get('TOOLFRAME_CRAFT_COLLECTION'),
+    reason='the stub reuses harness-kit\'s payload builders from TOOLFRAME_CRAFT_COLLECTION, which is unset',
+)
+
+
+def post(url: str, path: str, body: dict) -> dict:
+    request = urllib.request.Request(
+        url + path, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=10) as response:
+        return json.loads(response.read())
+
+
+def anthropic(first: str, assistants: int = 0, tools: bool = True) -> dict:
+    messages = [{'role': 'user', 'content': [{'type': 'text', 'text': first}]}]
+    for i in range(assistants):
+        messages.append({'role': 'assistant', 'content': [{'type': 'text', 'text': f'a{i}'}]})
+        messages.append({'role': 'user', 'content': 'next'})
+    body = {'model': 'm', 'messages': messages}
+    if tools:
+        body['tools'] = [{'name': 'Bash'}]
+    return body
+
+
+@pytest.fixture
+def stub(tmp_path: Path):
+    script = {
+        'main': [stub_model.shell_step('claude', 'Bash', 'echo one'), {'text': 'done'}],
+        'sub': [stub_model.shell_step('claude', 'Bash', 'echo two')],
+    }
+    server = stub_model.StubServer(tmp_path / 'stub.jsonl', script)
+    server.start()
+    yield server
+    server.stop()
+
+
+def test_each_conversation_gets_its_own_steps(stub):
+    main = post(stub.url, '/v1/messages', anthropic(stub_model.token('main') + ' go'))
+    assert main['content'][0]['name'] == 'Bash'
+    assert main['content'][0]['input']['command'] == 'echo one'
+    assert main['content'][0]['id'] == 'toolu_tf_main_0'
+    sub = post(stub.url, '/v1/messages', anthropic('preamble ' + stub_model.token('sub')))
+    assert sub['content'][0]['input']['command'] == 'echo two'
+    again = post(stub.url, '/v1/messages', anthropic(stub_model.token('main'), assistants=1))
+    assert again['content'][0]['text'] == 'done'
+    after = post(stub.url, '/v1/messages', anthropic(stub_model.token('sub'), assistants=1))
+    assert after['content'][0]['text'] == stub_model.FINAL_TEXT
+
+
+def test_a_retried_request_gets_the_same_step(stub):
+    one = post(stub.url, '/v1/messages', anthropic(stub_model.token('main')))
+    two = post(stub.url, '/v1/messages', anthropic(stub_model.token('main')))
+    assert one['content'][0]['input'] == two['content'][0]['input']
+
+
+def test_requests_without_tools_or_token_consume_nothing(stub):
+    aux = post(stub.url, '/v1/messages', anthropic('title please', tools=False))
+    assert aux['content'][0]['text'] == stub_model.AUX_TEXT
+    stray = post(stub.url, '/v1/messages', anthropic('no token here'))
+    assert stray['content'][0]['text'] == stub_model.AUX_TEXT
+    main = post(stub.url, '/v1/messages', anthropic(stub_model.token('main')))
+    assert main['content'][0]['input']['command'] == 'echo one'
+
+
+def test_chat_wire(stub):
+    body = {
+        'model': 'stub-model',
+        'tools': [{'type': 'function', 'function': {'name': 'shell'}}],
+        'messages': [{'role': 'system', 'content': 'x'}, {'role': 'user', 'content': stub_model.token('main')}],
+    }
+    reply = post(stub.url, '/v1/chat/completions', body)
+    call = reply['choices'][0]['message']['tool_calls'][0]
+    assert call['id'] == 'call_tf_main_0'
+    assert json.loads(call['function']['arguments'])['command'] == 'echo one'
+
+
+def test_every_request_is_logged_and_proxied_ones_refused(stub):
+    post(stub.url, '/v1/messages', anthropic(stub_model.token('main')))
+    host, port = stub.url.removeprefix('http://').split(':')
+    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn.request('GET', 'http://example.invalid/x')
+    assert conn.getresponse().status == 403
+    conn.close()
+    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn.request('CONNECT', 'example.invalid:443')
+    assert conn.getresponse().status == 403
+    conn.close()
+    log = stub_model.read_log(stub.log_path)
+    assert [r['kind'] for r in log] == ['POST', 'PROXY-GET-refused', 'CONNECT-refused']
+    assert log[0]['path'] == '/v1/messages'
+    assert log[0]['body']['messages']
+    assert stub_model.foreign_requests(log) == log[1:]
+
+
+def test_tool_result_of_a_call(tmp_path):
+    log = [
+        {'kind': 'POST', 'path': '/v1/messages', 'body': anthropic('x')},
+        {
+            'kind': 'POST',
+            'path': '/v1/messages',
+            'body': {
+                'messages': [
+                    {
+                        'role': 'user',
+                        'content': [
+                            {'type': 'tool_result', 'tool_use_id': 'toolu_tf_main_0', 'content': [{'type': 'text', 'text': 'denied: why'}], 'is_error': True}
+                        ],
+                    }
+                ]
+            },
+        },
+        {
+            'kind': 'POST',
+            'path': '/v1/chat/completions',
+            'body': {'messages': [{'role': 'tool', 'tool_call_id': 'call_tf_sub_1', 'content': '/c/x/pip\n'}]},
+        },
+    ]
+    assert stub_model.tool_result(log, 'toolu_tf_main_0') == ('denied: why', True, 1)
+    assert stub_model.tool_result(log, 'call_tf_sub_1') == ('/c/x/pip\n', False, 2)
+    assert stub_model.tool_result(log, 'absent') is None
+
+
+def test_empty_log_reads_as_empty(tmp_path):
+    path = tmp_path / 'stub.jsonl'
+    stub_model.ensure_log(path)
+    assert path.read_text(encoding='utf-8') == '[]'
+    assert stub_model.read_log(path) == []

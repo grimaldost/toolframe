@@ -1,0 +1,18 @@
+[project]
+name = "toolframe"
+version = "0.1.0"
+description = "Experimental: probes of coding-agent harness hooks, and a uv deny rule built two ways."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+test = ["pytest>=8"]
+
+[tool.uv]
+default-groups = ["test"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-p no:cacheprovider"

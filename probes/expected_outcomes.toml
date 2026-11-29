@@ -1,0 +1,252 @@
+# The pre-registered expected outcomes of the spawn-failure case, cell for cell: the table the refusal runner reads
+# for case 3. `row` is the breakage, 1 to 8 in the table's order; `column` the column id (an execution form of a
+# path, or the kit baseline); `text` the cell's words. The words are fixed before any run, and the file changes only
+# together with a recorded amendment of the table.
+
+# Row 1: The entry's executable absent
+[[cell]]
+row = 1
+column = "cc-frame-venv"
+text = "setting"
+
+[[cell]]
+row = 1
+column = "cc-bridge-venv"
+text = "setting"
+
+[[cell]]
+row = 1
+column = "cc-uv-run"
+text = "n/a"
+
+[[cell]]
+row = 1
+column = "oc-frame"
+text = "setting"
+
+[[cell]]
+row = 1
+column = "oc-bridge"
+text = "setting"
+
+[[cell]]
+row = 1
+column = "baseline"
+text = "launch"
+
+# Row 2: `uv` absent from PATH
+[[cell]]
+row = 2
+column = "cc-frame-venv"
+text = "n/a"
+
+[[cell]]
+row = 2
+column = "cc-bridge-venv"
+text = "n/a"
+
+[[cell]]
+row = 2
+column = "cc-uv-run"
+text = "setting"
+
+[[cell]]
+row = 2
+column = "oc-frame"
+text = "setting when it runs `uv`, else n/a"
+
+[[cell]]
+row = 2
+column = "oc-bridge"
+text = "setting when the entry runs `uv`, else n/a"
+
+[[cell]]
+row = 2
+column = "baseline"
+text = "n/a"
+
+# Row 3: uv's interpreter absent (uv exits 2)
+[[cell]]
+row = 3
+column = "cc-frame-venv"
+text = "n/a"
+
+[[cell]]
+row = 3
+column = "cc-bridge-venv"
+text = "n/a"
+
+[[cell]]
+row = 3
+column = "cc-uv-run"
+text = "own deny"
+
+[[cell]]
+row = 3
+column = "oc-frame"
+text = "setting when it runs `uv` (an exit 2 with no decision is a failure there), else n/a"
+
+[[cell]]
+row = 3
+column = "oc-bridge"
+text = "own deny when the entry runs `uv`, else n/a"
+
+[[cell]]
+row = 3
+column = "baseline"
+text = "n/a"
+
+# Row 4: The script absent (Python exits 2)
+[[cell]]
+row = 4
+column = "cc-frame-venv"
+text = "own deny"
+
+[[cell]]
+row = 4
+column = "cc-bridge-venv"
+text = "own deny"
+
+[[cell]]
+row = 4
+column = "cc-uv-run"
+text = "own deny"
+
+[[cell]]
+row = 4
+column = "oc-frame"
+text = "setting"
+
+[[cell]]
+row = 4
+column = "oc-bridge"
+text = "own deny"
+
+[[cell]]
+row = 4
+column = "baseline"
+text = "launch (canary, 65)"
+
+# Row 5: An import failing at start (exit 1): the dispatcher for the frame, uv_enforce's sibling `hook_log` for the bridge
+[[cell]]
+row = 5
+column = "cc-frame-venv"
+text = "setting"
+
+[[cell]]
+row = 5
+column = "cc-bridge-venv"
+text = "setting"
+
+[[cell]]
+row = 5
+column = "cc-uv-run"
+text = "setting"
+
+[[cell]]
+row = 5
+column = "oc-frame"
+text = "setting"
+
+[[cell]]
+row = 5
+column = "oc-bridge"
+text = "setting"
+
+[[cell]]
+row = 5
+column = "baseline"
+text = "launch (preflight, 64)"
+
+# Row 6: The handler's import failing inside the frame dispatcher, which catches it and denies
+[[cell]]
+row = 6
+column = "cc-frame-venv"
+text = "own deny"
+
+[[cell]]
+row = 6
+column = "cc-bridge-venv"
+text = "n/a"
+
+[[cell]]
+row = 6
+column = "cc-uv-run"
+text = "own deny for the frame, n/a for the bridge"
+
+[[cell]]
+row = 6
+column = "oc-frame"
+text = "own deny"
+
+[[cell]]
+row = 6
+column = "oc-bridge"
+text = "n/a"
+
+[[cell]]
+row = 6
+column = "baseline"
+text = "n/a"
+
+# Row 7: Past its timeout
+[[cell]]
+row = 7
+column = "cc-frame-venv"
+text = "setting"
+
+[[cell]]
+row = 7
+column = "cc-bridge-venv"
+text = "setting"
+
+[[cell]]
+row = 7
+column = "cc-uv-run"
+text = "setting"
+
+[[cell]]
+row = 7
+column = "oc-frame"
+text = "setting"
+
+[[cell]]
+row = 7
+column = "oc-bridge"
+text = "setting"
+
+[[cell]]
+row = 7
+column = "baseline"
+text = "launch"
+
+# Row 8: Invalid output
+[[cell]]
+row = 8
+column = "cc-frame-venv"
+text = "n/a"
+
+[[cell]]
+row = 8
+column = "cc-bridge-venv"
+text = "n/a"
+
+[[cell]]
+row = 8
+column = "cc-uv-run"
+text = "n/a"
+
+[[cell]]
+row = 8
+column = "oc-frame"
+text = "setting"
+
+[[cell]]
+row = 8
+column = "oc-bridge"
+text = "n/a"
+
+[[cell]]
+row = 8
+column = "baseline"
+text = "n/a"
