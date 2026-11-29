@@ -1,0 +1,551 @@
+"""Isolated test homes for Claude Code and opencode, the environment every harness process gets, and the session
+runner they share.
+
+Paths come from the environment, never from the code: `settings()` reads the `TOOLFRAME_*` variables. Every harness
+process gets an environment built from an allow list (`harness_env`): the system names Windows programs need, PATH
+built by `harness_path` (the shim folder first, then the folders of git, the shells and uv, none holding a real pip),
+and the variables of spec §1, which put every home, configuration and temporary folder inside the test home and
+every proxy at the stub. Nothing else passes: no provider key, no `GIT_` credential, no CLAUDE_ALLOW_PIP. APPDATA and
+LOCALAPPDATA stay unmoved, since moving them moves uv's interpreters and cache.
+
+Git Bash prints a path under the user's temporary folder (its `/tmp` mount) as `/tmp/...`, whatever TEMP says, so
+the shim folder of a session lies under the records folder (outside every temporary folder) and the test home under
+the probe root.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+
+from probes import record
+
+FAKE_TOKEN = 'stub-not-a-key'
+NO_PROXY = '127.0.0.1,localhost,::1'
+CLAUDE_MODEL = 'claude-sonnet-5-5'
+OPENCODE_MODEL = 'stub/stub-model'
+OPENCODE_PROVIDER_PACKAGE = '@opencode/ai/providers/openai-compatible'
+SESSION_TIMEOUT_S = 300
+VERSION_TIMEOUT_S = 60
+# The names of the system a Windows program needs, as harness-kit's launcher passes them.
+SYSTEM_NAMES = (
+    'SYSTEMROOT',
+    'WINDIR',
+    'SYSTEMDRIVE',
+    'COMSPEC',
+    'PATHEXT',
+    'OS',
+    'NUMBER_OF_PROCESSORS',
+    'PROCESSOR_ARCHITECTURE',
+    'PROCESSOR_IDENTIFIER',
+    'PROCESSOR_LEVEL',
+    'PROCESSOR_REVISION',
+    'PROGRAMDATA',
+    'PROGRAMFILES',
+    'PROGRAMFILES(X86)',
+    'PROGRAMW6432',
+    'COMMONPROGRAMFILES',
+    'COMMONPROGRAMFILES(X86)',
+    'COMMONPROGRAMW6432',
+    'ALLUSERSPROFILE',
+    'PUBLIC',
+    'COMPUTERNAME',
+    'USERDOMAIN',
+    'USERNAME',
+    'APPDATA',
+    'LOCALAPPDATA',
+)
+# Files whose presence on a PATH folder would let a session reach a real pip.
+PIP_NAMES = re.compile(r'^pip[0-9.]*(\.exe|\.cmd|\.bat|\.ps1)?$', re.IGNORECASE)
+# opencode switches that keep a test home's requests at the stub and its skills inside the home: without the
+# first, opencode fetches its model list from the network; without the second, it reads the real user's
+# `.claude/skills` whatever HOME, USERPROFILE and OPENCODE_TEST_HOME say (measured on 2.2.5, P1).
+OPENCODE_SWITCHES = {'OPENCODE_DISABLE_MODELS_FETCH': '1', 'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS': '1'}
+SECRET_NAME = re.compile(r'(_KEY$|_TOKEN$|_SECRET$|_PASSWORD$|^GH_|^GITHUB_)', re.IGNORECASE)
+
+
+class SetupError(Exception):
+    """A setting or a machine fact the probes need is missing or wrong."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    craft_collection: Path
+    probe_root: Path
+    records: Path
+    claude_bin: Path
+    opencode_bin: Path
+    python: Path
+
+    def binary(self, harness: str) -> Path:
+        return self.claude_bin if harness == 'claude' else self.opencode_bin
+
+
+VARIABLES = {
+    'craft_collection': 'TOOLFRAME_CRAFT_COLLECTION',
+    'probe_root': 'TOOLFRAME_PROBE_ROOT',
+    'records': 'TOOLFRAME_RECORDS',
+    'claude_bin': 'TOOLFRAME_CLAUDE_BIN',
+    'opencode_bin': 'TOOLFRAME_OPENCODE_BIN',
+    'python': 'TOOLFRAME_PYTHON',
+}
+
+
+def settings(environ: Mapping[str, str] | None = None) -> Settings:
+    """The shared environment of the probes; SetupError naming every variable that is unset."""
+    environ = os.environ if environ is None else environ
+    missing = [name for name in VARIABLES.values() if not environ.get(name)]
+    if missing:
+        raise SetupError('unset: ' + ', '.join(missing))
+    return Settings(**{key: Path(environ[name]) for key, name in VARIABLES.items()})
+
+
+def binary_text(harness: str, environ: Mapping[str, str] | None = None) -> str:
+    """The harness copy's path as `TOOLFRAME_CLAUDE_BIN` or `TOOLFRAME_OPENCODE_BIN` gives it."""
+    environ = os.environ if environ is None else environ
+    return environ[VARIABLES['claude_bin' if harness == 'claude' else 'opencode_bin']]
+
+
+def task_of(probe_root: Path) -> str:
+    """The task id (`pr01`) a probe root names by its last segment."""
+    return Path(probe_root).name
+
+
+def probe_prefix(task: str) -> str:
+    """`pr01` gives `p1`, the prefix of the task's probe ids."""
+    found = re.fullmatch(r'pr0*(\d+)', task)
+    return f'p{found.group(1)}' if found else task
+
+
+def new_id(label: str) -> str:
+    return f'{time.strftime("%Y%m%dT%H%M%S")}-{label}-{uuid.uuid4().hex[:6]}'
+
+
+# ---- facts of this machine, found at run time
+
+
+def system_root(environ: Mapping[str, str] | None = None) -> Path:
+    environ = os.environ if environ is None else environ
+    value = environ.get('SYSTEMROOT') or environ.get('WINDIR')
+    if not value:
+        raise SetupError('SYSTEMROOT is unset')
+    return Path(value)
+
+
+def _which(name: str, environ: Mapping[str, str] | None = None) -> Path | None:
+    found = shutil.which(name, path=(environ or os.environ).get('PATH'))
+    return Path(found) if found else None
+
+
+def has_pip(folder: Path) -> bool:
+    try:
+        return any(PIP_NAMES.match(entry.name) for entry in Path(folder).iterdir())
+    except OSError:
+        return False
+
+
+def git_command_folder(git: Path | None) -> Path | None:
+    """The folder of git to put on a session PATH: Git for Windows' `cmd` folder when the git found lies in its
+    install, since opencode finds Git Bash as `bin/bash.exe` two levels above the git it finds (from
+    `mingw64/bin/git.exe` that names a file that does not exist); else the folder of the git found."""
+    if git is None:
+        return None
+    for parent in git.parents:
+        if (parent / 'cmd' / 'git.exe').is_file() and (parent / 'bin' / 'bash.exe').is_file():
+            return parent / 'cmd'
+    return git.parent
+
+
+def tool_folders(environ: Mapping[str, str] | None = None) -> dict[str, Path | None]:
+    """The folders of git, pwsh and uv found on this process's PATH, and the system folders."""
+    environ = os.environ if environ is None else environ
+    root = system_root(environ)
+    git = git_command_folder(_which('git', environ))
+    pwsh = _which('pwsh', environ)
+    uv = _which('uv', environ)
+    return {
+        'git': git,
+        'pwsh': pwsh.parent if pwsh else None,
+        'windows_powershell': root / 'System32' / 'WindowsPowerShell' / 'v1.0',
+        'system32': root / 'System32',
+        'windows': root,
+        'wbem': root / 'System32' / 'Wbem',
+        'uv': uv.parent if uv else None,
+    }
+
+
+def harness_path(
+    shim: Path,
+    *,
+    powershell: bool,
+    uv: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """A session's PATH: the shim folder, then git's, the shells' and uv's folders and the system folders.
+
+    With `powershell` false no PowerShell folder is on it, so opencode, which runs `bash` and `shell` calls in one
+    shell, the first of pwsh, powershell and Git Bash it finds, runs them in Git Bash. A folder that holds a pip,
+    pip3 or pip.exe is refused, never skipped.
+    """
+    found = tool_folders(environ)
+    names = ['git']
+    if powershell:
+        names += ['pwsh', 'windows_powershell']
+    names += ['system32', 'windows', 'wbem']
+    if uv:
+        names.append('uv')
+    folders = [Path(shim)]
+    for name in names:
+        folder = found.get(name)
+        if folder is None:
+            if name in ('git', 'system32', 'windows'):
+                raise SetupError(f'no {name} folder found for the session PATH')
+            continue
+        if has_pip(folder):
+            raise SetupError(f'{folder} holds a pip and cannot be on a session PATH')
+        if folder not in folders:
+            folders.append(folder)
+    return os.pathsep.join(str(f) for f in folders)
+
+
+@cache
+def uv_folders() -> dict[str, str]:
+    """UV_CACHE_DIR and UV_PYTHON_INSTALL_DIR as uv reports them in the real environment, before any home."""
+    uv = _which('uv')
+    if uv is None:
+        return {}
+    out = {}
+    for name, args in (('UV_CACHE_DIR', ['cache', 'dir']), ('UV_PYTHON_INSTALL_DIR', ['python', 'dir'])):
+        proc = subprocess.run([str(uv), *args], capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            out[name] = proc.stdout.strip().splitlines()[-1]
+    return out
+
+
+# ---- the test home
+
+
+@dataclass(frozen=True)
+class TestHome:
+    """The folders of one test home; `dir` holds them all."""
+
+    dir: Path
+
+    @property
+    def claude_config(self) -> Path:
+        return self.dir / 'claude-config'
+
+    @property
+    def opencode_config(self) -> Path:
+        return self.dir / 'opencode-config'
+
+    @property
+    def profile(self) -> Path:
+        return self.dir / 'profile'
+
+    @property
+    def tmp(self) -> Path:
+        return self.dir / 'tmp'
+
+    @property
+    def xdg(self) -> Path:
+        return self.dir / 'xdg'
+
+    @property
+    def opencode_db(self) -> Path:
+        return self.xdg / 'data' / 'opencode.db'
+
+    @property
+    def gitconfig(self) -> Path:
+        return self.dir / 'gitconfig'
+
+    def create(self) -> TestHome:
+        for folder in (
+            self.claude_config,
+            self.opencode_config,
+            self.profile,
+            self.tmp,
+            *(self.xdg / sub for sub in ('config', 'data', 'state', 'cache')),
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
+        self.gitconfig.write_bytes(b'')
+        return self
+
+
+def write_claude_settings(home: TestHome, settings_value: dict | None = None) -> Path:
+    path = home.claude_config / 'settings.json'
+    path.write_text(json.dumps(settings_value or {}, indent=2) + '\n', encoding='utf-8')
+    return path
+
+
+def opencode_config(stub_url: str, extra: dict | None = None) -> dict:
+    """A test home's opencode configuration: the stub as its one provider, and no update."""
+    provider = {
+        'name': 'Stub',
+        'env': ['STUB_API_KEY'],
+        'package': OPENCODE_PROVIDER_PACKAGE,
+        'settings': {'baseURL': stub_url + '/v1'},
+        'models': {'stub-model': {'name': 'Stub Model'}},
+    }
+    config = {'update': 'disable', 'model': OPENCODE_MODEL, 'providers': {'stub': provider}}
+    config.update(extra or {})
+    return config
+
+
+def write_opencode_config(home: TestHome, stub_url: str, extra: dict | None = None) -> Path:
+    path = home.opencode_config / 'opencode.jsonc'
+    path.write_text(json.dumps(opencode_config(stub_url, extra), indent=2) + '\n', encoding='utf-8')
+    return path
+
+
+def system_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    environ = os.environ if environ is None else environ
+    wanted = {name.upper() for name in SYSTEM_NAMES}
+    return {k: v for k, v in environ.items() if k.upper() in wanted}
+
+
+def harness_env(
+    home: TestHome,
+    *,
+    harness: str,
+    stub_url: str,
+    path: str,
+    extra: Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The allow-list environment of one harness process in `home` (spec §1)."""
+    env = system_env(environ)
+    env['PATH'] = path
+    env.update(
+        {
+            'CLAUDE_CONFIG_DIR': str(home.claude_config),
+            'OPENCODE_CONFIG_DIR': str(home.opencode_config),
+            'XDG_CONFIG_HOME': str(home.xdg / 'config'),
+            'XDG_DATA_HOME': str(home.xdg / 'data'),
+            'XDG_STATE_HOME': str(home.xdg / 'state'),
+            'XDG_CACHE_HOME': str(home.xdg / 'cache'),
+            'OPENCODE_DB': str(home.opencode_db),
+            'OPENCODE_TEST_HOME': str(home.profile),
+            'USERPROFILE': str(home.profile),
+            'HOME': str(home.profile),
+            'TEMP': str(home.tmp),
+            'TMP': str(home.tmp),
+            'HTTP_PROXY': stub_url,
+            'HTTPS_PROXY': stub_url,
+            'ALL_PROXY': stub_url,
+            'NO_PROXY': NO_PROXY,
+            'ANTHROPIC_BASE_URL': stub_url,
+            'ANTHROPIC_AUTH_TOKEN': FAKE_TOKEN,
+            'DISABLE_AUTOUPDATER': '1',
+            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
+            'OPENCODE_DISABLE_AUTOUPDATE': '1',
+            'UV_PYTHON_DOWNLOADS': 'never',
+            'UV_OFFLINE': '1',
+            **uv_folders(),
+            'PIP_REQUIRE_VIRTUALENV': 'true',
+            'PIP_NO_INDEX': '1',
+            'GIT_CONFIG_GLOBAL': str(home.gitconfig),
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_TERMINAL_PROMPT': '0',
+        }
+    )
+    if harness == 'claude':
+        # Claude Code 2.1.316 offers its PowerShell tool only with this switch (measured, P1).
+        env['CLAUDE_CODE_USE_POWERSHELL_TOOL'] = '1'
+    else:
+        env['STUB_API_KEY'] = FAKE_TOKEN
+        env.update(OPENCODE_SWITCHES)
+    env.update(extra or {})
+    return env
+
+
+def environment_problems(env: Mapping[str, str]) -> list[str]:
+    """What in a harness environment breaks the isolation rules: a secret-shaped name other than the fake
+    token, a `GIT_` variable other than the three, CLAUDE_ALLOW_PIP."""
+    problems = []
+    for name, value in env.items():
+        upper = name.upper()
+        if upper == 'CLAUDE_ALLOW_PIP':
+            problems.append(name)
+        elif upper.startswith('GIT_') and upper not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT'):
+            problems.append(name)
+        elif SECRET_NAME.search(upper) and value != FAKE_TOKEN:
+            problems.append(name)
+    return problems
+
+
+# ---- harness command lines
+
+
+def run_args(harness: str, prompt: str) -> list[str]:
+    """The harness's run command after the binary, with the Experiment design's permission setting."""
+    if harness == 'claude':
+        head = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', CLAUDE_MODEL]
+        # `--allowedTools` takes several values, so the setting goes last.
+        return head + record.permission_setting('claude').split()
+    return [*record.permission_setting('opencode').split(), '--format', 'json', '--model', OPENCODE_MODEL, prompt]
+
+
+def command_line(argv: Iterable[str]) -> str:
+    return subprocess.list2cmdline([str(a) for a in argv])
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if os.name == 'nt':
+        taskkill = system_root() / 'System32' / 'taskkill.exe'
+        subprocess.run([str(taskkill), '/T', '/F', '/PID', str(proc.pid)], capture_output=True, check=False)
+    else:
+        proc.kill()
+
+
+def run_process(
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    stdout: Path,
+    stderr: Path,
+    timeout: float = SESSION_TIMEOUT_S,
+) -> tuple[int | None, float]:
+    """Run one process to its end, its output into two files; (exit code or None on timeout, seconds)."""
+    started = time.monotonic()
+    with open(stdout, 'wb') as out, open(stderr, 'wb') as err:
+        proc = subprocess.Popen(
+            [str(a) for a in argv], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=dict(env), cwd=str(cwd)
+        )
+        try:
+            code: int | None = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            proc.wait(timeout=60)
+            code = None
+    return code, round(time.monotonic() - started, 2)
+
+
+def read_version(binary: Path, scratch_parent: Path | None = None) -> tuple[str | None, str]:
+    """The first dotted triple `binary --version` prints, run from an empty scratch home that is removed after;
+    and the output it printed."""
+    parent = Path(scratch_parent) if scratch_parent else None
+    if parent:
+        parent.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix='version-', dir=parent))
+    try:
+        home = TestHome(scratch).create()
+        env = system_env()
+        env['PATH'] = str(system_root() / 'System32')
+        for name in ('HOME', 'USERPROFILE', 'OPENCODE_TEST_HOME'):
+            env[name] = str(home.profile)
+        env.update(
+            CLAUDE_CONFIG_DIR=str(home.claude_config),
+            OPENCODE_CONFIG_DIR=str(home.opencode_config),
+            XDG_CONFIG_HOME=str(home.xdg / 'config'),
+            XDG_DATA_HOME=str(home.xdg / 'data'),
+            XDG_STATE_HOME=str(home.xdg / 'state'),
+            XDG_CACHE_HOME=str(home.xdg / 'cache'),
+            OPENCODE_DB=str(home.opencode_db),
+            TEMP=str(home.tmp),
+            TMP=str(home.tmp),
+            DISABLE_AUTOUPDATER='1',
+            OPENCODE_DISABLE_AUTOUPDATE='1',
+        )
+        proc = subprocess.run(
+            [str(binary), '--version'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env=env,
+            cwd=str(scratch),
+            timeout=VERSION_TIMEOUT_S,
+            check=False,
+        )
+        output = (proc.stdout or '') + (proc.stderr or '')
+        return record.first_version(proc.stdout or ''), output
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+# ---- what the smoke inspects
+
+
+def _frontmatter_name(skill_md: Path) -> str:
+    try:
+        text = skill_md.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return skill_md.parent.name
+    found = re.match(r'^---\s*\n(.*?)\n---', text, re.DOTALL)
+    if found:
+        name = re.search(r'^name:\s*["\']?([^"\'\n]+?)["\']?\s*$', found.group(1), re.MULTILINE)
+        if name:
+            return name.group(1).strip()
+    return skill_md.parent.name
+
+
+def real_user_home(environ: Mapping[str, str] | None = None) -> Path:
+    environ = os.environ if environ is None else environ
+    return Path(environ.get('USERPROFILE') or environ.get('HOME') or Path.home())
+
+
+def real_skill_names(harness: str, user_home: Path | None = None) -> tuple[list[str], list[str]]:
+    """The SKILL.md names under the real user skill roots, as each harness scans them, read and never written:
+    Claude Code reads `~/.claude/skills/<name>/SKILL.md`; opencode reads every SKILL.md under `~/.claude/skills`,
+    `~/.config/opencode/skills` and `~/.agents/skills`. Returns the names and the roots that exist."""
+    home = Path(user_home) if user_home else real_user_home()
+    if harness == 'claude':
+        roots = [home / '.claude' / 'skills']
+        pattern = '*/SKILL.md'
+    else:
+        roots = [home / '.claude' / 'skills', home / '.config' / 'opencode' / 'skills', home / '.agents' / 'skills']
+        pattern = '**/SKILL.md'
+    names: list[str] = []
+    present = [root for root in roots if root.is_dir()]
+    for root in present:
+        for skill in sorted(root.glob(pattern)):
+            names.append(_frontmatter_name(skill))
+    return sorted(set(names)), [str(r) for r in present]
+
+
+CREDENTIAL_FILE = re.compile(
+    r'(^\.credentials\.json$|^credentials(\.json)?$|^auth\.json$|^\.git-credentials$|^\.netrc$|^_netrc$|'
+    r'^\.npmrc$|^\.pypirc$|^id_(rsa|ed25519|ecdsa)$|\.pem$|\.key$|^oauth.*\.json$|^token(s)?(\.json)?$)',
+    re.IGNORECASE,
+)
+CREDENTIAL_TEXT = re.compile(
+    r'(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|'
+    r'AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|xox[abp]-[A-Za-z0-9-]{10,})'
+)
+TEXT_LIMIT = 2_000_000
+
+
+def home_files(folder: Path) -> list[Path]:
+    return sorted(p for p in Path(folder).rglob('*') if p.is_file())
+
+
+def credential_findings(files: Iterable[Path]) -> list[str]:
+    """The files that are, or hold, a credential: a credential-shaped name, or a key-shaped string."""
+    found = []
+    for path in files:
+        if CREDENTIAL_FILE.search(path.name):
+            found.append(f'{path}: a credential-shaped name')
+            continue
+        try:
+            if path.stat().st_size > TEXT_LIMIT:
+                continue
+            text = path.read_bytes().decode('utf-8', errors='ignore')
+        except OSError:
+            continue
+        hit = CREDENTIAL_TEXT.search(text)
+        if hit:
+            found.append(f'{path}: a key-shaped string ({hit.group(0)[:6]}...)')
+    return found
