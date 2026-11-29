@@ -125,10 +125,19 @@ def test_tool_absent_reads_the_conversation_that_runs_the_commands():
         _request('[toolframe-conv:main] go', ['Agent', 'Bash', 'PowerShell']),
         _request('[toolframe-conv:sub] go', ['Bash']),
     ]
-    assert refusal.tool_absent(log, 'sub', 'PowerShell')
-    assert not refusal.tool_absent(log, 'main', 'PowerShell')
-    assert not refusal.tool_absent(log, 'sub', 'Bash')
-    assert not refusal.tool_absent([], 'main', 'Bash')
+    unknown = ('<tool_use_error>Error: No such tool available: PowerShell</tool_use_error>', True, 2)
+    assert refusal.tool_absent(log, 'sub', 'PowerShell', unknown, [])
+    assert not refusal.tool_absent(log, 'main', 'PowerShell', unknown, [])
+    assert not refusal.tool_absent(log, 'sub', 'Bash', unknown, [])
+    assert not refusal.tool_absent([], 'main', 'Bash', None, [])
+
+
+def test_a_tool_the_harness_runs_under_another_name_is_not_absent():
+    log = [_request('[toolframe-conv:main] go', ['shell', 'subagent'])]
+    ran = ('/c/x/shim/pip\n\nThere is no "bash" tool, so this ran as "shell".', False, 1)
+    assert not refusal.tool_absent(log, 'main', 'bash', ran, [])
+    assert not refusal.tool_absent(log, 'main', 'bash', None, ['--version'])
+    assert refusal.tool_absent(log, 'main', 'bash', ('unknown tool', True, 1), [])
 
 
 def _deny(text: str) -> tuple[str, bool, int]:

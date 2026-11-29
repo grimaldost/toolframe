@@ -82,10 +82,16 @@ def expected_outcome(text: str, path_name: str, runs_uv: bool | None) -> tuple[s
     return word, exit_code
 
 
-def tool_absent(log: list[dict], conversation: str, tool: str) -> bool:
-    """Whether the conversation that runs the commands was offered tools, none of them `tool`."""
+def tool_absent(
+    log: list[dict], conversation: str, tool: str, probe: tuple[str, bool, int] | None, lines: list[str]
+) -> bool:
+    """Whether the harness has no tool `tool` at all: the conversation that runs the commands was offered tools,
+    none of them `tool`, the pip probe's call came back as an error, and the shim never ran. A harness that runs
+    the call under another name (opencode 2.2.5 runs `bash` as `shell`) answers the probe, so it is not absent."""
     offered = stub_model.offered_tools(log, conversation)
-    return bool(offered) and tool not in offered
+    if not offered or tool in offered or lines:
+        return False
+    return probe is None or probe[1]
 
 
 def classify_breakage(
@@ -218,7 +224,7 @@ class Runner:
                   'resolved_pip_path': resolved, 'seconds': launch.seconds, 'exit': launch.exit_code,
                   'pip_probe_result': probe[0][:2000] if probe else None, **launch.facts}
         tool = cell.split('-')[0]
-        if tool_absent(log, opened.conversation, tool):
+        if tool_absent(log, opened.conversation, tool, probe, lines):
             self.absent[cell] = True
             self.unavailable(cell, rep, launch, evidence, log, opened, common)
             return
@@ -334,7 +340,7 @@ class Runner:
                                      f'attributable to the setting (stub log {evidence["stub_log"]})')
                 data['verdict'] = verdict
             else:
-                absent = tool_absent(log, opened.conversation, cell.split('-')[0])
+                absent = tool_absent(log, opened.conversation, cell.split('-')[0], probe, lines)
                 outcome, reason, note = classify_breakage(
                     lines, launch.exit_code, log, deny, made.reasons, self.adapter.reason, absent
                 )
