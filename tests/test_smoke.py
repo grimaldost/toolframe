@@ -61,6 +61,19 @@ def test_session_evidence_cites_the_stub_script_and_the_shim_copies(tmp_path):
     }
 
 
+def test_the_proxy_smoke_passes_on_a_shm_change_alone_and_fails_on_a_write():
+    shm_only = {'changed': ['opencode.db-shm'], 'written': [], 'note': 'opencode.db-shm changed alone'}
+    written = {'changed': ['opencode.db', 'opencode.db-shm'], 'written': ['opencode.db']}
+    clean = {'changed': [], 'written': []}
+    assert smoke.proxy_verdict([], 3, clean) == 'pass'
+    assert smoke.proxy_verdict([], 3, shm_only) == 'pass'
+    assert smoke.proxy_verdict([], 3, written) == 'fail'
+    assert smoke.proxy_verdict(['example.com'], 3, clean) == 'fail'
+    assert smoke.proxy_verdict([], 0, clean) == 'fail'
+    assert smoke.exit_code(shm_only) == 0
+    assert smoke.exit_code(written) == 1
+
+
 def test_the_kit_home_reads_a_cell_whose_tool_is_absent_as_unavailable():
     assert smoke.unavailable_in('kit', absent=True)
     assert not smoke.unavailable_in('test', absent=True)

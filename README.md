@@ -69,8 +69,11 @@ Every harness runs only in a test home under `TOOLFRAME_PROBE_ROOT`, against the
 no git credential and no real pip on its PATH; a `--version` call gets the same environment. No folder on that PATH
 holds a pip, a harness binary or a Python launcher: uv reaches it as a copy of its executables in a folder of the
 run, and the Windows folder, which holds `py.exe`, is left out. The runner and the smoke note the size and time of
-the real user's opencode database files before and after each run and fail it when they changed. They leave the
-test homes in place when they end; whoever set the probe root removes it.
+the real user's opencode database files before and after each run, and fail it when the database or its
+write-ahead log changed, which only a write does. A change of the shared-memory file alone, which any reader's open
+makes, is written in the records as a note and fails nothing; whether a harness reads the real database is judged
+from its environment instead. They leave the test homes in place when they end, with the overlays, the shell roots
+and the sessions' work folders built in them; whoever set the probe root removes it.
 
 ## Isolation, as measured
 

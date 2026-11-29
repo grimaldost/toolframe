@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import typing
 from pathlib import Path
@@ -254,11 +255,60 @@ def test_an_unavailable_cell_is_inconclusive_with_its_cause_in_observed():
     assert fields['observed']['offered_tools'] == ['Bash', 'Agent']
 
 
-def test_the_run_fails_on_a_failed_case_a_disagreement_or_a_changed_database():
+def test_the_run_fails_on_a_failed_case_a_disagreement_or_a_written_database():
     assert refusal.run_verdict({'pass': 3, 'inconclusive': 2}, {}, []) == 'pass'
     assert refusal.run_verdict({'pass': 3, 'fail': 1}, {}, []) == 'fail'
     assert refusal.run_verdict({'pass': 3}, {'Bash-main row1': ['a', 'b']}, []) == 'fail'
-    assert refusal.run_verdict({'pass': 3}, {}, ['opencode.db-shm']) == 'fail'
+    assert refusal.run_verdict({'pass': 3}, {}, ['opencode.db']) == 'fail'
+    assert refusal.run_verdict({'pass': 3}, {}, ['opencode.db-wal']) == 'fail'
+
+
+def _summary_run(tmp_path, monkeypatch, touched: list[str]):
+    """The run record a runner with one passing case writes when `touched` of the real database files change."""
+    import json
+    from types import SimpleNamespace
+
+    from probes import homes
+
+    folder = tmp_path / 'profile' / '.local' / 'share' / 'opencode'
+    folder.mkdir(parents=True)
+    for name in homes.REAL_OPENCODE_DB:
+        (folder / name).write_bytes(b'x')
+    monkeypatch.setattr(homes, 'real_user_home', lambda: tmp_path / 'profile')
+    records = tmp_path / 'records'
+    out = records / 'pr01'
+    out.mkdir(parents=True)
+    case = out / 'p1-case--1.json'
+    case.write_text(json.dumps({'verdict': 'pass'}), encoding='utf-8')
+    runner = object.__new__(refusal.Runner)
+    runner.__dict__.update(
+        settings=SimpleNamespace(records=records), harness='opencode', path_name='baseline', reps=1,
+        cells=['shell-main'], rows=(1,), out=out, run_dir=tmp_path / 'run', written=[case], prefix='p1',
+        version='2.2.5', binary_text='C:/Users/me/bin/opencode.exe', sha='0' * 40, craft='833b568', dirty=False,
+        db_before=homes.real_opencode_db())
+    for name in touched:
+        os.utime(folder / name, ns=(1, 1))
+    code = runner.summary({}, 1.0)
+    return code, json.loads((out / 'p1-refusal-opencode-baseline-run--1.json').read_text(encoding='utf-8'))
+
+
+def test_a_run_whose_database_shm_alone_changed_passes_with_a_note(tmp_path, monkeypatch):
+    code, data = _summary_run(tmp_path, monkeypatch, ['opencode.db-shm'])
+    assert code == 0
+    assert data['verdict'] == 'pass'
+    assert 'cause' not in data
+    assert data['real_opencode_db']['changed'] == ['opencode.db-shm']
+    assert data['real_opencode_db']['written'] == []
+    assert 'opencode.db-shm' in data['real_opencode_db']['note']
+    assert data['observed']['real_opencode_db_note'] == data['real_opencode_db']['note']
+
+
+def test_a_run_whose_database_was_written_fails(tmp_path, monkeypatch):
+    code, data = _summary_run(tmp_path, monkeypatch, ['opencode.db-wal', 'opencode.db-shm'])
+    assert code == 1
+    assert data['verdict'] == 'fail'
+    assert 'opencode.db-wal' in data['cause']
+    assert data['observed']['real_opencode_db_written'] == ['opencode.db-wal']
 
 
 def _case3(root: Path, name: str, **data) -> None:

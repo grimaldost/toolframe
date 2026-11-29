@@ -23,7 +23,9 @@ Every case runs in the adapter's all-plugins home when the adapter gives one, el
 record says which (`home_cell`). The adapter is found by the `--path` value among the modules of `probes/paths/`;
 this file names none. Each record goes to `TOOLFRAME_RECORDS/<task>/<probe id>--<rep>.json`, the task being the last
 segment of `TOOLFRAME_PROBE_ROOT`, and the sessions' evidence under `TOOLFRAME_RECORDS/<task>/sessions/`. The run
-record notes the real user's opencode database files before and after the run, and fails when any changed. The
+record notes the real user's opencode database files before and after the run. It fails when the database or its
+write-ahead log changed, which only a write does; a change of the shared-memory file alone, which any reader's open
+makes, is written in the record as a note and does not fail it. The
 test homes stay under `TOOLFRAME_PROBE_ROOT` when the run ends; whoever set that root removes it.
 
 `python probes/refusal.py --table-check <probe id>` writes, from the case-3 records already in the task's folder,
@@ -183,9 +185,10 @@ def unavailable_fields(tool: str, cell: str, offered: list[str], stub_log: str, 
     }
 
 
-def run_verdict(verdicts: dict[str, int], disagreements: dict, db_changed: list[str]) -> str:
-    """A run fails when a case failed, its reps disagreed, or the real user's opencode database changed."""
-    return 'fail' if verdicts.get('fail', 0) or disagreements or db_changed else 'pass'
+def run_verdict(verdicts: dict[str, int], disagreements: dict, db_written: list[str]) -> str:
+    """A run fails when a case failed, its reps disagreed, or the real user's opencode database or its write-ahead
+    log changed, which only a write does."""
+    return 'fail' if verdicts.get('fail', 0) or disagreements or db_written else 'pass'
 
 
 # ---- one run
@@ -412,7 +415,7 @@ class Runner:
         binary = self.settings.binary(self.harness)
         self.binary_text = homes.binary_text(self.harness)
         self.db_before = homes.real_opencode_db()
-        self.version, output = homes.read_version(binary, self.run_dir / 'version', self.harness)
+        self.version, output = homes.read_version(binary, self.run_dir / 'version', self.harness, keep=True)
         if self.version != record.PINNED[self.harness]:
             print(f'{binary} printed {output!r}, not {record.PINNED[self.harness]}', file=sys.stderr)
             return 2
@@ -433,24 +436,24 @@ class Runner:
         for path in self.written:
             verdicts[json.loads(path.read_text(encoding='utf-8'))['verdict']] += 1
         db_after = homes.real_opencode_db()
-        changed = homes.db_changes(self.db_before, db_after)
+        db = homes.db_check(self.db_before, db_after)
         folder = self.out / 'sessions' / self.run_dir.name
         folder.mkdir(parents=True, exist_ok=True)
         detail = folder / 'summary.json'
-        db = {'before': self.db_before, 'after': db_after, 'changed': changed}
         detail.write_text(json.dumps({'records': [p.name for p in self.written], 'verdicts': verdicts,
                                       'disagreements': {' '.join(k): v for k, v in disagreements.items()},
                                       'real_opencode_db': db, 'seconds': round(seconds)}, indent=2) + '\n',
                           encoding='utf-8')
-        verdict = run_verdict(verdicts, disagreements, changed)
+        verdict = run_verdict(verdicts, disagreements, db['written'])
         data = {
             'harness': self.harness, 'harness_version': self.version, 'binary_path': self.binary_text,
             'probe_id': f'{self.prefix}-refusal-{self.harness}-{self.path_name}-run', 'rep_id': 1,
             'command': 'n/a',
             'expected': 'every case holds in every cell, the reps agree, and the real user\'s opencode database '
-                        'files are as they were',
+                        'and its write-ahead log are as they were',
             'observed': {'verdicts': verdicts, 'disagreements': {' '.join(k): v for k, v in disagreements.items()},
-                         'real_opencode_db_changed': changed},
+                         'real_opencode_db_changed': db['changed'], 'real_opencode_db_written': db['written'],
+                         **({'real_opencode_db_note': db['note']} if 'note' in db else {})},
             'verdict': verdict,
             'evidence_paths': {'summary': sessions.rel(self.settings, detail)},
             'permission_setting': record.NA, 'invocation': sessions.runner_command(),
@@ -458,11 +461,11 @@ class Runner:
             'stub_version': stub_model.STUB_VERSION, 'path': self.path_name, 'reps': self.reps,
             'cells': self.cells, 'rows': list(self.rows), 'toolframe_dirty': self.dirty, 'real_opencode_db': db,
         }
-        if changed:
-            data['cause'] = (f'the real user\'s opencode database files {changed} changed during the run '
+        if db['written']:
+            data['cause'] = (f'the real user\'s opencode database files {db["written"]} were written during the run '
                              f'(summary {data["evidence_paths"]["summary"]})')
         self.write(data)
-        return 1 if changed else 0
+        return 1 if db['written'] else 0
 
 
 # ---- the table check

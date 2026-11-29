@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -144,6 +145,38 @@ def test_version_env_is_the_full_harness_environment(tmp_path):
         assert got == want
 
 
+def _fake_version_run(argv, **kwargs):
+    return subprocess.CompletedProcess(argv, 0, stdout='2.2.5 (x)\n', stderr='')
+
+
+def test_read_version_can_leave_its_test_home_in_place(tmp_path, monkeypatch):
+    monkeypatch.setattr(homes, '_start_version_stub', lambda log: _NoStub('http://127.0.0.1:9'))
+    homes.read_version(Path('C:/Users/me/bin/opencode.exe'), tmp_path / 'kept', harness='opencode',
+                       run=_fake_version_run, keep=True)
+    left = list((tmp_path / 'kept').iterdir())
+    assert len(left) == 1 and (left[0] / 'home').is_dir()
+
+
+def test_read_version_removes_its_test_home_by_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(homes, '_start_version_stub', lambda log: _NoStub('http://127.0.0.1:9'))
+    homes.read_version(Path('C:/Users/me/bin/opencode.exe'), tmp_path / 'gone', harness='opencode',
+                       run=_fake_version_run)
+    assert list((tmp_path / 'gone').iterdir()) == []
+
+
+def test_the_runner_and_the_smoke_leave_the_version_test_home(monkeypatch):
+    import inspect
+
+    from probes import refusal
+    from probes.homes import binaries, smoke
+
+    for module in (refusal, smoke, binaries):
+        source = inspect.getsource(module)
+        calls = re.findall(r'homes\.read_version\((.*?)\)\n', source, re.DOTALL)
+        assert calls, module.__name__
+        assert all('keep=True' in call for call in calls), module.__name__
+
+
 def test_read_version_runs_the_binary_in_the_full_environment(tmp_path, monkeypatch):
     seen = {}
 
@@ -185,6 +218,43 @@ def test_real_opencode_db_notes_size_and_time(tmp_path):
     assert homes.db_changes(before, homes.real_opencode_db(tmp_path)) == ['opencode.db-shm']
     os.utime(folder / 'opencode.db', ns=(1, 1))
     assert 'opencode.db' in homes.db_changes(before, homes.real_opencode_db(tmp_path))
+
+
+def _db_folder(root):
+    folder = root / '.local' / 'share' / 'opencode'
+    folder.mkdir(parents=True)
+    for name in homes.REAL_OPENCODE_DB:
+        (folder / name).write_bytes(b'x')
+    return folder
+
+
+def test_a_change_of_the_shm_file_alone_is_a_note_not_a_write(tmp_path):
+    folder = _db_folder(tmp_path)
+    before = homes.real_opencode_db(tmp_path)
+    os.utime(folder / 'opencode.db-shm', ns=(1, 1))
+    check = homes.db_check(before, homes.real_opencode_db(tmp_path))
+    assert check['changed'] == ['opencode.db-shm']
+    assert check['written'] == []
+    assert 'opencode.db-shm' in check['note']
+
+
+def test_a_change_of_the_database_or_its_wal_is_a_write(tmp_path):
+    for name in ('opencode.db', 'opencode.db-wal'):
+        root = tmp_path / name
+        folder = _db_folder(root)
+        before = homes.real_opencode_db(root)
+        os.utime(folder / name, ns=(1, 1))
+        os.utime(folder / 'opencode.db-shm', ns=(1, 1))
+        check = homes.db_check(before, homes.real_opencode_db(root))
+        assert check['written'] == [name]
+        assert 'note' not in check
+
+
+def test_no_change_is_neither_a_write_nor_a_note(tmp_path):
+    _db_folder(tmp_path)
+    before = homes.real_opencode_db(tmp_path)
+    check = homes.db_check(before, homes.real_opencode_db(tmp_path))
+    assert check == {'before': before, 'after': before, 'changed': [], 'written': []}
 
 
 def test_held_constant_facts_of_a_session():

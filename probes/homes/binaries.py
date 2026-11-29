@@ -71,7 +71,7 @@ class Facts:
             binary = self.settings.binary(harness)
             entry = self.manifest[MANIFEST_KEYS[harness]]
             version, output = homes.read_version(binary, self.run_dir / 'version', harness,
-                                                 log_path=self.folder / f'version-{harness}-stub.jsonl')
+                                                 log_path=self.folder / f'version-{harness}-stub.jsonl', keep=True)
             digest = sha256(binary)
             found[f'{harness}_version'] = version
             found[f'{harness}_sha256'] = digest

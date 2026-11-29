@@ -82,6 +82,7 @@ PYTHON_NAMES = re.compile(r'^(python[0-9.]*w?|py|pyw)(\.exe|\.cmd|\.bat)?$', re.
 UV_EXECUTABLES = ('uv.exe', 'uvx.exe', 'uv', 'uvx')
 # The real user's opencode database files, under the profile: a run must leave them as they were.
 REAL_OPENCODE_DB = ('opencode.db', 'opencode.db-wal', 'opencode.db-shm')
+REAL_OPENCODE_DB_WRITES = ('opencode.db', 'opencode.db-wal')
 # opencode switches that keep a test home's requests at the stub and its skills inside the home: without the
 # first, opencode fetches its model list from the network; without the second, it reads the real user's
 # `.claude/skills` whatever HOME, USERPROFILE and OPENCODE_TEST_HOME say (measured on 2.2.5).
@@ -527,11 +528,13 @@ def read_version(
     *,
     run=subprocess.run,
     log_path: Path | None = None,
+    keep: bool = False,
 ) -> tuple[str | None, str]:
     """The first dotted triple `binary --version` prints, and the output it printed.
 
-    The call runs in a scratch test home under `scratch_parent`, removed after, with a stub of its own as its proxy
-    (its log at `log_path` when one is given), in the environment a session of `harness` gets.
+    The call runs in a scratch test home under `scratch_parent`, with a stub of its own as its proxy (its log at
+    `log_path` when one is given), in the environment a session of `harness` gets. The scratch folder is removed
+    after, unless `keep` is set: the runner and the smoke leave every test home they made in place.
     """
     harness = harness or harness_of(binary)
     parent = Path(scratch_parent) if scratch_parent else None
@@ -565,7 +568,8 @@ def read_version(
             from probes import stub_model
 
             stub_model.ensure_log(Path(log_path))
-        shutil.rmtree(scratch, ignore_errors=True)
+        if not keep:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 # ---- facts held constant, and the real user's data
@@ -595,6 +599,18 @@ def real_opencode_db(user_home: Path | None = None) -> dict[str, dict | None]:
 def db_changes(before: Mapping[str, dict | None], after: Mapping[str, dict | None]) -> list[str]:
     """The database files whose size or modification time changed between the two readings."""
     return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+
+
+def db_check(before: Mapping[str, dict | None], after: Mapping[str, dict | None]) -> dict:
+    """The two readings, the files that changed, and those of them that only a write changes (the database and its
+    write-ahead log). A change of the shared-memory file alone, which any reader's open makes, is a note."""
+    changed = db_changes(before, after)
+    written = [name for name in changed if name in REAL_OPENCODE_DB_WRITES]
+    check = {'before': dict(before), 'after': dict(after), 'changed': changed, 'written': written}
+    if changed and not written:
+        check['note'] = (f'only {", ".join(changed)} changed: any process that opens the database to read it '
+                         'changes that file, and the database and its write-ahead log are as they were')
+    return check
 
 
 # ---- what the smoke inspects

@@ -16,7 +16,9 @@ kit home under `kit run` (the kit adapter). In each, the stub asks the cell's to
 - `control`, per cell of the test home: under the permission setting, with no hook loaded, `pip --version` ran (a
   marker line shows `--version`).
 
-The smoke exits 1 when the real user's opencode database files changed.
+The smoke exits 1, and its `proxy` record fails, when the real user's opencode database or its write-ahead log
+changed, which only a write does. A change of the shared-memory file alone, which any reader's open makes, is
+written on every smoke record as a note (`real_opencode_db.note`) and fails nothing.
 """
 
 from __future__ import annotations
@@ -42,6 +44,17 @@ SKILLS_BLOCK = re.compile(r'<available_skills>(.*?)</available_skills>', re.DOTA
 def unavailable_in(home: str, absent: bool) -> bool:
     """Whether a cell's pip smoke reads `unavailable`: in a kit home, when the harness does not offer its tool."""
     return home == 'kit' and absent
+
+
+def proxy_verdict(foreign: list[str], model_requests: int, db: dict) -> str:
+    """The proxy smoke passes when the stub got model requests, none went to another host, and the real opencode
+    database was not written (a change of its shared-memory file alone is only a note)."""
+    return 'pass' if not foreign and model_requests > 0 and not db['written'] else 'fail'
+
+
+def exit_code(db: dict) -> int:
+    """The smoke's exit code: 1 when the real opencode database was written, else 0."""
+    return 1 if db['written'] else 0
 
 
 def reported_skills(harness: str, stdout: Path, log: list[dict]) -> list[str] | None:
@@ -111,7 +124,7 @@ class Smoke:
 
     def version_once(self, label: str) -> tuple[str | None, str]:
         return homes.read_version(self.binary, self.run_dir / 'version', self.harness,
-                                  log_path=self.folder / f'version-{label}-stub.jsonl')
+                                  log_path=self.folder / f'version-{label}-stub.jsonl', keep=True)
 
     def run_cell(self, cell: str) -> dict:
         opened = sessions.open_session(
@@ -181,8 +194,7 @@ class Smoke:
         items = [self.run_cell(cell) for cell in self.cells]
         after, after_text = self.version_once('after')
         db_after = homes.real_opencode_db()
-        changed = homes.db_changes(db_before, db_after)
-        self.db = {'before': db_before, 'after': db_after, 'changed': changed}
+        self.db = homes.db_check(db_before, db_after)
         setting = record.permission_setting(self.harness)
         invocation = items[0]['launch'].invocation
         for item in items:
@@ -205,10 +217,11 @@ class Smoke:
         self.record(
             'proxy', invocation=invocation, setting=setting,
             expected='the stub, as the proxy, logged every request, none was addressed to another host, and the '
-                     "real user's opencode database files did not change",
+                     "real user's opencode database and its write-ahead log did not change",
             observed={'requests': counted, 'model_requests': model, 'foreign_hosts': foreign,
-                      'real_opencode_db_changed': changed},
-            verdict='pass' if not foreign and model > 0 and not changed else 'fail', evidence={'stub_log': logs},
+                      'real_opencode_db_changed': self.db['changed'], 'real_opencode_db_written': self.db['written'],
+                      **({'real_opencode_db_note': self.db['note']} if 'note' in self.db else {})},
+            verdict=proxy_verdict(foreign, model, self.db), evidence={'stub_log': logs},
         )
         # version
         version_file = self.folder / 'version.txt'
@@ -262,7 +275,7 @@ class Smoke:
                       'sessions_without_a_list': missing},
             verdict=verdict, evidence={'skill_list': self.rel(skill_file)}, skill_count=len(names),
         )
-        return 1 if changed else 0
+        return exit_code(self.db)
 
 
 def main(argv: list[str] | None = None) -> int:
