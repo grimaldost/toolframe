@@ -1,0 +1,6 @@
+{
+  "harness": "claude",
+  "path": "frame",
+  "form": "venv-exec",
+  "column": "cc-frame-venv"
+}

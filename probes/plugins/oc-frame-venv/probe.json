@@ -1,0 +1,6 @@
+{
+  "harness": "opencode",
+  "path": "frame",
+  "form": "venv-exec",
+  "column": "oc-frame"
+}

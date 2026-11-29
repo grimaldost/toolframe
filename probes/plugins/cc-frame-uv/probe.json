@@ -1,0 +1,6 @@
+{
+  "harness": "claude",
+  "path": "frame",
+  "form": "uv-run",
+  "column": "cc-uv-run"
+}

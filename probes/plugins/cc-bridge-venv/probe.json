@@ -1,0 +1,6 @@
+{
+  "harness": "claude",
+  "path": "bridge",
+  "form": "venv-exec",
+  "column": "cc-bridge-venv"
+}
