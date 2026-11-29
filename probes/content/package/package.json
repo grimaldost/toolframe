@@ -1,0 +1,8 @@
+{
+  "name": "toolframe-probe-content",
+  "version": "0.1.0",
+  "description": "Test plugin package of the content probes: one skill, one command and one agent, and an entry that reports what opencode lists.",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT"
+}
