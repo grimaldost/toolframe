@@ -423,3 +423,14 @@ def test_the_resident_breakages_are_the_rows_of_its_own_table(tmp_path, craft):
     for row in range(9, 14):
         made = plugins.break_layout(layout, arm, row, control=False, env={})
         assert made.made and made.reasons and made.row == row
+
+
+# ---- the port of each arm's test home
+
+
+def test_each_resident_port_is_free_unique_and_below_the_dynamic_range():
+    ports = [plugins.new_port() for _ in range(20)]
+    assert len(set(ports)) == len(ports)
+    assert all(plugins.PORT_RANGE[0] <= port < plugins.PORT_RANGE[1] for port in ports)
+    assert plugins.PORT_RANGE[1] <= 49152
+    assert all(plugins.port_free(port) for port in ports)

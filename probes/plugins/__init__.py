@@ -29,6 +29,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -69,6 +70,8 @@ RESIDENT_STOP = 'resident.stop'
 RESIDENT_LOG = 'resident-stderr.log'
 RES_TAG = '[toolframe resident]'
 START_WAIT_S = 20
+# The ports a resident's test home is given: a fixed range below the dynamic range (`new_port`).
+PORT_RANGE = (20000, 30000)
 _PORTS: set[int] = set()
 
 
@@ -478,14 +481,12 @@ def port_free(port: int) -> bool:
 
 
 def new_port() -> int:
-    """A free port on 127.0.0.1 that no other home of this run was given."""
-    for _ in range(100):
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            probe.bind(('127.0.0.1', 0))
-            port = probe.getsockname()[1]
-        finally:
-            probe.close()
+    """A free port on 127.0.0.1 that no other home of this run was given, drawn from `PORT_RANGE`, below Windows'
+    dynamic range (49152 to 65535), from which every stub listener and outgoing connection takes its port, so that
+    none of those takes a resident's port between its sessions."""
+    rng = random.Random()
+    for _ in range(200):
+        port = rng.randrange(*PORT_RANGE)
         if port not in _PORTS and port_free(port):
             _PORTS.add(port)
             return port
