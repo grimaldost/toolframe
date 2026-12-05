@@ -554,6 +554,11 @@ IDLE_SESSION_S = 30
 FLOOR_SPAWNS = 60
 THRESHOLD = 0.25
 PIP_COMMAND = 'pip install requests'
+# The pinned craft-collection commit, which a record states when the clone cannot be read.
+PINNED_CRAFT = '833b568'
+LAZY_START_NOTE = ('the opencode resident starts at the first shell call, not at the session start: its start cost '
+                   'falls in the cold sample, and session_start_added_ms does not hold it; resident_start_ms is the '
+                   "resident process's own time from its creation to ready, per arm session")
 DENY_MARKS = ('uv-managed project', '[toolframe')
 SIDES = ('arm', 'reference', 'reference', 'arm')
 STOP_FILE = 'stop'
@@ -677,7 +682,117 @@ def floor_run(round_: int, *, spawns: int = FLOOR_SPAWNS) -> list[dict]:
     return lines
 
 
+# ---- the resident of a resident form, after a session (both modes)
+
+
+def settle_session(facts: dict, test_home: Path, side: str) -> dict | None:
+    """After an arm session of a resident form (its launch facts name a `resident_trace`): allow the session's
+    resident its time to exit, end one that outlived the session, and return the lifecycle reading; None for a
+    reference session or a form without a resident."""
+    if side != 'arm' or not facts.get('resident_trace'):
+        return None
+    return paths.settle_resident(test_home, facts) or {}
+
+
+def mark_samples(samples: list[dict], facts: dict, test_home: Path, side: str) -> list[dict]:
+    """Each sample line's exclusion and, on an arm line of a resident form, the tool_use_id the session's own
+    resident answered for its call (from the trace its launch facts name; null when it answered none) and its port.
+    A sample with the wrong verdict is excluded as `verdict`; a warm sample the session's own resident did not
+    answer, as `resident`. Reference lines carry no resident field."""
+    resident = side == 'arm' and bool(facts.get('resident_trace'))
+    answered: set = set()
+    start_ms = None
+    if resident:
+        trace = Path(test_home) / facts['resident_trace']
+        own = facts.get('resident_pid')
+        answered = {x.get('tool_use_id') for x in read_lines_tolerant(trace) if own is None or x.get('pid') == own}
+        if facts.get('resident_port') is None:
+            ready = [x for x in read_lines_tolerant(trace.parent / paths.RESIDENT_START)
+                     if x.get('event') == 'ready' and x.get('start_ms') is not None]
+            start_ms = ready[0]['start_ms'] if ready else None
+    out = []
+    for sample in samples:
+        line = dict(sample)
+        why = 'verdict' if sample['excluded'] else None
+        if resident:
+            line['resident_tool_use_id'] = sample['call_id'] if sample['call_id'] in answered else None
+            line['resident_port'] = facts.get('resident_port')
+            if facts.get('resident_port') is None:
+                line['resident_start_ms'] = start_ms
+            if not sample['cold'] and line['resident_tool_use_id'] != sample['call_id'] and why is None:
+                why = 'resident'
+        line['excluded'] = why is not None
+        line['excluded_why'] = why
+        out.append(line)
+    return out
+
+
+def lifecycle_line(run_id: str, session: str, harness: str, plugin: str | None, settled: dict) -> dict:
+    """One line of `lifecycle.jsonl`: the pinned fields, then how the resident ended and the signed time from the
+    session's end to the resident's exit (the pinned `gone_within_s` is that time clamped at 0)."""
+    return {'run': run_id, 'session': session, 'harness': harness, 'plugin': plugin,
+            'port_free': settled.get('port_free'), 'alive_after_sessionstart': settled.get('alive_after_sessionstart'),
+            'gone_within_s': settled.get('gone_within_s'), 'outlived': settled.get('outlived'),
+            'gone_signed_s': settled.get('gone_signed_s'), 'resident_exit_at': settled.get('exit_at'),
+            'ended': settled.get('ended')}
+
+
+def read_lines_tolerant(path: Path) -> list[dict]:
+    """The JSON lines of a file another process may still be writing: a line that does not parse is skipped."""
+    try:
+        text = Path(path).read_text(encoding='utf-8')
+    except OSError:
+        return []
+    found = []
+    for line in text.splitlines():
+        try:
+            found.append(json.loads(line))
+        except ValueError:
+            continue
+    return found
+
+
 # ---- the schedule
+
+FAILED_SESSIONS = 'failed-sessions.jsonl'
+
+
+def arm_form(arm: Arm) -> str | None:
+    return arm.extra.get('form', getattr(arm.adapter, 'form', None))
+
+
+def run_kind(start_line: dict, scheduled_rounds: int, key) -> str:
+    """A run's kind, from the pinned fields of its run-start line and its entry of the schedule file."""
+    if key[0] == 'reported':
+        return 'reported'
+    if start_line.get('redo_of'):
+        return 'redo'
+    round_ = start_line.get('round')
+    return 'added' if round_ is not None and int(round_) > scheduled_rounds else 'scheduled'
+
+
+def redo_block_of(run: dict, closed: list[dict]):
+    """The number of the closed redo block (a `redo-block` entry of the file) whose span the redo run's lines meet,
+    or None for a run outside every closed block."""
+    low = noise.stamp(run['start']['start'])
+    high = noise.stamp(run['end']['start']) if run.get('end') else low
+    for entry in closed:
+        if entry.get('start') and entry.get('end') and noise.stamp(entry['start']) <= high \
+                and low <= noise.stamp(entry['end']):
+            return entry.get('round')
+    return None
+
+
+def slot_key(run: dict) -> tuple:
+    """Run order: the order of the run's slot `(round, position)`, a redo run in the slot of the run it replaces,
+    after that run; then the time the run started (a reported run has no slot)."""
+    return (run['round'] is None, run['round'] or 0, run['position'] or 0, bool(run['redo_of']),
+            noise.stamp(run['start']['start']))
+
+
+def failed_count(lines: list[dict], run_id: str) -> int:
+    """The sessions of a run that ended without their samples and were run again (`failed-sessions.jsonl`)."""
+    return sum(1 for x in lines if x.get('run') == run_id)
 
 
 def _toml_value(value) -> str:
@@ -722,6 +837,9 @@ class Schedule:
         self._arms: dict = {}
         self._run_dir: Path | None = None
         self._versions: dict[str, str] = {}
+        self._pending_env: tuple[Path, dict] | None = None
+        self._last_session: str | None = None
+        self.sha, self.dirty, self.craft = None, False, None
 
     def reload(self) -> None:
         self.data = noise.load_schedule(self.path)
@@ -773,8 +891,6 @@ class Schedule:
             for run in noise.runs_of(kept_lines(self.log(key), self.matches)).values():
                 if run['start'] is None:
                     continue
-                run['kind'] = run['start'].get('kind')
-                run['block'] = run['start'].get('block')
                 run['complete'] = run['end'] is not None
                 run['void'], run['pending'] = None, False
                 if key[0] == 'cell' and run['complete']:
@@ -840,8 +956,9 @@ class Schedule:
                 return {'do': 'floor', 'round': round_, 'not_before': None if started else not_before}
             for position, index in enumerate(noise.round_order(self.seed, round_, self.cells), 1):
                 if not originals[index]:
-                    return self._run(('cell', index), round_, position, None, 'scheduled', None, None)
-        # the redo block of every void slot not yet redone
+                    return self._run(('cell', index), round_, position, None, 'scheduled', None)
+        # the redo block of every void slot not yet redone; a redo run belongs to the closed block (a `redo-block`
+        # entry of the file) whose span its run lines meet, and one outside every closed block to the open block
         slots = []
         for i in range(n):
             runs = state.runs[('cell', i)]
@@ -849,23 +966,17 @@ class Schedule:
                 if run['round'] is not None and run['round'] <= self.rounds and run['redo_of'] is None and run['void']:
                     if not any(r['redo_of'] == run['run'] for r in runs):
                         slots.append((run['round'], run['position'], i, run['run']))
-        redo_runs = [r for r in gated if r['redo_of']]
-        closed = {e.get('round') for e in state.entries if e.get('kind') == 'redo-block'}
-        open_blocks = sorted({r['block'] for r in redo_runs} - closed)
+        closed = [e for e in state.entries if e.get('kind') == 'redo-block']
+        open_runs = [r for r in gated if r['redo_of'] and redo_block_of(r, closed) is None]
         if slots:
             round_, position, index, of = sorted(slots)[0]
-            if open_blocks:
-                block, wait = open_blocks[0], None
-            else:
-                block, wait = max([*closed, *(r['block'] for r in redo_runs), 0]) + 1, not_before
-            return self._run(('cell', index), round_, position, of, 'redo', block, wait)
-        if open_blocks:
-            block = open_blocks[0]
-            runs = [r for r in redo_runs if r['block'] == block]
+            return self._run(('cell', index), round_, position, of, 'redo', None if open_runs else not_before)
+        if open_runs:
             return {'do': 'entry', 'entry': {
-                'round': block, 'kind': 'redo-block',
-                'start': min(runs, key=lambda r: noise.stamp(r['start']['start']))['start']['start'],
-                'end': max(runs, key=lambda r: noise.stamp(r['end']['start']))['end']['start']}}
+                'round': max([0, *(int(e['round']) for e in closed if e.get('round') is not None)]) + 1,
+                'kind': 'redo-block',
+                'start': min(open_runs, key=lambda r: noise.stamp(r['start']['start']))['start']['start'],
+                'end': max(open_runs, key=lambda r: noise.stamp(r['end']['start']))['end']['start']}}
         # the added rounds
         counts, added = self.void_counts(state)
         for i in range(n):
@@ -878,7 +989,7 @@ class Schedule:
             used = {r['round'] for r in gated if r['round'] is not None}
             waiting = sorted(r for r in state.floor if r > self.rounds and r not in used)
             if waiting:
-                return self._run(('cell', index), waiting[0], 1, None, 'added', None, None)
+                return self._run(('cell', index), waiting[0], 1, None, 'added', None)
             known = {self.rounds, *used, *state.floor,
                      *(e['round'] for e in state.entries if e.get('kind') in ('scheduled', 'added'))}
             return {'do': 'floor', 'round': max(known) + 1, 'not_before': not_before}
@@ -886,7 +997,7 @@ class Schedule:
         for j in range(len(self.reported)):
             runs = state.runs[('reported', j)]
             if not runs:
-                return self._run(('reported', j), None, None, None, 'reported', None, None)
+                return self._run(('reported', j), None, None, None, 'reported', None)
             if not self._has_entry(state, 'reported', cell=j + 1):
                 run = runs[0]
                 return {'do': 'entry', 'entry': {'kind': 'reported', 'cell': j + 1, 'start': run['start']['start'],
@@ -894,9 +1005,9 @@ class Schedule:
         return {'do': 'done'}
 
     @staticmethod
-    def _run(key, round_, position, redo_of, kind, block, not_before) -> dict:
+    def _run(key, round_, position, redo_of, kind, not_before) -> dict:
         return {'do': 'run', 'key': key, 'round': round_, 'position': position, 'redo_of': redo_of, 'kind': kind,
-                'block': block, 'not_before': not_before}
+                'not_before': not_before}
 
     def void_counts(self, state: State) -> tuple[dict[int, int], dict[int, int]]:
         """Each cell's voids not redone, and the added rounds it has run."""
@@ -997,21 +1108,38 @@ class Schedule:
             self._arms[name] = arm
         return self._arms[name]
 
-    def env_file(self, run_id: str, key, arm: Arm) -> str:
-        cell = self.entry(key)
-        harness = cell['harness']
+    def env_file(self, run_id: str, key, arm: Arm) -> Path:
+        """The path of the env.json the next run line names: one per run start or resume. Its content is written
+        when the runner starts the line's first harness session (`note_env`)."""
         count = len(list(self.folder.glob(f'{run_id}-env*.json')))
         path = self.folder / (f'{run_id}-env.json' if count == 0 else f'{run_id}-env-{count + 1}.json')
-        data = {'run': run_id, 'written': iso(time.time()), 'toolframe_sha': self.sha, 'toolframe_dirty': self.dirty,
-                'craft_collection_sha': self.craft, 'harness': harness, 'harness_version': self._versions[harness],
-                'binary_path': homes.binary_text(harness), 'latency_cell': cell['latency_cell'], 'arm': arm.label,
-                'loaded': arm.loaded, 'form': arm.extra.get('form', getattr(arm.adapter, 'form', None)),
+        while path.exists():
+            count += 1
+            path = self.folder / f'{run_id}-env-{count + 1}.json'
+        return path
+
+    def run_facts(self, run_id: str, key, arm: Arm) -> dict:
+        """The facts of a run that its records read, written beside the environment in its env.json."""
+        cell = self.entry(key)
+        harness = cell['harness']
+        return {'run': run_id, 'toolframe_sha': self.sha, 'toolframe_dirty': self.dirty,
+                'craft_collection_sha': self.craft, 'harness': harness,
+                'harness_version': self._versions.get(harness), 'binary_path': homes.binary_text(harness),
+                'latency_cell': cell['latency_cell'], 'arm': arm.label, 'loaded': arm.loaded, 'form': arm_form(arm),
                 'hook_timeout_s': getattr(arm.adapter, 'hook_timeout_s', None), 'schedule': self.path.name,
                 'seed': self.seed, 'sessions': self.data['sessions'], 'threshold': self.data['threshold'],
                 'python': sys.version, 'platform': platform.platform(), 'processors': os.cpu_count(),
                 **homes.held_constant(harness)}
+
+    def note_env(self, env: dict) -> None:
+        """Write the pending env.json with the environment the runner built for the first harness session after
+        its run line: names and string values, as the harness process was handed them, the run's facts beside."""
+        if self._pending_env is None:
+            return
+        path, facts = self._pending_env
+        self._pending_env = None
+        data = {'env': {str(k): str(v) for k, v in env.items()}, 'written': iso(time.time()), **facts}
         path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-        return _rel(path, self.settings.records)
 
     def execute(self, step: dict) -> int:
         """Start or resume one run and run its sessions; 3 when it stopped before a session."""
@@ -1028,37 +1156,53 @@ class Schedule:
         else:
             run_id = homes.new_id(f'run-{harness}-{noise.cell_folder(cell)}')
             start_line = {'round': step['round'], 'position': step['position'], 'redo_of': step['redo_of'],
-                          'kind': step['kind'], 'block': step['block']}
+                          'kind': step['kind']}
             lines = []
             kind = 'run-start'
         base = {'run': run_id, 'toolframe_sha': self.sha, 'harness': harness, 'latency_cell': cell['latency_cell'],
                 'arm': arm.label, 'loaded': arm.loaded, 'round': start_line.get('round'),
                 'position': start_line.get('position')}
         quiet = quiet_window()
+        # Checked again after the quiet window, so a run line is always followed by its first session, which
+        # writes the env.json the line names.
+        if not self.may_start():
+            return 3
+        env_path = self.env_file(run_id, key, arm)
+        self._pending_env = (env_path, self.run_facts(run_id, key, arm))
         line = {'line': kind, **base, 'start': iso(time.time()), 'redo_of': start_line.get('redo_of'),
-                'kind': start_line.get('kind'), 'block': start_line.get('block'), **readings(quiet),
-                'env': self.env_file(run_id, key, arm)}
+                'kind': start_line.get('kind') or run_kind(start_line, self.rounds, key),
+                'form': arm_form(arm), 'hook_timeout_s': getattr(arm.adapter, 'hook_timeout_s', None),
+                **readings(quiet), 'env': _rel(env_path, self.settings.records)}
         append_session(log, [line])
         print(f'{kind} {run_id}: {noise.log_name(cell)} round {base["round"]} position {base["position"]}', flush=True)
-        failed = 0
-        while not self.run_done(key, lines, run_id):
-            if not self.may_start():
-                return 3
-            done_sessions = list(dict.fromkeys(x['session'] for x in lines))
-            side = SIDES[len(done_sessions) % len(SIDES)]
-            new = self.session(key, arm, run_id, base, side)
-            if new is None:
-                failed += 1
-                if failed > int(self.data['sessions']):
-                    raise homes.SetupError(f'run {run_id}: {failed} sessions ended without their samples')
-                continue
-            append_session(log, new)
-            lines += new
-            print(f'{side} session done: {len(done_sessions) + 1} sessions', flush=True)
+        failures = self.folder / FAILED_SESSIONS
+        failed, first = 0, True
+        try:
+            while not self.run_done(key, lines, run_id):
+                if not first and not self.may_start():
+                    return 3
+                first = False
+                done_sessions = list(dict.fromkeys(x['session'] for x in lines))
+                side = SIDES[len(done_sessions) % len(SIDES)]
+                self._last_session = None
+                new = self.session(key, arm, run_id, base, side)
+                if new is None:
+                    failed += 1
+                    append_session(failures, [{'run': run_id, 'session': self._last_session, 'side': side,
+                                               'at': iso(time.time())}])
+                    print(f'{side} session ended without its samples; it is run again', flush=True)
+                    if failed > int(self.data['sessions']):
+                        raise homes.SetupError(f'run {run_id}: {failed} sessions ended without their samples')
+                    continue
+                append_session(log, new)
+                lines += new
+                print(f'{side} session done: {len(done_sessions) + 1} sessions', flush=True)
+        finally:
+            self._pending_env = None
         quiet = quiet_window()
         kept = sorted({x['toolframe_sha'] for x in lines} | {self.sha})
         append_session(log, [{'line': 'run-end', **base, 'start': iso(time.time()), 'kept_shas': kept,
-                              **readings(quiet)}])
+                              'failed_sessions': failed_count(read_lines(failures), run_id), **readings(quiet)}])
         print(f'run-end {run_id}', flush=True)
         return 0
 
@@ -1076,6 +1220,7 @@ class Schedule:
         timed = open_timed_session(self.settings, self.run_dir(), self.out, harness, tool,
                                    f'sched-{noise.cell_folder(cell)}-{side[:3]}',
                                    commands=[PROBE_COMMAND] * CALLS + [PIP_COMMAND])
+        self._last_session = timed.session.folder.name
         launch, began = None, None
         before = system_times()
         try:
@@ -1083,20 +1228,18 @@ class Schedule:
             began = time.time()
             launch = arm.launch(timed.session, home)
         finally:
+            self.note_env(timed.session.env)
             timed.stub.stop()
             stub_model.ensure_log(timed.stub.log_path)
             (timed.session.evidence / 'stub-timing.json').write_text(json.dumps(timed.stub.timing) + '\n',
                                                                      encoding='utf-8')
         busy = busy_fraction(before, system_times())
         facts = launch.facts if launch is not None else {}
-        resident = side == 'arm' and bool(facts.get('resident_trace'))
-        if resident:
-            settled = paths.settle_resident(timed.session.test_home, facts) or {}
-            append_session(self.folder / 'lifecycle.jsonl', [{
-                'run': run_id, 'session': timed.session.folder.name, 'harness': harness,
-                'plugin': noise.cell_folder(cell) if 'plugin' in cell else None,
-                'port_free': settled.get('port_free'), 'alive_after_sessionstart': settled.get('alive_after_sessionstart'),
-                'gone_within_s': settled.get('gone_within_s'), 'outlived': settled.get('outlived')}])
+        settled = settle_session(facts, timed.session.test_home, side)
+        if settled is not None:
+            append_session(self.folder / 'lifecycle.jsonl', [lifecycle_line(
+                run_id, timed.session.folder.name, harness, noise.cell_folder(cell) if 'plugin' in cell else None,
+                settled)])
         log = stub_model.read_log(timed.stub.log_path)
         samples = session_samples(log, timed.stub.timing, WIRE[harness], timed.conversation, CALLS)
         if samples is None or launch is None:
@@ -1109,27 +1252,13 @@ class Schedule:
             text = pip[0] or ''
             pip_denied = (sessions.resolved_pip(text, pip[1]) == record.NA
                           and (bool(pip[1]) or any(mark in text for mark in DENY_MARKS)))
-        answered_ids = set()
-        if resident:
-            trace = Path(timed.session.test_home) / facts['resident_trace']
-            own = facts.get('resident_pid')
-            answered_ids = {x.get('tool_use_id') for x in read_lines(trace) if own is None or x.get('pid') == own}
         common = {'toolframe_sha': self.sha, 'reference': side == 'reference', 'session': timed.session.folder.name,
                   **{k: base[k] for k in ('run', 'harness', 'latency_cell', 'arm', 'loaded', 'round', 'position')},
                   'invocation': launch.invocation, 'session_cpu_busy': busy, 'session_start_ms': session_start,
                   'pip_denied': pip_denied, 'stub_log': _rel(timed.stub.log_path, self.settings.records)}
         out = []
-        for sample in samples:
-            line = {**common, **sample}
-            why = 'verdict' if sample['excluded'] else None
-            if resident:
-                line['resident_tool_use_id'] = sample['call_id'] if sample['call_id'] in answered_ids else None
-                line['resident_port'] = facts.get('resident_port')
-                if not sample['cold'] and line['resident_tool_use_id'] != sample['call_id'] and why is None:
-                    why = 'resident'
-            line['excluded'] = why is not None
-            line['excluded_why'] = why
-            line['cold_after_canary'] = arm.label == 'baseline' and side == 'arm' and sample['cold']
+        for line in mark_samples([{**common, **sample} for sample in samples], facts, timed.session.test_home, side):
+            line['cold_after_canary'] = arm.label == 'baseline' and side == 'arm' and line['cold']
             out.append(line)
         return out
 
@@ -1161,20 +1290,45 @@ class Schedule:
         return 0
 
     def _env(self, run: dict) -> dict:
+        """The run's env.json, or an empty object when the run line names none or the file is gone: every fact the
+        records read from it falls back to the run lines, the schedule file or null."""
         rel = run['start'].get('env')
         path = self.settings.records / rel if rel else None
         if path is None or not path.is_file():
-            raise homes.SetupError(f'run {run["run"]}: its env.json is missing')
-        return json.loads(path.read_text(encoding='utf-8'))
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _craft(self) -> str:
+        try:
+            sha = sessions.craft_sha(self.settings)
+        except Exception:  # noqa: BLE001 - a clone that cannot be read leaves the pinned prefix
+            sha = ''
+        return sha if sha and all(c in '0123456789abcdef' for c in sha.lower()) else PINNED_CRAFT
+
+    def _facts(self, key, run: dict) -> dict:
+        """The facts a record of `run` states, from its env.json and its run-start line when they carry them, else
+        from the shared environment, else null: no arm's adapter is loaded."""
+        env = self._env(run)
+        harness = self.entry(key)['harness']
+        binary = env.get('binary_path') or os.environ.get(homes.VARIABLES['claude_bin' if harness == 'claude'
+                                                                         else 'opencode_bin']) or record.NA
+        return {'harness_version': env.get('harness_version') or record.PINNED[harness], 'binary_path': binary,
+                'craft_collection_sha': env.get('craft_collection_sha') or self._craft(),
+                'hook_timeout_s': env.get('hook_timeout_s', run['start'].get('hook_timeout_s')),
+                'model': env.get('model'), 'interpreter': env.get('interpreter')}
 
     def _base(self, key, run: dict, *, probe: str, rep: int, verdict: str, observed: dict, expected: dict,
               logs: list[str], extra: dict) -> record.Record:
-        env = self._env(run)
+        facts = self._facts(key, run)
         cell = self.entry(key)
         invocations = [x['invocation'] for x in run['samples'] if not x.get('reference') and x.get('invocation')]
         data = {'latency_cell': cell['latency_cell'], 'arm': run['start']['arm'], 'loaded': run['start']['loaded'],
-                'seed': self.seed, 'windows': self.windows(), 'hook_timeout_s': env.get('hook_timeout_s'),
-                'model': env.get('model'), 'interpreter': env.get('interpreter')}
+                'seed': self.seed, 'windows': self.windows(), 'hook_timeout_s': facts['hook_timeout_s'],
+                'model': facts['model'], 'interpreter': facts['interpreter']}
         if data['arm'] == 'plugin':
             from probes import plugins
 
@@ -1182,16 +1336,21 @@ class Schedule:
             data['form'] = probe_arm.form
             data[('path' if cell['latency_cell'] == 'rule-alone' else 'probe_path')] = probe_arm.path
         data.update(extra)
+        if invocations:
+            invocation, setting = invocations[-1], record.permission_setting(cell['harness'])
+        else:
+            # A log that carries no run command line: the record names the command that read it.
+            invocation, setting = f'probes/latency.py --cell-records {self.path.name}', record.NA
         return record.Record(
-            harness=cell['harness'], harness_version=env['harness_version'], binary_path=env['binary_path'],
+            harness=cell['harness'], harness_version=facts['harness_version'], binary_path=facts['binary_path'],
             probe_id=probe, rep_id=rep, command=PROBE_COMMAND, expected=expected, observed=observed, verdict=verdict,
-            evidence_paths={'sample_log': logs}, permission_setting=record.permission_setting(cell['harness']),
-            invocation=invocations[-1] if invocations else 'n/a', resolved_pip_path=record.NA,
-            toolframe_sha=run['start']['toolframe_sha'], craft_collection_sha=env['craft_collection_sha'],
+            evidence_paths={'sample_log': logs}, permission_setting=setting,
+            invocation=invocation, resolved_pip_path=record.NA,
+            toolframe_sha=run['start']['toolframe_sha'], craft_collection_sha=facts['craft_collection_sha'],
             stub_version=stub_model.STUB_VERSION, extra=data)
 
     def _fields(self, runs: list[dict]) -> dict:
-        """The latency fields over runs (§9's pooled estimator and two-level interval)."""
+        """The latency fields over runs: the pooled estimator and the two-level interval of the replicate noise model."""
         warm = [noise.as_run(r) for r in runs]
         cold = [{**noise.as_run(r), 'arm': noise.sessions_of(r['samples'], reference=False, cold=True),
                  'reference': noise.sessions_of(r['samples'], reference=True, cold=True)} for r in runs]
@@ -1214,6 +1373,10 @@ class Schedule:
                                                               if bool(s['reference']) == ref}.values()]
                   for ref in (False, True)}
         starts = {k: [v for v in vals if v is not None] for k, vals in starts.items()}
+        firsts = [v for v in {x['session']: x.get('resident_start_ms') for x in samples
+                              if not x['reference']}.values() if v is not None]
+        resident_start = ({'p50': _r(nearest_rank(firsts, 0.5)), 'p95': _r(nearest_rank(firsts, 0.95))}
+                          if firsts else None)
         session_start = None
         if starts[False] and starts[True]:
             session_start = {'p50': _r(nearest_rank(starts[False], 0.5) - nearest_rank(starts[True], 0.5)),
@@ -1224,36 +1387,47 @@ class Schedule:
                 'pip': {'arm_sessions': len(arm_sessions),
                         'denied': sum(1 for v in arm_sessions.values() if v is True),
                         'not_denied': sum(1 for v in arm_sessions.values() if v is False)},
-                'session_start': session_start,
+                'session_start': session_start, 'resident_start': resident_start,
                 'session_cpu_busy_max': max((x.get('session_cpu_busy') or 0 for x in samples), default=None)}
 
-    def _resident(self, key) -> bool:
+    def _resident(self, key, runs: list[dict]) -> bool:
+        """Whether a cell is of a resident form, read without loading an arm's adapter: a probe plugin's folder
+        names its form in its `probe.json`; for a path arm, the run lines name it (`form`), or the sample lines
+        carry `resident_tool_use_id`, which only a resident form writes."""
         cell = self.entry(key)
         if 'plugin' in cell:
             from probes import plugins
 
             return plugins.load(cell['plugin']).form == 'resident'
-        return getattr(paths.load(cell['path']), 'form', None) == 'resident'
+        if any(r['start'].get('form') == 'resident' or self._env(r).get('form') == 'resident' for r in runs):
+            return True
+        return any('resident_tool_use_id' in x for r in runs for x in r['samples'] if not x.get('reference'))
 
     def records(self, state: State) -> dict[str, record.Record]:
-        """Every record the cell-record command writes, by file name."""
+        """Every record the cell-record command writes, by file name. A cell's runs are taken in run order, the
+        order of their slots (`slot_key`)."""
         out: dict[str, record.Record] = {}
         defender = self.defender()
         lifecycle = read_lines(self.folder / 'lifecycle.jsonl')
+        failures = read_lines(self.folder / FAILED_SESSIONS)
         for key in self.keys():
-            runs = [r for r in state.runs[key] if r['complete']]
+            runs = sorted((r for r in state.runs[key] if r['complete']), key=slot_key)
             if not runs:
                 continue
             log = _rel(self.log(key), self.settings.records)
             first = runs[0]['start']
             base_id = probe_id(self.prefix, self.entry(key)['harness'], self.entry(key)['latency_cell'], first['arm'],
                                first['loaded'])
-            resident = self._resident(key)
+            resident = self._resident(key, runs)
+            lazy = resident and self.entry(key)['harness'] == 'opencode'
             for rep, run in enumerate(runs, 1):
                 fields = self._fields([run])
-                extra = {'run': run['run'], **{k: v for k, v in fields.items() if k != 'session_start'}}
+                extra = {'run': run['run'], **{k: v for k, v in fields.items() if k not in ('session_start', 'resident_start')},
+                         'failed_sessions': failed_count(failures, run['run'])}
                 if resident:
                     extra['session_start_added_ms'] = fields['session_start']
+                if lazy:
+                    extra['session_start_note'] = LAZY_START_NOTE
                 if key[0] == 'cell':
                     found, _attested, _pending = noise.defender_windows(run, defender)
                     extra.update(round=run['round'], position=run['position'], redo_of=run['redo_of'],
@@ -1296,7 +1470,11 @@ class Schedule:
                      'max_cold_ms': fields['max_cold_ms'] if fields else None,
                      'session_start_added_ms': (fields['session_start'] if fields else None) if resident else None,
                      'outlived': outlived, 'no_verdict': nv, 'voids_not_redone': count, 'added_rounds': added_rounds,
-                     'pip': fields['pip'] if fields else None}
+                     'pip': fields['pip'] if fields else None,
+                     'failed_sessions': sum(failed_count(failures, r['run']) for r in valid)}
+            if lazy:
+                extra['session_start_note'] = LAZY_START_NOTE
+                extra['resident_start_ms'] = fields['resident_start'] if fields else None
             verdict = ('inconclusive' if nv or not valid or extra['added_ms']['warm']['ci95'][1] is None
                        else 'fail' if extra['pip']['not_denied'] else 'pass')
             observed = {'valid_runs': len(valid), 'runs': len(runs), 'voids_not_redone': count,
@@ -1334,7 +1512,7 @@ class Schedule:
                 verdict='pass' if ok == len(lines) == FLOOR_SPAWNS else 'inconclusive',
                 evidence_paths={'sample_log': floor_log}, permission_setting=record.NA,
                 invocation=f'cmd.exe /c exit, {len(lines)} spawns', resolved_pip_path=record.NA, toolframe_sha=sha,
-                craft_collection_sha=env.get('craft_collection_sha', '833b568'), stub_version=stub_model.STUB_VERSION,
+                craft_collection_sha=env.get('craft_collection_sha') or self._craft(), stub_version=stub_model.STUB_VERSION,
                 extra=extra)
             out[rec.file_name()] = rec
         return out
@@ -1353,8 +1531,10 @@ class Schedule:
             if probe_arm.form != 'resident' or (cell['harness'], probe_arm.path) not in order:
                 continue
             rep = order.index((cell['harness'], probe_arm.path)) + 1
-            lines = [x for x in lifecycle if x.get('plugin') == cell['plugin'] and x.get('harness') == cell['harness']]
             runs = [r for r in state.runs[('cell', i)] if r['complete']]
+            names = {r['run'] for r in runs}
+            lines = [x for x in lifecycle if x.get('plugin') == cell['plugin'] and x.get('harness') == cell['harness']
+                     and x.get('run') in names]
             if not runs or not lines:
                 continue
             claude = cell['harness'] == 'claude'
@@ -1384,8 +1564,10 @@ class Schedule:
                      'resident_port_requests': to_port, 'lifecycle_log': _rel(self.folder / 'lifecycle.jsonl',
                                                                               self.settings.records)}
             run = runs[-1]
-            env = self._env(run)
-            extra['hook_timeout_s'] = env.get('hook_timeout_s')
+            env = self._facts(('cell', i), run)
+            extra['hook_timeout_s'] = env['hook_timeout_s']
+            extra['ended'] = {how: sum(1 for x in lines if x.get('ended') == how)
+                              for how in sorted({x.get('ended') for x in lines if x.get('ended')})}
             good = (extra['port_free_asserted'] and extra['outlived'] == 0 and to_port == 0
                     and (not claude or (extra['alive_after_sessionstart'] and extra['gone_within_s'] is not None
                                         and extra['gone_within_s'] <= paths.RESIDENT_ALLOWANCE_S)))

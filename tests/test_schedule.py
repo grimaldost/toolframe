@@ -81,40 +81,48 @@ class Folder:
 
     def run(self, cell: dict, *, run: str, start: float, round_=None, position=None, redo_of=None, kind='scheduled',
             block=None, sessions=2, arm_ms=300.0, ref_ms=100.0, busy_before=0.05, busy_after=0.05, power='online',
-            end=True, resident=False, pip_denied=True) -> float:
+            end=True, resident=False, pip_denied=True, pinned=False, spread=1.0) -> float:
         """Write one run's lines (a quiet window of 10 s before `start`, sessions alternating arm, reference,
-        reference, arm) and its env.json; the time after its run-end line."""
+        reference, arm) and its env.json; the time after its run-end line. With `pinned`, the run lines, the sample
+        lines and the env.json carry the pinned fields only (no `kind`, no `block`, no invocation, no run facts)."""
         harness = cell['harness']
         folder = noise.cell_folder(cell)
         arm = 'plugin' if 'plugin' in cell else cell['path']
         loaded = f'probes/plugins/{folder}' if 'plugin' in cell else f'probes/paths/{folder}.py'
         name = noise.log_name(cell)
         env_rel = f'{self.task}/latency/{run}-env.json'
-        (self.records / env_rel).write_text(json.dumps({
+        environment = {'PATH': 'C:/Users/me/probe/shim', 'NO_PROXY': '127.0.0.1,localhost,::1'}
+        facts = {} if pinned else {
             'run': run, 'toolframe_sha': self.sha, 'craft_collection_sha': CRAFT, 'harness': harness,
             'harness_version': VERSION[harness], 'binary_path': BIN[harness], 'hook_timeout_s': 30,
-            'model': 'stub', 'interpreter': 'C:/Users/me/python/python.exe'}) + '\n', encoding='utf-8')
+            'model': 'stub', 'interpreter': 'C:/Users/me/python/python.exe'}
+        (self.records / env_rel).write_text(json.dumps({'env': environment, **facts}) + '\n', encoding='utf-8')
         base = {'run': run, 'toolframe_sha': self.sha, 'harness': harness, 'latency_cell': cell['latency_cell'],
                 'arm': arm, 'loaded': loaded, 'round': round_, 'position': position}
-        lines = [{**base, 'line': 'run-start', 'start': at(start), 'redo_of': redo_of, 'kind': kind, 'block': block,
-                  'quiet': {'start': at(start - 10), 'end': at(start), 'cpu_busy': busy_before},
-                  'ac_power': power, 'other_processes': 0, 'env': env_rel}]
+        start_line = {**base, 'line': 'run-start', 'start': at(start), 'redo_of': redo_of,
+                      'quiet': {'start': at(start - 10), 'end': at(start), 'cpu_busy': busy_before},
+                      'ac_power': power, 'other_processes': 0, 'env': env_rel}
+        if not pinned:
+            start_line.update(kind=kind, block=block)
+        lines = [start_line]
         t = start + 1
         invocation = f'{BIN[harness]} -p "Run it." {record.permission_setting(harness)}'
         for k in range(2 * sessions):
             side = latency.SIDES[k % 4]
             session = f'{run}-s{k}'
             for i in range(8):
-                ms = (arm_ms if side == 'arm' else ref_ms) + i + k
+                ms = (arm_ms if side == 'arm' else ref_ms) + (i + k) * spread
                 call = f'call_{session}_{i}'
                 line = {**base, 'start': at(t), 'ms': ms, 'cold': i == 0, 'reference': side == 'reference',
                         'session': session, 'excluded': False, 'excluded_why': None, 'session_cpu_busy': 0.1,
-                        'call_id': call, 'cold_after_canary': False, 'invocation': invocation,
-                        'session_start_ms': 900.0 if side == 'arm' else 800.0,
-                        'pip_denied': pip_denied if side == 'arm' else False}
+                        'call_id': call, 'cold_after_canary': False}
+                if not pinned:
+                    line.update(invocation=invocation, session_start_ms=900.0 if side == 'arm' else 800.0,
+                                pip_denied=pip_denied if side == 'arm' else False)
                 if resident and side == 'arm':
                     line['resident_tool_use_id'] = call
-                    line['resident_port'] = 40001
+                    if not pinned:
+                        line['resident_port'] = 40001
                 lines.append(line)
                 t += 0.5
         if end:
@@ -219,8 +227,8 @@ def test_after_the_last_round_each_void_slot_is_redone_once_in_a_redo_block(tmp_
             line['quiet']['cpu_busy'] = 0.6
     (folder.folder / noise.log_name(CELLS[victim])).write_text(''.join(json.dumps(x) + '\n' for x in lines), encoding='utf-8')
     step = schedule.plan(schedule.state())
-    assert (step['do'], step['key'], step['round'], step['position'], step['redo_of'], step['kind'], step['block']) == (
-        'run', ('cell', victim), 2, 1, f'r2-c{victim}', 'redo', 1)
+    assert (step['do'], step['key'], step['round'], step['position'], step['redo_of'], step['kind']) == (
+        'run', ('cell', victim), 2, 1, f'r2-c{victim}', 'redo')
     assert step['not_before'] == pytest.approx(noise.stamp(at(end)) + 60, abs=0.01)
     redo_end = folder.run(CELLS[victim], run='redo1', start=end + 100, round_=2, position=1, redo_of=f'r2-c{victim}',
                           kind='redo', block=1)
@@ -239,7 +247,7 @@ def test_a_cell_with_more_than_one_void_not_redone_gets_added_rounds_numbered_af
     for round_ in (1, 2):
         for position, index in enumerate(order(5, round_), 1):
             step = schedule.plan(schedule.state())
-            assert step['do'] == 'run' and step['kind'] == 'redo' and step['block'] == 1
+            assert step['do'] == 'run' and step['kind'] == 'redo'
             block_start = block_start if block_start is not None else t + 100
             t = folder.run(CELLS[step['key'][1]], run=f'redo-{round_}-{index}', start=t + 100, round_=step['round'],
                            position=step['position'], redo_of=step['redo_of'], kind='redo', block=1, power='offline')
@@ -267,7 +275,7 @@ def test_the_reported_cells_run_last_once_each_with_no_gap(tmp_path, monkeypatch
     folder.defender([(-60, end + 10_000, 'on')])
     step = schedule.plan(schedule.state())
     assert step == {'do': 'run', 'key': ('reported', 0), 'round': None, 'position': None, 'redo_of': None,
-                    'kind': 'reported', 'block': None, 'not_before': None}
+                    'kind': 'reported', 'not_before': None}
     t = folder.run(reported[0], run='rep', start=end + 5, kind='reported')
     step = schedule.plan(schedule.state())
     assert step == {'do': 'entry', 'entry': {'kind': 'reported', 'cell': 1, 'start': at(end + 5), 'end': at(t)}}
@@ -422,3 +430,306 @@ def test_the_schedule_file_inside_the_repository_and_the_difference_command(tmp_
     assert diff['difference_ms']['point'] == pytest.approx(100, abs=10)
     low, high = diff['difference_ms']['ci95']
     assert low <= diff['difference_ms']['point'] <= high
+
+
+# ---- run order is slot order, and the commands read the pinned fields only
+
+
+def test_the_cell_record_draws_the_runs_in_slot_order_with_a_redo_run_in_the_slot_it_replaces(tmp_path, monkeypatch):
+    """A void round-1 run is redone after round 2's run: in time order the redo comes second, in slot order first."""
+    from tests.test_noise import reference_interval
+
+    cells = [CELLS[0]]
+    schedule, folder, path = make_schedule(tmp_path, monkeypatch, cells=cells, seed=1)
+    folder.sha = head_sha()
+    t = folder.floor(1, 0)
+    t = folder.run(cells[0], run='r1', start=t + 10, round_=1, position=1, busy_before=0.9)
+    schedule.append_entry({'round': 1, 'kind': 'scheduled', 'start': at(0), 'end': at(t)})
+    second = t + 100
+    t = folder.floor(2, second)
+    t = folder.run(cells[0], run='r2', start=t + 10, round_=2, position=1, arm_ms=300, ref_ms=100, spread=9, sessions=4)
+    schedule.append_entry({'round': 2, 'kind': 'scheduled', 'start': at(second), 'end': at(t)})
+    block = t + 100
+    t = folder.run(cells[0], run='redo', start=block, round_=1, position=1, redo_of='r1', kind='redo', block=1,
+                   arm_ms=420, ref_ms=90, spread=2, sessions=5)
+    schedule.append_entry({'round': 1, 'kind': 'redo-block', 'start': at(block), 'end': at(t)})
+    folder.defender([(-60, t + 10, 'on')])
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    pooled = records_of(folder.out)['p8-latency-claude-rule-alone-plugin-cc-frame-venv-pooled--1.json']
+    logged = noise.runs_of(noise.read_jsonl(folder.folder / noise.log_name(cells[0])))
+    slot_order = [noise.as_run(logged['redo']), noise.as_run(logged['r2'])]
+    time_order = [noise.as_run(logged['r2']), noise.as_run(logged['redo'])]
+    want = reference_interval(slot_order, 1, noise.RESAMPLES)
+    assert want != reference_interval(time_order, 1, noise.RESAMPLES), 'the fixture must tell the two orders apart'
+    assert pooled['added_ms']['warm']['ci95'] == [round(x, 3) for x in want]
+    assert [r['run'] for r in pooled['runs']] == ['r1', 'redo', 'r2']
+
+
+def one_cell(tmp_path, monkeypatch, **kw):
+    cells = [CELLS[0]]
+    schedule, folder, path = make_schedule(tmp_path, monkeypatch, cells=cells, **kw)
+    folder.sha = head_sha()
+    return cells[0], schedule, folder, path
+
+
+def pinned_rounds(schedule, folder, cell, voids=()) -> float:
+    """Rounds 1 and 2 of a one-cell schedule, pinned fields only, the rounds in `voids` on battery (void)."""
+    t = 0.0
+    for round_ in (1, 2):
+        start = t + (100 if round_ > 1 else 0)
+        t = folder.floor(round_, start)
+        t = folder.run(cell, run=f'r{round_}', start=t + 10, round_=round_, position=1, pinned=True,
+                       power='offline' if round_ in voids else 'online')
+        schedule.append_entry({'round': round_, 'kind': 'scheduled', 'start': at(start), 'end': at(t)})
+    return t
+
+
+def pinned_redo_block(schedule, folder, cell, slots, t, *, void) -> float:
+    """One redo block, as its `rounds` entry and its runs' times give it: no `block` or `kind` on the run lines."""
+    start = t + 100
+    for i, round_ in enumerate(slots):
+        t = folder.run(cell, run=f'redo{round_}', start=start if i == 0 else t + 10, round_=round_, position=1,
+                       redo_of=f'r{round_}', pinned=True, power='offline' if void else 'online')
+    schedule.append_entry({'round': 1, 'kind': 'redo-block', 'start': at(start), 'end': at(t)})
+    return t
+
+
+def pinned_added_round(schedule, folder, cell, round_, t, *, void) -> float:
+    start = t + 100
+    t = folder.floor(round_, start)
+    t = folder.run(cell, run=f'a{round_}', start=t + 10, round_=round_, position=1, pinned=True,
+                   power='offline' if void else 'online')
+    schedule.append_entry({'round': round_, 'kind': 'added', 'cell': 1, 'start': at(start), 'end': at(t)})
+    return t
+
+
+def test_pinned_fields_only_a_void_slot_with_a_valid_redo_and_a_reported_cell_write_their_records(tmp_path,
+                                                                                                   monkeypatch):
+    reported = [{'harness': 'claude', 'latency_cell': 'all-plugins', 'plugin': 'cc-frame-venv', 'warm': 14, 'cold': 2}]
+    cell, schedule, folder, path = one_cell(tmp_path, monkeypatch, reported=reported)
+    t = pinned_rounds(schedule, folder, cell, voids=(2,))
+    t = pinned_redo_block(schedule, folder, cell, [2], t, void=False)
+    start = t + 5
+    t = folder.run(reported[0], run='rep', start=start, pinned=True)
+    schedule.append_entry({'kind': 'reported', 'cell': 1, 'start': at(start), 'end': at(t)})
+    folder.defender([(-60, t + 10, 'on')])
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    found = records_of(folder.out)
+    for name, data in found.items():
+        assert record.validate(data, records_root=folder.records) == [], name
+    pooled = found['p8-latency-claude-rule-alone-plugin-cc-frame-venv-pooled--1.json']
+    assert [(r['run'], r['void']) for r in pooled['runs']] == [('r1', None), ('r2', ['battery']), ('redo2', None)]
+    assert pooled['no_verdict'] is False
+    assert 'p8-latency-claude-all-plugins-plugin-cc-frame-venv--1.json' in found
+
+
+@pytest.mark.parametrize('added_voids, no_verdict', [((False,), False), ((True, True), True)])
+def test_pinned_fields_only_two_void_slots_with_void_redos_and_their_added_rounds_write_their_records(
+        tmp_path, monkeypatch, added_voids, no_verdict):
+    cell, schedule, folder, path = one_cell(tmp_path, monkeypatch)
+    t = pinned_rounds(schedule, folder, cell, voids=(1, 2))
+    t = pinned_redo_block(schedule, folder, cell, [1, 2], t, void=True)
+    for i, void in enumerate(added_voids):
+        t = pinned_added_round(schedule, folder, cell, 3 + i, t, void=void)
+    folder.defender([(-60, t + 10, 'on')])
+    assert schedule.plan(schedule.state()) == {'do': 'done'}
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    pooled = records_of(folder.out)['p8-latency-claude-rule-alone-plugin-cc-frame-venv-pooled--1.json']
+    assert pooled['no_verdict'] is no_verdict and pooled['added_rounds'] == len(added_voids)
+
+
+def test_pinned_fields_only_the_commands_keep_exit_five_while_a_window_is_open_and_four_while_runs_remain(
+        tmp_path, monkeypatch):
+    cell, schedule, folder, path = one_cell(tmp_path, monkeypatch)
+    t = pinned_rounds(schedule, folder, cell, voids=(2,))
+    folder.defender([(-60, None, 'on')])
+    assert run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path)).returncode == 5
+    folder.defender([(-60, t + 10, 'on')])
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path))
+    assert proc.returncode == 4 and 'redo run' in proc.stdout
+    assert not records_of(folder.out)
+
+
+def test_a_redo_run_outside_every_closed_block_belongs_to_the_next_block(tmp_path, monkeypatch):
+    cell, schedule, folder, path = one_cell(tmp_path, monkeypatch)
+    t = pinned_rounds(schedule, folder, cell, voids=(1, 2))
+    folder.defender([(-60, t + 10_000, 'on')])
+    step = schedule.plan(schedule.state())
+    assert (step['do'], step['round'], step['redo_of']) == ('run', 1, 'r1')
+    assert step['not_before'] == pytest.approx(noise.stamp(at(t)) + 60, abs=0.01)
+    first = folder.run(cell, run='redo1', start=t + 100, round_=1, position=1, redo_of='r1', pinned=True)
+    step = schedule.plan(schedule.state())
+    assert (step['do'], step['round'], step['redo_of'], step['not_before']) == ('run', 2, 'r2', None)
+    end = folder.run(cell, run='redo2', start=first + 10, round_=2, position=1, redo_of='r2', pinned=True)
+    step = schedule.plan(schedule.state())
+    assert step == {'do': 'entry', 'entry': {'round': 1, 'kind': 'redo-block', 'start': at(t + 100), 'end': at(end)}}
+
+
+PATH_CELLS = [{'harness': 'claude', 'latency_cell': 'rule-alone', 'path': 'frame'},
+              {'harness': 'opencode', 'latency_cell': 'rule-alone', 'path': 'frame'},
+              {'harness': 'claude', 'latency_cell': 'rule-alone', 'path': 'bridge'},
+              {'harness': 'opencode', 'latency_cell': 'rule-alone', 'path': 'bridge'}]
+
+
+def path_arm_layout(tmp_path, monkeypatch, *, resident=False):
+    """A finished two-round schedule of the four path-arm cells, pinned fields only, under task pr07."""
+    for key, value in env_for(tmp_path, 'pr07').items():
+        if key.startswith('TOOLFRAME_'):
+            monkeypatch.setenv(key, value)
+    folder = Folder(tmp_path / 'records', task='pr07', sha=head_sha())
+    path = folder.out / 'latency_rounds.toml'
+    path.write_text(schedule_text(PATH_CELLS, seed=11), encoding='utf-8')
+    schedule = latency.Schedule(path, matches=lambda sha: True)
+    t = 0.0
+    for round_ in (1, 2):
+        start = t + (100 if round_ > 1 else 0)
+        t = folder.floor(round_, start)
+        for position, index in enumerate(noise.round_order(11, round_, PATH_CELLS), 1):
+            t = folder.run(PATH_CELLS[index], run=f'r{round_}-c{index}', start=t + 10, round_=round_,
+                           position=position, pinned=True, resident=resident,
+                           arm_ms={0: 400, 1: 350, 2: 300, 3: 250}[index])
+        schedule.append_entry({'round': round_, 'kind': 'scheduled', 'start': at(start), 'end': at(t)})
+    folder.defender([(-60, t + 10, 'on')])
+    return schedule, folder, path
+
+
+def test_the_commands_read_a_path_arm_layout_without_loading_an_adapter(tmp_path, monkeypatch):
+    schedule, folder, path = path_arm_layout(tmp_path, monkeypatch)
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path), task='pr07')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    proc = run_command(tmp_path, 'probes/noise.py', 'difference', str(path), task='pr07')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    found = records_of(folder.out)
+    for name, data in found.items():
+        assert record.validate(data, records_root=folder.records) == [], name
+    pooled = found['p7-latency-claude-rule-alone-frame-pooled--1.json']
+    assert pooled['arm'] == 'frame' and pooled['loaded'] == 'probes/paths/frame.py'
+    assert pooled['outlived'] is None and pooled['session_start_added_ms'] is None
+    diff = found['p7-latency-difference--1.json']
+    assert diff['eligible_rounds'] == [1, 2] and diff['difference_ms']['point'] == pytest.approx(100, abs=10)
+
+
+def test_the_cell_record_command_loads_no_path_adapter(tmp_path, monkeypatch):
+    schedule, folder, path = path_arm_layout(tmp_path, monkeypatch, resident=True)
+
+    def refuse(name):
+        raise AssertionError(f'the adapter {name!r} was loaded')
+
+    monkeypatch.setattr(latency.paths, 'load', refuse)
+    assert schedule.cell_records() == 0
+    pooled = records_of(folder.out)['p7-latency-claude-rule-alone-frame-pooled--1.json']
+    assert pooled['outlived'] == 0 and pooled['hook_timeout_s'] is None
+
+
+# ---- a run's env.json and its failed sessions, through the runner's own loop with stand-in sessions
+
+
+class StandInAdapter:
+    hook_timeout_s = 7
+    form = 'venv-exec'
+
+
+def runner(tmp_path, monkeypatch, *, quiet=None):
+    """A schedule of one cell whose arm and sessions are stand-ins: `session(...)` notes the environment it was
+    handed, as the real one does once it has launched the harness, and returns eight sample lines or None."""
+    schedule, folder, path = make_schedule(tmp_path, monkeypatch, cells=[CELLS[0]], sessions=1)
+    monkeypatch.setattr(latency, 'quiet_window', quiet or (lambda seconds=10: {'start': at(0), 'end': at(10),
+                                                                                'cpu_busy': 0.0}))
+    arm = latency.Arm('plugin', 'probes/plugins/cc-frame-venv', StandInAdapter(),
+                      extra={'form': 'venv-exec', 'probe_path': 'frame'})
+    monkeypatch.setattr(schedule, 'arm', lambda key: arm)
+    schedule.sha, schedule.dirty, schedule.craft = 'a' * 40, False, CRAFT
+    schedule._versions['claude'] = '2.1.316'
+    folder.defender([(-60, None, 'on')])
+    return schedule, folder
+
+
+def stand_in_sessions(schedule, envs: list[dict], fail=()):
+    calls: list[str] = []
+
+    def session(key, arm, run_id, base, side):
+        n = len(calls)
+        calls.append(side)
+        schedule._last_session = f's{n}'
+        schedule.note_env(envs[n] if n < len(envs) else {'SESSION': str(n)})
+        if n in fail:
+            return None
+        return [{**base, 'reference': side == 'reference', 'session': f's{n}', 'start': at(100 + n), 'ms': 5.0,
+                 'cold': i == 0, 'excluded': False, 'excluded_why': None, 'call_id': f'c{n}-{i}'} for i in range(8)]
+
+    return session, calls
+
+
+RUN_STEP = {'do': 'run', 'key': ('cell', 0), 'round': 1, 'position': 1, 'redo_of': None, 'kind': 'scheduled',
+            'not_before': None}
+
+
+def test_a_run_s_env_json_holds_the_environment_its_first_session_was_handed(tmp_path, monkeypatch):
+    schedule, folder = runner(tmp_path, monkeypatch)
+    first = {'PATH': 'C:/Users/me/probe/shim', 'HTTP_PROXY': 'http://127.0.0.1:5000', 'UV_OFFLINE': 1}
+    session, calls = stand_in_sessions(schedule, [first, {'PATH': 'second session'}])
+    monkeypatch.setattr(schedule, 'session', session)
+    assert schedule.execute(dict(RUN_STEP)) == 0
+    lines = noise.read_jsonl(folder.folder / noise.log_name(CELLS[0]))
+    start = next(x for x in lines if x.get('line') == 'run-start')
+    data = json.loads((folder.records / start['env']).read_text(encoding='utf-8'))
+    assert data['env'] == {'PATH': 'C:/Users/me/probe/shim', 'HTTP_PROXY': 'http://127.0.0.1:5000', 'UV_OFFLINE': '1'}
+    assert data['hook_timeout_s'] == 7 and data['form'] == 'venv-exec'
+    assert start['form'] == 'venv-exec' and start['kind'] == 'scheduled' and 'block' not in start
+
+
+def test_a_resumed_run_s_env_json_holds_the_environment_of_its_first_session_after_the_resume(tmp_path, monkeypatch):
+    schedule, folder = runner(tmp_path, monkeypatch)
+    folder.run(CELLS[0], run='half', start=50, round_=1, position=1, sessions=1, end=False)
+    lines = noise.read_jsonl(folder.folder / noise.log_name(CELLS[0]))
+    kept = [x for x in lines if 'line' in x or x['session'] == 'half-s0']
+    (folder.folder / noise.log_name(CELLS[0])).write_text(''.join(json.dumps(x) + '\n' for x in kept), encoding='utf-8')
+    step = schedule.plan(schedule.state())
+    assert step['do'] == 'resume'
+    session, calls = stand_in_sessions(schedule, [{'PATH': 'after the resume'}])
+    monkeypatch.setattr(schedule, 'session', session)
+    assert schedule.execute(step) == 0 and calls == ['reference']
+    resume = next(x for x in noise.read_jsonl(folder.folder / noise.log_name(CELLS[0])) if x.get('line') == 'run-resume')
+    assert resume['env'].endswith('half-env-2.json')
+    assert json.loads((folder.records / resume['env']).read_text(encoding='utf-8'))['env'] == {'PATH': 'after the resume'}
+
+
+def test_a_stop_asked_during_the_quiet_window_writes_no_run_line(tmp_path, monkeypatch):
+    def quiet(seconds=10):
+        (folder.folder / latency.STOP_FILE).write_text('', encoding='utf-8')
+        return {'start': at(0), 'end': at(10), 'cpu_busy': 0.0}
+
+    schedule, folder = runner(tmp_path, monkeypatch, quiet=quiet)
+    session, calls = stand_in_sessions(schedule, [])
+    monkeypatch.setattr(schedule, 'session', session)
+    assert schedule.execute(dict(RUN_STEP)) == 3
+    assert calls == [] and not (folder.folder / noise.log_name(CELLS[0])).exists()
+
+
+def test_a_session_that_ended_without_its_samples_is_logged_and_counted(tmp_path, monkeypatch):
+    schedule, folder = runner(tmp_path, monkeypatch)
+    session, calls = stand_in_sessions(schedule, [], fail=(1,))
+    monkeypatch.setattr(schedule, 'session', session)
+    assert schedule.execute(dict(RUN_STEP)) == 0
+    assert calls == ['arm', 'reference', 'reference']
+    failed = noise.read_jsonl(folder.folder / latency.FAILED_SESSIONS)
+    assert [(x['session'], x['side']) for x in failed] == [('s1', 'reference')]
+    end = next(x for x in noise.read_jsonl(folder.folder / noise.log_name(CELLS[0])) if x.get('line') == 'run-end')
+    assert end['failed_sessions'] == 1
+
+
+def test_the_records_report_each_run_s_failed_sessions(tmp_path, monkeypatch):
+    cell, schedule, folder, path = one_cell(tmp_path, monkeypatch)
+    t = pinned_rounds(schedule, folder, cell)
+    folder.append(latency.FAILED_SESSIONS, [{'run': 'r1', 'session': 'x', 'side': 'arm', 'at': at(5)},
+                                            {'run': 'r1', 'session': 'y', 'side': 'arm', 'at': at(6)}])
+    folder.defender([(-60, t + 10, 'on')])
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    found = records_of(folder.out)
+    assert found['p8-latency-claude-rule-alone-plugin-cc-frame-venv--1.json']['failed_sessions'] == 2
+    assert found['p8-latency-claude-rule-alone-plugin-cc-frame-venv--2.json']['failed_sessions'] == 0
+    assert found['p8-latency-claude-rule-alone-plugin-cc-frame-venv-pooled--1.json']['failed_sessions'] == 2
