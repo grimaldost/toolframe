@@ -1349,11 +1349,18 @@ class Schedule:
                 'hook_timeout_s': env.get('hook_timeout_s', run['start'].get('hook_timeout_s')),
                 'model': env.get('model'), 'interpreter': env.get('interpreter')}
 
+    def _invocation(self, run: dict, harness: str) -> tuple[str, str]:
+        """A record's invocation and permission setting: the run's last arm run command line with the harness's
+        setting; for a log that carries no run command line, the command that read it, with `n/a`."""
+        invocations = [x['invocation'] for x in run['samples'] if not x.get('reference') and x.get('invocation')]
+        if invocations:
+            return invocations[-1], record.permission_setting(harness)
+        return f'probes/latency.py --cell-records {self.path.name}', record.NA
+
     def _base(self, key, run: dict, *, probe: str, rep: int, verdict: str, observed: dict, expected: dict,
               logs: list[str], extra: dict) -> record.Record:
         facts = self._facts(key, run)
         cell = self.entry(key)
-        invocations = [x['invocation'] for x in run['samples'] if not x.get('reference') and x.get('invocation')]
         data = {'latency_cell': cell['latency_cell'], 'arm': run['start']['arm'], 'loaded': run['start']['loaded'],
                 'seed': self.seed, 'windows': self.windows(), 'hook_timeout_s': facts['hook_timeout_s'],
                 'model': facts['model'], 'interpreter': facts['interpreter']}
@@ -1364,11 +1371,7 @@ class Schedule:
             data['form'] = probe_arm.form
             data[('path' if cell['latency_cell'] == 'rule-alone' else 'probe_path')] = probe_arm.path
         data.update(extra)
-        if invocations:
-            invocation, setting = invocations[-1], record.permission_setting(cell['harness'])
-        else:
-            # A log that carries no run command line: the record names the command that read it.
-            invocation, setting = f'probes/latency.py --cell-records {self.path.name}', record.NA
+        invocation, setting = self._invocation(run, cell['harness'])
         return record.Record(
             harness=cell['harness'], harness_version=facts['harness_version'], binary_path=facts['binary_path'],
             probe_id=probe, rep_id=rep, command=PROBE_COMMAND, expected=expected, observed=observed, verdict=verdict,
@@ -1567,21 +1570,30 @@ class Schedule:
                 continue
             claude = cell['harness'] == 'claude'
             sessions_ = {x['session'] for r in runs for x in r['samples'] if not x['reference']}
-            proxy_lines, to_port = [], 0
+            # The stub logs of the arm sessions, which the sample lines name (a field beyond the pinned ones): the
+            # requests to the resident's port are counted over those found; with none found, no proxy log is
+            # written, and the port check reads inconclusive.
+            proxy_lines, to_port, read, missing = [], 0, 0, 0
             for r in runs:
                 for name in sorted(sessions_):
+                    if not any(x['session'] == name for x in r['samples']):
+                        continue
                     stub = next((x.get('stub_log') for x in r['samples'] if x['session'] == name), None)
                     port = next((x.get('resident_port') for x in r['samples'] if x['session'] == name), None)
-                    if not stub:
+                    if not stub or not (self.settings.records / stub).is_file():
+                        missing += 1
                         continue
+                    read += 1
                     for request in stub_model.read_log(self.settings.records / stub):
                         target = f'{request.get("path", "")} {json.dumps(request.get("headers", {}))}'
                         hit = port is not None and f':{port}' in target
                         to_port += int(hit)
                         proxy_lines.append({'session': name, 'to_resident_port': hit, **request})
-            proxy = self.out / 'lifecycle' / f'proxy-{cell["harness"]}-{cell["plugin"]}.jsonl'
-            proxy.parent.mkdir(parents=True, exist_ok=True)
-            proxy.write_text(''.join(json.dumps(x) + '\n' for x in proxy_lines), encoding='utf-8')
+            proxy = None
+            if read:
+                proxy = self.out / 'lifecycle' / f'proxy-{cell["harness"]}-{cell["plugin"]}.jsonl'
+                proxy.parent.mkdir(parents=True, exist_ok=True)
+                proxy.write_text(''.join(json.dumps(x) + '\n' for x in proxy_lines) or '[]', encoding='utf-8')
             gone = [x['gone_within_s'] for x in lines if x.get('gone_within_s') is not None]
             alive = [x.get('alive_after_sessionstart') for x in lines]
             extra = {'path': probe_arm.path, 'form': 'resident', 'sessions': len(lines),
@@ -1589,8 +1601,8 @@ class Schedule:
                      'alive_after_sessionstart': (bool(alive) and all(a is True for a in alive)) if claude else None,
                      'gone_within_s': max(gone) if claude and gone else None,
                      'outlived': sum(int(x.get('outlived') or 0) for x in lines),
-                     'resident_port_requests': to_port, 'lifecycle_log': _rel(self.folder / 'lifecycle.jsonl',
-                                                                              self.settings.records)}
+                     'resident_port_requests': to_port if read else None, 'stub_logs_missing': missing,
+                     'lifecycle_log': _rel(self.folder / 'lifecycle.jsonl', self.settings.records)}
             run = runs[-1]
             env = self._facts(('cell', i), run)
             extra['hook_timeout_s'] = env['hook_timeout_s']
@@ -1599,7 +1611,11 @@ class Schedule:
             good = (extra['port_free_asserted'] and extra['outlived'] == 0 and to_port == 0
                     and (not claude or (extra['alive_after_sessionstart'] and extra['gone_within_s'] is not None
                                         and extra['gone_within_s'] <= paths.RESIDENT_ALLOWANCE_S)))
-            invocations = [x['invocation'] for x in run['samples'] if not x['reference']]
+            verdict = 'fail' if not good else 'inconclusive' if missing else 'pass'
+            evidence = {'lifecycle_log': extra['lifecycle_log']}
+            if proxy is not None:
+                evidence['proxy_log'] = _rel(proxy, self.settings.records)
+            invocation, setting = self._invocation(run, cell['harness'])
             rec = record.Record(
                 harness=cell['harness'], harness_version=env['harness_version'], binary_path=env['binary_path'],
                 probe_id='p8-resident-lifecycle', rep_id=rep, command=PROBE_COMMAND,
@@ -1608,11 +1624,8 @@ class Schedule:
                           'resident_port_requests': 0},
                 observed={k: extra[k] for k in ('sessions', 'port_free_asserted', 'alive_after_sessionstart',
                                                 'gone_within_s', 'outlived', 'resident_port_requests')},
-                verdict='pass' if good else 'fail',
-                evidence_paths={'proxy_log': _rel(proxy, self.settings.records),
-                                'lifecycle_log': extra['lifecycle_log']},
-                permission_setting=record.permission_setting(cell['harness']),
-                invocation=invocations[-1] if invocations else 'n/a', resolved_pip_path=record.NA,
+                verdict=verdict, evidence_paths=evidence, permission_setting=setting,
+                invocation=invocation, resolved_pip_path=record.NA,
                 toolframe_sha=run['start']['toolframe_sha'], craft_collection_sha=env['craft_collection_sha'],
                 stub_version=stub_model.STUB_VERSION, extra=extra)
             out[rec.file_name()] = rec

@@ -762,6 +762,87 @@ def test_an_opencode_resident_cell_record_says_its_start_falls_in_the_cold_sampl
     assert 'session_start_note' not in cc and 'resident_start_ms' not in cc
 
 
+# ---- the lifecycle records of P8's smoke layout from files that carry only the pinned fields
+
+
+LIFECYCLE_CELLS = [{'harness': 'claude', 'latency_cell': 'rule-alone', 'plugin': 'cc-frame-res'},
+                   {'harness': 'opencode', 'latency_cell': 'rule-alone', 'plugin': 'oc-frame-res'}]
+
+
+def lifecycle_layout(tmp_path, monkeypatch, *, pinned: bool, stub_log: str | None = None):
+    """A finished two-round schedule of two resident cells, with one lifecycle line (its pinned fields) per arm
+    session; with `stub_log`, every arm sample line names that stub log, as the runner's lines do."""
+    cells = LIFECYCLE_CELLS
+    schedule, folder, path = make_schedule(tmp_path, monkeypatch, cells=cells)
+    folder.sha = head_sha()
+    t = 0.0
+    lifecycle = []
+    for round_ in (1, 2):
+        start = t + (100 if round_ > 1 else 0)
+        t = folder.floor(round_, start)
+        for position, index in enumerate(order(5, round_, cells), 1):
+            run = f'r{round_}-c{index}'
+            t = folder.run(cells[index], run=run, start=t + 10, round_=round_, position=position, pinned=pinned,
+                           resident=True, arm_extra={'stub_log': stub_log} if stub_log else None)
+            claude = cells[index]['harness'] == 'claude'
+            for k in (0, 3):  # the arm sessions of a run of two sessions per side
+                lifecycle.append({'run': run, 'session': f'{run}-s{k}', 'harness': cells[index]['harness'],
+                                  'plugin': cells[index]['plugin'], 'port_free': True if claude else None,
+                                  'alive_after_sessionstart': True if claude else None,
+                                  'gone_within_s': 0.0 if claude else None, 'outlived': 0})
+        schedule.append_entry({'round': round_, 'kind': 'scheduled', 'start': at(start), 'end': at(t)})
+    folder.append('lifecycle.jsonl', lifecycle)
+    folder.defender([(-60, t + 10, 'on')])
+    return folder, path
+
+
+def lifecycle_records_checked(tmp_path, folder, path) -> dict[str, dict]:
+    """Run the cell-record command and the checker over every record it wrote; the lifecycle records."""
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    found = records_of(folder.out)
+    check = subprocess.run([sys.executable, '-B', 'tools/check_probe.py', '--no-binary-check',
+                            *(str(folder.out / name) for name in sorted(found))],
+                           cwd=REPO, env=env_for(tmp_path), capture_output=True, text=True, check=False)
+    assert check.returncode == 0, check.stdout + check.stderr
+    lifecycle = {name: data for name, data in found.items() if name.startswith('p8-resident-lifecycle--')}
+    assert sorted(lifecycle) == ['p8-resident-lifecycle--1.json', 'p8-resident-lifecycle--3.json']
+    for name, data in lifecycle.items():
+        assert record.validate(data, records_root=folder.records) == [], name
+        assert data['sessions'] == 4 and data['outlived'] == 0
+    return lifecycle
+
+
+def test_pinned_fields_only_the_lifecycle_records_name_the_cell_record_command_and_cite_no_empty_proxy_log(
+        tmp_path, monkeypatch):
+    """Sample lines without an invocation or a stub log, and lifecycle lines with the pinned fields only: each
+    `p8-resident-lifecycle` record states `n/a` with the cell-record command as its invocation, cites the lifecycle
+    log alone, reads its resident-port check as inconclusive, and passes the checker."""
+    folder, path = lifecycle_layout(tmp_path, monkeypatch, pinned=True)
+    for data in lifecycle_records_checked(tmp_path, folder, path).values():
+        assert data['permission_setting'] == record.NA
+        assert data['invocation'] == f'probes/latency.py --cell-records {path.name}'
+        assert set(data['evidence_paths']) == {'lifecycle_log'}
+        assert data['verdict'] == 'inconclusive' and data['resident_port_requests'] is None
+    assert not (folder.out / 'lifecycle').exists()
+
+
+def test_the_lifecycle_records_of_the_runner_s_lines_cite_the_proxy_log_and_keep_the_harness_s_setting(
+        tmp_path, monkeypatch):
+    """The runner's own lines name the run command line and each session's stub log: the records keep the
+    harness's permission setting, cite the proxy log built from those stub logs, and pass."""
+    stub = 'pr08/sessions/stub.jsonl'
+    folder, path = lifecycle_layout(tmp_path, monkeypatch, pinned=False, stub_log=stub)
+    (folder.records / stub).parent.mkdir(parents=True)
+    (folder.records / stub).write_text(json.dumps({'kind': 'POST', 'path': '/v1/messages', 'body': {}}) + '\n',
+                                       encoding='utf-8')
+    for data in lifecycle_records_checked(tmp_path, folder, path).values():
+        assert data['permission_setting'] == record.permission_setting(data['harness'])
+        assert data['invocation'].startswith(BIN[data['harness']])
+        assert set(data['evidence_paths']) == {'proxy_log', 'lifecycle_log'}
+        assert data['verdict'] == 'pass' and data['resident_port_requests'] == 0
+
+
 # ---- a schedule session hands the resident's settling the session span the runner measured
 
 
