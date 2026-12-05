@@ -451,6 +451,7 @@ class Run:
         self.windows_file = self.out / 'latency' / 'windows.jsonl'
         self.sha, self.dirty = sessions.toolframe_sha()
         self.craft = sessions.craft_sha(self.settings)
+        self.outlived, self.resident_sessions = 0, 0
 
     def run(self) -> int:
         if self.dirty and not self.args.allow_dirty:
@@ -500,7 +501,8 @@ class Run:
         if invocation is None:
             invocation = self.last_invocation(lines, run_id)
         extra = {'tool': self.tool, 'failed_sessions': failed, 'toolframe_dirty': self.dirty,
-                 'hook_timeout_s': getattr(self.arm.adapter, 'hook_timeout_s', None), **homes.held_constant(self.harness)}
+                 'hook_timeout_s': getattr(self.arm.adapter, 'hook_timeout_s', None), **homes.held_constant(self.harness),
+                 **self.resident_extra()}
         if self.arm.label == 'plugin':
             extra['form'] = self.arm.extra['form']
             if self.cell == 'rule-alone':
@@ -537,6 +539,14 @@ class Run:
             stub_model.ensure_log(timed.stub.log_path)
             (timed.session.evidence / 'stub-timing.json').write_text(json.dumps(timed.stub.timing) + '\n',
                                                                      encoding='utf-8')
+        facts = launch.facts if launch is not None else {}
+        settled = settle_session(facts, timed.session.test_home, side)
+        if settled is not None:
+            self.resident_sessions += 1
+            self.outlived += int(settled.get('outlived') or 0)
+            plugin = _probe_folder(self.arm.loaded) if self.arm.label == 'plugin' else None
+            append_session(self.out / 'latency' / 'lifecycle.jsonl', [lifecycle_line(
+                run_id, timed.session.folder.name, self.harness, plugin, settled)])
         log = stub_model.read_log(timed.stub.log_path)
         samples = session_samples(log, timed.stub.timing, WIRE[self.harness], timed.conversation, CALLS)
         if samples is None:
@@ -544,7 +554,11 @@ class Run:
         common = {'toolframe_sha': self.sha, 'reference': side == 'reference', 'session': timed.session.folder.name,
                   'run': run_id, 'harness': self.harness, 'latency_cell': self.cell, 'arm': self.arm.label,
                   'loaded': self.arm.loaded, 'invocation': launch.invocation}
-        return [{**common, **sample} for sample in samples], launch
+        return mark_samples([{**common, **sample} for sample in samples], facts, timed.session.test_home, side), launch
+
+    def resident_extra(self) -> dict:
+        """In a resident form, the count of residents the run ended after their allowance (null in other forms)."""
+        return {'outlived': self.outlived if self.resident_sessions else None}
 
 
 # ---- the instrument: CPU times, AC power and the process table, through the Windows API (standard library only)
