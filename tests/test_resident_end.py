@@ -116,6 +116,71 @@ def test_a_resident_probe_plugin_s_launch_names_the_interpreter_its_resident_run
         assert plugins.TRACE_ENV in session.env
 
 
+# ---- an arm whose launch facts name neither the interpreter nor the session's span: the runner's own span decides
+
+BARE_FACTS = {'resident_trace': 'resident/trace.jsonl', 'resident_pid': None, 'resident_port': None}
+
+
+def test_a_process_started_before_the_session_the_runner_measured_is_never_ended_when_the_facts_give_no_span(
+        tmp_path):
+    stand_in = StandInResident()
+    try:
+        time.sleep(paths._CREATED_SLACK_S + 0.6)
+        began = time.time()
+        home = session_home(tmp_path, [stand_in.pid])
+        settled = paths.settle_resident(home, dict(BARE_FACTS), allowance_s=0.3, stop_wait_s=0.3,
+                                        span=(began, time.time()))
+        assert settled['outlived'] == 1
+        assert settled['ended'].startswith('refused') and 'created' in settled['ended']
+        assert paths.alive(stand_in.pid)
+    finally:
+        stand_in.close()
+
+
+def test_a_resident_created_in_the_session_the_runner_measured_is_ended_when_the_facts_give_no_span(tmp_path):
+    began = time.time()
+    stand_in = StandInResident()
+    try:
+        home = session_home(tmp_path, [stand_in.pid])
+        settled = paths.settle_resident(home, dict(BARE_FACTS), allowance_s=0.3, stop_wait_s=0.3,
+                                        span=(began, time.time()))
+        assert settled['ended'] == 'terminated'
+        assert stand_in.proc.wait(timeout=10) is not None
+    finally:
+        stand_in.close()
+
+
+def test_a_process_is_never_ended_when_neither_an_interpreter_nor_a_span_ties_it_to_the_session(tmp_path):
+    stand_in = StandInResident()
+    try:
+        home = session_home(tmp_path, [stand_in.pid])
+        settled = paths.settle_resident(home, dict(BARE_FACTS), allowance_s=0.3, stop_wait_s=0.3)
+        assert settled['ended'].startswith('refused')
+        assert paths.alive(stand_in.pid)
+        ended = paths.end_resident(tmp_path, stand_in.pid, allowance_s=0.2, stop_wait_s=0.2,
+                                   recorded={stand_in.pid}, python=None, window=None)
+        assert ended['ended'].startswith('refused')
+        assert paths.alive(stand_in.pid)
+    finally:
+        stand_in.close()
+
+
+def test_a_probe_plugin_s_launch_facts_get_the_same_end_decision_whatever_span_the_runner_measured(tmp_path):
+    """A probe plugin's launch reports `resident_python`, `launched_at` and `ended_at`: those decide, as before, and
+    the runner's own span (here one that would leave the process out) changes nothing."""
+    later = time.time() + 3600
+    decisions = []
+    for span in (None, (later, later + 10)):
+        stand_in = StandInResident()
+        try:
+            home = session_home(tmp_path / str(len(decisions)), [stand_in.pid])
+            settled = paths.settle_resident(home, facts_for(stand_in), allowance_s=0.3, stop_wait_s=0.3, span=span)
+            decisions.append((settled['outlived'], settled['ended']))
+        finally:
+            stand_in.close()
+    assert decisions == [(1, 'terminated'), (1, 'terminated')]
+
+
 def test_a_resident_that_exits_in_its_allowance_is_not_outlived_and_its_signed_exit_time_is_kept(tmp_path):
     proc = subprocess.Popen([sys.executable, '-c', 'import os; print(os.getpid(), flush=True)'],
                             stdout=subprocess.PIPE, text=True)

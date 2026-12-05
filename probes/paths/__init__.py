@@ -174,7 +174,9 @@ class ShippedArm(Protocol):
 # its session is asked to end through its own shutdown (a file `resident.stop`, beside the trace, holding its process
 # id); if it is still alive after that wait, the runner ends it by its recorded process id, only after checking that
 # the process is the session's resident: its id is named by the session's trace or start lines, its image is the
-# resident's interpreter (a Python interpreter when the facts name none), and it was created while the session ran.
+# resident's interpreter (a Python interpreter when the facts name none), and it was created while the session ran
+# (the span the facts report, else the span the runner measured around the launch). A process that neither an
+# interpreter nor a span ties to the session is never ended.
 
 RESIDENT_ALLOWANCE_S = 10
 RESIDENT_STOP_WAIT_S = 10
@@ -262,13 +264,16 @@ def terminate_verified(pid: int, *, recorded: set[int] | None, python=None,
                        window: tuple[float, float] | None = None) -> str:
     """End process `pid` only when it is tied to the session: `recorded` (the process ids the session's trace and
     start lines name) holds it, its image is one of `python`'s (`interpreter_images`; a Python interpreter's file
-    name when `python` is None), and it was created within `window` (the session's span, with a small slack).
-    Returns `terminated`, `alive` (it did not end), or `refused: <why>`; the checks and the end use one handle."""
+    name when `python` is None), and it was created within `window` (the session's span, with a small slack). With
+    neither `python` nor `window` nothing ties the process to the session, and it is refused. Returns `terminated`,
+    `alive` (it did not end), or `refused: <why>`; the checks and the end use one handle."""
     import ctypes
     from ctypes import wintypes
 
     if not recorded or int(pid) not in recorded:
         return "refused: the session's trace and start lines do not name this process"
+    if python is None and window is None:
+        return 'refused: neither the interpreter nor the session span ties this process to the session'
     kernel = _kernel()
     handle = kernel.OpenProcess(_TERMINATE | _QUERY_LIMITED | _SYNCHRONIZE, False, int(pid))
     if not handle:
@@ -338,12 +343,17 @@ def _stamp(value: str) -> float:
 
 
 def settle_resident(test_home: Path, facts: dict, allowance_s: float = RESIDENT_ALLOWANCE_S, *,
-                    stop_wait_s: float = RESIDENT_STOP_WAIT_S) -> dict | None:
+                    stop_wait_s: float = RESIDENT_STOP_WAIT_S,
+                    span: tuple[float, float] | None = None) -> dict | None:
     """After a session of a resident form: end every resident of the session that outlived it, and the session's
     lifecycle reading: `port_free`, `alive_after_sessionstart` and `gone_within_s` (Claude Code; None in opencode),
     `outlived` (0 or 1), how the residents ended (`ended`), the signed time from the session's end to the resident's
     exit (`gone_signed_s`, of which `gone_within_s` is the value clamped at 0), the resident's own exit stamp
-    (`exit_at`) and the residents' process ids. None for a session that loads no resident."""
+    (`exit_at`) and the residents' process ids. None for a session that loads no resident.
+
+    `span` is the session's span as the caller measured it (POSIX seconds, from just before the launch to after it
+    returned); it stands for the launch facts' `launched_at` and `ended_at` when the facts do not carry them, so the
+    creation-time check applies to every arm, whatever its launch reports."""
     if not facts.get('resident_trace'):
         return None
     trace = Path(test_home) / facts['resident_trace']
@@ -353,8 +363,9 @@ def settle_resident(test_home: Path, facts: dict, allowance_s: float = RESIDENT_
     recorded = {int(x['pid']) for x in [*lines, *started] if x.get('pid')}
     pids = [facts['resident_pid']] if facts.get('resident_pid') else []
     pids += sorted({x['pid'] for x in lines if x.get('pid')} - set(pids))
-    ended_at = facts.get('ended_at') or time.time()
-    window = (facts['launched_at'], ended_at) if facts.get('launched_at') else None
+    launched_at = facts.get('launched_at') or (span[0] if span else None)
+    ended_at = facts.get('ended_at') or (span[1] if span else None) or time.time()
+    window = (launched_at, ended_at) if launched_at else None
     outlived, gone_within, gone_signed, exit_at, hows = 0, None, None, None, []
     for pid in pids:
         ended = end_resident(trace.parent, pid, max(0.0, allowance_s - (time.time() - ended_at)),

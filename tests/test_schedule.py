@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -759,3 +760,52 @@ def test_an_opencode_resident_cell_record_says_its_start_falls_in_the_cold_sampl
     assert oc['resident_start_ms'] == {'p50': 110.0, 'p95': 120.0}
     cc = found['p8-latency-claude-rule-alone-plugin-cc-frame-res-pooled--1.json']
     assert 'session_start_note' not in cc and 'resident_start_ms' not in cc
+
+
+# ---- a schedule session hands the resident's settling the session span the runner measured
+
+
+def test_a_schedule_session_hands_the_resident_s_settling_the_session_span_it_measured(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from probes import paths
+
+    cells = [{'harness': 'claude', 'latency_cell': 'rule-alone', 'plugin': 'cc-frame-res'}]
+    schedule, folder, path = make_schedule(tmp_path, monkeypatch, cells=cells, sessions=1)
+    schedule.sha = 'a' * 40
+    home = tmp_path / 'home'
+    (home / 'resident').mkdir(parents=True)
+    (home / 'resident' / 'trace.jsonl').write_text('', encoding='utf-8')
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    session = SimpleNamespace(folder=tmp_path / 'sched-session-1', test_home=home, evidence=evidence, env={})
+    stub = SimpleNamespace(stop=lambda: None, log_path=folder.out / 'stub.jsonl', timing={})
+    monkeypatch.setattr(latency, 'open_timed_session', lambda *a, **k: SimpleNamespace(session=session, stub=stub,
+                                                                                         conversation='main'))
+    monkeypatch.setattr(latency.stub_model, 'ensure_log', lambda p: None)
+    monkeypatch.setattr(latency.stub_model, 'read_log', lambda p: [])
+    monkeypatch.setattr(latency, 'session_samples', lambda *a: [
+        {'start': at(i), 'ms': 10.0, 'cold': i == 0, 'excluded': False, 'index': i, 'call_id': f'c{i}'}
+        for i in range(8)])
+    seen = {'spans': [], 'launched': []}
+
+    def settle(test_home, facts, allowance_s=paths.RESIDENT_ALLOWANCE_S, *, span=None):
+        seen['spans'].append(span)
+        return {'port_free': True, 'outlived': 0, 'ended': 'exited'}
+
+    def launch(s, h):
+        seen['launched'].append(time.time())
+        return paths.Launch(invocation='claude -p x', exit_code=0, seconds=1.0,
+                            facts={'hook_timeout_s': 5, 'resident_trace': 'resident/trace.jsonl',
+                                   'resident_port': 24001, 'resident_pid': None, 'port_free': True})
+
+    monkeypatch.setattr(paths, 'settle_resident', settle)
+    arm = latency.Arm('plugin', 'probes/plugins/cc-frame-res', object(), extra={'form': 'resident',
+                                                                                'probe_path': 'frame'})
+    arm.home = lambda s, cell: home
+    arm.launch = launch
+    base = {'run': 'r1', 'harness': 'claude', 'latency_cell': 'rule-alone', 'arm': 'plugin',
+            'loaded': 'probes/plugins/cc-frame-res', 'round': 1, 'position': 1}
+    assert schedule.session(('cell', 0), arm, 'r1', base, 'arm') is not None
+    (span,), (launched,) = seen['spans'], seen['launched']
+    assert span is not None and span[0] <= launched <= span[1]

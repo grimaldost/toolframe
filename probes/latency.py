@@ -531,17 +531,19 @@ class Run:
     def one_session(self, run_dir: Path, run_id: str, side: str):
         timed = open_timed_session(self.settings, run_dir, self.out, self.harness, self.tool,
                                    f'lat-{self.arm.label}-{side[:3]}')
-        launch = None
+        launch, began = None, None
         try:
             home = self.arm.home(timed.session, self.cell) if side == 'arm' else self.arm.reference(timed.session, self.cell)
+            began = time.time()
             launch = self.arm.launch(timed.session, home)
         finally:
             timed.stub.stop()
             stub_model.ensure_log(timed.stub.log_path)
             (timed.session.evidence / 'stub-timing.json').write_text(json.dumps(timed.stub.timing) + '\n',
                                                                      encoding='utf-8')
+        returned = time.time()
         facts = launch.facts if launch is not None else {}
-        settled = settle_session(facts, timed.session.test_home, side)
+        settled = settle_session(facts, timed.session.test_home, side, (began, returned))
         if settled is not None:
             self.resident_sessions += 1
             self.outlived += int(settled.get('outlived') or 0)
@@ -700,13 +702,15 @@ def floor_run(round_: int, *, spawns: int = FLOOR_SPAWNS) -> list[dict]:
 # ---- the resident of a resident form, after a session (both modes)
 
 
-def settle_session(facts: dict, test_home: Path, side: str) -> dict | None:
+def settle_session(facts: dict, test_home: Path, side: str, span: tuple[float, float] | None = None) -> dict | None:
     """After an arm session of a resident form (its launch facts name a `resident_trace`): allow the session's
     resident its time to exit, end one that outlived the session, and return the lifecycle reading; None for a
-    reference session or a form without a resident."""
+    reference session or a form without a resident. `span` is the session's span the runner measured, from just
+    before the arm's launch to after it returned, which ties a resident to the session when the launch facts carry
+    no span of their own."""
     if side != 'arm' or not facts.get('resident_trace'):
         return None
-    return paths.settle_resident(test_home, facts) or {}
+    return paths.settle_resident(test_home, facts, span=span) or {}
 
 
 def mark_samples(samples: list[dict], facts: dict, test_home: Path, side: str) -> list[dict]:
@@ -1248,9 +1252,10 @@ class Schedule:
             stub_model.ensure_log(timed.stub.log_path)
             (timed.session.evidence / 'stub-timing.json').write_text(json.dumps(timed.stub.timing) + '\n',
                                                                      encoding='utf-8')
+        returned = time.time()
         busy = busy_fraction(before, system_times())
         facts = launch.facts if launch is not None else {}
-        settled = settle_session(facts, timed.session.test_home, side)
+        settled = settle_session(facts, timed.session.test_home, side, (began, returned))
         if settled is not None:
             append_session(self.folder / 'lifecycle.jsonl', [lifecycle_line(
                 run_id, timed.session.folder.name, harness, noise.cell_folder(cell) if 'plugin' in cell else None,

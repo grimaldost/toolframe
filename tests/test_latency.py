@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from pathlib import Path
 
 import pytest
@@ -222,9 +223,10 @@ def test_the_latency_harness_names_no_path_module_beyond_the_one_it_loads():
 # ---- the single-run mode in a resident form: the resident's facts, on fixed samples and a fixed trace
 
 
-def stand_in_run(tmp_path: Path, monkeypatch, facts: dict, trace: list[dict], excluded=()):
+def stand_in_run(tmp_path: Path, monkeypatch, facts: dict, trace: list[dict], excluded=(), label='plugin'):
     """A single run whose one session is a stand-in: fixed samples (calls c0 to c7, c0 cold), a launch whose facts
-    are `facts`, a resident trace holding `trace`, and the resident's settling recorded instead of waited for."""
+    are `facts`, a resident trace holding `trace`, and the resident's settling recorded instead of waited for.
+    `run.stand_in` holds the span each settling was handed and the time each launch ran."""
     from types import SimpleNamespace
 
     from probes import paths
@@ -244,22 +246,29 @@ def stand_in_run(tmp_path: Path, monkeypatch, facts: dict, trace: list[dict], ex
                 'index': i, 'call_id': f'c{i}'} for i in range(8)]
     monkeypatch.setattr(latency, 'session_samples', lambda *a: [dict(s) for s in samples])
     settled_calls = []
+    seen = {'spans': [], 'launched': []}
 
-    def settle(test_home, given, allowance_s=paths.RESIDENT_ALLOWANCE_S):
+    def settle(test_home, given, allowance_s=paths.RESIDENT_ALLOWANCE_S, *, span=None):
         settled_calls.append((Path(test_home), given['resident_trace']))
+        seen['spans'].append(span)
         return {'port_free': True, 'alive_after_sessionstart': True, 'gone_within_s': 0.0, 'outlived': 1,
                 'gone_signed_s': -0.2, 'exit_at': '2026-12-05T10:00:09+00:00', 'ended': 'terminated'}
 
+    def launch(s, h):
+        seen['launched'].append(time.time())
+        return paths.Launch(invocation='claude -p x', exit_code=0, seconds=1.0, facts=dict(facts))
+
     monkeypatch.setattr(paths, 'settle_resident', settle)
-    arm = latency.Arm('plugin', 'probes/plugins/cc-frame-res', object(), extra={'form': 'resident',
-                                                                                'probe_path': 'frame'})
+    loaded = 'probes/plugins/cc-frame-res' if label == 'plugin' else f'probes/paths/{label}.py'
+    arm = latency.Arm(label, loaded, object(), extra={'form': 'resident', 'probe_path': 'frame'})
     arm.home = lambda s, cell: home
     arm.reference = lambda s, cell: home
-    arm.launch = lambda s, h: paths.Launch(invocation='claude -p x', exit_code=0, seconds=1.0, facts=dict(facts))
+    arm.launch = launch
     run = object.__new__(latency.Run)
     run.harness, run.cell, run.tool, run.sha, run.arm = 'claude', 'rule-alone', 'Bash', 'a' * 40, arm
     run.settings, run.out = SimpleNamespace(), tmp_path / 'records' / 'pr05'
     run.outlived, run.resident_sessions = 0, 0
+    run.stand_in = seen
     return run, settled_calls
 
 
@@ -300,3 +309,10 @@ def test_the_single_run_record_counts_the_residents_that_outlived_their_session(
     run.one_session(tmp_path / 'run', 'r1', 'arm')
     run.one_session(tmp_path / 'run', 'r1', 'reference')
     assert run.resident_extra() == {'outlived': 1}
+
+
+def test_the_single_run_mode_hands_the_resident_s_settling_the_session_span_it_measured(tmp_path, monkeypatch):
+    run, _settled = stand_in_run(tmp_path, monkeypatch, RESIDENT_FACTS, [])
+    run.one_session(tmp_path / 'run', 'r1', 'arm')
+    (span,), (launched,) = run.stand_in['spans'], run.stand_in['launched']
+    assert span is not None and span[0] <= launched <= span[1]
