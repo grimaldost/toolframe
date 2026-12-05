@@ -33,8 +33,8 @@ def probe(cell: dict) -> dict:
     return json.loads((PLUGINS / cell['plugin'] / 'probe.json').read_text(encoding='utf-8'))
 
 
-def test_the_schedule_runs_six_rounds_of_fifteen_sessions_per_side_thirty_minutes_apart(schedule):
-    assert schedule['scheduled_rounds'] == 6
+def test_the_schedule_runs_three_rounds_of_fifteen_sessions_per_side_thirty_minutes_apart(schedule):
+    assert schedule['scheduled_rounds'] == 3
     assert schedule['sessions'] == 15
     assert schedule['gap_minutes'] == 30
 

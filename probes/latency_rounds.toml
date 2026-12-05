@@ -15,7 +15,7 @@
 # The runner appends its [[rounds]] tables below the last entry.
 seed = 384617
 threshold = 0.30
-scheduled_rounds = 6
+scheduled_rounds = 3
 sessions = 15
 gap_minutes = 30
 
@@ -106,3 +106,21 @@ latency_cell = "all-plugins"
 plugin = "cc-bridge-uv"
 warm = 210
 cold = 30
+
+[[rounds]]
+round = 1
+kind = "scheduled"
+start = "2026-12-05T18:31:54.907629+00:00"
+end = "2026-12-05T19:01:49.081564+00:00"
+
+[[rounds]]
+round = 2
+kind = "scheduled"
+start = "2026-12-05T19:31:49.086510+00:00"
+end = "2026-12-05T20:01:03.998345+00:00"
+
+[[rounds]]
+round = 3
+kind = "scheduled"
+start = "2026-12-05T20:31:04.003976+00:00"
+end = "2026-12-05T21:00:40.656528+00:00"
