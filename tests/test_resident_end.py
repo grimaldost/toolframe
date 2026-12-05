@@ -83,7 +83,8 @@ def test_a_process_whose_image_is_not_the_resident_s_interpreter_is_never_ended(
     stand_in = StandInResident()
     try:
         ended = paths.end_resident(tmp_path, stand_in.pid, allowance_s=0.2, stop_wait_s=0.2,
-                                   recorded={stand_in.pid}, python='C:/Users/me/venv/Scripts/other.exe')
+                                   recorded={stand_in.pid}, python='C:/Users/me/venv/Scripts/other.exe',
+                                   window=(stand_in.launched_at, time.time()))
         assert ended['ended'].startswith('refused') and 'image' in ended['ended']
         assert paths.alive(stand_in.pid)
     finally:
@@ -163,6 +164,83 @@ def test_a_process_is_never_ended_when_neither_an_interpreter_nor_a_span_ties_it
         assert paths.alive(stand_in.pid)
     finally:
         stand_in.close()
+
+
+def test_a_process_of_the_resident_s_interpreter_is_never_ended_when_no_span_ties_it_to_the_session(tmp_path):
+    """The facts name the interpreter but no span, and the caller gives none: the interpreter may be shared with
+    other processes of the machine, so it alone does not tie a process to the session."""
+    stand_in = StandInResident()
+    try:
+        home = session_home(tmp_path, [stand_in.pid])
+        facts = dict(BARE_FACTS, resident_python=sys.executable)
+        settled = paths.settle_resident(home, facts, allowance_s=0.3, stop_wait_s=0.3)
+        assert settled['outlived'] == 1
+        assert settled['ended'].startswith('refused') and 'span' in settled['ended']
+        assert paths.alive(stand_in.pid)
+        ended = paths.end_resident(tmp_path, stand_in.pid, allowance_s=0.2, stop_wait_s=0.2,
+                                   recorded={stand_in.pid}, python=sys.executable, window=None)
+        assert ended['ended'].startswith('refused') and 'span' in ended['ended']
+        assert paths.alive(stand_in.pid)
+    finally:
+        stand_in.close()
+
+
+def test_an_arm_that_names_its_interpreter_and_no_span_is_ended_through_the_span_its_caller_measured(tmp_path):
+    """Every caller hands the span it measured around the launch, so an arm whose facts name the interpreter and no
+    span keeps the end by its verified process id."""
+    began = time.time()
+    stand_in = StandInResident()
+    try:
+        home = session_home(tmp_path, [stand_in.pid])
+        facts = dict(BARE_FACTS, resident_python=sys.executable)
+        settled = paths.settle_resident(home, facts, allowance_s=0.3, stop_wait_s=0.3, span=(began, time.time()))
+        assert settled['ended'] == 'terminated'
+        assert stand_in.proc.wait(timeout=10) is not None
+    finally:
+        stand_in.close()
+
+
+def test_a_resident_probe_plugin_s_launch_reports_the_span_that_ends_its_outliving_resident(tmp_path, craft,
+                                                                                          monkeypatch):
+    """A probe plugin's own launch (the harness replaced by a stand-in that starts a resident ignoring its stop file
+    and names it in the trace) reports the interpreter and the session's span in its facts, so the facts alone, with
+    no span from the caller, still end the resident by its verified process id."""
+    from types import SimpleNamespace
+
+    from probes import homes
+
+    stand_ins = []
+
+    def run_process(argv, **kwargs):
+        stand_in = StandInResident()
+        stand_ins.append(stand_in)
+        trace = Path(kwargs['env'][plugins.TRACE_ENV])
+        trace.write_text(json.dumps({'tool_use_id': 'c0', 'pid': stand_in.pid}) + '\n', encoding='utf-8')
+        return 0, 0.1
+
+    from probes import plugins
+
+    monkeypatch.setattr(homes, 'run_process', run_process)
+    for name in ('cc-frame-res', 'oc-bridge-res'):
+        arm, layout = build(tmp_path / name, name, craft)
+        folder = tmp_path / name / 'session'
+        home, evidence = folder / 'probe-home', folder / 'evidence'
+        home.mkdir(parents=True)
+        evidence.mkdir()
+        (home / plugins.SPEC).write_text(json.dumps({'kind': 'rule-alone', 'layout': str(layout.root),
+                                                      'plugin_dirs': []}), encoding='utf-8')
+        session = SimpleNamespace(test_home=folder / 'home', env={}, binary=Path('C:/Users/me/harness.exe'),
+                                  argv_tail=[], workdir=folder, evidence=evidence)
+        try:
+            launch = arm.launch(session, home)
+            facts = launch.facts
+            assert facts['resident_python'] and facts['launched_at'] <= facts['ended_at']
+            settled = paths.settle_resident(session.test_home, facts, allowance_s=0.3, stop_wait_s=0.3)
+            assert settled['ended'] == 'terminated', name
+            assert stand_ins[-1].proc.wait(timeout=10) is not None
+        finally:
+            for stand_in in stand_ins:
+                stand_in.close()
 
 
 def test_a_probe_plugin_s_launch_facts_get_the_same_end_decision_whatever_span_the_runner_measured(tmp_path):

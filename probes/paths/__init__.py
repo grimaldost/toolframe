@@ -175,8 +175,8 @@ class ShippedArm(Protocol):
 # id); if it is still alive after that wait, the runner ends it by its recorded process id, only after checking that
 # the process is the session's resident: its id is named by the session's trace or start lines, its image is the
 # resident's interpreter (a Python interpreter when the facts name none), and it was created while the session ran
-# (the span the facts report, else the span the runner measured around the launch). A process that neither an
-# interpreter nor a span ties to the session is never ended.
+# (the span the facts report, else the span the runner measured around the launch). A process that no span ties to
+# the session is never ended, whatever interpreter it runs.
 
 RESIDENT_ALLOWANCE_S = 10
 RESIDENT_STOP_WAIT_S = 10
@@ -265,15 +265,16 @@ def terminate_verified(pid: int, *, recorded: set[int] | None, python=None,
     """End process `pid` only when it is tied to the session: `recorded` (the process ids the session's trace and
     start lines name) holds it, its image is one of `python`'s (`interpreter_images`; a Python interpreter's file
     name when `python` is None), and it was created within `window` (the session's span, with a small slack). With
-    neither `python` nor `window` nothing ties the process to the session, and it is refused. Returns `terminated`,
-    `alive` (it did not end), or `refused: <why>`; the checks and the end use one handle."""
+    no `window` it is refused whatever `python` says: an interpreter may be shared with other processes of the
+    machine, so only the creation time ties a process to the session. Returns `terminated`, `alive` (it did not end),
+    or `refused: <why>`; the checks and the end use one handle."""
     import ctypes
     from ctypes import wintypes
 
     if not recorded or int(pid) not in recorded:
         return "refused: the session's trace and start lines do not name this process"
-    if python is None and window is None:
-        return 'refused: neither the interpreter nor the session span ties this process to the session'
+    if window is None:
+        return 'refused: no session span ties this process to the session'
     kernel = _kernel()
     handle = kernel.OpenProcess(_TERMINATE | _QUERY_LIMITED | _SYNCHRONIZE, False, int(pid))
     if not handle:
@@ -287,13 +288,12 @@ def terminate_verified(pid: int, *, recorded: set[int] | None, python=None,
                 return f"refused: its image {image!r} is not the resident's interpreter"
         elif not Path(image).name.lower().startswith('python'):
             return f'refused: its image {image!r} is not a Python interpreter'
-        if window is not None:
-            times = [wintypes.FILETIME() for _ in range(4)]
-            if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
-                return 'refused: its creation time could not be read'
-            created = (((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) - _EPOCH_AS_FILETIME) / 1e7
-            if not window[0] - _CREATED_SLACK_S <= created <= window[1] + _CREATED_SLACK_S:
-                return 'refused: it was created outside the session'
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+            return 'refused: its creation time could not be read'
+        created = (((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) - _EPOCH_AS_FILETIME) / 1e7
+        if not window[0] - _CREATED_SLACK_S <= created <= window[1] + _CREATED_SLACK_S:
+            return 'refused: it was created outside the session'
         if not kernel.TerminateProcess(handle, 1):
             return 'alive'
         return 'terminated' if kernel.WaitForSingleObject(handle, 10000) == 0 else 'alive'
