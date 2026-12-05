@@ -269,7 +269,9 @@ class Runner:
     def launch(self, session: paths.Session, home: Path) -> paths.Launch:
         """Start one session through the adapter. Every home the runner starts a session in loads the arm's rule,
         so a launch whose facts do not report the entry's hook timeout is refused, a setup error."""
+        began = time.time()
         launch = self.adapter.launch(session, home)
+        span = (began, time.time())
         value = launch.facts.get('hook_timeout_s')
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             raise homes.SetupError(
@@ -277,9 +279,10 @@ class Runner:
                 f'report no hook timeout: hook_timeout_s is {value!r}, not a number of seconds'
             )
         # A resident form: the runner allows the resident its time to exit, then ends one that outlived its session
-        # (through its own shutdown), so the next session finds its port free.
+        # (through its own shutdown), so the next session finds its port free. The span measured around the launch
+        # ties a resident to this session when the launch facts report no span of their own.
         if launch.facts.get('resident_trace'):
-            launch.facts['resident_lifecycle'] = paths.settle_resident(session.test_home, launch.facts)
+            launch.facts['resident_lifecycle'] = paths.settle_resident(session.test_home, launch.facts, span=span)
         return launch
 
     def open(self, cell: str, label: str, commands: list[str]) -> sessions.Opened:

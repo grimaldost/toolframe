@@ -409,7 +409,7 @@ def test_the_runner_ends_an_outliving_resident_after_each_session_and_keeps_its_
 
     seen = []
 
-    def settle(test_home, facts, allowance_s=paths.RESIDENT_ALLOWANCE_S):
+    def settle(test_home, facts, allowance_s=paths.RESIDENT_ALLOWANCE_S, *, span=None):
         seen.append((test_home, facts['resident_trace'], allowance_s))
         return {'outlived': 1, 'port_free': True}
 
@@ -420,6 +420,41 @@ def test_the_runner_ends_an_outliving_resident_after_each_session_and_keeps_its_
     assert launch.facts['resident_lifecycle'] == {'outlived': 1, 'port_free': True}
     plain = _launching_runner({'hook_timeout_s': 30}).launch(session, Path('h'))
     assert 'resident_lifecycle' not in plain.facts and len(seen) == 1
+
+
+class _TimedAdapter(_LaunchingAdapter):
+    """A stand-in adapter that notes the time its launch ran, and reports no span of its own in its facts."""
+
+    def __init__(self, facts):
+        super().__init__(facts)
+        self.launched = []
+
+    def launch(self, session, home):
+        import time
+
+        time.sleep(0.01)
+        self.launched.append(time.time())
+        time.sleep(0.01)
+        return super().launch(session, home)
+
+
+def test_the_runner_hands_the_resident_s_settling_the_session_span_it_measured(monkeypatch):
+    import types
+
+    spans = []
+
+    def settle(test_home, facts, allowance_s=paths.RESIDENT_ALLOWANCE_S, *, span=None):
+        spans.append(span)
+        return {'outlived': 0, 'port_free': True}
+
+    monkeypatch.setattr(paths, 'settle_resident', settle)
+    adapter = _TimedAdapter({'hook_timeout_s': 30, 'resident_trace': 'resident/trace.jsonl',
+                             'resident_python': 'C:/Users/me/venv/Scripts/python.exe'})
+    runner = object.__new__(refusal.Runner)
+    runner.__dict__.update(adapter=adapter, path_name='frame')
+    runner.launch(types.SimpleNamespace(test_home=Path('home')), Path('h'))
+    (span,), (launched,) = spans, adapter.launched
+    assert span is not None and span[0] <= launched <= span[1]
 
 
 def test_every_case_launch_of_the_runner_goes_through_its_hook_timeout_check():
