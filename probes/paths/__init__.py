@@ -168,29 +168,52 @@ class ShippedArm(Protocol):
 #
 # In a resident form a launch reports, in its facts, `resident_port` (Claude Code), `resident_pid` (the resident's
 # process id once ready, or None when it starts lazily, as in opencode, where its trace names it), `resident_trace`
-# (relative to the test home: one line per answered call, with the resident's `pid`) and `port_free`. After the
-# session the runner allows the resident `RESIDENT_ALLOWANCE_S` to exit, then ends one that outlived its session
-# through its own shutdown: a file `resident.stop`, beside the trace, holding its process id.
+# (relative to the test home: one line per answered call, with the resident's `pid`) and `port_free`; it may also
+# report `resident_python` (the interpreter the resident runs) and `launched_at` and `ended_at` (the session's span,
+# POSIX seconds). After the session the runner allows the resident `RESIDENT_ALLOWANCE_S` to exit. One that outlived
+# its session is asked to end through its own shutdown (a file `resident.stop`, beside the trace, holding its process
+# id); if it is still alive after that wait, the runner ends it by its recorded process id, only after checking that
+# the process is the session's resident: its id is named by the session's trace or start lines, its image is the
+# resident's interpreter (a Python interpreter when the facts name none), and it was created while the session ran.
 
 RESIDENT_ALLOWANCE_S = 10
+RESIDENT_STOP_WAIT_S = 10
 RESIDENT_STOP = 'resident.stop'
 RESIDENT_START = 'resident-start.jsonl'
 _SYNCHRONIZE = 0x00100000
+_TERMINATE = 0x0001
+_QUERY_LIMITED = 0x1000
+_EPOCH_AS_FILETIME = 116444736000000000
+_CREATED_SLACK_S = 2.0
+
+
+def _kernel():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.LPWSTR,
+                                                  ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetProcessTimes.argtypes = [ctypes.c_void_p, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+    return kernel
 
 
 def _wait(pid: int, milliseconds: int) -> bool:
     """Whether process `pid` is gone, waiting at most `milliseconds` for it."""
-    import ctypes
-
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel = _kernel()
     handle = kernel.OpenProcess(_SYNCHRONIZE, False, int(pid))
     if not handle:
         return True
     try:
-        return kernel.WaitForSingleObject(ctypes.c_void_p(handle), int(milliseconds)) == 0
+        return kernel.WaitForSingleObject(handle, int(milliseconds)) == 0
     finally:
-        kernel.CloseHandle(ctypes.c_void_p(handle))
+        kernel.CloseHandle(handle)
 
 
 def alive(pid: int) -> bool:
@@ -207,19 +230,93 @@ def wait_gone(pid: int, seconds: float) -> float | None:
             return None
 
 
-def end_resident(folder: Path, pid: int, allowance_s: float = RESIDENT_ALLOWANCE_S) -> dict:
-    """Allow the resident `pid` `allowance_s` to exit; if it outlived that, end it through its own shutdown (the stop
-    file in `folder`, the folder of its trace) and wait for it. Never by its process id from outside."""
+def _norm(path) -> str:
+    import os
+
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def interpreter_images(python) -> set[str]:
+    """The images a process running `python` can have: `python` itself and, for a venv's interpreter (which starts
+    its base interpreter as the process that runs the code), the base interpreter its `pyvenv.cfg` names."""
+    python = Path(python)
+    images = {_norm(python)}
+    for folder in (python.parent, python.parent.parent):
+        config = folder / 'pyvenv.cfg'
+        if not config.is_file():
+            continue
+        values = {}
+        for line in config.read_text(encoding='utf-8', errors='replace').splitlines():
+            key, sep, value = line.partition('=')
+            if sep:
+                values[key.strip().lower()] = value.strip()
+        if values.get('executable'):
+            images.add(_norm(values['executable']))
+        if values.get('home'):
+            images.add(_norm(Path(values['home']) / python.name))
+        break
+    return images
+
+
+def terminate_verified(pid: int, *, recorded: set[int] | None, python=None,
+                       window: tuple[float, float] | None = None) -> str:
+    """End process `pid` only when it is tied to the session: `recorded` (the process ids the session's trace and
+    start lines name) holds it, its image is one of `python`'s (`interpreter_images`; a Python interpreter's file
+    name when `python` is None), and it was created within `window` (the session's span, with a small slack).
+    Returns `terminated`, `alive` (it did not end), or `refused: <why>`; the checks and the end use one handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    if not recorded or int(pid) not in recorded:
+        return "refused: the session's trace and start lines do not name this process"
+    kernel = _kernel()
+    handle = kernel.OpenProcess(_TERMINATE | _QUERY_LIMITED | _SYNCHRONIZE, False, int(pid))
+    if not handle:
+        return 'refused: the process could not be opened'
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(32768)
+        image = buffer.value if kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)) else ''
+        if python is not None:
+            if not image or _norm(image) not in interpreter_images(python):
+                return f"refused: its image {image!r} is not the resident's interpreter"
+        elif not Path(image).name.lower().startswith('python'):
+            return f'refused: its image {image!r} is not a Python interpreter'
+        if window is not None:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                return 'refused: its creation time could not be read'
+            created = (((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) - _EPOCH_AS_FILETIME) / 1e7
+            if not window[0] - _CREATED_SLACK_S <= created <= window[1] + _CREATED_SLACK_S:
+                return 'refused: it was created outside the session'
+        if not kernel.TerminateProcess(handle, 1):
+            return 'alive'
+        return 'terminated' if kernel.WaitForSingleObject(handle, 10000) == 0 else 'alive'
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def end_resident(folder: Path, pid: int, allowance_s: float = RESIDENT_ALLOWANCE_S, *,
+                 stop_wait_s: float = RESIDENT_STOP_WAIT_S, recorded: set[int] | None = None, python=None,
+                 window: tuple[float, float] | None = None) -> dict:
+    """Allow the resident `pid` `allowance_s` to exit. One that outlived that is asked to end through its own
+    shutdown (the stop file in `folder`, the folder of its trace), and, if it is still alive after `stop_wait_s`,
+    ended by its process id once `terminate_verified` ties it to the session. `ended` says how it ended:
+    `exited`, `stop-file`, `terminated`, `alive` or `refused: <why>`."""
     gone_at = wait_gone(pid, allowance_s)
     if gone_at is not None:
-        return {'outlived': False, 'gone': True, 'gone_at': gone_at}
+        return {'outlived': False, 'gone': True, 'gone_at': gone_at, 'ended': 'exited'}
     stop = Path(folder) / RESIDENT_STOP
     stop.write_text(str(pid), encoding='utf-8')
     try:
-        gone_at = wait_gone(pid, 10)
+        gone_at = wait_gone(pid, stop_wait_s)
     finally:
         stop.unlink(missing_ok=True)
-    return {'outlived': True, 'gone': gone_at is not None, 'gone_at': gone_at}
+    if gone_at is not None:
+        return {'outlived': True, 'gone': True, 'gone_at': gone_at, 'ended': 'stop-file'}
+    ended = terminate_verified(pid, recorded=recorded, python=python, window=window)
+    gone_at = time.time() if ended == 'terminated' else None
+    return {'outlived': True, 'gone': gone_at is not None, 'gone_at': gone_at, 'ended': ended}
 
 
 def _jsonl(path: Path) -> list[dict]:
@@ -240,27 +337,38 @@ def _stamp(value: str) -> float:
     return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
 
 
-def settle_resident(test_home: Path, facts: dict, allowance_s: float = RESIDENT_ALLOWANCE_S) -> dict | None:
+def settle_resident(test_home: Path, facts: dict, allowance_s: float = RESIDENT_ALLOWANCE_S, *,
+                    stop_wait_s: float = RESIDENT_STOP_WAIT_S) -> dict | None:
     """After a session of a resident form: end every resident of the session that outlived it, and the session's
     lifecycle reading: `port_free`, `alive_after_sessionstart` and `gone_within_s` (Claude Code; None in opencode),
-    `outlived` (0 or 1) and the residents' process ids. None for a session that loads no resident."""
+    `outlived` (0 or 1), how the residents ended (`ended`), the signed time from the session's end to the resident's
+    exit (`gone_signed_s`, of which `gone_within_s` is the value clamped at 0), the resident's own exit stamp
+    (`exit_at`) and the residents' process ids. None for a session that loads no resident."""
     if not facts.get('resident_trace'):
         return None
     trace = Path(test_home) / facts['resident_trace']
     lines = _jsonl(trace)
-    started = [x for x in _jsonl(trace.parent / RESIDENT_START) if x.get('event') == 'ready']
+    start_lines = _jsonl(trace.parent / RESIDENT_START)
+    started = [x for x in start_lines if x.get('event') == 'ready']
+    recorded = {int(x['pid']) for x in [*lines, *started] if x.get('pid')}
     pids = [facts['resident_pid']] if facts.get('resident_pid') else []
     pids += sorted({x['pid'] for x in lines if x.get('pid')} - set(pids))
     ended_at = facts.get('ended_at') or time.time()
-    outlived, gone_within = 0, None
+    window = (facts['launched_at'], ended_at) if facts.get('launched_at') else None
+    outlived, gone_within, gone_signed, exit_at, hows = 0, None, None, None, []
     for pid in pids:
-        ended = end_resident(trace.parent, pid, max(0.0, allowance_s - (time.time() - ended_at)))
+        ended = end_resident(trace.parent, pid, max(0.0, allowance_s - (time.time() - ended_at)),
+                             stop_wait_s=stop_wait_s, recorded=recorded, python=facts.get('resident_python'),
+                             window=window)
         outlived += int(ended['outlived'])
+        hows.append(ended['ended'])
         if pid == facts.get('resident_pid') and ended['gone_at'] is not None:
-            exits = [_stamp(x['at']) for x in _jsonl(trace.parent / RESIDENT_START)
+            exits = [x['at'] for x in _jsonl(trace.parent / RESIDENT_START)
                      if x.get('event') == 'exit' and x.get('pid') == pid and x.get('at')]
-            gone = min([ended['gone_at'], *exits])
-            gone_within = round(max(0.0, gone - ended_at), 3)
+            exit_at = min(exits, key=_stamp) if exits else None
+            gone = min([ended['gone_at'], *(_stamp(x) for x in exits)])
+            gone_signed = round(gone - ended_at, 3)
+            gone_within = round(max(0.0, gone_signed), 3)
     claude = facts.get('resident_port') is not None
     alive_after = None
     if claude:
@@ -269,7 +377,9 @@ def settle_resident(test_home: Path, facts: dict, allowance_s: float = RESIDENT_
         alive_after = bool(ready.get('alive_at_return')) and returned is not None and any(
             x.get('pid') == ready.get('pid') and _stamp(x['time']) >= returned for x in lines if x.get('time'))
     return {'port_free': facts.get('port_free'), 'alive_after_sessionstart': alive_after,
-            'gone_within_s': gone_within if claude else None, 'outlived': min(outlived, 1), 'pids': pids}
+            'gone_within_s': gone_within if claude else None, 'outlived': min(outlived, 1), 'pids': pids,
+            'ended': ', '.join(dict.fromkeys(hows)) or None,
+            'gone_signed_s': gone_signed if claude else None, 'exit_at': exit_at if claude else None}
 
 
 def names() -> list[str]:

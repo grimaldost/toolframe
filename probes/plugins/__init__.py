@@ -405,7 +405,8 @@ class ProbeArm:
         config = json.loads(layout.resident_config(self).read_text(encoding='utf-8'))
         port = config.get('port') if self.harness == 'claude' else None
         return {'resident_port': port, 'resident_trace': RESIDENT_TRACE,
-                'port_free': port_free(port) if port is not None else None, 'resident_pid': None}
+                'port_free': port_free(port) if port is not None else None, 'resident_pid': None,
+                'resident_python': config.get('python')}
 
     def resident_evidence(self, session: Session, layout: Layout, facts: dict) -> dict[str, Path]:
         """After the session: the resident's process id once ready (Claude Code; opencode starts it lazily, and its
