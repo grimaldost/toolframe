@@ -316,3 +316,34 @@ def test_the_single_run_mode_hands_the_resident_s_settling_the_session_span_it_m
     run.one_session(tmp_path / 'run', 'r1', 'arm')
     (span,), (launched,) = run.stand_in['spans'], run.stand_in['launched']
     assert span is not None and span[0] <= launched <= span[1]
+
+
+# Every field the sample-line table names, beside the instrument's fields, on every line of the single-run mode;
+# `resident_tool_use_id` only on an arm line of a resident form.
+SAMPLE_LINE_FIELDS = {'toolframe_sha', 'start', 'ms', 'cold', 'reference', 'session', 'run', 'harness', 'latency_cell',
+                      'arm', 'loaded', 'excluded', 'round', 'position', 'session_cpu_busy', 'call_id',
+                      'cold_after_canary', 'excluded_why'}
+
+
+def test_every_single_run_sample_line_carries_every_field_of_the_sample_line_table(tmp_path, monkeypatch):
+    trace = [{'tool_use_id': f'c{i}', 'pid': 77} for i in range(8)]
+    run, _settled = stand_in_run(tmp_path, monkeypatch, RESIDENT_FACTS, trace)
+    arm, _launch = run.one_session(tmp_path / 'run', 'r1', 'arm')
+    reference, _launch = run.one_session(tmp_path / 'run', 'r1', 'reference')
+    for line in arm:
+        assert SAMPLE_LINE_FIELDS | {'resident_tool_use_id'} <= set(line), sorted(SAMPLE_LINE_FIELDS - set(line))
+    for line in reference:
+        assert SAMPLE_LINE_FIELDS <= set(line), sorted(SAMPLE_LINE_FIELDS - set(line))
+        assert 'resident_tool_use_id' not in line
+    for line in arm + reference:
+        assert line['round'] is None and line['position'] is None
+        assert isinstance(line['session_cpu_busy'], float) and 0.0 <= line['session_cpu_busy'] <= 1.0
+        assert line['cold_after_canary'] is False
+
+
+def test_a_baseline_single_run_marks_only_its_cold_arm_line_cold_after_canary(tmp_path, monkeypatch):
+    run, _settled = stand_in_run(tmp_path, monkeypatch, {'hook_timeout_s': 30}, [], label='baseline')
+    arm, _launch = run.one_session(tmp_path / 'run', 'r1', 'arm')
+    reference, _launch = run.one_session(tmp_path / 'run', 'r1', 'reference')
+    assert [x['cold_after_canary'] for x in arm] == [True] + [False] * 7
+    assert [x['cold_after_canary'] for x in reference] == [False] * 8

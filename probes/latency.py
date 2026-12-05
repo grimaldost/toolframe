@@ -532,6 +532,7 @@ class Run:
         timed = open_timed_session(self.settings, run_dir, self.out, self.harness, self.tool,
                                    f'lat-{self.arm.label}-{side[:3]}')
         launch, began = None, None
+        before = system_times()
         try:
             home = self.arm.home(timed.session, self.cell) if side == 'arm' else self.arm.reference(timed.session, self.cell)
             began = time.time()
@@ -542,6 +543,7 @@ class Run:
             (timed.session.evidence / 'stub-timing.json').write_text(json.dumps(timed.stub.timing) + '\n',
                                                                      encoding='utf-8')
         returned = time.time()
+        busy = busy_fraction(before, system_times())
         facts = launch.facts if launch is not None else {}
         settled = settle_session(facts, timed.session.test_home, side, (began, returned))
         if settled is not None:
@@ -554,10 +556,16 @@ class Run:
         samples = session_samples(log, timed.stub.timing, WIRE[self.harness], timed.conversation, CALLS)
         if samples is None:
             return None, launch
+        # The instrument's fields, as the schedule mode writes them: a single run belongs to no round.
         common = {'toolframe_sha': self.sha, 'reference': side == 'reference', 'session': timed.session.folder.name,
                   'run': run_id, 'harness': self.harness, 'latency_cell': self.cell, 'arm': self.arm.label,
-                  'loaded': self.arm.loaded, 'invocation': launch.invocation}
-        return mark_samples([{**common, **sample} for sample in samples], facts, timed.session.test_home, side), launch
+                  'loaded': self.arm.loaded, 'round': None, 'position': None, 'invocation': launch.invocation,
+                  'session_cpu_busy': busy}
+        out = []
+        for line in mark_samples([{**common, **sample} for sample in samples], facts, timed.session.test_home, side):
+            line['cold_after_canary'] = self.arm.label == 'baseline' and side == 'arm' and line['cold']
+            out.append(line)
+        return out, launch
 
     def resident_extra(self) -> dict:
         """In a resident form, the count of residents the run ended after their allowance (null in other forms)."""
