@@ -103,6 +103,37 @@ def test_a_process_created_outside_the_session_is_never_ended(tmp_path):
         stand_in.close()
 
 
+def test_a_process_whose_id_the_resident_recorded_as_its_own_exit_is_never_ended(tmp_path):
+    """The resident exited and wrote its exit line; a process that later holds the same id (the stand-in here: named
+    in the trace, of the resident's interpreter, created inside the span) is not the resident."""
+    stand_in = StandInResident()
+    try:
+        exit_line = {'event': 'exit', 'pid': stand_in.pid, 'at': datetime.now(timezone.utc).isoformat()}
+        home = session_home(tmp_path, [stand_in.pid], [exit_line])
+        settled = paths.settle_resident(home, facts_for(stand_in), allowance_s=0.3, stop_wait_s=0.3)
+        assert settled['outlived'] == 1
+        assert settled['ended'] == 'refused: the resident recorded its own exit'
+        assert paths.alive(stand_in.pid)
+    finally:
+        stand_in.close()
+
+
+def test_a_process_created_after_the_session_ended_is_never_ended_even_within_the_slack(tmp_path):
+    """A resident is never created after its session ends, so the creation check has no slack at the window's end."""
+    began = time.time()
+    ended_at = time.time()
+    time.sleep(0.5)
+    stand_in = StandInResident()
+    try:
+        assert stand_in.launched_at - ended_at < paths._CREATED_SLACK_S
+        ended = paths.end_resident(tmp_path, stand_in.pid, allowance_s=0.2, stop_wait_s=0.2,
+                                   recorded={stand_in.pid}, python=sys.executable, window=(began, ended_at))
+        assert ended['ended'].startswith('refused') and 'created' in ended['ended']
+        assert paths.alive(stand_in.pid)
+    finally:
+        stand_in.close()
+
+
 def test_a_resident_probe_plugin_s_launch_names_the_interpreter_its_resident_runs(tmp_path, craft):
     from types import SimpleNamespace
 

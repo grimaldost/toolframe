@@ -175,8 +175,9 @@ class ShippedArm(Protocol):
 # id); if it is still alive after that wait, the runner ends it by its recorded process id, only after checking that
 # the process is the session's resident: its id is named by the session's trace or start lines, its image is the
 # resident's interpreter (a Python interpreter when the facts name none), and it was created while the session ran
-# (the span the facts report, else the span the runner measured around the launch). A process that no span ties to
-# the session is never ended, whatever interpreter it runs.
+# (the span the facts report, else the span the runner measured around the launch), and the resident's start file
+# holds no exit line of its own for that id (a live process with the id of a resident that recorded its exit reuses
+# the id). A process that no span ties to the session is never ended, whatever interpreter it runs.
 
 RESIDENT_ALLOWANCE_S = 10
 RESIDENT_STOP_WAIT_S = 10
@@ -264,7 +265,8 @@ def terminate_verified(pid: int, *, recorded: set[int] | None, python=None,
                        window: tuple[float, float] | None = None) -> str:
     """End process `pid` only when it is tied to the session: `recorded` (the process ids the session's trace and
     start lines name) holds it, its image is one of `python`'s (`interpreter_images`; a Python interpreter's file
-    name when `python` is None), and it was created within `window` (the session's span, with a small slack). With
+    name when `python` is None), and it was created within `window` (the session's span, with a small slack before
+    its start and none after its end, since a resident is never created after its session ends). With
     no `window` it is refused whatever `python` says: an interpreter may be shared with other processes of the
     machine, so only the creation time ties a process to the session. Returns `terminated`, `alive` (it did not end),
     or `refused: <why>`; the checks and the end use one handle."""
@@ -292,7 +294,7 @@ def terminate_verified(pid: int, *, recorded: set[int] | None, python=None,
         if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
             return 'refused: its creation time could not be read'
         created = (((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) - _EPOCH_AS_FILETIME) / 1e7
-        if not window[0] - _CREATED_SLACK_S <= created <= window[1] + _CREATED_SLACK_S:
+        if not window[0] - _CREATED_SLACK_S <= created <= window[1]:
             return 'refused: it was created outside the session'
         if not kernel.TerminateProcess(handle, 1):
             return 'alive'
@@ -306,7 +308,8 @@ def end_resident(folder: Path, pid: int, allowance_s: float = RESIDENT_ALLOWANCE
                  window: tuple[float, float] | None = None) -> dict:
     """Allow the resident `pid` `allowance_s` to exit. One that outlived that is asked to end through its own
     shutdown (the stop file in `folder`, the folder of its trace), and, if it is still alive after `stop_wait_s`,
-    ended by its process id once `terminate_verified` ties it to the session. `ended` says how it ended:
+    ended by its process id once `terminate_verified` ties it to the session, unless the resident's start file in
+    `folder` records its own exit under that id (refused: the live process reuses the id). `ended` says how it ended:
     `exited`, `stop-file`, `terminated`, `alive` or `refused: <why>`."""
     gone_at = wait_gone(pid, allowance_s)
     if gone_at is not None:
@@ -319,6 +322,10 @@ def end_resident(folder: Path, pid: int, allowance_s: float = RESIDENT_ALLOWANCE
         stop.unlink(missing_ok=True)
     if gone_at is not None:
         return {'outlived': True, 'gone': True, 'gone_at': gone_at, 'ended': 'stop-file'}
+    if _recorded_exit(Path(folder) / RESIDENT_START, pid):
+        # The resident wrote its own exit: a live process with that id now is another one that reuses it.
+        return {'outlived': True, 'gone': False, 'gone_at': None,
+                'ended': 'refused: the resident recorded its own exit'}
     ended = terminate_verified(pid, recorded=recorded, python=python, window=window)
     gone_at = time.time() if ended == 'terminated' else None
     return {'outlived': True, 'gone': gone_at is not None, 'gone_at': gone_at, 'ended': ended}
@@ -336,6 +343,19 @@ def _jsonl(path: Path) -> list[dict]:
         except ValueError:
             continue
     return found
+
+
+def _recorded_exit(start_file: Path, pid: int) -> bool:
+    """Whether the resident's start file holds an `exit` line for process `pid`."""
+    for line in _jsonl(start_file):
+        if line.get('event') != 'exit':
+            continue
+        try:
+            if int(line.get('pid')) == int(pid):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def _stamp(value: str) -> float:
