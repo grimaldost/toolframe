@@ -16,7 +16,7 @@ through PowerShell, and the venv exec form), one session per cell: `command -v p
 (denied), then `pip --version` (let through), and writes one record per session with its `form`.
 
 `table-check` writes `<prefix>-table-check`, the cells of the expected-outcomes table a case-3 record of the task's
-folder contradicts. `form-rule` applies spec §9's form rule and writes `<prefix>-form-rule`: per path, its outcome
+folder contradicts. `form-rule` applies the form rule of the replicate noise model and writes `<prefix>-form-rule`: per path, its outcome
 (`form`, `no form` or `no verdict`), the form it ships, the form the rule stopped at, the hook timeout, and, for each
 form, whether the budget is met and whether the failure cases hold. It reads the cell records (`run` `pooled`) of the
 task's folder and the case-3 records of `TOOLFRAME_RECORDS/pr03/` and `TOOLFRAME_RECORDS/pr08/`. Each run notes its
@@ -57,7 +57,7 @@ HOOKEXEC_ARMS = ('cc-shell-bash', 'cc-shell-powershell', 'cc-frame-venv', 'cc-br
 SHELL_NOTE = {'shell-git-bash': re.compile(r'^bash=\S+'), 'shell-powershell': re.compile(r'^ps=\S+')}
 
 
-# ---- the form rule (spec §9)
+# ---- the form rule of the replicate noise model
 
 
 def _cells_of(cells: list[dict], path: str, form: str) -> dict[str, dict]:
@@ -65,10 +65,10 @@ def _cells_of(cells: list[dict], path: str, form: str) -> dict[str, dict]:
 
 
 def failure_records(breakages: list[dict], path: str, form: str) -> list[dict]:
-    """The failure cases a path's form is judged on: for the resident form, rows 9 to 13 of P8's records; for the
-    frame's venv exec and `uv run` forms, rows 5 and 6 of P8's records (run again on the updated forms) and the other
-    rows of §3 from P3's; for the bridge's, every row of §3 from P3's. Each record carries `_source` (`pr03` or
-    `pr08`)."""
+    """The failure cases a path's form is judged on: for the resident form, rows 9 to 13 of the records in `pr08/`;
+    for the frame's venv exec and `uv run` forms, rows 5 and 6 of the records in `pr08/` (run again on the updated
+    forms) and the other rows of 1 to 8 from the records in `pr03/`; for the bridge's, every row of 1 to 8 from the
+    records in `pr03/`. Each record carries `_source` (`pr03` or `pr08`, the folder it was read from)."""
     found = []
     for b in breakages:
         if b.get('path') != path or b.get('form') != form or b.get('control') or b.get('case') != 3:
@@ -86,7 +86,7 @@ def failure_records(breakages: list[dict], path: str, form: str) -> list[dict]:
 
 
 def decide_form(cell_records: list[dict], breakages: list[dict]) -> dict:
-    """§9's form rule: each path ships the first form, in the order venv exec, `uv run`, resident, that meets the
+    """The form rule: each path ships the first form, in the order venv exec, `uv run`, resident, that meets the
     budget (the upper end of the two-level interval of the warm added p95 at most 250 ms in the rule-alone cells of
     both harnesses) and in which every failure case holds (no breakage let the command run); the rule stops at a
     form whose cell reads "no verdict for this form". A path's hook timeout is the whole seconds of three times the
@@ -333,8 +333,8 @@ def task_records(folder: Path, root: Path) -> list[dict]:
 
 
 def form_rule() -> int:
-    """Write `<prefix>-form-rule` from the cell records of the task's folder and the case-3 records of P3's and P8's
-    folders. Exits 0 when both paths name a form, 1 otherwise (the owner decides)."""
+    """Write `<prefix>-form-rule` from the cell records of the task's folder and the case-3 records of the `pr03/` and
+    `pr08/` folders. Exits 0 when both paths name a form, 1 otherwise (the owner decides)."""
     settings = homes.settings()
     task = homes.task_of(settings.probe_root)
     prefix = homes.probe_prefix(task)

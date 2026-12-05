@@ -51,6 +51,28 @@ def test_the_isolation_section_says_the_wsl_launchers_stay_reachable():
     assert 'only the scripted commands run' in section
 
 
+SECTION_MARK = chr(0xA7)
+CITATION = re.compile(SECTION_MARK + r'|\bP[0-9]{1,2}\b')
+
+
+def test_no_code_cites_an_unpublished_document_s_sections_or_task_names():
+    """Docstrings, comments and help text describe a rule in place, never by a section mark or a task name of a
+    document the public reader cannot see."""
+    found = []
+    for path in tracked_files():
+        if path.suffix not in ('.py', '.js', '.toml') or 'payloads' in path.parts or not path.is_file():
+            continue
+        for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            if CITATION.search(line):
+                found.append(f'{path.relative_to(REPO).as_posix()}:{number}: {line.strip()}')
+    assert found == []
+
+
+def test_the_citation_scan_sees_a_section_mark_and_a_task_name():
+    assert CITATION.search(f'as spec {SECTION_MARK}9 says') and CITATION.search('P' + "8's records")
+    assert not CITATION.search('the pr08/ folder') and not CITATION.search('PATH=1')
+
+
 def test_the_control_scan_sees_a_backspace(tmp_path):
     assert CONTROL.search(b'rf\'\x08{name}\x08\'')
     assert CONTROL.search(b'line\rmore')

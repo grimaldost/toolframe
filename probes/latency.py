@@ -24,7 +24,8 @@ percentile-bootstrap 95% interval of each added p95 (10000 resamples of each set
 (`TOOLFRAME_RECORDS/<task>/latency/windows.jsonl`). Exits 0 when the record passes, 1 when it does not, 2 on a setup
 error.
 
-The schedule mode runs the replicate noise model (spec §8 and §9), with its statistics in `probes/noise.py`:
+The schedule mode runs the replicate noise model (runs of sessions in measurement rounds, read with a pooled
+estimator and a two-level bootstrap), with its statistics in `probes/noise.py`:
 
 - `--schedule <schedule file>`, the runner: runs the schedule, or what remains of it, in this process: the scheduled
   rounds in their drawn order with the floor cell first and `gap_minutes` between rounds, then a redo block of every
@@ -1650,7 +1651,7 @@ def idle_reading(settings: homes.Settings) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Measure the added latency per tool call of one arm, or run a '
                                                  'schedule of the replicate noise model.')
-    parser.add_argument('--schedule', help='run this schedule file (spec §9)')
+    parser.add_argument('--schedule', help='run this schedule file of the replicate noise model')
     parser.add_argument('--cell-records', help='write the records of this schedule file')
     parser.add_argument('--idle-reading', action='store_true', help='read each instrument signal on the idle machine')
     parser.add_argument('--harness', choices=record.HARNESSES)
