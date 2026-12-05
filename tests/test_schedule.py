@@ -762,7 +762,7 @@ def test_an_opencode_resident_cell_record_says_its_start_falls_in_the_cold_sampl
     assert 'session_start_note' not in cc and 'resident_start_ms' not in cc
 
 
-# ---- the lifecycle records of P8's smoke layout from files that carry only the pinned fields
+# ---- the resident-lifecycle records, from files that carry only the pinned fields and from the runner's own lines
 
 
 LIFECYCLE_CELLS = [{'harness': 'claude', 'latency_cell': 'rule-alone', 'plugin': 'cc-frame-res'},
