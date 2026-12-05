@@ -108,6 +108,8 @@ if os.name == 'nt':
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
     _k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                 ctypes.POINTER(wintypes.DWORD)]
+    _k32.GetCurrentProcess.restype = wintypes.HANDLE
+    _k32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
 
 
 def process_table() -> dict[int, tuple[int, str]]:
@@ -286,6 +288,29 @@ def watch(stop: Path, harness_pid: int | None) -> None:
             pass
 
 
+def created_at() -> float | None:
+    """This process's creation time, POSIX seconds, from GetProcessTimes; None when it cannot be read."""
+    if os.name != 'nt':
+        return None
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not _k32.GetProcessTimes(_k32.GetCurrentProcess(), *[ctypes.byref(t) for t in times]):
+        return None
+    return (((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) - 116444736000000000) / 1e7
+
+
+def note_start(folder: Path, harness: str) -> None:
+    """Note, beside the trace, a resident that a plugin started lazily (opencode, at the first shell call): its
+    process id and its own start time, from its process's creation to ready, which falls in that call's sample."""
+    created = created_at()
+    line = {'event': 'ready', 'harness': harness, 'pid': os.getpid(), 'at': now(),
+            'start_ms': None if created is None else round((time.time() - created) * 1000, 3)}
+    try:
+        with open(folder / START, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps(line) + '\n')
+    except OSError:
+        pass
+
+
 def ready(line: dict) -> None:
     sys.stdout.write(json.dumps(line) + '\n')
     sys.stdout.flush()
@@ -366,6 +391,7 @@ def serve_stdio(config: dict, decide_factory) -> int:
         ready({'ready': False, 'error': f'{TAG} the rule could not be loaded ({type(error).__name__}: {error})'})
         return 1
     threading.Thread(target=watch, args=(trace_path(config).parent / STOP, None), daemon=True).start()
+    note_start(trace_path(config).parent, 'opencode')
     ready({'ready': True, 'pid': os.getpid()})
     for line in sys.stdin:
         if not line.strip():

@@ -81,7 +81,7 @@ class Folder:
 
     def run(self, cell: dict, *, run: str, start: float, round_=None, position=None, redo_of=None, kind='scheduled',
             block=None, sessions=2, arm_ms=300.0, ref_ms=100.0, busy_before=0.05, busy_after=0.05, power='online',
-            end=True, resident=False, pip_denied=True, pinned=False, spread=1.0) -> float:
+            end=True, resident=False, pip_denied=True, pinned=False, spread=1.0, arm_extra=None) -> float:
         """Write one run's lines (a quiet window of 10 s before `start`, sessions alternating arm, reference,
         reference, arm) and its env.json; the time after its run-end line. With `pinned`, the run lines, the sample
         lines and the env.json carry the pinned fields only (no `kind`, no `block`, no invocation, no run facts)."""
@@ -119,6 +119,8 @@ class Folder:
                 if not pinned:
                     line.update(invocation=invocation, session_start_ms=900.0 if side == 'arm' else 800.0,
                                 pip_denied=pip_denied if side == 'arm' else False)
+                if arm_extra and side == 'arm':
+                    line.update(arm_extra)
                 if resident and side == 'arm':
                     line['resident_tool_use_id'] = call
                     if not pinned:
@@ -733,3 +735,27 @@ def test_the_records_report_each_run_s_failed_sessions(tmp_path, monkeypatch):
     assert found['p8-latency-claude-rule-alone-plugin-cc-frame-venv--1.json']['failed_sessions'] == 2
     assert found['p8-latency-claude-rule-alone-plugin-cc-frame-venv--2.json']['failed_sessions'] == 0
     assert found['p8-latency-claude-rule-alone-plugin-cc-frame-venv-pooled--1.json']['failed_sessions'] == 2
+
+
+def test_an_opencode_resident_cell_record_says_its_start_falls_in_the_cold_sample(tmp_path, monkeypatch):
+    cells = [{'harness': 'opencode', 'latency_cell': 'rule-alone', 'plugin': 'oc-frame-res'},
+             {'harness': 'claude', 'latency_cell': 'rule-alone', 'plugin': 'cc-frame-res'}]
+    schedule, folder, path = make_schedule(tmp_path, monkeypatch, cells=cells)
+    folder.sha = head_sha()
+    t = 0.0
+    for round_ in (1, 2):
+        start = t + (100 if round_ > 1 else 0)
+        t = folder.floor(round_, start)
+        for position, index in enumerate(order(5, round_, cells), 1):
+            t = folder.run(cells[index], run=f'r{round_}-c{index}', start=t + 10, round_=round_, position=position,
+                           resident=True, arm_extra={'resident_start_ms': 100.0 + 10 * round_} if index == 0 else None)
+        schedule.append_entry({'round': round_, 'kind': 'scheduled', 'start': at(start), 'end': at(t)})
+    folder.defender([(-60, t + 10, 'on')])
+    proc = run_command(tmp_path, 'probes/latency.py', '--cell-records', str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    found = records_of(folder.out)
+    oc = found['p8-latency-opencode-rule-alone-plugin-oc-frame-res-pooled--1.json']
+    assert 'cold sample' in oc['session_start_note']
+    assert oc['resident_start_ms'] == {'p50': 110.0, 'p95': 120.0}
+    cc = found['p8-latency-claude-rule-alone-plugin-cc-frame-res-pooled--1.json']
+    assert 'session_start_note' not in cc and 'resident_start_ms' not in cc

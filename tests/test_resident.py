@@ -364,6 +364,20 @@ def test_the_opencode_resident_answers_one_json_line_per_request_matched_by_id(t
     assert [x['tool_use_id'] for x in trace_lines(env)] == ['call_1', 'call_2']
 
 
+def test_the_opencode_resident_notes_its_own_start_time_beside_its_trace(tmp_path, craft):
+    arm, layout = build(tmp_path, 'oc-frame-res', craft)
+    env = env_for(tmp_path)
+    proc = stdio(arm, layout, env)
+    try:
+        ready = json.loads(proc.stdout.readline())
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+    line = start_record(env)
+    assert line['event'] == 'ready' and line['pid'] == ready['pid'] and line['harness'] == 'opencode'
+    assert 0 < line['start_ms'] < 60_000
+
+
 def test_row_nine_armed_ends_the_resident_after_the_request_it_counts(tmp_path, craft):
     arm, layout = build(tmp_path, 'oc-frame-res', craft)
     env, cwd = env_for(tmp_path), workdir(tmp_path)
