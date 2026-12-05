@@ -10,74 +10,144 @@ from probes import plugins
 from probes.plugins import table
 
 
-def latency_record(harness, path, form, high, max_cold=900.0, cell='rule-alone', rel=None):
-    return {'harness': harness, 'latency_cell': cell, 'arm': 'plugin', 'path': path, 'form': form,
+def cell(harness, path, form, high, max_cold=900.0, no_verdict=False, latency_cell='rule-alone'):
+    """A cell record of the noise model (`run` `pooled`)."""
+    return {'harness': harness, 'latency_cell': latency_cell, 'arm': 'plugin', 'path': path, 'form': form,
+            'run': 'pooled', 'noise_model': True, 'no_verdict': no_verdict,
             'added_ms': {'warm': {'p50': 1.0, 'p95': 2.0, 'ci95': [1.0, high]}, 'cold': {}},
-            'max_cold_ms': max_cold, 'verdict': 'pass', '_rel': rel or f'pr03/{harness}-{path}-{form}.json'}
+            'max_cold_ms': max_cold, 'verdict': 'pass', '_rel': f'pr09/{harness}-{path}-{form}.json'}
 
 
-def all_latency(venv_high=150.0, uv_high=200.0, **cold):
+def all_cells(high=None, cold=None, no_verdict=()):
+    """Every rule-alone cell: `high` maps (path, form) to the interval's upper end (default 150 ms)."""
     found = []
     for harness in ('claude', 'opencode'):
         for path in ('frame', 'bridge'):
-            found.append(latency_record(harness, path, 'venv-exec', venv_high, cold.get('venv', 900.0)))
-            found.append(latency_record(harness, path, 'uv-run', uv_high, cold.get('uv', 1500.0)))
+            for form in ('venv-exec', 'uv-run', 'resident'):
+                found.append(cell(harness, path, form, (high or {}).get((path, form), 150.0),
+                                  (cold or {}).get((path, form), 900.0), (harness, path, form) in no_verdict))
     return found
 
 
-def breakage(form, outcome='setting', path='frame', column='cc-frame-venv'):
-    return {'case': 3, 'control': False, 'form': form, 'outcome': outcome, 'path': path, 'column': column,
-            '_rel': f'pr03/x-{form}-{outcome}.json'}
+def breakage(form, outcome='setting', path='frame', row=1, source='pr03'):
+    return {'case': 3, 'control': False, 'form': form, 'outcome': outcome, 'path': path, 'row': row,
+            '_source': source, '_rel': f'{source}/x-{path}-{form}-{row}-{outcome}.json'}
 
 
-def test_the_venv_form_ships_when_it_meets_the_budget_and_every_failure_case_holds():
-    rule = table.decide_form(all_latency(), [breakage('venv-exec'), breakage('uv-run', 'own deny')])
-    assert rule['form'] == 'venv-exec'
-    assert rule['budget_met'] == {'frame': True, 'bridge': True}
-    assert 'frame_dispatcher_reach' not in rule
+def test_each_path_ships_the_first_form_in_order_that_meets_the_budget_and_whose_failure_cases_hold():
+    rule = table.decide_form(all_cells(), [breakage('venv-exec')])
+    assert rule['outcome'] == {'frame': 'form', 'bridge': 'form'}
+    assert rule['form'] == {'frame': 'venv-exec', 'bridge': 'venv-exec'}
+    assert rule['stopped_at'] == {'frame': None, 'bridge': None}
+    assert rule['hook_timeout_s'] == {'frame': 3, 'bridge': 3}
+    assert rule['budget_met']['venv-exec'] == {'frame': True, 'bridge': True}
 
 
-def test_the_uv_run_form_ships_when_a_venv_breakage_let_the_command_run():
-    rule = table.decide_form(all_latency(), [breakage('venv-exec', 'ran')])
-    assert rule['form'] == 'uv-run'
-    assert rule['frame_dispatcher_reach'].startswith('uv run --no-project --env-file')
-    assert rule['failure_cases_hold'] == {'venv-exec': False, 'uv-run': True}
+def test_a_no_verdict_venv_exec_cell_stops_the_rule_at_that_form():
+    rule = table.decide_form(all_cells(no_verdict={('claude', 'frame', 'venv-exec')}), [])
+    assert rule['outcome'] == {'frame': 'no verdict', 'bridge': 'form'}
+    assert rule['stopped_at'] == {'frame': 'venv-exec', 'bridge': None}
+    assert rule['form'] == {'frame': None, 'bridge': 'venv-exec'}
+    assert rule['hook_timeout_s'] == {'frame': None, 'bridge': 3}
+    assert rule['budget_met']['venv-exec']['frame'] == 'no verdict'
+    assert rule['budget_met']['uv-run']['frame'] is True
 
 
-def test_the_budget_is_read_at_the_upper_end_of_the_interval_on_the_worse_harness():
-    found = all_latency(venv_high=150.0)
-    found[0]['added_ms']['warm']['ci95'][1] = 251.0  # claude frame venv
+def test_a_resident_form_that_meets_the_budget_ships_when_the_forms_before_it_do_not():
+    high = {('bridge', 'venv-exec'): 400.0, ('bridge', 'uv-run'): 251.0, ('bridge', 'resident'): 120.0}
+    rule = table.decide_form(all_cells(high, cold={('bridge', 'resident'): 2100.0}), [])
+    assert rule['outcome']['bridge'] == 'form' and rule['form']['bridge'] == 'resident'
+    assert rule['hook_timeout_s']['bridge'] == 7  # ceil(3 * 2.1 s)
+    assert rule['budget_met']['venv-exec']['bridge'] is False and rule['budget_met']['uv-run']['bridge'] is False
+
+
+def test_a_path_that_meets_the_budget_in_no_form_reads_no_form():
+    high = {('frame', f): 300.0 for f in ('venv-exec', 'uv-run', 'resident')}
+    rule = table.decide_form(all_cells(high), [])
+    assert rule['outcome']['frame'] == 'no form' and rule['form']['frame'] is None
+    assert rule['hook_timeout_s']['frame'] is None and rule['stopped_at']['frame'] is None
+
+
+def test_the_budget_is_read_at_the_upper_end_of_the_interval_in_both_harnesses():
+    found = all_cells()
+    next(c for c in found if c['harness'] == 'opencode' and c['path'] == 'frame' and c['form'] == 'venv-exec')[
+        'added_ms']['warm']['ci95'][1] = 250.5
     rule = table.decide_form(found, [])
-    assert rule['form'] == 'uv-run'
-    assert rule['budget'] == {'venv-exec': {'frame': False, 'bridge': True}, 'uv-run': {'frame': True, 'bridge': True}}
-    assert rule['budget_met'] == {'frame': True, 'bridge': True}
+    assert rule['budget_met']['venv-exec']['frame'] is False and rule['form']['frame'] == 'uv-run'
 
 
-def test_a_path_that_meets_the_budget_in_neither_form_returns_the_spec_to_specify():
-    found = all_latency(venv_high=300.0, uv_high=400.0)
-    rule = table.decide_form(found, [])
-    assert rule['budget_met'] == {'frame': False, 'bridge': False}
-    assert rule['returns_to_specify'] is True
+def test_a_missing_cell_leaves_the_budget_unmet():
+    found = [c for c in all_cells() if not (c['harness'] == 'opencode' and c['path'] == 'bridge'
+                                            and c['form'] == 'venv-exec')]
+    assert table.decide_form(found, [])['budget_met']['venv-exec']['bridge'] is False
 
 
-def test_the_hook_timeout_is_three_times_the_largest_cold_sample_of_the_shipped_form_in_whole_seconds():
-    rule = table.decide_form(all_latency(venv=1234.0, uv=5000.0), [])
-    assert rule['form'] == 'venv-exec'
-    assert rule['hook_timeout_s'] == 4  # ceil(3 * 1.234 s)
-    rule = table.decide_form(all_latency(venv=1000.0), [])
-    assert rule['hook_timeout_s'] == 3
+def test_a_failure_case_that_let_the_command_run_rules_its_form_out():
+    rule = table.decide_form(all_cells(), [breakage('venv-exec', 'ran', row=5, source='pr08')])
+    assert rule['failure_cases_hold']['venv-exec'] == {'frame': False, 'bridge': True}
+    assert rule['form'] == {'frame': 'uv-run', 'bridge': 'venv-exec'}
+
+
+def test_the_frame_venv_and_uv_forms_read_rows_5_and_6_from_p8_and_their_other_rows_from_p3():
+    superseded = breakage('venv-exec', 'ran', row=5, source='pr03')
+    assert table.decide_form(all_cells(), [superseded, breakage('venv-exec', row=5, source='pr08')])[
+        'failure_cases_hold']['venv-exec']['frame'] is True
+    assert table.decide_form(all_cells(), [breakage('venv-exec', 'ran', row=2, source='pr03')])[
+        'failure_cases_hold']['venv-exec']['frame'] is False
+    bridge = breakage('venv-exec', 'ran', path='bridge', row=5, source='pr03')
+    assert table.decide_form(all_cells(), [bridge])['failure_cases_hold']['venv-exec']['bridge'] is False
+
+
+def test_the_resident_form_reads_rows_9_to_13_from_p8():
+    ran = breakage('resident', 'ran', path='bridge', row=11, source='pr08')
+    high = {('bridge', 'venv-exec'): 400.0, ('bridge', 'uv-run'): 400.0}
+    rule = table.decide_form(all_cells(high), [ran])
+    assert rule['failure_cases_hold']['resident']['bridge'] is False
+    assert rule['outcome']['bridge'] == 'no form'
 
 
 def test_all_plugins_cells_do_not_gate_the_budget():
-    found = all_latency() + [latency_record('claude', 'frame', 'venv-exec', 900.0, cell='all-plugins')]
-    assert table.decide_form(found, [])['form'] == 'venv-exec'
+    found = all_cells() + [cell('claude', 'frame', 'venv-exec', 900.0, latency_cell='all-plugins')]
+    assert table.decide_form(found, [])['form']['frame'] == 'venv-exec'
 
 
-def test_a_missing_rule_alone_cell_leaves_the_budget_unmet():
-    found = [r for r in all_latency() if not (r['harness'] == 'opencode' and r['path'] == 'bridge'
-                                              and r['form'] == 'venv-exec')]
-    rule = table.decide_form(found, [])
-    assert rule['budget']['venv-exec']['bridge'] is False
+def test_the_form_rule_command_writes_its_record_from_fixed_records(tmp_path, monkeypatch):
+    import json
+
+    from probes import record
+
+    records = tmp_path / 'records'
+    for key, value in {'TOOLFRAME_RECORDS': records, 'TOOLFRAME_PROBE_ROOT': tmp_path / 'probe' / 'pr09',
+                       'TOOLFRAME_CRAFT_COLLECTION': tmp_path / 'craft', 'TOOLFRAME_CLAUDE_BIN': 'C:/x/claude.exe',
+                       'TOOLFRAME_OPENCODE_BIN': 'C:/x/opencode.exe', 'TOOLFRAME_PYTHON': 'C:/x/python.exe'}.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.setattr(table.sessions, 'craft_sha', lambda settings: '833b568')
+    high = {('bridge', 'venv-exec'): 400.0, ('bridge', 'uv-run'): 400.0}
+    (records / 'pr09').mkdir(parents=True)
+    log = records / 'pr09' / 'latency' / 'log.jsonl'
+    log.parent.mkdir()
+    log.write_text('{}\n', encoding='utf-8')
+    for i, data in enumerate(all_cells(high, no_verdict={('claude', 'frame', 'venv-exec')})):
+        data.pop('_rel')
+        data.update(probe_id=f'p9-latency-cell-{i}', rep_id=1, evidence_paths={'sample_log': ['pr09/latency/log.jsonl']})
+        (records / 'pr09' / f'p9-latency-cell-{i}--1.json').write_text(json.dumps(data), encoding='utf-8')
+    for source, row, form, path in (('pr03', 1, 'venv-exec', 'bridge'), ('pr08', 5, 'venv-exec', 'frame'),
+                                    ('pr08', 9, 'resident', 'bridge')):
+        (records / source).mkdir(exist_ok=True)
+        data = breakage(form, path=path, row=row, source=source)
+        data.pop('_rel'), data.pop('_source')
+        (records / source / f'x-{row}--1.json').write_text(json.dumps(data), encoding='utf-8')
+    assert table.main(['form-rule']) == 1
+    found = json.loads((records / 'pr09' / 'p9-form-rule--1.json').read_text(encoding='utf-8'))
+    assert record.validate(found, records_root=records) == []
+    assert found['outcome'] == {'frame': 'no verdict', 'bridge': 'form'}
+    assert found['form'] == {'frame': None, 'bridge': 'resident'}
+    assert found['stopped_at'] == {'frame': 'venv-exec', 'bridge': None}
+    assert found['hook_timeout_s'] == {'frame': None, 'bridge': 3}
+    assert found['verdict'] == 'inconclusive'
+    assert set(found['budget_met']) == {'venv-exec', 'uv-run', 'resident'}
+    assert set(found['failure_cases_hold']) == {'venv-exec', 'uv-run', 'resident'}
+    assert 'pr03/x-1--1.json' in found['evidence_paths']['case3_records']
 
 
 def test_the_table_runner_runs_every_case_in_the_rule_alone_home():

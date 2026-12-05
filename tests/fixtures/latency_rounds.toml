@@ -1,0 +1,40 @@
+# A schedule file kept in the repository for the tests of the cell-record and difference commands
+# (tests/test_schedule.py). Its `rounds` are as the runner writes them, for logs the test writes at these times.
+seed = 7
+threshold = 0.25
+scheduled_rounds = 2
+sessions = 2
+gap_minutes = 1
+reported = []
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-frame-venv"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-frame-venv"
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-bridge-venv"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-bridge-venv"
+
+[[rounds]]
+round = 1
+kind = "scheduled"
+start = "2026-12-05T10:00:00+00:00"
+end = "2026-12-05T10:02:31+00:00"
+
+[[rounds]]
+round = 2
+kind = "scheduled"
+start = "2026-12-05T10:05:00+00:00"
+end = "2026-12-05T10:07:31+00:00"

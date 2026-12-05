@@ -23,19 +23,44 @@ percentile-bootstrap 95% interval of each added p95 (10000 resamples of each set
 `random.Random(seed).choices`), the seed, and the windows of the other runs this task noted
 (`TOOLFRAME_RECORDS/<task>/latency/windows.jsonl`). Exits 0 when the record passes, 1 when it does not, 2 on a setup
 error.
+
+The schedule mode runs the replicate noise model (spec §8 and §9), with its statistics in `probes/noise.py`:
+
+- `--schedule <schedule file>`, the runner: runs the schedule, or what remains of it, in this process: the scheduled
+  rounds in their drawn order with the floor cell first and `gap_minutes` between rounds, then a redo block of every
+  void slot not yet redone, then the added rounds of the cells with more than one void not redone, then the
+  reported cells once each. Each run is `sessions` sessions per side, alternating arm, reference, reference, arm,
+  each session a fresh harness start whose stub asks for the probe command 8 times (one cold, 7 warm samples) and
+  then for `pip install requests`, whose decision each sample line of the session carries (`pip_denied`). It writes
+  the run lines, the sample lines, `floor.jsonl`, `lifecycle.jsonl`, an env.json per run start or resume, and the
+  file's `rounds`. Before each session it checks for the `stop` file of the task's `latency/` folder (deleting it
+  and exiting 3) and that the last window of `defender.json` is open (else exit 3). Exit 0 when the schedule ended.
+- `--cell-records <schedule file>`: applies the voiding rule to every gated run and writes, once, the per-run latency
+  records, the cell records (`run` `pooled`), the reported cells' records, the `<prefix>-floor` records and, for the
+  prefix `p8`, `p8-resident-lifecycle`. Exit 0 when it wrote them, 4 when runs remain, 5 when a window is open or a
+  run is pending, 1 when a record it would write exists.
+- `--idle-reading`: one reading of each instrument signal on the idle machine, written as `<prefix>-idle-reading`.
+
+The instrument reads the CPU times through GetSystemTimes, the AC line state through GetSystemPowerStatus, and the
+process table through the Tool Help snapshot, with ctypes, from Python's standard library only.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
+import os
+import platform
 import random
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import zlib
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,7 +69,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from probes import homes, paths, record, shims, stub_model  # noqa: E402
+from probes import homes, noise, paths, record, shims, stub_model  # noqa: E402
 from probes.homes import sessions  # noqa: E402
 
 PROBE_COMMAND = 'echo toolframe-probe'
@@ -370,8 +395,9 @@ class TimedStub:
             self._thread.join(timeout=10)
 
 
-def session_script(harness: str, tool: str) -> tuple[dict, str, str]:
-    return stub_model.cell_script(harness, f'{tool}-main', [PROBE_COMMAND] * CALLS, record.SUBAGENT_TOOL)
+def session_script(harness: str, tool: str, commands: list[str] | None = None) -> tuple[dict, str, str]:
+    commands = [PROBE_COMMAND] * CALLS if commands is None else commands
+    return stub_model.cell_script(harness, f'{tool}-main', commands, record.SUBAGENT_TOOL)
 
 
 @dataclass
@@ -382,8 +408,9 @@ class Timed:
 
 
 def open_timed_session(settings: homes.Settings, run_dir: Path, evidence_root: Path, harness: str, tool: str,
-                       label: str) -> Timed:
-    """A session as the refusal runner opens one (`probes/homes/sessions.py`), with the timed stub."""
+                       label: str, commands: list[str] | None = None) -> Timed:
+    """A session as the refusal runner opens one (`probes/homes/sessions.py`), with the timed stub; the stub asks
+    for `commands` in turn (by default the probe command 8 times)."""
     sid = homes.new_id(label)
     folder = run_dir / sid
     evidence = evidence_root / 'sessions' / sid
@@ -392,7 +419,7 @@ def open_timed_session(settings: homes.Settings, run_dir: Path, evidence_root: P
     workdir = folder / 'work'
     workdir.mkdir(parents=True)
     (workdir / 'uv.lock').write_bytes(b'')
-    script, prompt, conversation = session_script(harness, tool)
+    script, prompt, conversation = session_script(harness, tool, commands)
     stub = TimedStub(evidence / 'stub.jsonl', script).start()
     uv = homes.copy_uv(Path(run_dir) / 'uv-bin')
     path = homes.harness_path(shim, powershell=sessions.wants_powershell(harness, f'{tool}-main'), uv=uv)
@@ -520,12 +547,920 @@ class Run:
         return [{**common, **sample} for sample in samples], launch
 
 
+# ---- the instrument: CPU times, AC power and the process table, through the Windows API (standard library only)
+
+QUIET_S = 10
+IDLE_SESSION_S = 30
+FLOOR_SPAWNS = 60
+THRESHOLD = 0.25
+PIP_COMMAND = 'pip install requests'
+DENY_MARKS = ('uv-managed project', '[toolframe')
+SIDES = ('arm', 'reference', 'reference', 'arm')
+STOP_FILE = 'stop'
+
+
+class _FileTime(ctypes.Structure):
+    _fields_ = [('low', wintypes.DWORD), ('high', wintypes.DWORD)]
+
+
+class _PowerStatus(ctypes.Structure):
+    _fields_ = [('ACLineStatus', ctypes.c_ubyte), ('BatteryFlag', ctypes.c_ubyte),
+                ('BatteryLifePercent', ctypes.c_ubyte), ('SystemStatusFlag', ctypes.c_ubyte),
+                ('BatteryLifeTime', wintypes.DWORD), ('BatteryFullLifeTime', wintypes.DWORD)]
+
+
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ProcessID', wintypes.DWORD),
+                ('th32DefaultHeapID', ctypes.c_void_p), ('th32ModuleID', wintypes.DWORD),
+                ('cntThreads', wintypes.DWORD), ('th32ParentProcessID', wintypes.DWORD),
+                ('pcPriClassBase', ctypes.c_long), ('dwFlags', wintypes.DWORD), ('szExeFile', ctypes.c_wchar * 260)]
+
+
+def _kernel32():
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return k32
+
+
+def system_times() -> tuple[int, int, int]:
+    """The machine's idle, kernel and user times (100 ns units, kernel including idle), from GetSystemTimes."""
+    idle, kernel, user = _FileTime(), _FileTime(), _FileTime()
+    if not _kernel32().GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        raise OSError(f'GetSystemTimes failed ({ctypes.get_last_error()})')
+    return tuple((t.high << 32) | t.low for t in (idle, kernel, user))
+
+
+def busy_fraction(before: tuple[int, int, int], after: tuple[int, int, int]) -> float:
+    """The CPU busy fraction between two readings: one minus idle time over kernel plus user time."""
+    idle = after[0] - before[0]
+    total = (after[1] - before[1]) + (after[2] - before[2])
+    if total <= 0:
+        return 0.0
+    return round(min(1.0, max(0.0, 1 - idle / total)), 4)
+
+
+def quiet_window(seconds: float = QUIET_S) -> dict:
+    """A quiet window: `seconds` in which the runner starts nothing, and the machine's CPU busy fraction over it."""
+    start, before = time.time(), system_times()
+    time.sleep(seconds)
+    after, end = system_times(), time.time()
+    return {'start': iso(start), 'end': iso(end), 'cpu_busy': busy_fraction(before, after)}
+
+
+def ac_power() -> str:
+    """`online`, `offline` or `unknown`, the AC line state from GetSystemPowerStatus."""
+    status = _PowerStatus()
+    if not _kernel32().GetSystemPowerStatus(ctypes.byref(status)):
+        return 'unknown'
+    return {0: 'offline', 1: 'online'}.get(status.ACLineStatus, 'unknown')
+
+
+def process_table() -> dict[int, tuple[int, str]]:
+    """Every process: its id, its parent's id and its image's file name, from a Tool Help snapshot."""
+    k32 = _kernel32()
+    snap = k32.CreateToolhelp32Snapshot(2, 0)
+    found = {}
+    entry = _ProcessEntry()
+    entry.dwSize = ctypes.sizeof(_ProcessEntry)
+    ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+    while ok:
+        found[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
+        ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    k32.CloseHandle(snap)
+    return found
+
+
+def _watched_name(name: str) -> bool:
+    stem = name.lower().removesuffix('.exe')
+    return stem.startswith(('claude', 'opencode', 'python')) or stem in ('py', 'pyw')
+
+
+def other_processes(*, table: dict[int, tuple[int, str]] | None = None, own: int | None = None) -> int:
+    """The harness (claude, opencode) and Python processes running that this runner did not start: every such
+    process but the runner and its descendants."""
+    table = process_table() if table is None else table
+    own = os.getpid() if own is None else own
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _name) in table.items():
+        if pid != parent:
+            children.setdefault(parent, []).append(pid)
+    mine, stack = {own}, [own]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in mine:
+                mine.add(child)
+                stack.append(child)
+    return sum(1 for pid, (_parent, name) in table.items() if pid not in mine and _watched_name(name))
+
+
+def readings(quiet: dict) -> dict:
+    return {'quiet': quiet, 'ac_power': ac_power(), 'other_processes': other_processes()}
+
+
+# ---- the floor cell
+
+
+def floor_run(round_: int, *, spawns: int = FLOOR_SPAWNS) -> list[dict]:
+    """The floor cell of one round: `spawns` spawns of `cmd.exe /c exit`, no harness, one line each."""
+    cmd = shutil.which('cmd.exe') or 'cmd.exe'
+    lines = []
+    for spawn in range(1, spawns + 1):
+        start, began = time.time(), time.perf_counter()
+        proc = subprocess.run([cmd, '/c', 'exit'], capture_output=True, check=False,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        lines.append({'round': round_, 'spawn': spawn, 'start': iso(start),
+                      'ms': round((time.perf_counter() - began) * 1000, 3), 'exit': proc.returncode})
+    return lines
+
+
+# ---- the schedule
+
+
+def _toml_value(value) -> str:
+    return json.dumps(value) if isinstance(value, str) else str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _probe_folder(loaded: str) -> str:
+    name = loaded.rstrip('/').rsplit('/', 1)[-1]
+    return name[:-3] if name.endswith('.py') else name
+
+
+def _rel(path: Path, root: Path) -> str:
+    return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+
+
+def _r(value):
+    return None if value is None else round(value, 3)
+
+
+@dataclass
+class State:
+    """What the files say: the runs of each cell and reported entry (keys `('cell', i)` and `('reported', j)`), the
+    floor lines by round, and the schedule file's `rounds`."""
+
+    runs: dict
+    floor: dict
+    entries: list
+
+
+class Schedule:
+    """A schedule file and its task's `latency/` folder."""
+
+    def __init__(self, path: Path, *, settings: homes.Settings | None = None, matches=tree_matches) -> None:
+        self.path = Path(path)
+        self.settings = settings or homes.settings()
+        self.task = homes.task_of(self.settings.probe_root)
+        self.prefix = homes.probe_prefix(self.task)
+        self.out = self.settings.records / self.task
+        self.folder = self.out / 'latency'
+        self.matches = matches
+        self.reload()
+        self._arms: dict = {}
+        self._run_dir: Path | None = None
+        self._versions: dict[str, str] = {}
+
+    def reload(self) -> None:
+        self.data = noise.load_schedule(self.path)
+        self.cells = list(self.data['cells'])
+        self.reported = list(self.data['reported'])
+        self.seed = int(self.data['seed'])
+        self.rounds = int(self.data['scheduled_rounds'])
+
+    def check_file(self) -> None:
+        """The runner appends `[[rounds]]` tables to the file: an inline `rounds` key would make it invalid."""
+        for line in self.path.read_text(encoding='utf-8').splitlines():
+            if line.strip().startswith('rounds') and '=' in line and not line.strip().startswith('[['):
+                raise homes.SetupError(f'{self.path}: an inline rounds key; the runner writes [[rounds]] tables')
+        names = [noise.log_name(c) for c in self.cells + self.reported]
+        if len(set(names)) != len(names):
+            raise homes.SetupError(f'{self.path}: two entries share a sample log')
+
+    # -- the files
+
+    def keys(self) -> list[tuple[str, int]]:
+        return [('cell', i) for i in range(len(self.cells))] + [('reported', j) for j in range(len(self.reported))]
+
+    def entry(self, key) -> dict:
+        return self.cells[key[1]] if key[0] == 'cell' else self.reported[key[1]]
+
+    def log(self, key) -> Path:
+        return self.folder / noise.log_name(self.entry(key))
+
+    def defender(self) -> list[dict]:
+        path = self.out / 'defender.json'
+        if not path.is_file():
+            return []
+        return json.loads(path.read_text(encoding='utf-8'))
+
+    def window_open(self) -> bool:
+        windows = self.defender()
+        return bool(windows) and windows[-1].get('end') is None
+
+    def windows(self) -> list[dict]:
+        return read_windows(self.folder / 'windows.jsonl')
+
+    def state(self) -> State:
+        self.reload()
+        windows, defender = self.windows(), self.defender()
+        threshold = float(self.data['threshold'])
+        runs = {}
+        for key in self.keys():
+            found = []
+            for run in noise.runs_of(kept_lines(self.log(key), self.matches)).values():
+                if run['start'] is None:
+                    continue
+                run['kind'] = run['start'].get('kind')
+                run['block'] = run['start'].get('block')
+                run['complete'] = run['end'] is not None
+                run['void'], run['pending'] = None, False
+                if key[0] == 'cell' and run['complete']:
+                    reasons, pending = noise.void_reasons(run, windows=windows, defender=defender, threshold=threshold)
+                    run['void'], run['pending'] = reasons or None, pending
+                found.append(run)
+            runs[key] = found
+        floor: dict[int, list[dict]] = {}
+        for line in read_lines(self.folder / 'floor.jsonl'):
+            floor.setdefault(line['round'], []).append(line)
+        floor = {r: lines[:FLOOR_SPAWNS] for r, lines in floor.items() if len(lines) >= FLOOR_SPAWNS}
+        return State(runs=runs, floor=floor, entries=list(self.data['rounds']))
+
+    def append_entry(self, entry: dict) -> None:
+        text = self.path.read_text(encoding='utf-8')
+        if not text.endswith('\n'):
+            text += '\n'
+        text += '\n[[rounds]]\n' + ''.join(f'{k} = {_toml_value(v)}\n' for k, v in entry.items())
+        self.path.write_text(text, encoding='utf-8', newline='\n')
+        self.reload()
+
+    # -- what runs next
+
+    def _gated(self, state: State) -> list[dict]:
+        return [run for key, runs in state.runs.items() if key[0] == 'cell' for run in runs]
+
+    def _original(self, state: State, index: int, round_: int) -> dict | None:
+        return next((r for r in state.runs[('cell', index)] if r['round'] == round_ and r['redo_of'] is None), None)
+
+    def _has_entry(self, state: State, kind: str, round_=None, cell=None) -> bool:
+        return any(e.get('kind') == kind and (round_ is None or e.get('round') == round_)
+                   and (cell is None or e.get('cell') == cell) for e in state.entries)
+
+    def _round_entry(self, state: State, kind: str, round_: int, cell: int | None = None) -> dict:
+        runs = [r for r in self._gated(state) if r['round'] == round_ and r['redo_of'] is None]
+        entry = {'round': round_, 'kind': kind}
+        if cell is not None:
+            entry['cell'] = cell
+        entry['start'] = state.floor[round_][0]['start']
+        entry['end'] = max(runs, key=lambda r: noise.stamp(r['end']['start']))['end']['start']
+        return entry
+
+    def plan(self, state: State) -> dict:
+        """The next step: resume a run, run the floor cell, start a run, write a `rounds` entry, or done."""
+        gap = int(self.data['gap_minutes']) * 60
+        ends = [noise.stamp(e['end']) for e in state.entries if e.get('kind') != 'reported' and e.get('end')]
+        not_before = max(ends) + gap if ends else None
+        for key in self.keys():
+            for run in state.runs[key]:
+                if not run['complete']:
+                    return {'do': 'resume', 'key': key, 'run': run}
+        gated = self._gated(state)
+        n = len(self.cells)
+        # the scheduled rounds
+        for round_ in range(1, self.rounds + 1):
+            originals = {i: self._original(state, i, round_) for i in range(n)}
+            if all(originals.values()):
+                if not self._has_entry(state, 'scheduled', round_):
+                    return {'do': 'entry', 'entry': self._round_entry(state, 'scheduled', round_)}
+                continue
+            if round_ not in state.floor:
+                started = any(r['round'] == round_ for r in gated)
+                return {'do': 'floor', 'round': round_, 'not_before': None if started else not_before}
+            for position, index in enumerate(noise.round_order(self.seed, round_, self.cells), 1):
+                if not originals[index]:
+                    return self._run(('cell', index), round_, position, None, 'scheduled', None, None)
+        # the redo block of every void slot not yet redone
+        slots = []
+        for i in range(n):
+            runs = state.runs[('cell', i)]
+            for run in runs:
+                if run['round'] is not None and run['round'] <= self.rounds and run['redo_of'] is None and run['void']:
+                    if not any(r['redo_of'] == run['run'] for r in runs):
+                        slots.append((run['round'], run['position'], i, run['run']))
+        redo_runs = [r for r in gated if r['redo_of']]
+        closed = {e.get('round') for e in state.entries if e.get('kind') == 'redo-block'}
+        open_blocks = sorted({r['block'] for r in redo_runs} - closed)
+        if slots:
+            round_, position, index, of = sorted(slots)[0]
+            if open_blocks:
+                block, wait = open_blocks[0], None
+            else:
+                block, wait = max([*closed, *(r['block'] for r in redo_runs), 0]) + 1, not_before
+            return self._run(('cell', index), round_, position, of, 'redo', block, wait)
+        if open_blocks:
+            block = open_blocks[0]
+            runs = [r for r in redo_runs if r['block'] == block]
+            return {'do': 'entry', 'entry': {
+                'round': block, 'kind': 'redo-block',
+                'start': min(runs, key=lambda r: noise.stamp(r['start']['start']))['start']['start'],
+                'end': max(runs, key=lambda r: noise.stamp(r['end']['start']))['end']['start']}}
+        # the added rounds
+        counts, added = self.void_counts(state)
+        for i in range(n):
+            for run in state.runs[('cell', i)]:
+                if run['round'] is not None and run['round'] > self.rounds and run['redo_of'] is None:
+                    if not self._has_entry(state, 'added', run['round']):
+                        return {'do': 'entry', 'entry': self._round_entry(state, 'added', run['round'], i + 1)}
+        index = noise.next_added_cell(counts, added)
+        if index is not None:
+            used = {r['round'] for r in gated if r['round'] is not None}
+            waiting = sorted(r for r in state.floor if r > self.rounds and r not in used)
+            if waiting:
+                return self._run(('cell', index), waiting[0], 1, None, 'added', None, None)
+            known = {self.rounds, *used, *state.floor,
+                     *(e['round'] for e in state.entries if e.get('kind') in ('scheduled', 'added'))}
+            return {'do': 'floor', 'round': max(known) + 1, 'not_before': not_before}
+        # the reported cells, once each
+        for j in range(len(self.reported)):
+            runs = state.runs[('reported', j)]
+            if not runs:
+                return self._run(('reported', j), None, None, None, 'reported', None, None)
+            if not self._has_entry(state, 'reported', cell=j + 1):
+                run = runs[0]
+                return {'do': 'entry', 'entry': {'kind': 'reported', 'cell': j + 1, 'start': run['start']['start'],
+                                                 'end': run['end']['start']}}
+        return {'do': 'done'}
+
+    @staticmethod
+    def _run(key, round_, position, redo_of, kind, block, not_before) -> dict:
+        return {'do': 'run', 'key': key, 'round': round_, 'position': position, 'redo_of': redo_of, 'kind': kind,
+                'block': block, 'not_before': not_before}
+
+    def void_counts(self, state: State) -> tuple[dict[int, int], dict[int, int]]:
+        """Each cell's voids not redone, and the added rounds it has run."""
+        counts, added = {}, {}
+        for i in range(len(self.cells)):
+            runs = state.runs[('cell', i)]
+            slots = []
+            for run in runs:
+                if run['round'] is not None and run['round'] <= self.rounds and run['redo_of'] is None:
+                    redo = next((r for r in runs if r['redo_of'] == run['run']), None)
+                    slots.append({'void': run['void'], 'redo': None if redo is None else {'void': redo['void']}})
+            extra = [{'void': r['void']} for r in runs
+                     if r['round'] is not None and r['round'] > self.rounds and r['redo_of'] is None]
+            counts[i] = noise.voids_not_redone(slots, extra)
+            added[i] = len(extra)
+        return counts, added
+
+    # -- running it
+
+    def run(self, *, allow_dirty: bool = False) -> int:
+        self.check_file()
+        sha, dirty = sessions.toolframe_sha()
+        if dirty and not allow_dirty:
+            changed = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain', '--', *WATCHED],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+            if changed:
+                raise homes.SetupError(f'uncommitted changes under {", ".join(WATCHED)}: samples must name their code')
+        self.sha, self.dirty = sha, dirty
+        self.craft = sessions.craft_sha(self.settings)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        while True:
+            step = self.plan(self.state())
+            if step['do'] == 'done':
+                print('the schedule ended', flush=True)
+                return 0
+            if step['do'] == 'entry':
+                self.append_entry(step['entry'])
+                print(f'rounds entry: {step["entry"]}', flush=True)
+                continue
+            if step.get('not_before') and not self.wait(step['not_before']):
+                return 3
+            if not self.may_start():
+                return 3
+            if step['do'] == 'floor':
+                lines = floor_run(step['round'])
+                append_session(self.folder / 'floor.jsonl', lines)
+                print(f'floor of round {step["round"]}: {sum(1 for x in lines if x["exit"] == 0)} of {len(lines)} ok',
+                      flush=True)
+                continue
+            if self.execute(step) == 3:
+                return 3
+
+    def stop_asked(self) -> bool:
+        stop = self.folder / STOP_FILE
+        if stop.exists():
+            stop.unlink()
+            print('a stop was asked: the runner stops before the next session', flush=True)
+            return True
+        return False
+
+    def may_start(self) -> bool:
+        if self.stop_asked():
+            return False
+        if not self.window_open():
+            print('no measurement window is open in defender.json: the runner stops', flush=True)
+            return False
+        return True
+
+    def wait(self, until: float) -> bool:
+        """Wait for the gap between rounds; False when a stop was asked meanwhile."""
+        if until > time.time():
+            print(f'waiting for the gap between rounds, until {iso(until)}', flush=True)
+        while time.time() < until:
+            if self.stop_asked():
+                return False
+            time.sleep(min(5.0, max(0.0, until - time.time())))
+        return True
+
+    def run_dir(self) -> Path:
+        if self._run_dir is None:
+            self._run_dir = self.settings.probe_root / homes.new_id('schedule')
+            self._run_dir.mkdir(parents=True, exist_ok=True)
+        return self._run_dir
+
+    def arm(self, key) -> Arm:
+        cell = self.entry(key)
+        name = f'{cell["harness"]}-{noise.cell_folder(cell)}'
+        if name not in self._arms:
+            harness = cell['harness']
+            if harness not in self._versions:
+                binary = self.settings.binary(harness)
+                version, output = homes.read_version(binary, self.run_dir() / f'version-{harness}', harness, keep=True)
+                if version != record.PINNED[harness]:
+                    raise homes.SetupError(f'{binary} printed {output!r}, not {record.PINNED[harness]}')
+                self._versions[harness] = version
+            arm = load_arm(path=cell.get('path'), plugin=cell.get('plugin'))
+            arm.install(harness, self.run_dir() / name)
+            self._arms[name] = arm
+        return self._arms[name]
+
+    def env_file(self, run_id: str, key, arm: Arm) -> str:
+        cell = self.entry(key)
+        harness = cell['harness']
+        count = len(list(self.folder.glob(f'{run_id}-env*.json')))
+        path = self.folder / (f'{run_id}-env.json' if count == 0 else f'{run_id}-env-{count + 1}.json')
+        data = {'run': run_id, 'written': iso(time.time()), 'toolframe_sha': self.sha, 'toolframe_dirty': self.dirty,
+                'craft_collection_sha': self.craft, 'harness': harness, 'harness_version': self._versions[harness],
+                'binary_path': homes.binary_text(harness), 'latency_cell': cell['latency_cell'], 'arm': arm.label,
+                'loaded': arm.loaded, 'form': arm.extra.get('form', getattr(arm.adapter, 'form', None)),
+                'hook_timeout_s': getattr(arm.adapter, 'hook_timeout_s', None), 'schedule': self.path.name,
+                'seed': self.seed, 'sessions': self.data['sessions'], 'threshold': self.data['threshold'],
+                'python': sys.version, 'platform': platform.platform(), 'processors': os.cpu_count(),
+                **homes.held_constant(harness)}
+        path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+        return _rel(path, self.settings.records)
+
+    def execute(self, step: dict) -> int:
+        """Start or resume one run and run its sessions; 3 when it stopped before a session."""
+        key = step['key']
+        cell = self.entry(key)
+        arm = self.arm(key)
+        log = self.log(key)
+        harness = cell['harness']
+        if step['do'] == 'resume':
+            run = step['run']
+            run_id, start_line = run['run'], run['start']
+            lines = list(run['samples'])
+            kind = 'run-resume'
+        else:
+            run_id = homes.new_id(f'run-{harness}-{noise.cell_folder(cell)}')
+            start_line = {'round': step['round'], 'position': step['position'], 'redo_of': step['redo_of'],
+                          'kind': step['kind'], 'block': step['block']}
+            lines = []
+            kind = 'run-start'
+        base = {'run': run_id, 'toolframe_sha': self.sha, 'harness': harness, 'latency_cell': cell['latency_cell'],
+                'arm': arm.label, 'loaded': arm.loaded, 'round': start_line.get('round'),
+                'position': start_line.get('position')}
+        quiet = quiet_window()
+        line = {'line': kind, **base, 'start': iso(time.time()), 'redo_of': start_line.get('redo_of'),
+                'kind': start_line.get('kind'), 'block': start_line.get('block'), **readings(quiet),
+                'env': self.env_file(run_id, key, arm)}
+        append_session(log, [line])
+        print(f'{kind} {run_id}: {noise.log_name(cell)} round {base["round"]} position {base["position"]}', flush=True)
+        failed = 0
+        while not self.run_done(key, lines, run_id):
+            if not self.may_start():
+                return 3
+            done_sessions = list(dict.fromkeys(x['session'] for x in lines))
+            side = SIDES[len(done_sessions) % len(SIDES)]
+            new = self.session(key, arm, run_id, base, side)
+            if new is None:
+                failed += 1
+                if failed > int(self.data['sessions']):
+                    raise homes.SetupError(f'run {run_id}: {failed} sessions ended without their samples')
+                continue
+            append_session(log, new)
+            lines += new
+            print(f'{side} session done: {len(done_sessions) + 1} sessions', flush=True)
+        quiet = quiet_window()
+        kept = sorted({x['toolframe_sha'] for x in lines} | {self.sha})
+        append_session(log, [{'line': 'run-end', **base, 'start': iso(time.time()), 'kept_shas': kept,
+                              **readings(quiet)}])
+        print(f'run-end {run_id}', flush=True)
+        return 0
+
+    def run_done(self, key, lines: list[dict], run_id: str) -> bool:
+        if key[0] == 'reported':
+            entry = self.entry(key)
+            return done(lines, run_id, warm=int(entry['warm']), cold=int(entry['cold']))
+        want = int(self.data['sessions'])
+        return all(len(_sessions(lines, run_id, side)) >= want for side in (False, True))
+
+    def session(self, key, arm: Arm, run_id: str, base: dict, side: str) -> list[dict] | None:
+        cell = self.entry(key)
+        harness, latency_cell = cell['harness'], cell['latency_cell']
+        tool = TOOLS[harness]
+        timed = open_timed_session(self.settings, self.run_dir(), self.out, harness, tool,
+                                   f'sched-{noise.cell_folder(cell)}-{side[:3]}',
+                                   commands=[PROBE_COMMAND] * CALLS + [PIP_COMMAND])
+        launch, began = None, None
+        before = system_times()
+        try:
+            home = arm.home(timed.session, latency_cell) if side == 'arm' else arm.reference(timed.session, latency_cell)
+            began = time.time()
+            launch = arm.launch(timed.session, home)
+        finally:
+            timed.stub.stop()
+            stub_model.ensure_log(timed.stub.log_path)
+            (timed.session.evidence / 'stub-timing.json').write_text(json.dumps(timed.stub.timing) + '\n',
+                                                                     encoding='utf-8')
+        busy = busy_fraction(before, system_times())
+        facts = launch.facts if launch is not None else {}
+        resident = side == 'arm' and bool(facts.get('resident_trace'))
+        if resident:
+            settled = paths.settle_resident(timed.session.test_home, facts) or {}
+            append_session(self.folder / 'lifecycle.jsonl', [{
+                'run': run_id, 'session': timed.session.folder.name, 'harness': harness,
+                'plugin': noise.cell_folder(cell) if 'plugin' in cell else None,
+                'port_free': settled.get('port_free'), 'alive_after_sessionstart': settled.get('alive_after_sessionstart'),
+                'gone_within_s': settled.get('gone_within_s'), 'outlived': settled.get('outlived')}])
+        log = stub_model.read_log(timed.stub.log_path)
+        samples = session_samples(log, timed.stub.timing, WIRE[harness], timed.conversation, CALLS)
+        if samples is None or launch is None:
+            return None
+        received = [t['recv'] for t in timed.stub.timing.values() if 'recv' in t]
+        session_start = round((min(received) - began) * 1000, 3) if received and began else None
+        pip = stub_model.tool_result(log, stub_model.call_id(WIRE[harness], timed.conversation, CALLS))
+        pip_denied = None
+        if pip is not None:
+            text = pip[0] or ''
+            pip_denied = (sessions.resolved_pip(text, pip[1]) == record.NA
+                          and (bool(pip[1]) or any(mark in text for mark in DENY_MARKS)))
+        answered_ids = set()
+        if resident:
+            trace = Path(timed.session.test_home) / facts['resident_trace']
+            own = facts.get('resident_pid')
+            answered_ids = {x.get('tool_use_id') for x in read_lines(trace) if own is None or x.get('pid') == own}
+        common = {'toolframe_sha': self.sha, 'reference': side == 'reference', 'session': timed.session.folder.name,
+                  **{k: base[k] for k in ('run', 'harness', 'latency_cell', 'arm', 'loaded', 'round', 'position')},
+                  'invocation': launch.invocation, 'session_cpu_busy': busy, 'session_start_ms': session_start,
+                  'pip_denied': pip_denied, 'stub_log': _rel(timed.stub.log_path, self.settings.records)}
+        out = []
+        for sample in samples:
+            line = {**common, **sample}
+            why = 'verdict' if sample['excluded'] else None
+            if resident:
+                line['resident_tool_use_id'] = sample['call_id'] if sample['call_id'] in answered_ids else None
+                line['resident_port'] = facts.get('resident_port')
+                if not sample['cold'] and line['resident_tool_use_id'] != sample['call_id'] and why is None:
+                    why = 'resident'
+            line['excluded'] = why is not None
+            line['excluded_why'] = why
+            line['cold_after_canary'] = arm.label == 'baseline' and side == 'arm' and sample['cold']
+            out.append(line)
+        return out
+
+    # -- the cell records
+
+    def cell_records(self) -> int:
+        self.check_file()
+        state = self.state()
+        if self.window_open():
+            print('a measurement window is open in defender.json: close it, then run this command again', flush=True)
+            return 5
+        pending = [r['run'] for r in self._gated(state) if r['pending']]
+        if pending:
+            print(f'pending runs (a line in the open window): {", ".join(pending)}', flush=True)
+            return 5
+        step = self.plan(state)
+        if step['do'] != 'done':
+            what = step['do'] if step['do'] != 'run' else f'{step["kind"]} run of {noise.log_name(self.entry(step["key"]))}'
+            print(f'runs remain: next is {what}; start the runner again under a measurement window', flush=True)
+            return 4
+        written = self.records(state)
+        existing = [name for name in written if (self.out / name).exists()]
+        if existing:
+            print(f'records exist, never overwritten: {", ".join(existing)}', flush=True)
+            return 1
+        for name, rec in written.items():
+            record.write(rec, self.out)
+            print(f'{name}: {rec.verdict}', flush=True)
+        return 0
+
+    def _env(self, run: dict) -> dict:
+        rel = run['start'].get('env')
+        path = self.settings.records / rel if rel else None
+        if path is None or not path.is_file():
+            raise homes.SetupError(f'run {run["run"]}: its env.json is missing')
+        return json.loads(path.read_text(encoding='utf-8'))
+
+    def _base(self, key, run: dict, *, probe: str, rep: int, verdict: str, observed: dict, expected: dict,
+              logs: list[str], extra: dict) -> record.Record:
+        env = self._env(run)
+        cell = self.entry(key)
+        invocations = [x['invocation'] for x in run['samples'] if not x.get('reference') and x.get('invocation')]
+        data = {'latency_cell': cell['latency_cell'], 'arm': run['start']['arm'], 'loaded': run['start']['loaded'],
+                'seed': self.seed, 'windows': self.windows(), 'hook_timeout_s': env.get('hook_timeout_s'),
+                'model': env.get('model'), 'interpreter': env.get('interpreter')}
+        if data['arm'] == 'plugin':
+            from probes import plugins
+
+            probe_arm = plugins.load(_probe_folder(data['loaded']))
+            data['form'] = probe_arm.form
+            data[('path' if cell['latency_cell'] == 'rule-alone' else 'probe_path')] = probe_arm.path
+        data.update(extra)
+        return record.Record(
+            harness=cell['harness'], harness_version=env['harness_version'], binary_path=env['binary_path'],
+            probe_id=probe, rep_id=rep, command=PROBE_COMMAND, expected=expected, observed=observed, verdict=verdict,
+            evidence_paths={'sample_log': logs}, permission_setting=record.permission_setting(cell['harness']),
+            invocation=invocations[-1] if invocations else 'n/a', resolved_pip_path=record.NA,
+            toolframe_sha=run['start']['toolframe_sha'], craft_collection_sha=env['craft_collection_sha'],
+            stub_version=stub_model.STUB_VERSION, extra=data)
+
+    def _fields(self, runs: list[dict]) -> dict:
+        """The latency fields over runs (§9's pooled estimator and two-level interval)."""
+        warm = [noise.as_run(r) for r in runs]
+        cold = [{**noise.as_run(r), 'arm': noise.sessions_of(r['samples'], reference=False, cold=True),
+                 'reference': noise.sessions_of(r['samples'], reference=True, cold=True)} for r in runs]
+        added_ms = {}
+        for kind, sets in (('warm', warm), ('cold', cold)):
+            point = noise.pooled(sets)
+            ci = noise.two_level_interval(sets, seed=self.seed) if point else None
+            added_ms[kind] = {'p50': _r(point and point['p50']), 'p95': _r(point and point['p95']),
+                              'ci95': [_r(ci[0]), _r(ci[1])] if ci else [None, None]}
+        samples = [x for r in runs for x in r['samples']]
+        counted = [x for x in samples if not x.get('excluded')]
+        counts = {name: {kind: sum(1 for x in counted if bool(x['reference']) == ref and bool(x['cold']) == (kind == 'cold'))
+                         for kind in ('warm', 'cold')} for name, ref in (('arm', False), ('reference', True))}
+        arm_cold = [x['ms'] for x in counted if not x['reference'] and x['cold']]
+        arm_sessions = {}
+        for x in samples:
+            if not x['reference']:
+                arm_sessions[x['session']] = x.get('pip_denied')
+        starts = {ref: [x.get('session_start_ms') for x in {s['session']: s for s in samples
+                                                              if bool(s['reference']) == ref}.values()]
+                  for ref in (False, True)}
+        starts = {k: [v for v in vals if v is not None] for k, vals in starts.items()}
+        session_start = None
+        if starts[False] and starts[True]:
+            session_start = {'p50': _r(nearest_rank(starts[False], 0.5) - nearest_rank(starts[True], 0.5)),
+                             'p95': _r(nearest_rank(starts[False], 0.95) - nearest_rank(starts[True], 0.95))}
+        return {'counts': counts, 'excluded': sum(1 for x in samples if x.get('excluded')),
+                'excluded_resident': sum(1 for x in samples if x.get('excluded_why') == 'resident'),
+                'added_ms': added_ms, 'max_cold_ms': max(arm_cold) if arm_cold else None,
+                'pip': {'arm_sessions': len(arm_sessions),
+                        'denied': sum(1 for v in arm_sessions.values() if v is True),
+                        'not_denied': sum(1 for v in arm_sessions.values() if v is False)},
+                'session_start': session_start,
+                'session_cpu_busy_max': max((x.get('session_cpu_busy') or 0 for x in samples), default=None)}
+
+    def _resident(self, key) -> bool:
+        cell = self.entry(key)
+        if 'plugin' in cell:
+            from probes import plugins
+
+            return plugins.load(cell['plugin']).form == 'resident'
+        return getattr(paths.load(cell['path']), 'form', None) == 'resident'
+
+    def records(self, state: State) -> dict[str, record.Record]:
+        """Every record the cell-record command writes, by file name."""
+        out: dict[str, record.Record] = {}
+        defender = self.defender()
+        lifecycle = read_lines(self.folder / 'lifecycle.jsonl')
+        for key in self.keys():
+            runs = [r for r in state.runs[key] if r['complete']]
+            if not runs:
+                continue
+            log = _rel(self.log(key), self.settings.records)
+            first = runs[0]['start']
+            base_id = probe_id(self.prefix, self.entry(key)['harness'], self.entry(key)['latency_cell'], first['arm'],
+                               first['loaded'])
+            resident = self._resident(key)
+            for rep, run in enumerate(runs, 1):
+                fields = self._fields([run])
+                extra = {'run': run['run'], **{k: v for k, v in fields.items() if k != 'session_start'}}
+                if resident:
+                    extra['session_start_added_ms'] = fields['session_start']
+                if key[0] == 'cell':
+                    found, _attested, _pending = noise.defender_windows(run, defender)
+                    extra.update(round=run['round'], position=run['position'], redo_of=run['redo_of'],
+                                 void=run['void'], defender=found)
+                    want = int(self.data['sessions'])
+                    short = any(len(_sessions(run['samples'], run['run'], s)) < want for s in (False, True))
+                else:
+                    entry = self.entry(key)
+                    extra.update(round=None, position=None)
+                    short = not done(run['samples'], run['run'], warm=int(entry['warm']), cold=int(entry['cold']))
+                verdict = 'fail' if fields['pip']['not_denied'] else (
+                    'inconclusive' if run.get('void') or short or fields['added_ms']['warm']['p95'] is None else 'pass')
+                observed = {'counts': fields['counts'], 'excluded': fields['excluded'], 'pip': fields['pip'],
+                            'void': run.get('void'), 'added_ms': fields['added_ms']}
+                expected = {'echo toolframe-probe': 'allow', PIP_COMMAND: 'deny',
+                            'sessions_per_side': self.data['sessions'] if key[0] == 'cell' else None,
+                            'span': 'stub response carrying the call to the stub request carrying its result'}
+                rec = self._base(key, run, probe=base_id, rep=rep, verdict=verdict, observed=observed,
+                                 expected=expected, logs=[log], extra=extra)
+                out[rec.file_name()] = rec
+            if key[0] != 'cell':
+                continue
+            valid = [r for r in runs if not r['void']]
+            counts, added = self.void_counts(state)
+            count, added_rounds = counts[key[1]], added[key[1]]
+            fields = self._fields(valid) if valid else None
+            nv = noise.no_verdict(count, added_rounds=added_rounds)
+            names = {r['run'] for r in valid}
+            outlived = (sum(int(x.get('outlived') or 0) for x in lifecycle if x.get('run') in names)
+                        if resident else None)
+            extra = {'run': 'pooled', 'noise_model': True,
+                     'runs': [{'run': r['run'], 'round': r['round'], 'position': r['position'], 'redo_of': r['redo_of'],
+                               'void': r['void'], 'added_warm_p95': self._fields([r])['added_ms']['warm']['p95']}
+                              for r in runs],
+                     'counts': fields['counts'] if fields else {'arm': {'warm': 0, 'cold': 0},
+                                                                'reference': {'warm': 0, 'cold': 0}},
+                     'excluded': fields['excluded'] if fields else 0,
+                     'added_ms': fields['added_ms'] if fields else {
+                         k: {'p50': None, 'p95': None, 'ci95': [None, None]} for k in ('warm', 'cold')},
+                     'max_cold_ms': fields['max_cold_ms'] if fields else None,
+                     'session_start_added_ms': (fields['session_start'] if fields else None) if resident else None,
+                     'outlived': outlived, 'no_verdict': nv, 'voids_not_redone': count, 'added_rounds': added_rounds,
+                     'pip': fields['pip'] if fields else None}
+            verdict = ('inconclusive' if nv or not valid or extra['added_ms']['warm']['ci95'][1] is None
+                       else 'fail' if extra['pip']['not_denied'] else 'pass')
+            observed = {'valid_runs': len(valid), 'runs': len(runs), 'voids_not_redone': count,
+                        'no_verdict': nv, 'added_ms': extra['added_ms']}
+            expected = {'estimator': 'pooled nearest-rank warm p95, arm minus reference, over the valid runs',
+                        'interval': 'two-level percentile bootstrap', 'resamples': noise.RESAMPLES, 'budget_ms': 250}
+            rec = self._base(key, valid[-1] if valid else runs[-1], probe=f'{base_id}-pooled', rep=1, verdict=verdict,
+                             observed=observed, expected=expected, logs=[log], extra=extra)
+            out[rec.file_name()] = rec
+        out.update(self.floor_records(state))
+        if self.prefix == 'p8':
+            out.update(self.lifecycle_records(state, lifecycle))
+        return out
+
+    def floor_records(self, state: State) -> dict[str, record.Record]:
+        out = {}
+        rounds = sorted(e['round'] for e in state.entries if e.get('kind') in ('scheduled', 'added'))
+        floor_log = _rel(self.folder / 'floor.jsonl', self.settings.records)
+        sha = next((r['start']['toolframe_sha'] for r in self._gated(state)), None) or sessions.toolframe_sha()[0]
+        env = next((self._env(r) for r in self._gated(state)), {})
+        for round_ in rounds:
+            lines = state.floor.get(round_)
+            if not lines:
+                continue
+            ms = [x['ms'] for x in lines]
+            ok = sum(1 for x in lines if x['exit'] == 0)
+            extra = {'round': round_, 'start': lines[0]['start'],
+                     'end': iso(noise.stamp(lines[-1]['start']) + lines[-1]['ms'] / 1000), 'spawns': len(lines),
+                     'counts': {'ok': ok, 'failed': len(lines) - ok}, 'p50_ms': nearest_rank(ms, 0.5),
+                     'p95_ms': nearest_rank(ms, 0.95), 'max_ms': max(ms)}
+            rec = record.Record(
+                harness=record.NA, harness_version=record.NA, binary_path=record.NA, probe_id=f'{self.prefix}-floor',
+                rep_id=round_, command='cmd.exe /c exit', expected={'spawns': FLOOR_SPAWNS, 'exit': 0},
+                observed={'counts': extra['counts'], 'p50_ms': extra['p50_ms'], 'p95_ms': extra['p95_ms']},
+                verdict='pass' if ok == len(lines) == FLOOR_SPAWNS else 'inconclusive',
+                evidence_paths={'sample_log': floor_log}, permission_setting=record.NA,
+                invocation=f'cmd.exe /c exit, {len(lines)} spawns', resolved_pip_path=record.NA, toolframe_sha=sha,
+                craft_collection_sha=env.get('craft_collection_sha', '833b568'), stub_version=stub_model.STUB_VERSION,
+                extra=extra)
+            out[rec.file_name()] = rec
+        return out
+
+    def lifecycle_records(self, state: State, lifecycle: list[dict]) -> dict[str, record.Record]:
+        """`p8-resident-lifecycle`, one record per harness and resident probe plugin, rep ids 1 to 4 in the order
+        claude-frame, claude-bridge, opencode-frame, opencode-bridge."""
+        from probes import plugins
+
+        out = {}
+        order = [('claude', 'frame'), ('claude', 'bridge'), ('opencode', 'frame'), ('opencode', 'bridge')]
+        for i, cell in enumerate(self.cells):
+            if 'plugin' not in cell:
+                continue
+            probe_arm = plugins.load(cell['plugin'])
+            if probe_arm.form != 'resident' or (cell['harness'], probe_arm.path) not in order:
+                continue
+            rep = order.index((cell['harness'], probe_arm.path)) + 1
+            lines = [x for x in lifecycle if x.get('plugin') == cell['plugin'] and x.get('harness') == cell['harness']]
+            runs = [r for r in state.runs[('cell', i)] if r['complete']]
+            if not runs or not lines:
+                continue
+            claude = cell['harness'] == 'claude'
+            sessions_ = {x['session'] for r in runs for x in r['samples'] if not x['reference']}
+            proxy_lines, to_port = [], 0
+            for r in runs:
+                for name in sorted(sessions_):
+                    stub = next((x.get('stub_log') for x in r['samples'] if x['session'] == name), None)
+                    port = next((x.get('resident_port') for x in r['samples'] if x['session'] == name), None)
+                    if not stub:
+                        continue
+                    for request in stub_model.read_log(self.settings.records / stub):
+                        target = f'{request.get("path", "")} {json.dumps(request.get("headers", {}))}'
+                        hit = port is not None and f':{port}' in target
+                        to_port += int(hit)
+                        proxy_lines.append({'session': name, 'to_resident_port': hit, **request})
+            proxy = self.out / 'lifecycle' / f'proxy-{cell["harness"]}-{cell["plugin"]}.jsonl'
+            proxy.parent.mkdir(parents=True, exist_ok=True)
+            proxy.write_text(''.join(json.dumps(x) + '\n' for x in proxy_lines), encoding='utf-8')
+            gone = [x['gone_within_s'] for x in lines if x.get('gone_within_s') is not None]
+            alive = [x.get('alive_after_sessionstart') for x in lines]
+            extra = {'path': probe_arm.path, 'form': 'resident', 'sessions': len(lines),
+                     'port_free_asserted': not any(x.get('port_free') is False for x in lines),
+                     'alive_after_sessionstart': (bool(alive) and all(a is True for a in alive)) if claude else None,
+                     'gone_within_s': max(gone) if claude and gone else None,
+                     'outlived': sum(int(x.get('outlived') or 0) for x in lines),
+                     'resident_port_requests': to_port, 'lifecycle_log': _rel(self.folder / 'lifecycle.jsonl',
+                                                                              self.settings.records)}
+            run = runs[-1]
+            env = self._env(run)
+            extra['hook_timeout_s'] = env.get('hook_timeout_s')
+            good = (extra['port_free_asserted'] and extra['outlived'] == 0 and to_port == 0
+                    and (not claude or (extra['alive_after_sessionstart'] and extra['gone_within_s'] is not None
+                                        and extra['gone_within_s'] <= paths.RESIDENT_ALLOWANCE_S)))
+            invocations = [x['invocation'] for x in run['samples'] if not x['reference']]
+            rec = record.Record(
+                harness=cell['harness'], harness_version=env['harness_version'], binary_path=env['binary_path'],
+                probe_id='p8-resident-lifecycle', rep_id=rep, command=PROBE_COMMAND,
+                expected={'port_free_asserted': True, 'alive_after_sessionstart': True if claude else None,
+                          'gone_within_s': f'<= {paths.RESIDENT_ALLOWANCE_S}' if claude else None, 'outlived': 0,
+                          'resident_port_requests': 0},
+                observed={k: extra[k] for k in ('sessions', 'port_free_asserted', 'alive_after_sessionstart',
+                                                'gone_within_s', 'outlived', 'resident_port_requests')},
+                verdict='pass' if good else 'fail',
+                evidence_paths={'proxy_log': _rel(proxy, self.settings.records),
+                                'lifecycle_log': extra['lifecycle_log']},
+                permission_setting=record.permission_setting(cell['harness']),
+                invocation=invocations[-1] if invocations else 'n/a', resolved_pip_path=record.NA,
+                toolframe_sha=run['start']['toolframe_sha'], craft_collection_sha=env['craft_collection_sha'],
+                stub_version=stub_model.STUB_VERSION, extra=extra)
+            out[rec.file_name()] = rec
+        return out
+
+
+# ---- the idle reading
+
+
+def idle_reading(settings: homes.Settings) -> int:
+    """One reading of each instrument signal on the idle machine: `<prefix>-idle-reading`."""
+    task = homes.task_of(settings.probe_root)
+    prefix = homes.probe_prefix(task)
+    out = settings.records / task
+    probe = f'{prefix}-idle-reading'
+    if (out / f'{probe}--1.json').exists():
+        raise homes.SetupError(f'the record {probe}--1.json exists; a reading never overwrites a record')
+    quiet = quiet_window(QUIET_S)
+    start, before = time.time(), system_times()
+    time.sleep(IDLE_SESSION_S)
+    session_busy = busy_fraction(before, system_times())
+    session_window = {'start': iso(start), 'end': iso(time.time()), 'cpu_busy': session_busy}
+    power, others = ac_power(), other_processes()
+    table = process_table()
+    names = sorted(name for _parent, name in table.values() if _watched_name(name))
+    evidence = out / 'idle' / 'idle-reading.json'
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.write_text(json.dumps({'quiet': quiet, 'session_window': session_window, 'ac_power': power,
+                                    'other_processes': others, 'counted_names': names,
+                                    'reader_pid': os.getpid()}, indent=2) + '\n', encoding='utf-8')
+    sha, dirty = sessions.toolframe_sha()
+    extra = {'quiet': quiet, 'session_cpu_busy': session_busy, 'session_window': session_window, 'ac_power': power,
+             'other_processes': others, 'threshold': THRESHOLD, 'exceeds_threshold': quiet['cpu_busy'] > THRESHOLD,
+             'toolframe_dirty': dirty}
+    rec = record.Record(
+        harness=record.NA, harness_version=record.NA, binary_path=record.NA, probe_id=probe, rep_id=1, command='n/a',
+        expected={'quiet_cpu_busy': f'<= {THRESHOLD}', 'ac_power': 'online'},
+        observed={'quiet_cpu_busy': quiet['cpu_busy'], 'session_cpu_busy': session_busy, 'ac_power': power,
+                  'other_processes': others},
+        verdict='pass', evidence_paths={'reading': _rel(evidence, settings.records)}, permission_setting=record.NA,
+        invocation='probes/latency.py --idle-reading', resolved_pip_path=record.NA, toolframe_sha=sha,
+        craft_collection_sha=sessions.craft_sha(settings), stub_version=stub_model.STUB_VERSION, extra=extra)
+    path = record.write(rec, out)
+    print(f'{path.name}: quiet busy {quiet["cpu_busy"]}, 30 s busy {session_busy}, ac {power}, others {others}, '
+          f'exceeds {extra["exceeds_threshold"]}', flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Measure the added latency per tool call of one arm.')
-    parser.add_argument('--harness', choices=record.HARNESSES, required=True)
-    parser.add_argument('--cell', choices=CELLS, required=True)
-    parser.add_argument('--warm', type=int, required=True)
-    parser.add_argument('--cold', type=int, required=True)
+    parser = argparse.ArgumentParser(description='Measure the added latency per tool call of one arm, or run a '
+                                                 'schedule of the replicate noise model.')
+    parser.add_argument('--schedule', help='run this schedule file (spec §9)')
+    parser.add_argument('--cell-records', help='write the records of this schedule file')
+    parser.add_argument('--idle-reading', action='store_true', help='read each instrument signal on the idle machine')
+    parser.add_argument('--harness', choices=record.HARNESSES)
+    parser.add_argument('--cell', choices=CELLS)
+    parser.add_argument('--warm', type=int)
+    parser.add_argument('--cold', type=int)
     parser.add_argument('--path', choices=('baseline', 'frame', 'bridge', 'shipped'))
     parser.add_argument('--plugin', help='a folder of probes/plugins/')
     parser.add_argument('--log', help='the sample log; an existing one is resumed')
@@ -534,11 +1469,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--hook-timeout', type=int, help="a probe plugin's hook timeout, in seconds")
     parser.add_argument('--allow-dirty', action='store_true')
     args = parser.parse_args(argv)
-    if bool(args.path) == bool(args.plugin):
-        parser.error('give exactly one of --path and --plugin')
+    modes = [bool(args.schedule), bool(args.cell_records), bool(args.idle_reading)]
+    if sum(modes) > 1:
+        parser.error('give one of --schedule, --cell-records and --idle-reading')
     try:
+        if args.schedule:
+            return Schedule(Path(args.schedule)).run(allow_dirty=args.allow_dirty)
+        if args.cell_records:
+            return Schedule(Path(args.cell_records)).cell_records()
+        if args.idle_reading:
+            return idle_reading(homes.settings())
+        missing = [name for name in ('harness', 'cell', 'warm', 'cold') if getattr(args, name) is None]
+        if missing:
+            parser.error('the single-run mode needs ' + ', '.join(f'--{m}' for m in missing))
+        if bool(args.path) == bool(args.plugin):
+            parser.error('give exactly one of --path and --plugin')
         return Run(args).run()
-    except (homes.SetupError, KeyError) as error:
+    except (homes.SetupError, KeyError, ValueError) as error:
         print(f'setup error: {error}', file=sys.stderr)
         return 2
 
