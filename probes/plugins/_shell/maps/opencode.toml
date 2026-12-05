@@ -1,0 +1,27 @@
+# The frame probe's map for opencode: where each field of the contract's event comes from in what the probe plugin
+# hands over, `{"event": <the execute.before event>, "directory": <the plugin context's directory>}`. The event
+# name is fixed and the working folder comes from the plugin's context, so both are derived.
+harness = "opencode"
+
+[fields.hook_event_name]
+value = "PreToolUse"
+
+[fields.session_id]
+from = "event.sessionID"
+
+[fields.cwd]
+from = "directory"
+provenance = "derived"
+
+[fields.tool_use_id]
+from = "event.id"
+
+[fields.tool_name]
+from = "event.tool"
+
+[fields.tool_input]
+from = "event.input"
+
+[shell_profile]
+tools = ["bash", "shell"]
+command = "command"

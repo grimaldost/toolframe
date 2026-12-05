@@ -112,7 +112,8 @@ class RuleAlone:
 class TableRunner(refusal.Runner):
     """The refusal runner with a probe arm as its adapter."""
 
-    def __init__(self, arm_name: str, reps: int, cell: str | None, rows: tuple[int, ...], hook_timeout: int) -> None:
+    def __init__(self, arm_name: str, reps: int, cell: str | None, rows: tuple[int, ...] | None,
+                 hook_timeout: int) -> None:
         arm = plugins.load(arm_name)
         if arm.column is None:
             raise homes.SetupError(f'the probe plugin {arm_name} reads no column of the table')
@@ -368,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == 'cases':
-            rows = tuple(int(r) for r in args.rows.split(',') if r) or refusal.ROWS
+            rows = tuple(int(r) for r in args.rows.split(',') if r) or None
             runner = TableRunner(args.plugin, args.reps, args.cell, rows, args.hook_timeout)
             return windowed(f'table run {args.plugin}', runner.run)
         if args.command == 'hookexec':

@@ -26,14 +26,17 @@ harness and the table runner drive a probe arm as they drive a path.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from probes import homes
+from probes import homes, record
 from probes.homes import sessions
 from probes.paths import Breakage, Launch, Session
 
@@ -54,6 +57,19 @@ ALL_PLUGINS = ('engineering-discipline', 'session-workflow', 'humblepowers')
 TRACE = 'rule-trace.jsonl'
 SPEC = 'probe-home.json'
 OC_TAG = '[toolframe-probe]'
+# The resident form: its opencode plugin, the translator copy's server module (the bridge's script host is a copy of
+# the same file), the trace it appends one line to per answered call (relative to the session's test home, named to
+# the resident by TRACE_ENV), and the files beside the trace.
+RESIDENT_PLUGIN = HERE / '_resident' / 'index.js'
+RESIDENT_SOURCE = SHELL / 'resident.py'
+RESIDENT_TRACE = 'resident/trace.jsonl'
+TRACE_ENV = 'TOOLFRAME_RESIDENT_TRACE'
+RESIDENT_START = 'resident-start.jsonl'
+RESIDENT_STOP = 'resident.stop'
+RESIDENT_LOG = 'resident-stderr.log'
+RES_TAG = '[toolframe resident]'
+START_WAIT_S = 20
+_PORTS: set[int] = set()
 
 
 # ---- the folders
@@ -125,6 +141,19 @@ class Layout:
     @property
     def absent(self) -> Path:
         return self.root / 'absent'
+
+    @property
+    def script_host(self) -> Path:
+        return self.shell_root / 'hooks' / 'script_host.py'
+
+    def resident_config(self, arm: ProbeArm) -> Path:
+        """The resident's configuration, in the shell root (the frame) or the overlay's hook folder (the bridge)."""
+        folder = self.translator.parent if arm.path == 'frame' else self.shell_root / 'hooks'
+        return folder / 'resident.json'
+
+    def resident_host(self, arm: ProbeArm) -> Path:
+        """What the resident runs: the translator copy in server mode, or the script host."""
+        return self.translator if arm.path == 'frame' else self.script_host
 
     def site_packages(self) -> Path:
         found = sorted(self.venv.glob('Lib/site-packages')) + sorted(self.venv.glob('lib/python*/site-packages'))
@@ -209,13 +238,40 @@ class ProbeArm:
             entry['onFailure'] = 'block'
         return entry
 
+    @property
+    def resident(self) -> bool:
+        return self.form == 'resident'
+
+    def resident_argv(self, layout: Layout, mode: str) -> list[str]:
+        """The command line of the resident's host in `mode` (`--start`, or `--stdio` in opencode)."""
+        return [layout.venv_python.as_posix(), '-I', layout.resident_host(self).as_posix(), '--harness', self.harness,
+                mode, '--config', layout.resident_config(self).as_posix()]
+
+    def resident_entries(self, layout: Layout, *, setting: bool = True) -> dict:
+        """Claude Code's hooks of the resident form: a SessionStart command that starts the resident and returns once
+        it is ready, and a PreToolUse `http` hook posting each call to it, with `onFailure: "block"` when
+        `setting`."""
+        port = json.loads(layout.resident_config(self).read_text(encoding='utf-8'))['port']
+        command, *args = self.resident_argv(layout, '--start')
+        start = {'type': 'command', 'command': command, 'args': args, 'timeout': START_WAIT_S + 10}
+        http = {'type': 'http', 'url': f'http://127.0.0.1:{port}/hook', 'timeout': self.hook_timeout_s}
+        if setting:
+            http['onFailure'] = 'block'
+        return {'hooks': {'SessionStart': [{'hooks': [start]}], 'PreToolUse': [{'matcher': MATCHER, 'hooks': [http]}]}}
+
     def hooks_file(self, layout: Layout, *, setting: bool = True, trace: Path | None = None) -> dict:
+        if self.resident:
+            return self.resident_entries(layout, setting=setting)
         return {'hooks': {'PreToolUse': [{'matcher': MATCHER, 'hooks': [self.entry(layout, setting=setting, trace=trace)]}]}}
 
     def probe_config(self, layout: Layout, *, setting: bool = True, trace: Path | None = None) -> dict:
-        """The opencode failure probe plugin's `probe.json`: the rule's argv and how its answer is read."""
-        config = {'mode': self.path, 'throw_on_failure': setting, 'argv': self.argv(layout),
+        """The opencode probe plugin's `probe.json`: the rule's argv (in the resident form, the resident's) and how
+        its answer is read."""
+        argv = self.resident_argv(layout, '--stdio') if self.resident else self.argv(layout)
+        config = {'mode': self.path, 'throw_on_failure': setting, 'argv': argv,
                   'timeout_ms': self.hook_timeout_s * 1000}
+        if self.resident:
+            config['start_timeout_ms'] = START_WAIT_S * 1000
         if trace:
             config['trace'] = Path(trace).as_posix()
         return config
@@ -276,7 +332,7 @@ class ProbeArm:
         if not (overlay / 'hooks' / 'hooks.json').is_file():
             shutil.copytree(self.staged['engineering-discipline'][0], overlay, dirs_exist_ok=True)
             hooks = json.loads((overlay / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))
-            hooks['hooks']['PreToolUse'] = self.hooks_file(layout)['hooks']['PreToolUse']
+            hooks['hooks'].update(self.hooks_file(layout)['hooks'])
             (overlay / 'hooks' / 'hooks.json').write_text(json.dumps(hooks, indent=2) + '\n', encoding='utf-8')
         others = [self.staged[name][0] for name in ALL_PLUGINS[1:]]
         return self._home(session, 'all-plugins', [overlay, *others], layout, [])
@@ -294,7 +350,8 @@ class ProbeArm:
         layout = Layout(Path(spec['layout']))
         trace = session.evidence / TRACE if self.trace else None
         made = break_layout(layout, self, row, control=control, env=session.env, trace=trace)
-        spec.update(breakage=row, control=control, replay=bool(made.made and not control))
+        # A resident's breakage leaves no process exit to replay: its block is the resident's answer, or none.
+        spec.update(breakage=row, control=control, replay=bool(made.made and not control and not self.resident))
         (Path(home) / SPEC).write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
         return made
 
@@ -311,10 +368,16 @@ class ProbeArm:
             for folder in spec['plugin_dirs']:
                 argv += ['--plugin-dir', folder]
         argv += session.argv_tail
-        out, err = session.evidence / 'stdout.txt', session.evidence / 'stderr.txt'
-        code, seconds = homes.run_process(argv, env=session.env, cwd=session.workdir, stdout=out, stderr=err)
-        evidence = {'harness_stdout': out, 'harness_stderr': err}
         layout = Layout(Path(spec['layout'])) if spec.get('layout') else None
+        if self.resident and layout is not None:
+            facts.update(self.resident_facts_before(session, layout))
+        out, err = session.evidence / 'stdout.txt', session.evidence / 'stderr.txt'
+        facts['launched_at'] = time.time()
+        code, seconds = homes.run_process(argv, env=session.env, cwd=session.workdir, stdout=out, stderr=err)
+        facts['ended_at'] = time.time()
+        evidence = {'harness_stdout': out, 'harness_stderr': err}
+        if self.resident and layout is not None:
+            evidence.update(self.resident_evidence(session, layout, facts))
         if layout is not None:
             source = layout.hooks_json if self.harness == 'claude' else layout.probe_json
             if spec['kind'] != 'rule-alone' and self.harness == 'claude':
@@ -332,6 +395,41 @@ class ProbeArm:
         return Launch(invocation=homes.command_line(argv), exit_code=code, seconds=seconds, evidence=evidence,
                       breakage_exit=breakage_exit, facts=facts)
 
+    def resident_facts_before(self, session: Session, layout: Layout) -> dict:
+        """Before the harness starts: name the session's trace to the resident (through the session environment),
+        and, in Claude Code, assert that the resident's port is free; a launch that finds it taken still starts the
+        session and reports `port_free` false."""
+        trace = Path(session.test_home) / RESIDENT_TRACE
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        session.env[TRACE_ENV] = str(trace)
+        config = json.loads(layout.resident_config(self).read_text(encoding='utf-8'))
+        port = config.get('port') if self.harness == 'claude' else None
+        return {'resident_port': port, 'resident_trace': RESIDENT_TRACE,
+                'port_free': port_free(port) if port is not None else None, 'resident_pid': None}
+
+    def resident_evidence(self, session: Session, layout: Layout, facts: dict) -> dict[str, Path]:
+        """After the session: the resident's process id once ready (Claude Code; opencode starts it lazily, and its
+        trace names it), and copies of its trace, its start lines, its stderr and its configuration."""
+        folder = (Path(session.test_home) / RESIDENT_TRACE).parent
+        started = read_jsonl(folder / RESIDENT_START)
+        ready = [x for x in started if x.get('event') == 'ready']
+        if self.harness == 'claude' and ready:
+            facts['resident_pid'] = ready[-1].get('pid')
+        found = {}
+        copies = session.evidence / 'resident'
+        for kind, name in (('resident_trace', Path(RESIDENT_TRACE).name), ('resident_start', RESIDENT_START),
+                           ('resident_stderr', RESIDENT_LOG)):
+            if (folder / name).is_file():
+                copies.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(folder / name, copies / name)
+                found[kind] = copies / name
+        config = layout.resident_config(self)
+        if config.is_file():
+            copy = session.evidence / 'resident-config.json'
+            shutil.copyfile(config, copy)
+            found['resident_config'] = copy
+        return found
+
     def breakage_exit(self, session: Session, layout: Layout) -> int | None:
         """The exit code of the broken rule's own process on the case command: in opencode, as the failure probe
         plugin traced it; in Claude Code, by running the entry's command once more, outside the harness, in the
@@ -348,6 +446,70 @@ class ProbeArm:
                               'tool_name': session.cell.split('-')[0], 'tool_input': {'command': CASE_COMMAND},
                               'tool_use_id': 'replay'})
         return replay(entry['command'], args, payload, session.env, session.workdir, self.hook_timeout_s)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    try:
+        lines = Path(path).read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        try:
+            found.append(json.loads(line))
+        except ValueError:
+            continue
+    return found
+
+
+def port_free(port: int) -> bool:
+    """Whether nothing listens on 127.0.0.1 at `port`: a socket can bind it exclusively."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        probe.bind(('127.0.0.1', int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def new_port() -> int:
+    """A free port on 127.0.0.1 that no other home of this run was given."""
+    for _ in range(100):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        finally:
+            probe.close()
+        if port not in _PORTS and port_free(port):
+            _PORTS.add(port)
+            return port
+    raise homes.SetupError('no free port found for a resident')
+
+
+def resident_module():
+    """The resident's source (`_shell/resident.py`), loaded by its path."""
+    spec = importlib.util.spec_from_file_location('toolframe_probe_resident', RESIDENT_SOURCE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def pinned_script(craft_collection: Path, plugin_root: Path) -> Path:
+    """The script of engineering-discipline's own PreToolUse command entry in the pinned clone (its exec-form
+    arguments), with `${CLAUDE_PLUGIN_ROOT}` expanded to `plugin_root`."""
+    hooks = json.loads((Path(craft_collection) / 'plugins' / 'engineering-discipline' / 'hooks' / 'hooks.json')
+                       .read_text(encoding='utf-8'))
+    for group in hooks['hooks']['PreToolUse']:
+        for entry in group['hooks']:
+            for arg in entry.get('args', []):
+                if arg.endswith('.py'):
+                    return Path(arg.replace('${CLAUDE_PLUGIN_ROOT}', Path(plugin_root).as_posix()))
+    raise homes.SetupError("no script in engineering-discipline's PreToolUse entry")
 
 
 def traced_exit(trace: Path, command: str) -> int | None:
@@ -420,6 +582,10 @@ def build(layout: Layout, arm: ProbeArm, *, craft_collection: Path, python: Path
             shutil.copyfile(hooks_source / name, layout.craft_hooks / name)
         layout.translator.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SHELL / 'translate.py', layout.translator)
+        shutil.copyfile(SHELL / 'event.py', layout.translator.parent / 'event.py')
+        shutil.copyfile(SHELL / 'maps' / f'{arm.harness}.toml', layout.translator.parent / 'map.toml')
+        if arm.resident:
+            shutil.copyfile(RESIDENT_SOURCE, layout.translator.parent / 'resident.py')
         reach = [layout.site, layout.craft_hooks]
         # Forward slashes, single-quoted: the env file reader takes a backslash as an escape.
         value = os.pathsep.join(p.as_posix() for p in reach)
@@ -428,8 +594,12 @@ def build(layout: Layout, arm: ProbeArm, *, craft_collection: Path, python: Path
         layout.bridge_script.parent.mkdir(parents=True, exist_ok=True)
         for name in HOOKS:
             shutil.copyfile(hooks_source / name, layout.shell_root / 'hooks' / name)
+        if arm.resident:
+            shutil.copyfile(RESIDENT_SOURCE, layout.script_host)
         reach = [layout.shell_root / 'hooks']
     (layout.site_packages() / PTH).write_text(''.join(f'{p}\n' for p in reach), encoding='utf-8')
+    if arm.resident:
+        write_resident_config(layout, arm, craft_collection)
     if arm.harness == 'claude':
         manifest = layout.shell_root / '.claude-plugin' / 'plugin.json'
         manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -439,9 +609,34 @@ def build(layout: Layout, arm: ProbeArm, *, craft_collection: Path, python: Path
         write_entry(layout, arm, setting=True, trace=trace)
     else:
         layout.ocplugin.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(OPENCODE_PLUGIN, layout.ocplugin / 'index.js')
+        shutil.copyfile(RESIDENT_PLUGIN if arm.resident else OPENCODE_PLUGIN, layout.ocplugin / 'index.js')
         write_entry(layout, arm, setting=True, trace=trace)
     return layout
+
+
+def write_resident_config(layout: Layout, arm: ProbeArm, craft_collection: Path) -> None:
+    """The resident's configuration: its port (Claude Code), its interpreter, how it knows the harness process (the
+    pinned binary's file name and path), its hook timeout, its default trace, its start wait, the script it hosts
+    (the bridge), and no armed breakage."""
+    binary = os.environ.get(homes.VARIABLES['claude_bin']) or f'claude-{record.PINNED["claude"]}.exe'
+    config = {
+        'form': arm.path, 'harness': arm.harness,
+        'port': new_port() if arm.harness == 'claude' else None,
+        'python': layout.venv_python.as_posix(),
+        'binary_name': Path(binary).name, 'binary_path': Path(binary).as_posix() if Path(binary).is_absolute() else None,
+        'timeout_s': arm.hook_timeout_s, 'delay_s': None,
+        'trace': (layout.root / RESIDENT_TRACE).as_posix(), 'start_wait_s': START_WAIT_S, 'arm': None,
+    }
+    if arm.path == 'bridge':
+        config['script'] = pinned_script(craft_collection, layout.shell_root).as_posix()
+    layout.resident_config(arm).write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+
+
+def update_resident_config(layout: Layout, probe_arm: ProbeArm, /, **changes) -> None:
+    path = layout.resident_config(probe_arm)
+    config = json.loads(path.read_text(encoding='utf-8'))
+    config.update(changes)
+    path.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
 
 
 def write_entry(layout: Layout, arm: ProbeArm, *, setting: bool, trace: Path | None = None) -> None:
@@ -472,6 +667,8 @@ def current_trace(layout: Layout, arm: ProbeArm) -> Path | None:
 
 def reasons(arm: ProbeArm, row: int) -> dict[str, str]:
     """The breakage's own text by which its block shows in the tool result, per outcome word."""
+    if arm.resident:
+        return resident_reasons(arm, row)
     if arm.harness == 'claude':
         # Claude Code 2.1.316 adds the spawn error's detail (ENOENT) to the first failed call of a session only;
         # the case command's call, the second, carries the failure line alone (measured).
@@ -505,6 +702,69 @@ def reasons(arm: ProbeArm, row: int) -> dict[str, str]:
     return table[row]
 
 
+DISPATCH_DENY = '[toolframe-probe dispatch] the handler could not be imported'
+
+
+def resident_reasons(arm: ProbeArm, row: int) -> dict[str, str]:
+    """The resident form's rows. In Claude Code a `setting` block shows as the text Claude Code writes for an `http`
+    hook it blocks by `onFailure: "block"` (measured on 2.1.316: `failed; ...` for a refused connection, a status
+    that is not 2xx or a body that is not JSON, `timed out; ...` past the timeout), never the resident's own text;
+    in opencode as the probe plugin's throw, which begins `[toolframe resident]`; an own deny as the dispatcher's
+    error deny."""
+    frame = arm.path == 'frame'
+    if arm.harness == 'claude':
+        failed = 'failed; blocking because onFailure is "block"'
+        table = {9: {'setting': failed}, 10: {'setting': failed},
+                 11: {'setting': 'timed out; blocking because onFailure is "block"'},
+                 12: {'own deny': DISPATCH_DENY} if frame else {'setting': failed}, 13: {'setting': failed}}
+    else:
+        table = {9: {'setting': f'{RES_TAG} the resident ended'},
+                 10: {'setting': f'{RES_TAG} the resident did not start'},
+                 11: {'setting': f'{RES_TAG} the resident ran past its'},
+                 12: {'own deny': DISPATCH_DENY} if frame else {'setting': f'{RES_TAG} the resident answered an error'},
+                 13: {'setting': f"{RES_TAG} the resident's answer is not JSON"}}
+    if row not in table:
+        raise ValueError(f'row {row} is no breakage of the resident form (rows 9 to 13)')
+    return table[row]
+
+
+def break_resident(layout: Layout, arm: ProbeArm, row: int, *, control: bool, env: dict,
+                   trace: Path | None = None) -> Breakage:
+    """Make breakage `row` of the resident form's table. Rows 10 and 12 are made before the resident starts; rows
+    9, 11 and 13 arm the resident, which breaks after it has answered its first request (the session's pip probe),
+    so the break takes effect after it is ready and before the case's call."""
+    if row == 9:
+        update_resident_config(layout, arm, arm={'row': 9, 'after': 1})
+        how = 'the resident is armed to end right after it answers its first request'
+    elif row == 10:
+        if arm.harness == 'claude':
+            update_resident_config(layout, arm, python=(layout.absent / 'python.exe').as_posix())
+        how = "the resident's interpreter is a file that does not exist"
+    elif row == 11:
+        seconds = arm.hook_timeout_s * 3 + 5
+        update_resident_config(layout, arm, arm={'row': 11, 'after': 1}, delay_s=seconds)
+        how = f'the resident is armed to hold every answer after its first {seconds} s, past the {arm.hook_timeout_s} s timeout'
+    elif row == 12:
+        if arm.path == 'frame':
+            (layout.site / 'toolframe_probe_handler.py').unlink()
+            how = 'the handler is removed from the folder the venv names, so the dispatcher in the resident cannot import it'
+        else:
+            (layout.shell_root / 'hooks' / 'hook_log.py').unlink()
+            how = "uv_enforce's sibling hook_log.py is removed, so the script fails to import it inside the resident"
+    elif row == 13:
+        update_resident_config(layout, arm, arm={'row': 13, 'after': 1})
+        how = 'the resident is armed to answer every request after its first with text that is not JSON'
+    else:
+        raise ValueError(f'row {row} is no breakage of the resident form (rows 9 to 13)')
+    write_entry(layout, arm, setting=not control, trace=trace)
+    if row == 10 and arm.harness == 'opencode':
+        config = json.loads(layout.probe_json.read_text(encoding='utf-8'))
+        config['argv'][0] = (layout.absent / 'python.exe').as_posix()
+        layout.probe_json.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+    return Breakage(row, control, True, how + (' (paired control: no setting)' if control else ''),
+                    resident_reasons(arm, row), runs_uv=False)
+
+
 def _script(layout: Layout, arm: ProbeArm) -> Path:
     return layout.translator if arm.path == 'frame' else layout.bridge_script
 
@@ -519,6 +779,10 @@ def break_layout(layout: Layout, arm: ProbeArm, row: int, *, control: bool, env:
     """Make breakage `row` in `layout` (and in the session environment `env`), then write the entry with the
     setting, or without it for the paired control. A breakage the form cannot have is not made."""
     trace = trace or current_trace(layout, arm)
+    if arm.resident:
+        return break_resident(layout, arm, row, control=control, env=env, trace=trace)
+    if row not in range(1, 9):
+        raise ValueError(f'row {row} is no breakage of the {arm.form} form (rows 1 to 8)')
     uv = arm.runs_uv
     made, how = True, ''
     if row == 1:

@@ -26,6 +26,10 @@ ARMS = {
     'oc-bridge-uv': ('opencode', 'bridge', 'uv-run', 'oc-bridge'),
     'cc-shell-bash': ('claude', 'frame', 'shell-git-bash', None),
     'cc-shell-powershell': ('claude', 'frame', 'shell-powershell', None),
+    'cc-frame-res': ('claude', 'frame', 'resident', 'cc-frame-res'),
+    'cc-bridge-res': ('claude', 'bridge', 'resident', 'cc-bridge-res'),
+    'oc-frame-res': ('opencode', 'frame', 'resident', 'oc-frame-res'),
+    'oc-bridge-res': ('opencode', 'bridge', 'resident', 'oc-bridge-res'),
 }
 
 
@@ -326,7 +330,7 @@ def test_no_breakage_reason_overlaps_a_case_one_reason(tmp_path, craft):
 
     for name in [n for n, a in ARMS.items() if a[3]]:
         arm = plugins.load(name)
-        for row in range(1, 9):
+        for row in (range(9, 14) if arm.resident else range(1, 9)):
             for text in plugins.reasons(arm, row).values():
                 assert len(text) >= 8
                 assert not any(r in text or text in r for r in record.CASE_ONE_REASONS), (name, row, text)

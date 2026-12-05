@@ -1,0 +1,6 @@
+{
+  "harness": "opencode",
+  "path": "frame",
+  "form": "resident",
+  "column": "oc-frame-res"
+}

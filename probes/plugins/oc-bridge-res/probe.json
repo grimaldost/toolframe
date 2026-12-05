@@ -1,0 +1,6 @@
+{
+  "harness": "opencode",
+  "path": "bridge",
+  "form": "resident",
+  "column": "oc-bridge-res"
+}
