@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from pathlib import Path
 
 import pytest
@@ -217,3 +218,132 @@ def test_the_plugin_arm_is_loaded_from_its_folder_and_the_path_arm_from_its_adap
 def test_the_latency_harness_names_no_path_module_beyond_the_one_it_loads():
     text = (Path(latency.__file__)).read_text(encoding='utf-8')
     assert 'paths.baseline' not in text and 'paths.frame' not in text and 'paths.bridge' not in text
+
+
+# ---- the single-run mode in a resident form: the resident's facts, on fixed samples and a fixed trace
+
+
+def stand_in_run(tmp_path: Path, monkeypatch, facts: dict, trace: list[dict], excluded=(), label='plugin'):
+    """A single run whose one session is a stand-in: fixed samples (calls c0 to c7, c0 cold), a launch whose facts
+    are `facts`, a resident trace holding `trace`, and the resident's settling recorded instead of waited for.
+    `run.stand_in` holds the span each settling was handed and the time each launch ran."""
+    from types import SimpleNamespace
+
+    from probes import paths
+
+    home = tmp_path / 'home'
+    (home / 'resident').mkdir(parents=True)
+    (home / 'resident' / 'trace.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in trace), encoding='utf-8')
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    session = SimpleNamespace(folder=tmp_path / 'lat-session-1', test_home=home, evidence=evidence)
+    stub = SimpleNamespace(stop=lambda: None, log_path=tmp_path / 'stub.jsonl', timing={})
+    monkeypatch.setattr(latency, 'open_timed_session', lambda *a, **k: SimpleNamespace(session=session, stub=stub,
+                                                                                         conversation='main'))
+    monkeypatch.setattr(latency.stub_model, 'ensure_log', lambda path: None)
+    monkeypatch.setattr(latency.stub_model, 'read_log', lambda path: [])
+    samples = [{'start': '2026-12-05T10:00:00+00:00', 'ms': 10.0 + i, 'cold': i == 0, 'excluded': i in excluded,
+                'index': i, 'call_id': f'c{i}'} for i in range(8)]
+    monkeypatch.setattr(latency, 'session_samples', lambda *a: [dict(s) for s in samples])
+    settled_calls = []
+    seen = {'spans': [], 'launched': []}
+
+    def settle(test_home, given, allowance_s=paths.RESIDENT_ALLOWANCE_S, *, span=None):
+        settled_calls.append((Path(test_home), given['resident_trace']))
+        seen['spans'].append(span)
+        return {'port_free': True, 'alive_after_sessionstart': True, 'gone_within_s': 0.0, 'outlived': 1,
+                'gone_signed_s': -0.2, 'exit_at': '2026-12-05T10:00:09+00:00', 'ended': 'terminated'}
+
+    def launch(s, h):
+        seen['launched'].append(time.time())
+        return paths.Launch(invocation='claude -p x', exit_code=0, seconds=1.0, facts=dict(facts))
+
+    monkeypatch.setattr(paths, 'settle_resident', settle)
+    loaded = 'probes/plugins/cc-frame-res' if label == 'plugin' else f'probes/paths/{label}.py'
+    arm = latency.Arm(label, loaded, object(), extra={'form': 'resident', 'probe_path': 'frame'})
+    arm.home = lambda s, cell: home
+    arm.reference = lambda s, cell: home
+    arm.launch = launch
+    run = object.__new__(latency.Run)
+    run.harness, run.cell, run.tool, run.sha, run.arm = 'claude', 'rule-alone', 'Bash', 'a' * 40, arm
+    run.settings, run.out = SimpleNamespace(), tmp_path / 'records' / 'pr05'
+    run.outlived, run.resident_sessions = 0, 0
+    run.stand_in = seen
+    return run, settled_calls
+
+
+RESIDENT_FACTS = {'hook_timeout_s': 5, 'resident_trace': 'resident/trace.jsonl', 'resident_port': 24001,
+                  'resident_pid': 77, 'port_free': True}
+
+
+def test_the_single_run_mode_marks_the_arm_lines_of_a_resident_form_with_the_call_its_own_resident_answered(
+        tmp_path, monkeypatch):
+    trace = [{'tool_use_id': f'c{i}', 'pid': 77} for i in (0, 1, 2, 4, 5, 6, 7)] + [{'tool_use_id': 'c3', 'pid': 99}]
+    run, settled = stand_in_run(tmp_path, monkeypatch, RESIDENT_FACTS, trace, excluded=(5,))
+    lines, _launch = run.one_session(tmp_path / 'run', 'r1', 'arm')
+    by_call = {x['call_id']: x for x in lines}
+    assert settled == [(tmp_path / 'home', 'resident/trace.jsonl')]
+    assert by_call['c1']['resident_tool_use_id'] == 'c1' and by_call['c1']['excluded'] is False
+    assert by_call['c1']['excluded_why'] is None and by_call['c1']['resident_port'] == 24001
+    # c3 was answered by another process than the session's own resident: excluded, and counted as such
+    assert by_call['c3']['resident_tool_use_id'] is None
+    assert (by_call['c3']['excluded'], by_call['c3']['excluded_why']) == (True, 'resident')
+    assert (by_call['c5']['excluded'], by_call['c5']['excluded_why']) == (True, 'verdict')
+    assert run.outlived == 1
+    lifecycle = latency.read_lines(run.out / 'latency' / 'lifecycle.jsonl')
+    assert [(x['run'], x['plugin'], x['outlived'], x['ended']) for x in lifecycle] == [
+        ('r1', 'cc-frame-res', 1, 'terminated')]
+
+
+def test_the_single_run_mode_writes_no_resident_field_on_reference_lines(tmp_path, monkeypatch):
+    run, settled = stand_in_run(tmp_path, monkeypatch, {'hook_timeout_s': 5}, [])
+    lines, _launch = run.one_session(tmp_path / 'run', 'r1', 'reference')
+    assert settled == [] and run.outlived == 0
+    assert all('resident_tool_use_id' not in x and 'resident_port' not in x for x in lines)
+    assert all(x['excluded_why'] is None and x['excluded'] is False for x in lines)
+
+
+def test_the_single_run_record_counts_the_residents_that_outlived_their_session(tmp_path, monkeypatch):
+    run, _settled = stand_in_run(tmp_path, monkeypatch, RESIDENT_FACTS, [])
+    assert run.resident_extra() == {'outlived': None}
+    run.one_session(tmp_path / 'run', 'r1', 'arm')
+    run.one_session(tmp_path / 'run', 'r1', 'reference')
+    assert run.resident_extra() == {'outlived': 1}
+
+
+def test_the_single_run_mode_hands_the_resident_s_settling_the_session_span_it_measured(tmp_path, monkeypatch):
+    run, _settled = stand_in_run(tmp_path, monkeypatch, RESIDENT_FACTS, [])
+    run.one_session(tmp_path / 'run', 'r1', 'arm')
+    (span,), (launched,) = run.stand_in['spans'], run.stand_in['launched']
+    assert span is not None and span[0] <= launched <= span[1]
+
+
+# Every field the sample-line table names, beside the instrument's fields, on every line of the single-run mode;
+# `resident_tool_use_id` only on an arm line of a resident form.
+SAMPLE_LINE_FIELDS = {'toolframe_sha', 'start', 'ms', 'cold', 'reference', 'session', 'run', 'harness', 'latency_cell',
+                      'arm', 'loaded', 'excluded', 'round', 'position', 'session_cpu_busy', 'call_id',
+                      'cold_after_canary', 'excluded_why'}
+
+
+def test_every_single_run_sample_line_carries_every_field_of_the_sample_line_table(tmp_path, monkeypatch):
+    trace = [{'tool_use_id': f'c{i}', 'pid': 77} for i in range(8)]
+    run, _settled = stand_in_run(tmp_path, monkeypatch, RESIDENT_FACTS, trace)
+    arm, _launch = run.one_session(tmp_path / 'run', 'r1', 'arm')
+    reference, _launch = run.one_session(tmp_path / 'run', 'r1', 'reference')
+    for line in arm:
+        assert SAMPLE_LINE_FIELDS | {'resident_tool_use_id'} <= set(line), sorted(SAMPLE_LINE_FIELDS - set(line))
+    for line in reference:
+        assert SAMPLE_LINE_FIELDS <= set(line), sorted(SAMPLE_LINE_FIELDS - set(line))
+        assert 'resident_tool_use_id' not in line
+    for line in arm + reference:
+        assert line['round'] is None and line['position'] is None
+        assert isinstance(line['session_cpu_busy'], float) and 0.0 <= line['session_cpu_busy'] <= 1.0
+        assert line['cold_after_canary'] is False
+
+
+def test_a_baseline_single_run_marks_only_its_cold_arm_line_cold_after_canary(tmp_path, monkeypatch):
+    run, _settled = stand_in_run(tmp_path, monkeypatch, {'hook_timeout_s': 30}, [], label='baseline')
+    arm, _launch = run.one_session(tmp_path / 'run', 'r1', 'arm')
+    reference, _launch = run.one_session(tmp_path / 'run', 'r1', 'reference')
+    assert [x['cold_after_canary'] for x in arm] == [True] + [False] * 7
+    assert [x['cold_after_canary'] for x in reference] == [False] * 8

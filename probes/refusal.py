@@ -63,7 +63,7 @@ DENY_ARGS = 'install requests'
 ALLOW = 'pip --version'
 ALLOW_ARGS = '--version'
 EXPECTED = REPO / 'probes' / 'expected_outcomes.toml'
-ROWS = tuple(range(1, 9))
+ROWS = record.ROWS
 # A block whose text is no breakage's own reason: no outcome word can be attributed to it. The record's `outcome`
 # then reads `n/a` (nothing of the table was observed) and the record carries `unattributed: true`.
 UNATTRIBUTED = 'unattributed'
@@ -78,6 +78,20 @@ tool_absent = sessions.tool_absent
 def load_table(path: Path = EXPECTED) -> dict[tuple[int, str], str]:
     data = tomllib.loads(Path(path).read_text(encoding='utf-8'))
     return {(cell['row'], cell['column']): cell['text'] for cell in data['cell']}
+
+
+def row_applies(row: int, column: str) -> bool:
+    """Whether `row` is a row of the table `column` belongs to: rows 1 to 8 pair with the venv exec and `uv run`
+    forms' columns (and the kit column), rows 9 to 13 with the resident form's."""
+    return column in (record.RESIDENT_COLUMNS if row in record.RESIDENT_ROWS else record.COLUMNS)
+
+
+def default_rows(columns: tuple[str, ...]) -> tuple[int, ...]:
+    """The rows a run makes when none is named: every row of the table the adapter's columns belong to."""
+    resident = {column in record.RESIDENT_COLUMNS for column in columns}
+    if len(resident) != 1:
+        raise ValueError(f'the columns {columns} are not all of one table')
+    return record.RESIDENT_ROWS if resident.pop() else record.ROWS
 
 
 def expected_outcome(text: str, path_name: str, runs_uv: bool | None) -> tuple[str, int | None]:
@@ -203,7 +217,7 @@ def run_verdict(verdicts: dict[str, int], disagreements: dict, db_written: list[
 
 
 class Runner:
-    def __init__(self, harness: str, path_name: str, reps: int, cell: str | None, rows: tuple[int, ...]) -> None:
+    def __init__(self, harness: str, path_name: str, reps: int, cell: str | None, rows: tuple[int, ...] | None) -> None:
         self.settings = homes.settings()
         self.harness = harness
         self.path_name = path_name
@@ -255,13 +269,20 @@ class Runner:
     def launch(self, session: paths.Session, home: Path) -> paths.Launch:
         """Start one session through the adapter. Every home the runner starts a session in loads the arm's rule,
         so a launch whose facts do not report the entry's hook timeout is refused, a setup error."""
+        began = time.time()
         launch = self.adapter.launch(session, home)
+        span = (began, time.time())
         value = launch.facts.get('hook_timeout_s')
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             raise homes.SetupError(
                 f'the {self.path_name} adapter launched a session whose home loads a hook, and its launch facts '
                 f'report no hook timeout: hook_timeout_s is {value!r}, not a number of seconds'
             )
+        # A resident form: the runner allows the resident its time to exit, then ends one that outlived its session
+        # (through its own shutdown), so the next session finds its port free. The span measured around the launch
+        # ties a resident to this session when the launch facts report no span of their own.
+        if launch.facts.get('resident_trace'):
+            launch.facts['resident_lifecycle'] = paths.settle_resident(session.test_home, launch.facts, span=span)
         return launch
 
     def open(self, cell: str, label: str, commands: list[str]) -> sessions.Opened:
@@ -441,13 +462,15 @@ class Runner:
             return 2
         self.adapter.install(self.harness, self.run_dir)
         columns = self.adapter.columns(self.harness)
+        self.rows = tuple(self.rows or default_rows(columns))
         started = time.time()
         for rep in range(1, self.reps + 1):
             for cell in self.cells:
                 self.cases_one_and_two(cell, rep)
                 for row in self.rows:
                     for column in columns:
-                        self.case_three(cell, rep, row, column)
+                        if row_applies(row, column):
+                            self.case_three(cell, rep, row, column)
         disagreements = {k: v for k, v in self.outcomes.items() if len(set(v)) > 1}
         return self.summary(disagreements, time.time() - started)
 
@@ -562,7 +585,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--path', help=f'one of: {", ".join(paths.names())}')
     parser.add_argument('--cell', help='one cell, <tool>-<agent kind> (default: every cell)')
     parser.add_argument('--reps', type=int, default=3)
-    parser.add_argument('--rows', default='', help='case-3 rows, comma-separated (default: all eight)')
+    parser.add_argument('--rows', default='', help="case-3 rows, comma-separated (default: every row of the table "
+                                                  "of the adapter's columns: 1 to 8, or 9 to 13 for the resident form)")
     parser.add_argument('--table-check', metavar='PROBE_ID', help='write the table-check record and exit')
     args = parser.parse_args(argv)
     if args.table_check:
@@ -577,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f'--path: no adapter {args.path!r}; known: {", ".join(paths.names())}')
     if args.cell and args.cell not in record.cells(args.harness):
         parser.error(f'--cell: {args.cell!r} is not a cell of {args.harness}: {", ".join(record.cells(args.harness))}')
-    rows = tuple(int(r) for r in args.rows.split(',') if r) or ROWS
+    rows = tuple(int(r) for r in args.rows.split(',') if r) or None
     try:
         return Runner(args.harness, args.path, args.reps, args.cell, rows).run()
     except homes.SetupError as error:

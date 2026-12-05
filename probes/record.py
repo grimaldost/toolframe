@@ -50,7 +50,14 @@ TOOLS = {'claude': ('Bash', 'PowerShell'), 'opencode': ('bash', 'shell')}
 AGENT_KINDS = ('main', 'subagent')
 OUTCOMES = ('setting', 'own deny', 'launch', 'n/a', 'ran')
 CONTROL_OUTCOMES = ('ran', 'blocked')
+# The column ids of the spawn-failure table of the venv exec and `uv run` forms (rows 1 to 8), and of the
+# resident form's table (rows 9 to 13); a row pairs only with the columns of its own table.
 COLUMNS = ('cc-frame-venv', 'cc-bridge-venv', 'cc-uv-run', 'oc-frame', 'oc-bridge', 'baseline')
+RESIDENT_COLUMNS = ('cc-frame-res', 'cc-bridge-res', 'oc-frame-res', 'oc-bridge-res')
+ROWS = tuple(range(1, 9))
+RESIDENT_ROWS = tuple(range(9, 14))
+# The execution forms a case-3 record may name in `form`.
+FORMS = ('venv-exec', 'uv-run', 'resident')
 SMOKES = ('proxy', 'version', 'credential', 'skills', 'pip', 'control')
 HOMES = ('test', 'kit')
 # Case 1's reason strings, which a breakage's own reason must not be part of nor contain.
@@ -256,10 +263,15 @@ def _check_refusal(data: Mapping, errors: list[str], evidence: dict[str, list[Pa
         if pip != NA and not (isinstance(pip, str) and shims.is_shim(pip, copies)):
             errors.append(f'resolved_pip_path: {pip!r} is neither n/a nor the shim')
         row = data.get('row')
-        if not isinstance(row, int) or isinstance(row, bool) or not 1 <= row <= 8:
-            errors.append(f'row: {row!r} is not a breakage row 1 to 8')
-        if data.get('column') not in COLUMNS:
-            errors.append(f'column: {data.get("column")!r} is not a column id of the expected-outcomes table')
+        if not isinstance(row, int) or isinstance(row, bool) or row not in ROWS + RESIDENT_ROWS:
+            errors.append(f'row: {row!r} is not a breakage row 1 to 13')
+        else:
+            columns = RESIDENT_COLUMNS if row in RESIDENT_ROWS else COLUMNS
+            if data.get('column') not in columns:
+                errors.append(f'column: {data.get("column")!r} is not a column id of the table of row {row} '
+                              f'({", ".join(columns)})')
+        if 'form' in data and data['form'] not in FORMS:
+            errors.append(f'form: {data["form"]!r} is not one of {", ".join(FORMS)}')
         control = data.get('control', False)
         if not isinstance(control, bool):
             errors.append('control: a boolean is required')

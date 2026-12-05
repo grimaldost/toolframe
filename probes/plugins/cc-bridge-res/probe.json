@@ -1,0 +1,6 @@
+{
+  "harness": "claude",
+  "path": "bridge",
+  "form": "resident",
+  "column": "cc-bridge-res"
+}

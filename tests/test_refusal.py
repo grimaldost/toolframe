@@ -28,12 +28,42 @@ SPEC_TABLE = [
 ]
 
 
-def test_expected_outcomes_hold_the_table_cell_for_cell():
+RESIDENT_TABLE = [
+    ['setting', 'setting', 'setting', 'setting'],
+    ['setting', 'setting', 'setting', 'setting'],
+    ['setting', 'setting', 'setting', 'setting'],
+    ['own deny', 'setting', 'own deny', 'setting'],
+    ['setting', 'setting', 'setting', 'setting'],
+]
+
+
+def test_expected_outcomes_hold_both_tables_cell_for_cell():
     table = refusal.load_table()
-    assert len(table) == 48
+    assert len(table) == 48 + 20
     for row, cells in enumerate(SPEC_TABLE, 1):
         for column, text in zip(record.COLUMNS, cells, strict=True):
             assert table[(row, column)] == text, (row, column)
+    for row, cells in enumerate(RESIDENT_TABLE, 9):
+        for column, text in zip(record.RESIDENT_COLUMNS, cells, strict=True):
+            assert table[(row, column)] == text, (row, column)
+
+
+def test_a_row_pairs_only_with_the_columns_of_its_own_table():
+    for row, column in refusal.load_table():
+        assert column in (record.RESIDENT_COLUMNS if row >= 9 else record.COLUMNS), (row, column)
+
+
+def test_the_default_rows_follow_the_table_of_the_adapter_s_columns():
+    assert refusal.default_rows(('baseline',)) == tuple(range(1, 9))
+    assert refusal.default_rows(('cc-frame-venv',)) == tuple(range(1, 9))
+    assert refusal.default_rows(('oc-bridge-res',)) == tuple(range(9, 14))
+    with pytest.raises(ValueError):
+        refusal.default_rows(('cc-frame-venv', 'cc-frame-res'))
+
+
+def test_a_row_of_the_other_table_is_not_run_against_a_column():
+    assert refusal.row_applies(9, 'cc-frame-res') and refusal.row_applies(5, 'baseline')
+    assert not refusal.row_applies(9, 'baseline') and not refusal.row_applies(5, 'oc-frame-res')
 
 
 @pytest.mark.parametrize(
@@ -102,8 +132,9 @@ def test_adapters_are_found_by_name():
         paths.load('absent')
 
 
-def test_breakages_name_the_eight_rows():
-    assert sorted(paths.BREAKAGES) == list(range(1, 9))
+def test_breakages_name_the_thirteen_rows_of_both_tables():
+    assert sorted(paths.BREAKAGES) == list(range(1, 14))
+    assert 'resident' in paths.BREAKAGES[9] and 'not JSON' in paths.BREAKAGES[13]
 
 
 def test_kit_reason_is_the_uv_pack_text():
@@ -371,6 +402,59 @@ def test_the_runner_refuses_a_launch_that_leaves_out_its_hook_timeout(facts):
 
     with pytest.raises(homes.SetupError, match='hook_timeout_s'):
         _launching_runner(facts).launch(object(), Path('home'))
+
+
+def test_the_runner_ends_an_outliving_resident_after_each_session_and_keeps_its_lifecycle(monkeypatch):
+    import types
+
+    seen = []
+
+    def settle(test_home, facts, allowance_s=paths.RESIDENT_ALLOWANCE_S, *, span=None):
+        seen.append((test_home, facts['resident_trace'], allowance_s))
+        return {'outlived': 1, 'port_free': True}
+
+    monkeypatch.setattr(paths, 'settle_resident', settle)
+    session = types.SimpleNamespace(test_home=Path('home'))
+    launch = _launching_runner({'hook_timeout_s': 30, 'resident_trace': 'resident/trace.jsonl'}).launch(session, Path('h'))
+    assert seen == [(Path('home'), 'resident/trace.jsonl', 10)]
+    assert launch.facts['resident_lifecycle'] == {'outlived': 1, 'port_free': True}
+    plain = _launching_runner({'hook_timeout_s': 30}).launch(session, Path('h'))
+    assert 'resident_lifecycle' not in plain.facts and len(seen) == 1
+
+
+class _TimedAdapter(_LaunchingAdapter):
+    """A stand-in adapter that notes the time its launch ran, and reports no span of its own in its facts."""
+
+    def __init__(self, facts):
+        super().__init__(facts)
+        self.launched = []
+
+    def launch(self, session, home):
+        import time
+
+        time.sleep(0.01)
+        self.launched.append(time.time())
+        time.sleep(0.01)
+        return super().launch(session, home)
+
+
+def test_the_runner_hands_the_resident_s_settling_the_session_span_it_measured(monkeypatch):
+    import types
+
+    spans = []
+
+    def settle(test_home, facts, allowance_s=paths.RESIDENT_ALLOWANCE_S, *, span=None):
+        spans.append(span)
+        return {'outlived': 0, 'port_free': True}
+
+    monkeypatch.setattr(paths, 'settle_resident', settle)
+    adapter = _TimedAdapter({'hook_timeout_s': 30, 'resident_trace': 'resident/trace.jsonl',
+                             'resident_python': 'C:/Users/me/venv/Scripts/python.exe'})
+    runner = object.__new__(refusal.Runner)
+    runner.__dict__.update(adapter=adapter, path_name='frame')
+    runner.launch(types.SimpleNamespace(test_home=Path('home')), Path('h'))
+    (span,), (launched,) = spans, adapter.launched
+    assert span is not None and span[0] <= launched <= span[1]
 
 
 def test_every_case_launch_of_the_runner_goes_through_its_hook_timeout_check():

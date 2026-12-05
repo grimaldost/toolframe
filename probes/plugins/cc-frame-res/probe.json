@@ -1,0 +1,6 @@
+{
+  "harness": "claude",
+  "path": "frame",
+  "form": "resident",
+  "column": "cc-frame-res"
+}

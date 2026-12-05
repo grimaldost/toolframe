@@ -1,0 +1,25 @@
+# The frame probe's map for Claude Code: where each field of the contract's event comes from in the native
+# PreToolUse input. Claude Code's input already carries the hook event's common fields.
+harness = "claude"
+
+[fields.hook_event_name]
+from = "hook_event_name"
+
+[fields.session_id]
+from = "session_id"
+
+[fields.cwd]
+from = "cwd"
+
+[fields.tool_use_id]
+from = "tool_use_id"
+
+[fields.tool_name]
+from = "tool_name"
+
+[fields.tool_input]
+from = "tool_input"
+
+[shell_profile]
+tools = ["Bash", "PowerShell"]
+command = "command"
