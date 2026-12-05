@@ -194,7 +194,7 @@ def test_a_round_that_ended_gets_its_entry_and_the_next_waits_the_gap(tmp_path, 
     assert noise.load_schedule(path)['rounds'] == [step['entry']]
     step = schedule.plan(schedule.state())
     assert step['do'] == 'floor' and step['round'] == 2
-    assert step['not_before'] == pytest.approx(noise.stamp(at(end)) + 60)
+    assert step['not_before'] == pytest.approx(noise.stamp(at(end)) + 60, abs=0.01)
 
 
 def finish_rounds(schedule, folder, rounds=2, per_round=None):
@@ -221,7 +221,7 @@ def test_after_the_last_round_each_void_slot_is_redone_once_in_a_redo_block(tmp_
     step = schedule.plan(schedule.state())
     assert (step['do'], step['key'], step['round'], step['position'], step['redo_of'], step['kind'], step['block']) == (
         'run', ('cell', victim), 2, 1, f'r2-c{victim}', 'redo', 1)
-    assert step['not_before'] == pytest.approx(noise.stamp(at(end)) + 60)
+    assert step['not_before'] == pytest.approx(noise.stamp(at(end)) + 60, abs=0.01)
     redo_end = folder.run(CELLS[victim], run='redo1', start=end + 100, round_=2, position=1, redo_of=f'r2-c{victim}',
                           kind='redo', block=1)
     step = schedule.plan(schedule.state())
@@ -247,7 +247,7 @@ def test_a_cell_with_more_than_one_void_not_redone_gets_added_rounds_numbered_af
     assert step['do'] == 'entry' and step['entry']['kind'] == 'redo-block'
     schedule.append_entry(step['entry'])
     step = schedule.plan(schedule.state())
-    assert step == {'do': 'floor', 'round': 3, 'not_before': pytest.approx(noise.stamp(at(t)) + 60)}
+    assert step == {'do': 'floor', 'round': 3, 'not_before': pytest.approx(noise.stamp(at(t)) + 60, abs=0.01)}
     t = folder.floor(3, t + 100)
     step = schedule.plan(schedule.state())
     assert (step['do'], step['key'], step['round'], step['position'], step['kind']) == ('run', ('cell', 0), 3, 1, 'added')
