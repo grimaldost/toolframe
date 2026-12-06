@@ -385,3 +385,36 @@ def test_an_opencode_payload_replays_through_the_bridge_with_its_expected_decisi
 ])
 def test_the_documentation_states_each_mapping(mapping):
     assert mapping in DOC.read_text(encoding='utf-8')
+
+
+def mapping_rows() -> list[list[str]]:
+    rows = []
+    for line in DOC.read_text(encoding='utf-8').split('## The mappings', 1)[1].split('\n## ', 1)[0].splitlines():
+        if line.startswith('| ') and not line.startswith('| Claude Code |'):
+            rows.append([cell.strip() for cell in line.strip().strip('|').split(' | ')])
+    return rows
+
+
+def test_the_bridge_s_own_timeout_default_is_in_the_opencode_column_and_claude_code_s_is_not_mapped():
+    rows = mapping_rows()
+    assert rows and all(len(row) == 2 for row in rows)
+    assert not any('60' in claude_code for claude_code, _ in rows)
+    (bridge_side,) = [opencode for _, opencode in rows if '60 s' in opencode]
+    assert "the bridge's own default" in bridge_side
+    assert "Claude Code's own default is not mapped" in bridge_side
+
+
+def test_the_documentation_says_a_root_or_hooks_file_failure_refuses_every_tool_call():
+    text = DOC.read_text(encoding='utf-8')
+    assert 'every shell call' not in text
+    assert text.count('every tool call') >= 2
+
+
+def test_the_documentation_says_the_tests_run_the_bridge_under_node():
+    assert 'run the bridge under Node, which must be on PATH' in DOC.read_text(encoding='utf-8')
+
+
+def test_the_documentation_names_claude_code_s_parallel_hooks_beside_the_bridge_s_sequence():
+    text = DOC.read_text(encoding='utf-8')
+    assert 'in parallel' in text and '(read, not measured)' in text
+    assert 'stops at the first block' in text
