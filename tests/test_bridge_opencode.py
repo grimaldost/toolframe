@@ -62,9 +62,22 @@ def run_bridge(tmp_path: Path, event: dict, directory: Path, options: dict, plug
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def event(command: str, tool: str = 'shell', call: str = 'call_1') -> dict:
-    return {'tool': tool, 'sessionID': 'ses_test0001', 'agent': 'build', 'messageID': 'msg_test0001', 'id': call,
-            'input': {'command': command}}
+def recorded(name: str = 'shell-main-pip-install-requests') -> dict:
+    """The `execute.before` event of one of the recorded opencode payloads, as the harness gave it."""
+    return json.loads((PAYLOADS / f'{name}.json').read_text(encoding='utf-8'))['payload']
+
+
+def expected_payload(event: dict, directory: Path) -> dict:
+    """The Claude Code-shaped payload the bridge must build from `event` in `directory`: exactly these seven keys."""
+    return {
+        'hook_event_name': 'PreToolUse',
+        'session_id': event['sessionID'],
+        'tool_name': 'Bash',
+        'tool_input': event['input'],
+        'tool_use_id': event['id'],
+        'cwd': str(directory),
+        'harness': 'opencode',
+    }
 
 
 def plugin_root(tmp_path: Path, entries: list[dict], matcher: str = 'Bash|PowerShell') -> Path:
@@ -90,11 +103,25 @@ def lines(trace: Path) -> list[dict]:
     return [json.loads(x) for x in trace.read_text(encoding='utf-8').splitlines() if x.strip()]
 
 
+def run_recorded(tmp_path: Path, root: Path, directory: Path, options: dict | None = None,
+                 name: str = 'shell-main-pip-install-requests') -> tuple[dict, list[dict]]:
+    """The bridge run on a recorded event with a trace; every entry it ran was given the payload it must build."""
+    trace = tmp_path / 'trace.jsonl'
+    event = recorded(name)
+    out = run_bridge(tmp_path, event, directory, {'root': str(root), **(options or {}), 'trace': str(trace)})
+    traced = lines(trace) if trace.exists() else []
+    for line in traced:
+        assert line['payload'] == expected_payload(event, directory)
+    return out, traced
+
+
 @pytest.fixture
 def work(tmp_path: Path) -> Path:
     folder = tmp_path / 'work'
     folder.mkdir()
     (folder / 'uv.lock').write_bytes(b'')
+    # The folder handed to the bridge as `location.directory` is not the test process's own folder.
+    assert folder.resolve() != Path.cwd().resolve()
     return folder
 
 
@@ -103,7 +130,7 @@ def work(tmp_path: Path) -> Path:
 
 def test_the_bridge_is_a_promise_form_plugin_that_hooks_execute_before_only(tmp_path, work):
     root = plugin_root(tmp_path, [])
-    out = run_bridge(tmp_path, event('echo toolframe-probe'), work, {'root': str(root)})
+    out = run_bridge(tmp_path, recorded(), work, {'root': str(root)})
     assert out['id'] == 'toolframe-hook-bridge'
     assert out['hooks'] == ['execute.before']
     assert out['thrown'] is False
@@ -121,17 +148,18 @@ def test_the_payload_is_claude_code_shaped_with_a_harness_marker_and_no_field_op
     entry = script_entry(root, 'echo_payload.py', body)
     (root / 'hooks' / 'hooks.json').write_text(json.dumps(
         {'hooks': {'PreToolUse': [{'matcher': 'Bash|PowerShell', 'hooks': [entry]}]}}), encoding='utf-8')
-    native = {**event('pip install requests', call='call_tf_main_1'), 'input': {'command': 'pip install requests',
-                                                                                 'description': 'd'}}
+    # A recorded event, with one more key in its input to show the input is passed as given.
+    native = recorded()
+    native['input'] = {**native['input'], 'description': 'd'}
     out = run_bridge(tmp_path, native, work, {'root': str(root)})
     assert out['thrown'] is False
     payload = json.loads(sink.read_text(encoding='utf-8'))
     assert payload == {
         'hook_event_name': 'PreToolUse',
-        'session_id': 'ses_test0001',
+        'session_id': '<session-id>',
         'tool_name': 'Bash',
         'tool_input': {'command': 'pip install requests', 'description': 'd'},
-        'tool_use_id': 'call_tf_main_1',
+        'tool_use_id': 'call_tf_main_0',
         'cwd': str(work),
         'harness': 'opencode',
     }
@@ -143,7 +171,10 @@ def test_opencode_s_shell_tools_are_claude_code_s_bash_for_the_matcher(tmp_path,
     deny = script_entry(root, 'deny.py', 'import sys\nprint("denied by the entry", file=sys.stderr)\nsys.exit(2)\n')
     (root / 'hooks' / 'hooks.json').write_text(json.dumps(
         {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [deny]}]}}), encoding='utf-8')
-    out = run_bridge(tmp_path, event('ls', tool=tool), work, {'root': str(root)})
+    # Every recorded event names `shell`, the bash cells' too (opencode 2.2.5 runs a `bash` call as `shell`), so
+    # `bash` is set on the recorded event.
+    event = {**recorded('bash-main-pip-install-requests'), 'tool': tool}
+    out = run_bridge(tmp_path, event, work, {'root': str(root)})
     assert (out['thrown'], out['message']) == (True, 'denied by the entry')
 
 
@@ -152,12 +183,12 @@ def test_a_tool_the_matcher_does_not_name_runs_no_entry(tmp_path, work):
     deny = script_entry(root, 'deny.py', 'import sys\nsys.exit(2)\n')
     (root / 'hooks' / 'hooks.json').write_text(json.dumps(
         {'hooks': {'PreToolUse': [{'matcher': 'Bash|PowerShell', 'hooks': [deny]}]}}), encoding='utf-8')
-    out = run_bridge(tmp_path, event('x', tool='edit'), work, {'root': str(root)})
+    out = run_bridge(tmp_path, {**recorded(), 'tool': 'edit'}, work, {'root': str(root)})
     assert out['thrown'] is False
-    # The matcher is read whole, as a regular expression over the tool name: `Bash` does not match `Bashful`.
+    # The matcher is read whole, as a regular expression over the tool name: `Bas` does not match `Bash`.
     (root / 'hooks' / 'hooks.json').write_text(json.dumps(
         {'hooks': {'PreToolUse': [{'matcher': 'Bas', 'hooks': [deny]}]}}), encoding='utf-8')
-    assert run_bridge(tmp_path, event('x'), work, {'root': str(root)})['thrown'] is False
+    assert run_bridge(tmp_path, recorded(), work, {'root': str(root)})['thrown'] is False
 
 
 # ---- the plugin folder variables
@@ -174,7 +205,7 @@ def test_the_plugin_root_and_data_are_expanded_and_given_to_the_entry(tmp_path, 
     entry['args'].append('${CLAUDE_PLUGIN_DATA}/x')
     (root / 'hooks' / 'hooks.json').write_text(json.dumps(
         {'hooks': {'PreToolUse': [{'matcher': 'Bash|PowerShell', 'hooks': [entry]}]}}), encoding='utf-8')
-    run_bridge(tmp_path, event('ls'), work, {'root': str(root), 'data': str(data)})
+    run_recorded(tmp_path, root, work, {'data': str(data)})
     seen = json.loads(sink.read_text(encoding='utf-8'))
     assert Path(seen['argv'][0]) == root / 'hooks' / 'seen.py'
     assert Path(seen['argv'][1]) == data / 'x'
@@ -189,18 +220,18 @@ def test_without_a_data_option_the_data_folder_is_in_the_plugin_root(tmp_path, w
     entry = script_entry(root, 'seen.py', body)
     (root / 'hooks' / 'hooks.json').write_text(json.dumps(
         {'hooks': {'PreToolUse': [{'matcher': 'Bash|PowerShell', 'hooks': [entry]}]}}), encoding='utf-8')
-    run_bridge(tmp_path, event('ls'), work, {'root': str(root)})
+    run_recorded(tmp_path, root, work)
     assert Path(sink.read_text(encoding='utf-8')) == root / '.plugin-data'
 
 
 def test_without_a_root_option_every_call_is_refused(tmp_path, work):
-    out = run_bridge(tmp_path, event('echo toolframe-probe'), work, {})
+    out = run_bridge(tmp_path, recorded(), work, {})
     assert out['thrown'] is True
     assert out['message'].startswith(f'{TAG} the plugin option root is not set')
 
 
 def test_a_hooks_file_that_cannot_be_read_refuses_every_call(tmp_path, work):
-    out = run_bridge(tmp_path, event('echo toolframe-probe'), work, {'root': str(tmp_path / 'nowhere')})
+    out = run_bridge(tmp_path, recorded(), work, {'root': str(tmp_path / 'nowhere')})
     assert out['thrown'] is True
     assert out['message'].startswith(f'{TAG} the hooks file')
 
@@ -218,52 +249,59 @@ def entry_root(tmp_path: Path, body: str, timeout: int | None = None) -> Path:
 
 def test_exit_0_lets_the_call_through_and_its_output_is_not_read(tmp_path, work):
     root = entry_root(tmp_path, 'print(\'{"hookSpecificOutput": {"permissionDecision": "deny"}}\')\n')
-    assert run_bridge(tmp_path, event('ls'), work, {'root': str(root)})['thrown'] is False
+    out, traced = run_recorded(tmp_path, root, work)
+    assert out['thrown'] is False and len(traced) == 1
 
 
 def test_exit_2_is_a_throw_with_stderr_as_the_reason(tmp_path, work):
     root = entry_root(tmp_path, 'import sys\nprint("  the reason  ", file=sys.stderr)\nsys.exit(2)\n')
-    out = run_bridge(tmp_path, event('ls'), work, {'root': str(root), 'throw_on_failure': False})
+    out, traced = run_recorded(tmp_path, root, work, {'throw_on_failure': False})
     assert (out['thrown'], out['message']) == (True, 'the reason')
+    assert len(traced) == 1
 
 
 def test_exit_2_with_no_stderr_is_still_a_throw(tmp_path, work):
     root = entry_root(tmp_path, 'import sys\nsys.exit(2)\n')
-    out = run_bridge(tmp_path, event('ls'), work, {'root': str(root)})
+    out, traced = run_recorded(tmp_path, root, work)
     assert out['thrown'] is True
     assert out['message'].startswith(f'{TAG} the hook command exited 2 with no reason')
+    assert len(traced) == 1
 
 
 def test_another_exit_code_is_a_failure_thrown_unless_the_throw_is_off(tmp_path, work):
     root = entry_root(tmp_path, 'import sys\nprint("broken", file=sys.stderr)\nsys.exit(1)\n')
-    out = run_bridge(tmp_path, event('ls'), work, {'root': str(root)})
+    out, traced = run_recorded(tmp_path, root, work)
     assert out['thrown'] is True
     assert out['message'].startswith(f'{TAG} the hook command exited 1, which is not a decision')
     assert 'broken' in out['message']
-    assert run_bridge(tmp_path, event('ls'), work, {'root': str(root), 'throw_on_failure': False})['thrown'] is False
+    out, traced = run_recorded(tmp_path, root, work, {'throw_on_failure': False})
+    assert out['thrown'] is False and len(traced) == 2
 
 
 def test_a_spawn_failure_is_a_failure(tmp_path, work):
     root = plugin_root(tmp_path, [{'type': 'command', 'command': (tmp_path / 'absent' / 'python.exe').as_posix(),
                                    'args': ['-I', 'x.py']}])
-    out = run_bridge(tmp_path, event('ls'), work, {'root': str(root)})
+    out, traced = run_recorded(tmp_path, root, work)
     assert out['thrown'] is True
     assert out['message'].startswith(f'{TAG} the hook command did not start')
-    assert run_bridge(tmp_path, event('ls'), work, {'root': str(root), 'throw_on_failure': False})['thrown'] is False
+    out, traced = run_recorded(tmp_path, root, work, {'throw_on_failure': False})
+    assert out['thrown'] is False and len(traced) == 2
 
 
 def test_a_run_past_the_entry_s_timeout_is_a_failure(tmp_path, work):
     root = entry_root(tmp_path, 'import time\ntime.sleep(20)\n', timeout=1)
-    out = run_bridge(tmp_path, event('ls'), work, {'root': str(root)})
+    out, traced = run_recorded(tmp_path, root, work)
     assert out['thrown'] is True
     assert out['message'].startswith(f'{TAG} the hook command ran past its 1000 ms timeout')
+    assert len(traced) == 1 and traced[0]['timed_out'] is True
 
 
 def test_an_entry_of_another_type_is_a_failure(tmp_path, work):
     root = plugin_root(tmp_path, [{'type': 'http', 'url': 'http://127.0.0.1:9/hook'}])
-    out = run_bridge(tmp_path, event('ls'), work, {'root': str(root)})
+    out, traced = run_recorded(tmp_path, root, work)
     assert out['thrown'] is True
     assert out['message'].startswith(f'{TAG} a PreToolUse entry of type http cannot run here')
+    assert len(traced) == 1
 
 
 def test_several_entries_run_in_sequence_and_stop_at_the_first_block(tmp_path, work):
@@ -277,19 +315,19 @@ def test_several_entries_run_in_sequence_and_stop_at_the_first_block(tmp_path, w
     (root / 'hooks' / 'hooks.json').write_text(json.dumps(
         {'hooks': {'PreToolUse': [{'matcher': 'Bash|PowerShell', 'hooks': [first, second]},
                                   {'matcher': 'Bash', 'hooks': [third]}]}}), encoding='utf-8')
-    out = run_bridge(tmp_path, event('ls'), work, {'root': str(root)})
+    out, traced = run_recorded(tmp_path, root, work)
     assert (out['thrown'], out['message']) == (True, 'b says no')
     assert order.read_text(encoding='utf-8') == 'ab'
+    assert len(traced) == 2
 
 
 def test_each_entry_run_is_traced_with_the_payload_it_was_given(tmp_path, work):
     root = entry_root(tmp_path, 'import sys\nsys.exit(1)\n')
-    trace = tmp_path / 'trace.jsonl'
-    run_bridge(tmp_path, event('pip install requests', call='call_9'), work, {'root': str(root), 'trace': str(trace)})
-    (line,) = lines(trace)
-    assert line['id'] == 'call_9' and line['command'] == 'pip install requests'
+    _, traced = run_recorded(tmp_path, root, work)
+    (line,) = traced
+    assert line['id'] == 'call_tf_main_0' and line['command'] == 'pip install requests'
     assert line['code'] == 1 and line['thrown'] is True and line['failure'].startswith(TAG)
-    assert line['payload']['tool_use_id'] == 'call_9'
+    assert line['payload']['tool_use_id'] == 'call_tf_main_0'
 
 
 # ---- the recorded payloads, replayed through the bridge and engineering-discipline's script unchanged
@@ -334,6 +372,8 @@ def test_an_opencode_payload_replays_through_the_bridge_with_its_expected_decisi
         assert (out['thrown'], out['message']) == (False, None)
     (line,) = lines(trace)
     assert line['code'] == (2 if data['expected_decision'] == 'block' else 0)
+    # The payload the script was given: the recorded event mapped, `cwd` the directory handed to the bridge.
+    assert line['payload'] == expected_payload(data['payload'], work)
 
 
 # ---- the documentation
