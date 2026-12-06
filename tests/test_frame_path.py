@@ -176,6 +176,14 @@ def test_the_copy_that_runs_reports_its_file_its_map_and_its_modules(built, tmp_
                      'loaded_modules': ['toolframe_shell/translate.py'], 'outside': []}
 
 
+def test_the_live_call_reads_the_translator_copys_lines_of_a_trace_the_bridge_shares(tmp_path):
+    trace = tmp_path / 'trace.jsonl'
+    trace.write_text('{"translator": "t.py", "map": "m.toml", "modules": {}, "exit": 0}\n'
+                     '{"id": "call_1", "code": 0, "thrown": true}\n', encoding='utf-8')
+    assert frame_setup.translator_lines(trace) == [{'translator': 't.py', 'map': 'm.toml', 'modules': {}, 'exit': 0}]
+    assert frame_setup.translator_lines(tmp_path / 'none.jsonl') == []
+
+
 def test_a_translator_or_a_map_loaded_from_outside_the_shell_root_is_reported(tmp_path):
     root = tmp_path / 'shell'
     line = {'translator': str(root / 'toolframe_shell' / 'translate.py'), 'map': str(root / 'toolframe_shell' / 'map.toml'),
@@ -209,7 +217,13 @@ def test_each_breakage_changes_its_own_part_of_the_layout(built, tmp_path, harne
             assert made.made
         elif row == 2:
             assert str(tmp_path / 'uvfolder') not in env['PATH'].split(os.pathsep)
+        elif row == 3 and harness == 'claude':
+            # Not made in Claude Code: the venv exec entry runs no uv, and in the all-plugins home the other plugins'
+            # `uv run` UserPromptSubmit hook exits 2 and blocks the prompt before any call (measured).
+            assert not made.made
+            assert env['UV_PYTHON'] == 'x'
         elif row == 3:
+            assert made.made
             assert env['UV_PYTHON'] == str(tmp_path / 'absent' / 'python.exe')
         elif row == 4:
             assert not shell.translator.exists()

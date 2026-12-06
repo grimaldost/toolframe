@@ -262,6 +262,14 @@ def live_facts(line: dict, closure: dict, shell_root: Path, stdlib: list[str]) -
             'loaded_modules': modules, 'outside': [m for m in modules if m.startswith('../')]}
 
 
+def translator_lines(trace: Path) -> list[dict]:
+    """The translator copy's lines of a session's trace, which in opencode the bridge's own lines share."""
+    if not Path(trace).is_file():
+        return []
+    lines = [json.loads(x) for x in Path(trace).read_text(encoding='utf-8').splitlines() if x.strip()]
+    return [x for x in lines if 'translator' in x and 'modules' in x]
+
+
 def live_call(harness: str) -> int:
     from probes import homes, paths, record, stub_model
     from probes.homes import sessions
@@ -289,7 +297,7 @@ def live_call(harness: str) -> int:
     spec = json.loads((Path(home) / 'frame-home.json').read_text(encoding='utf-8'))
     shell = Shell(root=Path(spec['shell_root']), venv=Path(spec['venv']))
     trace = opened.session.evidence / TRACE
-    lines = [json.loads(x) for x in trace.read_text(encoding='utf-8').splitlines()] if trace.is_file() else []
+    lines = translator_lines(trace)
     closure = dispatch_closure(shell.venv_python)
     closure_file = opened.session.evidence / 'dispatch-closure.json'
     closure_file.write_text(json.dumps(closure, indent=2) + '\n', encoding='utf-8')

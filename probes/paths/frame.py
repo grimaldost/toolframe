@@ -85,6 +85,12 @@ def break_shell(shell: frame_setup.Shell, harness: str, row: int, *, env: dict, 
     elif row == 2:
         env['PATH'] = _without_uv(env.get('PATH', ''))
         how = 'no folder holding uv is on the session PATH (the venv exec entry runs no uv)'
+    elif row == 3 and harness == 'claude':
+        # The venv exec entry runs no uv, so the form cannot have this breakage. Made in the session environment, it
+        # breaks only the other plugins of the all-plugins home: their `uv run` UserPromptSubmit hook exits 2, and
+        # Claude Code 2.1.316 blocks the prompt before any model request, so the rule is never reached (measured).
+        made, how = False, ('the venv exec entry runs no uv; UV_PYTHON at a missing interpreter would stop the session '
+                            "at the other plugins' `uv run` UserPromptSubmit hook, before any call")
     elif row == 3:
         env['UV_PYTHON'] = str(Path(absent) / 'python.exe')
         how = 'UV_PYTHON names an interpreter that does not exist (the venv exec entry runs no uv)'

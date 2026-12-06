@@ -101,6 +101,11 @@ def test_the_bridge_runs_on_execute_before_for_bash_and_shell_only():
     assert 'process.env' not in source
 
 
+def test_the_bridge_hands_its_trace_option_to_the_translator_copy():
+    source = BRIDGE.read_text(encoding='utf-8')
+    assert '...(trace ? ["--trace", trace] : [])' in source
+
+
 def test_the_generated_roots_hold_the_generated_files_and_nothing_else(craft, tmp_path):
     generate.write_claude_root(tmp_path / 'cc', craft_collection=craft, timeout_s=4)
     generate.write_opencode_root(tmp_path / 'oc', timeout_s=4)

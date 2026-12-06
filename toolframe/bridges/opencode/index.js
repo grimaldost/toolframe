@@ -12,7 +12,8 @@
 // A deny is thrown with its reason, so the call is rejected; an allow returns, and opencode's permission layer goes
 // on as without the plugin. A spawn failure, an exit without a decision, output that is not a decision, and a run past
 // the timeout are failures: each becomes a throw whose text begins `[toolframe bridge]`. The plugin option `trace`,
-// when given, names a file to which each call appends one line of what happened.
+// when given, names a file to which the translator copy (`--trace`) and then the bridge each append one line per
+// call.
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -88,7 +89,8 @@ export default {
     const trace = ctx.options?.trace;
     await ctx.tool.hook("execute.before", async (event) => {
       if (!SHELL_TOOLS.has(event?.tool)) return;
-      const argv = [python, "-I", TRANSLATOR, ...SETTINGS.handlers.flatMap((name) => ["--handler", name])];
+      const argv = [python, "-I", TRANSLATOR, ...SETTINGS.handlers.flatMap((name) => ["--handler", name]),
+        ...(trace ? ["--trace", trace] : [])];
       const result = typeof python === "string" && python
         ? await run(argv, JSON.stringify({ event, directory }), SETTINGS.timeout_ms)
         : { spawnError: "no interpreter: the plugin option python is not set", ms: 0 };
