@@ -23,7 +23,9 @@ The map says, per field of the event, where the value comes from in the native i
     command = "<key of tool_input that holds the command string>"
 
 A field the input does not give is null and marked unknown. A call of a shell tool whose input gives no command
-string has no profile, marked unknown; a call of any other tool has no profile, marked derived.
+string has no profile, marked unknown; a call of any other tool has no profile, marked derived. An input that does
+not parse, is not an object or names no tool gets no profile and no profile mark: its event names no hook event or
+no tool, which the contract refuses, so the dispatcher denies it with its own token, never with a rule's.
 
 With `--trace FILE` it appends one line after the dispatcher answered: its own file, the map it read, its
 interpreter, and the modules loaded (name and file) just before it called the dispatcher.
@@ -70,7 +72,7 @@ def build_event(native, mapping: dict) -> dict:
         marks[name] = 'unknown' if value is None else rule.get('provenance', 'given')
     profile = mapping.get('shell_profile', {})
     if event['tool_name'] is None:
-        marks['tool_profile'] = 'unknown'
+        pass  # no tool, no profile: the event breaks the contract, and the dispatcher denies it as an error
     elif event['tool_name'] in profile.get('tools', ()):
         tool_input = event['tool_input']
         command = tool_input.get(profile.get('command', 'command')) if isinstance(tool_input, dict) else None

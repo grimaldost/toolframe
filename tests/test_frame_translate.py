@@ -99,11 +99,63 @@ def test_a_working_folder_the_harness_does_not_give_is_marked_unknown(opencode_m
     assert contract.problems(event) == []
 
 
-def test_an_input_that_is_not_an_object_leaves_every_given_field_unknown(claude_map):
+def test_an_input_that_is_not_an_object_leaves_every_given_field_unknown_and_breaks_the_contract(claude_map):
     event = translate.build_event(None, claude_map)
     assert event['provenance']['session_id'] == 'unknown'
-    assert event['provenance']['tool_profile'] == 'unknown'
     assert 'tool_profile' not in event
+    assert 'tool_profile' not in event['provenance']
+    assert contract.problems(event) != []
+
+
+@pytest.mark.parametrize('harness', ['claude', 'opencode'])
+def test_an_input_that_names_no_tool_has_no_profile_mark_and_breaks_the_contract(harness, claude_map, opencode_map):
+    mapping = {'claude': claude_map, 'opencode': opencode_map}[harness]
+    if harness == 'claude':
+        native = {key: value for key, value in CLAUDE_NATIVE.items() if key != 'tool_name'}
+    else:
+        native = {**OPENCODE_NATIVE, 'event': {k: v for k, v in OPENCODE_NATIVE['event'].items() if k != 'tool'}}
+    event = translate.build_event(native, mapping)
+    assert event['tool_name'] is None
+    assert 'tool_profile' not in event['provenance']
+    assert contract.problems(event) == ['tool_name: unknown, but every PreToolUse event names its tool']
+
+
+@pytest.fixture
+def watched_handler(tmp_path: Path, monkeypatch) -> Path:
+    """A handler that records each call it is given and allows it."""
+    folder = tmp_path / 'watched_handler'
+    folder.mkdir()
+    calls = tmp_path / 'calls.txt'
+    (folder / 'tx_watched.py').write_text(
+        f"def decide(event):\n    open({str(calls)!r}, 'a').write('called\\n')\n    return 'allow', None\n",
+        encoding='utf-8')
+    monkeypatch.syspath_prepend(str(folder))
+    monkeypatch.setattr('sys.dont_write_bytecode', True)
+    return calls
+
+
+def _without(mapping: dict, key: str) -> dict:
+    return {k: v for k, v in mapping.items() if k != key}
+
+
+BAD_INPUTS = {
+    ('claude', 'not JSON'): '{"hook_event_name": "PreToolUse", ',
+    ('claude', 'not an object'): '["PreToolUse", "Bash"]',
+    ('claude', 'no tool_name'): json.dumps(_without(CLAUDE_NATIVE, 'tool_name')),
+    ('opencode', 'not JSON'): '{"event": ',
+    ('opencode', 'not an object'): '"shell"',
+    ('opencode', 'no tool_name'): json.dumps({**OPENCODE_NATIVE,
+                                              'event': _without(OPENCODE_NATIVE['event'], 'tool')}),
+}
+
+
+@pytest.mark.parametrize('harness, kind', list(BAD_INPUTS))
+def test_an_input_the_translator_cannot_read_is_a_contract_error_the_dispatcher_denies(
+        watched_handler, tmp_path, monkeypatch, harness, kind):
+    answer = translate_with(harness, tmp_path, monkeypatch, ['tx_watched'], BAD_INPUTS[harness, kind])
+    reason = assert_dispatch_deny(harness, answer)
+    assert reason.startswith('[toolframe dispatch] the event is not a contract event: ')
+    assert not watched_handler.exists()
 
 
 def test_the_native_tool_input_is_kept_as_the_harness_gave_it(claude_map):

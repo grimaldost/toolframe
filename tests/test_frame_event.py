@@ -84,5 +84,15 @@ def test_a_profile_with_a_key_beside_its_name_and_input_is_refused():
         "tool_profile: an object with exactly a name and an input is required (also: 'note')"]
 
 
+def test_an_event_whose_hook_event_is_unknown_is_refused():
+    data = valid_event(hook_event_name=None, provenance={**valid_event()['provenance'], 'hook_event_name': 'unknown'})
+    assert event.problems(data) == ['hook_event_name: unknown, but every contract event names its hook event']
+
+
+def test_a_pre_tool_use_event_whose_tool_is_unknown_is_refused():
+    data = valid_event(tool_name=None, provenance={**valid_event()['provenance'], 'tool_name': 'unknown'})
+    assert event.problems(data) == ['tool_name: unknown, but every PreToolUse event names its tool']
+
+
 def test_the_event_name_is_required():
     assert event.problems(valid_event(hook_event_name='')) == ['hook_event_name: empty, but marked given']

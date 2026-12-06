@@ -9,7 +9,9 @@ A call with no profile has none: it is outside any rule that reads the shell pro
 The declared extension is `provenance`, an object that maps each field the event carries to its mark: `given` when
 the harness's native input holds the value, `derived` when the translator fills it from the harness's documented
 context or from the map, and `unknown` when neither supplies it (the value is then null). A field marked unknown is
-never filled with a guess.
+never filled with a guess. Two fields are never unknown: every event names its `hook_event_name`, and every
+`PreToolUse` event its `tool_name`; an event without them is not a contract event, and the dispatcher denies it as a
+contract error.
 
 Standard library only: the dispatcher imports this module to check each event it is handed.
 """
@@ -22,6 +24,9 @@ PROFILE = 'tool_profile'
 PROVENANCE = 'provenance'
 MARKS = ('given', 'derived', 'unknown')
 SHELL = 'shell'
+# Fields no contract event leaves unknown: an input that does not give them is no event to decide.
+NAMED = {'hook_event_name': 'every contract event names its hook event',
+         'tool_name': 'every PreToolUse event names its tool'}
 
 
 def shell_profile(command: str) -> dict:
@@ -56,6 +61,8 @@ def problems(event) -> list[str]:
             found.append(f'{PROVENANCE}: {name} is marked {mark!r}, not given, derived or unknown')
         elif mark != 'unknown' and name != PROFILE and event.get(name) in (None, ''):
             found.append(f'{name}: empty, but marked {mark}')
+        elif name in NAMED and event.get(name) in (None, ''):
+            found.append(f'{name}: unknown, but {NAMED[name]}')
     profile = event.get(PROFILE)
     if profile is not None:
         if not isinstance(profile, dict) or not isinstance(profile.get('name'), str) \
