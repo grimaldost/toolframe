@@ -76,5 +76,13 @@ def test_a_profile_of_the_wrong_shape_is_refused():
         'tool_profile: the shell profile carries exactly one string command']
 
 
+def test_a_profile_with_a_key_beside_its_name_and_input_is_refused():
+    profile = {'name': 'shell', 'input': {'command': 'pip install requests'}, 'shell': {'command': 'ls'}}
+    assert event.problems(valid_event(tool_profile=profile)) == [
+        "tool_profile: an object with exactly a name and an input is required (also: 'shell')"]
+    assert event.problems(valid_event(tool_profile={'name': 'edit', 'input': {}, 'note': 'x'})) == [
+        "tool_profile: an object with exactly a name and an input is required (also: 'note')"]
+
+
 def test_the_event_name_is_required():
     assert event.problems(valid_event(hook_event_name='')) == ['hook_event_name: empty, but marked given']

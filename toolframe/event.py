@@ -3,6 +3,7 @@
 A `PreToolUse` event carries the common fields (`hook_event_name`, `session_id`, `cwd`), the call's `tool_use_id`,
 and `tool_name` and `tool_input` in the harness's native form; the portable meaning of the call is in
 `tool_profile`, whose `shell` profile carries the command string (`{"name": "shell", "input": {"command": ...}}`).
+A profile is a closed object: its keys are exactly `name` and `input`.
 A call with no profile has none: it is outside any rule that reads the shell profile.
 
 The declared extension is `provenance`, an object that maps each field the event carries to its mark: `given` when
@@ -60,6 +61,9 @@ def problems(event) -> list[str]:
         if not isinstance(profile, dict) or not isinstance(profile.get('name'), str) \
                 or not isinstance(profile.get('input'), dict):
             found.append(f'{PROFILE}: an object with a name and an input object is required')
+        elif set(profile) != {'name', 'input'}:
+            extra = ', '.join(repr(key) for key in sorted(set(profile) - {'name', 'input'}))
+            found.append(f'{PROFILE}: an object with exactly a name and an input is required (also: {extra})')
         elif profile['name'] == SHELL and (set(profile['input']) != {'command'}
                                            or not isinstance(profile['input']['command'], str)):
             found.append(f'{PROFILE}: the shell profile carries exactly one string command')
