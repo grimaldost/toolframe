@@ -59,38 +59,39 @@ Beside the rows:
   preflight (exit 64), and rows 2 and 3 `n/a`.
 - Semantic honesty. The frame fills no field with a placeholder, a guess or a default. Its two derived fields in
   opencode (`hook_event_name`, from the hook it runs on, and `cwd`, from the plugin context's documented directory)
-  carry their own provenance marks; its `tool_profile` and `provenance` are derived in both harnesses; its
-  `tool_name` in opencode is the event's own `shell`, given, and claims nothing about which shell runs.
-  The bridge has one invented field, `tool_name` in opencode. In opencode 2.2.5 every shell call reaches the plugin
-  as tool `shell`, from the bash cells and the shell cells alike (all 20 recorded opencode payloads carry
-  `"tool": "shell"`), so the event does not say which shell program runs. The bridge fills `tool_name` with `Bash`
-  from a fixed table (bash and shell to Bash) for every shell call. In the Claude Code payload format the hook
-  scripts read, `tool_name` tells Bash from PowerShell, so `Bash` states which shell ran. The event does not carry
-  that: opencode 2.2.5 chooses the shell by its own rule, its `shell` setting when one is set, else the SHELL
-  variable, else the first of pwsh, powershell, Git Bash and cmd that it finds
+  carry their own provenance marks; its `tool_profile` and `provenance` are derived in both harnesses; its `tool_name`
+  in opencode is the event's own `shell`, given, and claims nothing about which shell runs. The bridge has one invented
+  field, `tool_name` in opencode. In opencode 2.2.5 every shell call reaches the plugin as tool `shell`, from the bash
+  cells and the shell cells alike (all 20 recorded opencode payloads carry `"tool": "shell"`), so the event does not say
+  which shell program runs. The bridge fills `tool_name` with `Bash` from a fixed table (bash and shell to Bash) for
+  every shell call. In the Claude Code payload format the hook scripts read, `tool_name` tells Bash from PowerShell, so
+  `Bash` states which shell ran. The event does not carry that: opencode 2.2.5 chooses the shell by its own rule, its
+  `shell` setting when one is set and names a compatible shell, else the SHELL variable under the same condition, else,
+  on Windows, the first of pwsh, powershell, Git Bash and cmd that it finds
   (https://github.com/anomalyco/opencode/blob/v2.2.5/packages/web/src/content/docs/config.mdx and
   https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/shell/select.ts). The measured sessions gave
-  neither the setting nor the variable, so opencode ran pwsh in the shell cells and Git Bash in the bash cells. The
-  bridge's table reads none of that and writes `Bash` for every shell call whatever opencode chose, a default standing
-  for a fact the bridge does not know. In the shell cells that fact is
-  false, since they ran PowerShell. The bridge trace `bridge-trace.jsonl` in the session folder
+  neither the setting nor the variable, and PATH told the cells apart: only the shell cells' PATH held the folders of
+  pwsh and of Windows PowerShell, while the bash cells' PATH held Git's cmd folder and neither, so opencode ran pwsh in
+  the shell cells and Git Bash in the bash cells. The bridge's table reads none of that and writes `Bash` for every
+  shell call whatever opencode chose, a default standing for a fact the bridge does not know. In the shell cells that
+  fact is false, since they ran PowerShell. The bridge trace `bridge-trace.jsonl` in the session folder
   `pr06/sessions/20261206T043103-shell-main-r1-c12-3a52f0/` shows the bridge handing `(Get-Command pip).Source`, a
   PowerShell command, to the hook with `tool_name` `Bash`, and the case record of that session,
   `pr06/p6-refusal-opencode-bridge-shell-main-case1--1.json`, shows that command resolving the shim's `pip.cmd`. In a
   bash cell the same `Bash` happens to be right: the trace `bridge-trace.jsonl` in the session folder
   `pr06/sessions/20261206T042843-bash-main-r1-c12-48ada4/` hands `command -v pip` to the hook as `Bash`, and
-  `pr06/p6-refusal-opencode-bridge-bash-main-case1--1.json` shows it resolving the shim's `pip`. The event carries
-  no field that names the shell program in any of the 20 opencode payloads, and the field is classed invented in all
-  20 opencode rows. The bridge's three derived fields in opencode (`hook_event_name`, fixed by the hook
-  the bridge is registered on; `cwd`, from the plugin context's documented directory; and the `harness` marker) have no
-  mark of their own; the harness marker stands as the mark of the payload it builds. In Claude Code the bridge builds
-  nothing: every field of the native payload is passed on and is given. The class of the bridge's `tool_name` is the
-  one judgement of this report, and the verdict turns on it (see the Decision). Three readers who were not told the
-  paths' names, nor what the class would decide, were given the counting protocol and these facts; each read
-  `tool_name` as invented, and `hook_event_name` and `cwd` as derived, as this report classes them. Both paths drop
-  native fields the contract or the bridge does not carry: the frame drops Claude Code's `transcript_path`,
-  `prompt_id`, `permission_mode`, `effort`, `agent_id` and `agent_type`, and both paths drop opencode's `agent` and
-  `messageID`; a dropped field is a loss, not an invented field, and decides nothing here.
+  `pr06/p6-refusal-opencode-bridge-bash-main-case1--1.json` shows it resolving the shim's `pip`. The event carries no
+  field that names the shell program in any of the 20 opencode payloads, and the field is classed invented in all 20
+  opencode rows. The bridge's three derived fields in opencode (`hook_event_name`, fixed by the hook the bridge is
+  registered on; `cwd`, from the plugin context's documented directory; and the `harness` marker) have no mark of their
+  own; the harness marker stands as the mark of the payload it builds. In Claude Code the bridge builds nothing: every
+  field of the native payload is passed on and is given. The class of the bridge's `tool_name` is the one judgement of
+  this report, and the verdict turns on it (see the Decision). Three readers who were not told the paths' names, nor
+  what the class would decide, were given the counting protocol and these facts; each read `tool_name` as invented, and
+  `hook_event_name` and `cwd` as derived, as this report classes them. Both paths drop native fields the contract or the
+  bridge does not carry: the frame drops Claude Code's `transcript_path`, `prompt_id`, `permission_mode`, `effort`,
+  `agent_id` and `agent_type`, and both paths drop opencode's `agent` and `messageID`; a dropped field is a loss, not an
+  invented field, and decides nothing here.
 - Steps. The walk below took one translator fix through each path's layout. No listed step was unneeded and no
   needed step was missing. Two facts beside the row, which do not change its score of 6 against 3. First, in this
   repository the frame's own committed shell roots are generator output checked by a test. The walk committed the
@@ -978,13 +979,13 @@ The decision rule, applied as written, in the order it gives:
      craft-collection (6 against 1). The last is latency: its difference (-238.288 ms, 95% interval -638.832 to
      26.089) does not lie wholly beyond 50 ms, so it would not decide even if it were reached.
 
-The verdict turns on one classification: the bridge's `tool_name` in opencode, classed invented because the bridge
-fills it with `Bash` from a fixed table while the event names `shell` for every shell call and the shell cells ran
-PowerShell (the Semantic honesty note above). Read as derived, a renaming of the event's `shell`, the semantic
-honesty row would tie at 0, and the next row, the steps to ship a translator fix, 3 for the bridge against 6 for the
-frame, would decide for the bridge. A bridge that took `tool_name` from the shell opencode chooses would derive the
-field rather than invent it, and no such bridge was built or measured here. Three readers who were not told the paths' names, nor what the class would
-decide, each read the field as invented.
+The verdict turns on one classification: the bridge's `tool_name` in opencode, classed invented because the bridge fills
+it with `Bash` from a fixed table while the event names `shell` for every shell call and the shell cells ran PowerShell
+(the Semantic honesty note above). Read as derived, a renaming of the event's `shell`, the semantic honesty row would
+tie at 0, and the next row, the steps to ship a translator fix, 3 for the bridge against 6 for the frame, would decide
+for the bridge. A bridge that took `tool_name` from the shell opencode chooses would derive the field rather than invent
+it, and no such bridge was built or measured here. Three readers who were not told the paths' names, nor what the class
+would decide, each read the field as invented.
 
 The baseline is reported on every row and decides nothing. The rule's prediction, written before the data, was the
 bridge on steps to ship a translator fix, with the paths tied on refusal and on semantic honesty, the bridge
