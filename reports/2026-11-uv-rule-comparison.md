@@ -67,22 +67,22 @@ Beside the rows:
   from a fixed table (bash and shell to Bash) for every shell call. In the Claude Code payload format the hook
   scripts read, `tool_name` tells Bash from PowerShell, so `Bash` states a fact that neither the event nor a
   documented context of opencode supplies: a default standing for an unknown fact. In the shell cells that fact is
-  false, since they ran PowerShell. The bridge trace `pr06/sessions/20261206T043103-shell-main-r1-c12-3a52f0/bridge-trace.jsonl`
-  shows the bridge handing `(Get-Command pip).Source`, a PowerShell command, to the hook with `tool_name` `Bash`, and
-  the case record of that session, `pr06/p6-refusal-opencode-bridge-shell-main-case1--1.json`, shows that command
-  resolving the shim's `pip.cmd`. In a bash cell the same `Bash` happens to be right: the trace
-  `pr06/sessions/20261206T042843-bash-main-r1-c12-48ada4/bridge-trace.jsonl` hands `command -v pip` to the hook as
-  `Bash`, and `pr06/p6-refusal-opencode-bridge-bash-main-case1--1.json` shows it resolving the shim's `pip`. The
-  event supplies `shell` in every opencode payload, so the shell program is an unknown fact in all of them, and the
-  field is classed invented in all 20 opencode rows. The bridge's three derived fields in opencode
-  (`hook_event_name`, fixed by the hook the bridge is registered on; `cwd`, from the plugin context's documented
-  directory; and the `harness` marker) have no mark of their own; the harness marker stands as the mark of the
-  payload it builds. In Claude Code the bridge builds nothing: every field of the native payload is passed on and is
-  given. The class of the bridge's `tool_name` is the one judgement of this report, and the verdict turns on it (see
-  the Decision). Three readers who were not told the paths' names, nor what the class would decide, were given the
-  counting protocol and these facts; each read `tool_name` as invented, and `hook_event_name` and `cwd` as derived,
-  as this report classes them. Both paths drop native fields the contract or the bridge does not carry: the frame
-  drops Claude Code's `transcript_path`,
+  false, since they ran PowerShell. The bridge trace `bridge-trace.jsonl` in the session folder
+  `pr06/sessions/20261206T043103-shell-main-r1-c12-3a52f0/` shows the bridge handing `(Get-Command pip).Source`, a
+  PowerShell command, to the hook with `tool_name` `Bash`, and the case record of that session,
+  `pr06/p6-refusal-opencode-bridge-shell-main-case1--1.json`, shows that command resolving the shim's `pip.cmd`. In a
+  bash cell the same `Bash` happens to be right: the trace `bridge-trace.jsonl` in the session folder
+  `pr06/sessions/20261206T042843-bash-main-r1-c12-48ada4/` hands `command -v pip` to the hook as `Bash`, and
+  `pr06/p6-refusal-opencode-bridge-bash-main-case1--1.json` shows it resolving the shim's `pip`. The event supplies
+  `shell` in every opencode payload, so the shell program is an unknown fact in all of them, and the field is classed
+  invented in all 20 opencode rows. The bridge's three derived fields in opencode (`hook_event_name`, fixed by the hook
+  the bridge is registered on; `cwd`, from the plugin context's documented directory; and the `harness` marker) have no
+  mark of their own; the harness marker stands as the mark of the payload it builds. In Claude Code the bridge builds
+  nothing: every field of the native payload is passed on and is given. The class of the bridge's `tool_name` is the
+  one judgement of this report, and the verdict turns on it (see the Decision). Three readers who were not told the
+  paths' names, nor what the class would decide, were given the counting protocol and these facts; each read
+  `tool_name` as invented, and `hook_event_name` and `cwd` as derived, as this report classes them. Both paths drop
+  native fields the contract or the bridge does not carry: the frame drops Claude Code's `transcript_path`,
   `prompt_id`, `permission_mode`, `effort`, `agent_id` and `agent_type`, and both paths drop opencode's `agent` and
   `messageID`; a dropped field is a loss, not an invented field, and decides nothing here.
 - Steps. The walk below took one translator fix through each path's layout. No listed step was unneeded and no
