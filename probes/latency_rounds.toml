@@ -1,0 +1,156 @@
+# The re-measurement schedule of the replicate noise model, run by `probes/latency.py --schedule` and read by
+# `probes/latency.py --cell-records`.
+#
+# Cells: the rule-alone cell of each probe plugin of both paths (frame and bridge) in three forms (venv exec,
+# uv run, resident) and both harnesses, twelve cells, each measured against the no-hook reference of its harness.
+# Each scheduled round runs every cell once, in an order drawn from the seed as
+# random.Random(seed * 1000 + round).sample(cells, len(cells)); the floor cell (60 spawns of `cmd.exe /c exit`)
+# runs first in each round and is not an entry here.
+#
+# Reported entries: Claude Code's all-plugins cell of the venv exec and uv run probe plugins of both paths, run once
+# each after the gated rounds at the size given, reported and not gated.
+#
+# threshold: the quiet-window CPU busy fraction above which a run is void, as amended after the idle reading.
+# The seed was chosen once, before any draw, and is not tuned.
+# The runner appends its [[rounds]] tables below the last entry.
+seed = 384617
+threshold = 0.30
+scheduled_rounds = 3
+sessions = 15
+gap_minutes = 30
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-frame-venv"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-frame-venv"
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-bridge-venv"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-bridge-venv"
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-frame-uv"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-frame-uv"
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-bridge-uv"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-bridge-uv"
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-frame-res"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-frame-res"
+
+[[cells]]
+harness = "claude"
+latency_cell = "rule-alone"
+plugin = "cc-bridge-res"
+
+[[cells]]
+harness = "opencode"
+latency_cell = "rule-alone"
+plugin = "oc-bridge-res"
+
+[[reported]]
+harness = "claude"
+latency_cell = "all-plugins"
+plugin = "cc-frame-venv"
+warm = 210
+cold = 30
+
+[[reported]]
+harness = "claude"
+latency_cell = "all-plugins"
+plugin = "cc-bridge-venv"
+warm = 210
+cold = 30
+
+[[reported]]
+harness = "claude"
+latency_cell = "all-plugins"
+plugin = "cc-frame-uv"
+warm = 210
+cold = 30
+
+[[reported]]
+harness = "claude"
+latency_cell = "all-plugins"
+plugin = "cc-bridge-uv"
+warm = 210
+cold = 30
+
+[[rounds]]
+round = 1
+kind = "scheduled"
+start = "2026-12-05T18:31:54.907629+00:00"
+end = "2026-12-05T19:01:49.081564+00:00"
+
+[[rounds]]
+round = 2
+kind = "scheduled"
+start = "2026-12-05T19:31:49.086510+00:00"
+end = "2026-12-05T20:01:03.998345+00:00"
+
+[[rounds]]
+round = 3
+kind = "scheduled"
+start = "2026-12-05T20:31:04.003976+00:00"
+end = "2026-12-05T21:00:40.656528+00:00"
+
+[[rounds]]
+round = 1
+kind = "redo-block"
+start = "2026-12-05T23:14:52.646141+00:00"
+end = "2026-12-05T23:27:53.390239+00:00"
+
+[[rounds]]
+kind = "reported"
+cell = 1
+start = "2026-12-05T23:28:05.676519+00:00"
+end = "2026-12-05T23:33:07.290493+00:00"
+
+[[rounds]]
+kind = "reported"
+cell = 2
+start = "2026-12-05T23:33:18.102512+00:00"
+end = "2026-12-05T23:38:20.073989+00:00"
+
+[[rounds]]
+kind = "reported"
+cell = 3
+start = "2026-12-05T23:38:31.237563+00:00"
+end = "2026-12-05T23:44:21.880917+00:00"
+
+[[rounds]]
+kind = "reported"
+cell = 4
+start = "2026-12-05T23:44:32.821138+00:00"
+end = "2026-12-05T23:52:47.028538+00:00"
