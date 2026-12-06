@@ -1,0 +1,28 @@
+# The translator's map for opencode: where each field of the contract event comes from in what the bridge hands
+# over, `{"event": <the execute.before event>, "directory": <the plugin context's directory>}`. The event carries
+# no working folder and no event name: the event name is fixed by the hook the bridge runs on, and the working
+# folder is the plugin context's documented directory, so both are derived.
+harness = "opencode"
+
+[fields.hook_event_name]
+value = "PreToolUse"
+
+[fields.session_id]
+from = "event.sessionID"
+
+[fields.cwd]
+from = "directory"
+provenance = "derived"
+
+[fields.tool_use_id]
+from = "event.id"
+
+[fields.tool_name]
+from = "event.tool"
+
+[fields.tool_input]
+from = "event.input"
+
+[shell_profile]
+tools = ["bash", "shell"]
+command = "command"
