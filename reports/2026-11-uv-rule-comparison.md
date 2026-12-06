@@ -65,17 +65,23 @@ Beside the rows:
   as tool `shell`, from the bash cells and the shell cells alike (all 20 recorded opencode payloads carry
   `"tool": "shell"`), so the event does not say which shell program runs. The bridge fills `tool_name` with `Bash`
   from a fixed table (bash and shell to Bash) for every shell call. In the Claude Code payload format the hook
-  scripts read, `tool_name` tells Bash from PowerShell, so `Bash` states a fact that neither the event nor a
-  documented context of opencode supplies: a default standing for an unknown fact. In the shell cells that fact is
+  scripts read, `tool_name` tells Bash from PowerShell, so `Bash` states which shell ran. The event does not carry
+  that: opencode 2.2.5 chooses the shell by its own rule, its `shell` setting when one is set, else the SHELL
+  variable, else the first of pwsh, powershell, Git Bash and cmd that it finds
+  (https://github.com/anomalyco/opencode/blob/v2.2.5/packages/web/src/content/docs/config.mdx and
+  https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/shell/select.ts). The measured sessions gave
+  neither the setting nor the variable, so opencode ran pwsh in the shell cells and Git Bash in the bash cells. The
+  bridge's table reads none of that and writes `Bash` for every shell call whatever opencode chose, a default standing
+  for a fact the bridge does not know. In the shell cells that fact is
   false, since they ran PowerShell. The bridge trace `bridge-trace.jsonl` in the session folder
   `pr06/sessions/20261206T043103-shell-main-r1-c12-3a52f0/` shows the bridge handing `(Get-Command pip).Source`, a
   PowerShell command, to the hook with `tool_name` `Bash`, and the case record of that session,
   `pr06/p6-refusal-opencode-bridge-shell-main-case1--1.json`, shows that command resolving the shim's `pip.cmd`. In a
   bash cell the same `Bash` happens to be right: the trace `bridge-trace.jsonl` in the session folder
   `pr06/sessions/20261206T042843-bash-main-r1-c12-48ada4/` hands `command -v pip` to the hook as `Bash`, and
-  `pr06/p6-refusal-opencode-bridge-bash-main-case1--1.json` shows it resolving the shim's `pip`. The event supplies
-  `shell` in every opencode payload, so the shell program is an unknown fact in all of them, and the field is classed
-  invented in all 20 opencode rows. The bridge's three derived fields in opencode (`hook_event_name`, fixed by the hook
+  `pr06/p6-refusal-opencode-bridge-bash-main-case1--1.json` shows it resolving the shim's `pip`. The event carries
+  no field that names the shell program in any of the 20 opencode payloads, and the field is classed invented in all
+  20 opencode rows. The bridge's three derived fields in opencode (`hook_event_name`, fixed by the hook
   the bridge is registered on; `cwd`, from the plugin context's documented directory; and the `harness` marker) have no
   mark of their own; the harness marker stands as the mark of the payload it builds. In Claude Code the bridge builds
   nothing: every field of the native payload is passed on and is given. The class of the bridge's `tool_name` is the
@@ -976,7 +982,8 @@ The verdict turns on one classification: the bridge's `tool_name` in opencode, c
 fills it with `Bash` from a fixed table while the event names `shell` for every shell call and the shell cells ran
 PowerShell (the Semantic honesty note above). Read as derived, a renaming of the event's `shell`, the semantic
 honesty row would tie at 0, and the next row, the steps to ship a translator fix, 3 for the bridge against 6 for the
-frame, would decide for the bridge. Three readers who were not told the paths' names, nor what the class would
+frame, would decide for the bridge. A bridge that took `tool_name` from the shell opencode chooses would derive the
+field rather than invent it, and no such bridge was built or measured here. Three readers who were not told the paths' names, nor what the class would
 decide, each read the field as invented.
 
 The baseline is reported on every row and decides nothing. The rule's prediction, written before the data, was the
