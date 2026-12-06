@@ -3,27 +3,31 @@
     python tools/count_lines.py [--root DIR] [--files] [--baseline]
 
 With no argument, run from the repository root, it prints one JSON object, `{"frame": <n>, "bridge": <n>}`: the
-non-blank, non-comment lines of each path's own code, each source file counted once.
+non-blank, non-comment lines of each path's own code files (Python and JavaScript), each source file counted once.
 
-- The frame: the translator source (`toolframe/translate.py`, with the two per-harness maps it reads, which are its
-  only per-harness part), the dispatcher (`toolframe/dispatch.py`), the contract event (`toolframe/event.py`), the
-  generator (`toolframe/generate.py`, which holds the generated Claude Code entry's template) and the opencode
-  bridge template (`toolframe/bridges/opencode/index.js`). The generated shell roots under `probes/overlays/` are
-  copies and output of these and are not counted again.
-- The bridge: the opencode bridge (`bridge/opencode/index.js`) and its Claude Code entry, which is hand-written: the
-  one hook object of the overlay's hooks file that runs `uv_enforce.py`, as the file writes it.
+- The frame: the translator source (`toolframe/translate.py`), the dispatcher (`toolframe/dispatch.py`), the
+  contract event (`toolframe/event.py`), the generator (`toolframe/generate.py`, which holds the generated Claude
+  Code entry's template) and the opencode bridge template (`toolframe/bridges/opencode/index.js`). The generated
+  shell roots under `probes/overlays/` are copies and output of these and are not counted again.
+- The bridge: the opencode bridge (`bridge/opencode/index.js`).
+
+Configuration, read by the code but not code, is listed and not counted: the frame's two per-harness maps
+(`toolframe/maps/*.toml`) and the bridge's hand-written Claude Code entry, the one hook object of the overlay's
+hooks file that runs `uv_enforce.py`, as the file writes it. `--files` prints their line counts under
+`configuration`.
 
 Not counted for either path: the rule each path runs (`uv_enforce.py`, and the frame's handler that calls it), the
 probe harness under `probes/`, tests and documentation.
 
 What a line is: Python, a line that holds a token other than a comment, and that is not part of a module, class or
 function docstring; JavaScript, a line with a character outside `//` and `/* */` comments (strings, template
-literals and regular expression literals are code); TOML, a line that is neither blank nor a `#` comment; JSON,
-every non-blank line.
+literals and regular expression literals are code); TOML, for the configuration listing, a line that is neither
+blank nor a `#` comment; JSON, every non-blank line.
 
 `--root DIR` counts another tree laid out like this repository; `--files` also prints each file's count;
-`--baseline` adds harness-kit's own count, from the craft-collection clone that `TOOLFRAME_CRAFT_COLLECTION` names
-(its `src/` and the uv pack's code, tests left out). Exit 0, or 1 when a counted file is missing.
+`--baseline` adds harness-kit's own count by the same rule, from the craft-collection clone that
+`TOOLFRAME_CRAFT_COLLECTION` names (the code files of its `src/` and the uv pack's code, tests left out; its TOML
+files are listed as configuration). Exit 0, or 1 when a counted or listed file is missing.
 """
 
 from __future__ import annotations
@@ -41,20 +45,20 @@ REPO = Path(__file__).resolve().parents[1]
 
 FRAME = (
     'toolframe/translate.py',
-    'toolframe/maps/claude.toml',
-    'toolframe/maps/opencode.toml',
     'toolframe/dispatch.py',
     'toolframe/event.py',
     'toolframe/generate.py',
     'toolframe/bridges/opencode/index.js',
 )
+FRAME_CONFIG = ('toolframe/maps/claude.toml', 'toolframe/maps/opencode.toml')
 BRIDGE = ('bridge/opencode/index.js',)
 BRIDGE_HOOKS = 'probes/overlays/engineering-discipline/hooks/hooks.json'
 BRIDGE_ENTRY = BRIDGE_HOOKS + '#uv_enforce'
 RULE_SCRIPT = 'uv_enforce.py'
 KIT_SOURCES = ('harness-kit/src/harness_kit',)
 KIT_PACK = ('harness-kit/packs/uv/uv_rule.py', 'harness-kit/packs/uv/pack.toml')
-SUFFIXES = ('.py', '.js', '.toml')
+CODE_SUFFIXES = ('.py', '.js')
+CONFIG_SUFFIXES = ('.toml',)
 NOT_CODE = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING,
             tokenize.ENDMARKER}
 
@@ -167,23 +171,25 @@ def bridge_entry(root: Path) -> int:
     return len(json.dumps(found[0], indent=2).splitlines())
 
 
-def counts(root: Path) -> dict:
-    frame = {name: count_text(name, read(root, name)) for name in FRAME}
-    bridge = {name: count_text(name, read(root, name)) for name in BRIDGE}
-    bridge[BRIDGE_ENTRY] = bridge_entry(root)
-    return {'frame': frame, 'bridge': bridge}
+def counts(root: Path) -> tuple[dict, dict]:
+    """The counted code files of each path, and the configuration each reads, listed apart and not counted."""
+    code = {'frame': {name: count_text(name, read(root, name)) for name in FRAME},
+            'bridge': {name: count_text(name, read(root, name)) for name in BRIDGE}}
+    config = {'frame': {name: count_text(name, read(root, name)) for name in FRAME_CONFIG},
+              'bridge': {BRIDGE_ENTRY: bridge_entry(root)}}
+    return code, config
 
 
-def kit_counts(clone: Path) -> dict:
-    files = {}
-    for folder in KIT_SOURCES:
-        for path in sorted((clone / folder).rglob('*')):
-            if path.is_file() and path.suffix in SUFFIXES and '__pycache__' not in path.parts:
-                name = path.relative_to(clone).as_posix()
-                files[name] = count_text(name, path.read_text(encoding='utf-8'))
-    for name in KIT_PACK:
-        files[name] = count_text(name, read(clone, name))
-    return files
+def kit_counts(clone: Path) -> tuple[dict, dict]:
+    code: dict = {}
+    config: dict = {}
+    names = [path.relative_to(clone).as_posix() for folder in KIT_SOURCES
+             for path in sorted((clone / folder).rglob('*'))
+             if path.is_file() and path.suffix in CODE_SUFFIXES + CONFIG_SUFFIXES and '__pycache__' not in path.parts]
+    for name in [*names, *KIT_PACK]:
+        target = code if name.endswith(CODE_SUFFIXES) else config
+        target[name] = count_text(name, read(clone, name))
+    return code, config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -194,21 +200,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="add harness-kit's own count, from the clone TOOLFRAME_CRAFT_COLLECTION names")
     args = parser.parse_args(argv)
     try:
-        found = counts(Path(args.root))
-        kit = None
+        found, config = counts(Path(args.root))
         if args.baseline:
             clone = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
             if not clone:
                 raise FileNotFoundError('TOOLFRAME_CRAFT_COLLECTION is unset')
-            kit = kit_counts(Path(clone))
+            found['baseline'], config['baseline'] = kit_counts(Path(clone))
     except (OSError, ValueError, SyntaxError) as error:
         print(f'count_lines: {error}', file=sys.stderr)
         return 1
-    out: dict = {'frame': sum(found['frame'].values()), 'bridge': sum(found['bridge'].values())}
-    if kit is not None:
-        out['baseline'] = sum(kit.values())
+    out: dict = {path: sum(files.values()) for path, files in found.items()}
     if args.files:
-        out['files'] = {**found, **({'baseline': kit} if kit is not None else {})}
+        out['files'] = found
+        out['configuration'] = config
     print(json.dumps(out))
     return 0
 
