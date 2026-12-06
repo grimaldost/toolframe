@@ -1,8 +1,9 @@
 # The uv deny rule built two ways: comparison report
 
-Status: draft. Every row that does not need the latency measurement is filled. The latency row, the shipped
-bridge's row and the verdict wait for the measurement schedule (three shared rounds of the rule-alone cells, then
-the reported all-plugins cells), and for the cell records and the latency difference written from it.
+Status: complete. Every row is filled from its records, the latency rows from one measurement schedule (three
+shared rounds of the rule-alone cells, the reported all-plugins cells, then one redo block), run on 2026-12-06 inside
+one measurement window whose start and end were both attested with Windows Defender on, and from the cell records
+and the latency difference written from it.
 
 This report informs one choice: whether the uv deny rule, and the hooks like it, reach opencode through the frame
 (a contract event built by a translator copied into each harness's shell, a dispatcher and a handler) or through the
@@ -26,8 +27,8 @@ harness has an upper 95% interval end above 1,000 ms loses).
 | Semantic honesty | 0 invented fields over the 40 recorded payloads (320 field rows: 200 given, 120 derived, 0 unknown) | 0 invented fields over the 40 recorded payloads (360 field rows: 280 given, 80 derived, 0 unknown) | n/a: the counting protocol classifies the event each path builds; kit's own event was not classified | 0; 0; 0 to 1 | 1 invented field | The field classification below |
 | Steps to ship a translator fix to both harnesses | 6 steps: commit, release of toolframe, commit in craft-collection, release of its plugins, install in Claude Code, install in opencode | 3 steps: commit, release of toolframe, install in opencode | 3 steps: commit in craft-collection, release, install of kit | 6; 3; 3 | 1 step | Scored from the fixed step lists; the walk below found every listed step needed and no step missing for a translator fix |
 | Path-specific code volume | 405 lines | 154 lines | 8875 lines, harness-kit's own code | 400 to 800; 150 to 400; in the thousands | 150 lines | `python tools/count_lines.py` prints `{"frame": 405, "bridge": 154}`; `--baseline` adds the kit count; `--files` lists each file (below) |
-| Added latency, warm p95, rule-alone cell, the worse harness | n/a: waiting for the measurement schedule | n/a: waiting for the measurement schedule | n/a: waiting for the measurement schedule | 50 to 150; 50 to 150; 50 to 150 | 50 ms, and the difference's 95% interval wholly beyond it | Waits for the cell records `pr07/p7-latency-<harness>-rule-alone-<arm>-pooled--1.json` and the record `pr07/p7-latency-difference--1.json`. Trace state: the frame arm traces every translator call in both harnesses, latency sessions included; the bridge arm traces only in opencode, one line per entry run, and not in Claude Code |
-| Shipped bridge, engineering-discipline as craft-collection ships it (`uv run` form), Claude Code only | n/a: the shipped arm is the bridge's own script as craft-collection ships it | n/a: waiting for the measurement schedule; this column will hold the shipped arm's warm added p95 | n/a: the shipped arm is the bridge's own script as craft-collection ships it | reported, not compared | none: reported | Waits for `pr07/p7-latency-claude-rule-alone-shipped-pooled--1.json`. The arm is the pinned engineering-discipline with its hooks file cut down to the uv rule's entry, unchanged: `uv run`, no `onFailure`, no timeout of its own. Its sample and run lines carry the bridge adapter's `form` and `hook_timeout_s`, since the two arms share one adapter object; neither field is read from the shipped arm's lines |
+| Added latency, warm p95, rule-alone cell, the worse harness | 161.611 ms, 95% interval 148.14 to 170.666; worse harness opencode (Claude Code: 147.347 ms, 95% interval 132.361 to 166.028); 3 valid runs in opencode, 2 in Claude Code; trace on: the frame arm traces every translator call in both harnesses, latency sessions included | 173.755 ms, 95% interval 139.657 to 762.328; worse harness Claude Code (opencode: 155.236 ms, 95% interval 132.406 to 172.068); 3 valid runs in each harness; trace on in opencode only, one line per entry run, off in Claude Code | 348.518 ms, 95% interval 248.426 to 373.203; worse harness Claude Code (opencode: 176.263 ms, 95% interval 161.113 to 197.485); 2 valid runs in Claude Code, 3 in opencode; no trace of its own | 50 to 150; 50 to 150; 50 to 150 | 50 ms, and the difference's 95% interval wholly beyond it | Cell records `pr07/p7-latency-claude-rule-alone-frame-pooled--1.json`, `pr07/p7-latency-opencode-rule-alone-frame-pooled--1.json`, `pr07/p7-latency-claude-rule-alone-bridge-pooled--1.json`, `pr07/p7-latency-opencode-rule-alone-bridge-pooled--1.json`, `pr07/p7-latency-claude-rule-alone-baseline-pooled--1.json`, `pr07/p7-latency-opencode-rule-alone-baseline-pooled--1.json`. Difference, frame minus bridge: -238.288 ms, 95% interval -638.832 to 26.089, over rounds 1 and 3 (`pr07/p7-latency-difference--1.json`); the interval does not lie wholly beyond 50 ms, so latency would not decide even as the tie-break. Practicality veto: the larger upper interval end is 170.666 ms for the frame and 762.328 ms for the bridge, both at most 1,000 ms, so neither path is vetoed |
+| Shipped bridge, engineering-discipline as craft-collection ships it (`uv run` form), Claude Code only | n/a: the shipped arm is the bridge's own script as craft-collection ships it | 170.151 ms, 95% interval 129.493 to 182.136; Claude Code, rule-alone cell, 3 valid runs (two of them redo runs); no trace (the rule's own hook log is written only on a block, and every timed call is an allow) | n/a: the shipped arm is the bridge's own script as craft-collection ships it | reported, not compared | none: reported | `pr07/p7-latency-claude-rule-alone-shipped-pooled--1.json`. The arm is the pinned engineering-discipline with its hooks file cut down to the uv rule's entry, unchanged: `uv run`, no `onFailure`, no timeout of its own. Its sample and run lines carry the bridge adapter's `form` and `hook_timeout_s` (the cell record's `hook_timeout_s` of 4 is that stamp), since the two arms share one adapter object; neither field is read from the shipped arm's lines |
 | Files changed in craft-collection to adopt the path, counting the two overlays | 6 files | 1 file | 0 files | 6; 1; 0 | 2 files | Frame: the Claude Code root's hooks file, translator copy and map, and the opencode root's plugin, translator copy and map (`probes/overlays/engineering-discipline-frame/`, `probes/overlays/engineering-discipline-frame-opencode/`); a scratch adoption commit of the generated roots in a craft-collection clone touched exactly these 6 files. Bridge: the overlay's hooks file (`probes/overlays/engineering-discipline/hooks/hooks.json`); the opencode bridge is installed from toolframe. Baseline: kit already lives in craft-collection |
 
 Beside the rows:
@@ -72,7 +73,25 @@ Beside the rows:
   15 sessions per side per cell, the arms in 3 shared rounds under the replicate noise model; each path's value is
   its pooled warm added p95 in its worse harness, the harness whose interval has the larger upper end, with its
   two-level 95% interval, and the difference between the paths is the latency difference record. No figure of the
-  earlier probe-plugin measurements or of the adapters' smoke runs is reused here.
+  earlier probe-plugin measurements or of the adapters' smoke runs is reused here. The worse harness is the frame's
+  opencode cell (upper end 170.666 against 166.028 ms in Claude Code), the bridge's Claude Code cell (762.328 against
+  172.068 ms) and the baseline's Claude Code cell (373.203 against 197.485 ms). The bridge's wide interval in Claude
+  Code comes from one run, as its per-run values show: its round 1 run read 649.242 ms, against 151.377 and 145.334 ms in rounds 2 and 3. In that
+  run two arm sessions, whose session CPU busy fractions read 0.53 and 0.34 against 0.10 to 0.20 for the run's other
+  sessions, held warm calls of 500 to 940 ms; its quiet windows before and after read 0.106 and 0.014, below the void
+  threshold of 0.30, and it overlaps no recorded window, so the run is valid: a run is voided on instrument signals
+  only, never on its latency values. Every arm session of every latency run, gated or reported, denied the untimed
+  `pip install requests` call that follows its eight timed calls; no sample was excluded and no session failed.
+- Latency difference. The difference record builds, in each of 10,000 resamples, each path's worse harness by the
+  larger resampled warm added p95, and subtracts the bridge's from the frame's, over the rounds in which all four
+  path cells have a valid run. Round 2 is left out (the frame's Claude Code cell has no valid run in it), so the
+  difference reads rounds 1 and 3: -238.288 ms, 95% interval -638.832 to 26.089. Its interval reaches neither beyond
+  -50 ms nor beyond 50 ms as a whole, so it does not decide. The bridge's Claude Code round 1 run is in one of the
+  two rounds it reads, which is where its negative point and its wide interval come from (inferred from the per-run
+  values, not computed separately).
+- Practicality veto. A path loses when its rule-alone warm added p95, read at the upper end of its 95% interval in
+  its worse harness (the harness with the larger upper end), exceeds 1,000 ms in the form it ships. The frame's upper
+  end is 170.666 ms and the bridge's 762.328 ms; neither path is vetoed.
 
 ## Steps walk
 
@@ -803,9 +822,75 @@ value was empty.
 
 ## Reported, not gated
 
-Waiting for the measurement schedule: the all-plugins cell of the frame and the bridge in both harnesses (210 warm
-and 30 cold samples per side each, one run each; the baseline's all-plugins cell is n/a, since kit loads no plugin
-but its own), the floor cell of each round, and each gated cell's per-run values.
+These figures are reported and decide nothing.
+
+The all-plugins cells, one run each after the three rounds, 210 warm and 30 cold samples per side, warm added p95
+with the 95% interval its record gives. The baseline's all-plugins cell is n/a, since kit loads no plugin but its
+own. In opencode the two cells coincide with the rule-alone cells by the plugin set, since the opencode bridge maps
+only engineering-discipline's entries; they were still run, as separate runs.
+
+| All-plugins cell | Frame | Bridge | Evidence |
+|---|---|---|---|
+| Claude Code | 561.316 ms, 95% interval 527.708 to 593.38 | 536.867 ms, 95% interval 520.989 to 560.292 | `pr07/p7-latency-claude-all-plugins-frame--1.json`, `pr07/p7-latency-claude-all-plugins-bridge--1.json` |
+| opencode | 159.623 ms, 95% interval 114.941 to 187.738 | 151.409 ms, 95% interval 137.372 to 155.268 | `pr07/p7-latency-opencode-all-plugins-frame--1.json`, `pr07/p7-latency-opencode-all-plugins-bridge--1.json` |
+
+The Claude Code frame's all-plugins run overlapped one recorded window (a 33 s stall of the desktop app's main process
+and the warm-up of a session worker that then went unused); a reported cell is never void, so the figure stands, with
+that window beside it.
+
+The floor cell, 60 spawns of `cmd.exe /c exit` with no harness, first in each round, every spawn exiting 0:
+
+| Round | p50 | p95 | max | Record |
+|---|---|---|---|---|
+| 1 | 24.454 ms | 28.459 ms | 62.666 ms | `pr07/p7-floor--1.json` |
+| 2 | 28.948 ms | 32.382 ms | 70.87 ms | `pr07/p7-floor--2.json` |
+| 3 | 24.144 ms | 42.534 ms | 50.979 ms | `pr07/p7-floor--3.json` |
+
+The gated cells' per-run warm added p95, in ms, by round slot; a void run is marked void, and a redo run takes the
+slot of the run it replaces. Each cell record lists these runs with their reasons.
+
+| Rule-alone cell | Round 1 | Round 2 | Round 3 | Valid runs |
+|---|---|---|---|---|
+| Frame, Claude Code | 142.263 | 179.495 void, redo 165.156 void | 157.638 | 2 |
+| Frame, opencode | 155.155 | 169.894 | 158.982 | 3 |
+| Bridge, Claude Code | 649.242 | 151.377 | 145.334 | 3 |
+| Bridge, opencode | 135.131 | 163.231 | 137.954 | 3 |
+| Baseline, Claude Code | 359.614 | 329.911 void, redo 274.383 void | 257.148 | 2 |
+| Baseline, opencode | 189.516 | 208.464 void, redo 170.608 | 170.895 | 3 |
+| Shipped bridge, Claude Code | 170.039 void, redo 166.958 | 160.336 | 174.104 void, redo 163.562 | 3 |
+
+## Voids, redo runs and windows
+
+The schedule ran in one measurement window, attested by the owner with Windows Defender on at its start
+(2026-12-06 13:44:55 UTC) and at its end (16:51:33 UTC); every run line of every gated run lies inside it. No run was
+on battery and no quiet window of a gated run exceeded the void threshold of 0.30 (the largest reading was 0.106).
+Every void is a `window` void: the run's span, from the start of its quiet window before to the end of its quiet
+window after, overlaps a window of other activity on the machine that was recorded while the schedule ran. Seven such
+windows were recorded:
+
+1. The supervising session's own activity right after it launched the runner (a file edit with its hook, a reply and
+   its stop hook), 19 s at the start of round 1. It voids the shipped bridge's round 1 run.
+2. The desktop app's idle compaction of the supervising session, a model request that summarized that session's
+   context while the runner was alive; its start is unrecorded, so the window runs from round 2's start to the last
+   trace of the compaction, about 6 min 44 s. It voids the first three runs of round 2: the baseline in Claude Code,
+   the frame in Claude Code and the baseline in opencode.
+3. Another paused harness session of the desktop app saving its watcher state, with no turn run, about 30 s in round
+   3. It voids the shipped bridge's round 3 run.
+4. A stall of the desktop app's main process and the warm-up of a session worker that went unused, 33 s, during the
+   Claude Code frame's all-plugins run only, a reported cell, which is never void.
+5. The supervising session's activity after it launched the runner again for the redo block, 15 s, which ended before
+   the redo block's first quiet window began; it overlaps no run.
+6. Another paused harness session saving its watcher state, with no turn run, 11 s during the redo block. It voids
+   the redo run of the Claude Code baseline's round 2 slot.
+7. An activity mark of that same paused session, recorded by the desktop app as a single moment whose extent is
+   unknown. It voids the redo run of the Claude Code frame's round 2 slot.
+
+The five void runs of the three rounds were each redone once, in one redo block after the reported cells; three of
+the redo runs are valid, and two were voided by windows 6 and 7. A slot is redone at most once, so two slots stay void
+not redone: the frame's Claude Code cell in round 2 and the baseline's Claude Code cell in round 2, one void not redone
+in each of the two cells. A cell is measured again in an added round only when it has more than one void not redone,
+so no added round ran, and every gated cell has a reading. The latency difference needs a valid run of all
+four path cells in a round, so it leaves out round 2, one round, and reads rounds 1 and 3.
 
 ## Written losses
 
@@ -816,10 +901,26 @@ but its own), the floor cell of each round, and each gated cell's per-run values
 
 ## Decision
 
-The rule takes the gate first: a path that fails any refusal case in either harness loses. Both paths hold every case
-in both harnesses, so neither loses at the gate; the latency veto is applied with the gate and waits for the
-measurement. Then the criteria in order: semantic honesty ties (0 and 0 invented fields, below the minimum of 1);
-steps to ship a translator fix differ by 3 steps (6 for the frame, 3 for the bridge), at least the minimum of 1.
+The decision rule, applied as written, in the order it gives:
 
-Verdict: waiting for the measurement schedule. The verdict is written once the latency veto has been read from the
-cell records of the schedule; until then this draft names no path.
+1. Refusal is a gate. Both paths hold every enumerated case in both harnesses (432 of 432 case records each), so
+   neither loses at the gate.
+2. The practicality veto, which works as the gate does. Each path's rule-alone warm added p95, read at the upper end
+   of its 95% interval in its worse harness, is 170.666 ms for the frame (opencode) and 762.328 ms for the bridge
+   (Claude Code), both at most 1,000 ms, so neither path is vetoed.
+3. The criteria in the table's order, latency moved to the last place; the first whose difference between the paths
+   reaches its minimum decides.
+   - Semantic honesty: 0 invented fields for each path, a difference of 0, below the minimum of 1 invented field; it
+     does not decide.
+   - Steps to ship a translator fix to both harnesses: 6 for the frame and 3 for the bridge, a difference of 3 steps,
+     at least the minimum of 1 step; fewer is better, so this criterion decides, for the bridge.
+   - The criteria after it are not reached: code volume (405 and 154 lines), files changed in craft-collection (6 and
+     1) and, last, latency, whose difference (-238.288 ms, 95% interval -638.832 to 26.089) does not lie wholly beyond
+     50 ms and would not decide even if it were reached.
+
+The baseline is reported on every row and decides nothing. The rule's prediction, written before the data, was the
+bridge on steps to ship a translator fix, with the paths tied on refusal and on semantic honesty; the data agree.
+
+Verdict: the bridge, chosen over the frame by the decision rule, on the steps to ship a translator fix to both
+harnesses (3 against 6), after both paths held every refusal case, neither was vetoed by its latency, and semantic
+honesty tied at 0 invented fields each.
