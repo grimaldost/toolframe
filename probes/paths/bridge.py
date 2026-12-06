@@ -1,6 +1,7 @@
 """The bridge path's adapter: engineering-discipline's own `uv_enforce.py`, unchanged, in the form the path ships
 (venv exec, a 4 s hook timeout), run natively by Claude Code and through the opencode bridge (`bridge/opencode/`) in
-opencode; it also holds the shipped arm, the plugin as craft-collection ships it, in the `uv run` form.
+opencode; it also holds the shipped arm, the plugin as craft-collection ships it with its hooks file cut down to the
+uv rule's entry, in the `uv run` form.
 
 Each session gets its own overlay, built by `probes/paths/bridge_setup.py` in the session's folder under the probe
 root, with its own venv, so a breakage changes that session alone:
@@ -255,7 +256,8 @@ class Bridge:
         proc = bridge_setup.run_entry(overlay, payload, env=env, cwd=session.workdir, timeout=self.hook_timeout_s)
         return proc.returncode if proc is not None else None
 
-    # ---- the shipped arm: engineering-discipline unchanged, in the `uv run` form, Claude Code only
+    # ---- the shipped arm: engineering-discipline unchanged, its hooks file cut down to the uv rule's entry as
+    # shipped, in the `uv run` form (the rule-alone cell), Claude Code only
 
     def install_shipped(self, harness: str, root: Path) -> None:
         if harness != 'claude':

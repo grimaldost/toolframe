@@ -13,7 +13,8 @@ builds from them, in a test home:
   the clone's `uv_enforce.py` and `hook_log.py` and the same venv. Nothing is written in the clone;
 - the opencode bridge, copied into a folder of the session and named in the session's opencode config with its
   options: the overlay's root, its data folder, a trace file, and the throw on failure;
-- the shipped arm: engineering-discipline as the clone holds it, in the `uv run` form, and the same plugin without
+- the shipped arm: engineering-discipline as the clone holds it, its hooks file cut down to the uv rule's
+  PreToolUse group as the clone writes it, in the `uv run` form (the rule-alone cell), and the same plugin without
   its hooks file as its no-hook reference.
 
     python probes/paths/bridge_setup.py live-call --harness <claude|opencode>
@@ -222,11 +223,24 @@ def bridge_entry(folder: Path, overlay: Overlay, *, data: Path | None = None, tr
     return {'package': Path(folder).as_posix(), 'options': options}
 
 
+def shipped_hooks(craft_collection: Path) -> dict:
+    """The clone's hooks file cut down to its uv rule: every event and group dropped but the PreToolUse group that
+    runs `uv_enforce.py`, whose matcher and entry stay as the clone writes them (the `uv run` form, no `onFailure`, no
+    timeout of its own); the file's other top-level keys are kept."""
+    source = Path(craft_collection) / 'plugins' / PLUGIN / 'hooks' / 'hooks.json'
+    hooks = json.loads(source.read_text(encoding='utf-8'))
+    return {**hooks, 'hooks': {'PreToolUse': [uv_group(hooks)]}}
+
+
 def build_shipped(root: Path, *, craft_collection: Path) -> tuple[Path, Path]:
-    """engineering-discipline as the clone ships it (its hooks file unchanged, in the `uv run` form), and the same
-    plugin without its hooks file, the shipped arm's no-hook reference."""
+    """engineering-discipline as the clone ships it, every file unchanged but its hooks file, which holds the uv rule
+    alone, in the `uv run` form (the rule-alone cell); and the same plugin without its hooks file, the shipped arm's
+    no-hook reference."""
     hooked, hookless = Path(root) / 'hooked' / PLUGIN, Path(root) / 'hookless' / PLUGIN
-    copy_plugin(craft_collection, hooked)
+    copy_plugin(craft_collection, hooked, skip=('hooks/hooks.json',))
+    # Written as the clone writes its hooks file (two-space indent, LF), so the kept group is the clone's text.
+    (hooked / 'hooks' / 'hooks.json').write_bytes(
+        (json.dumps(shipped_hooks(craft_collection), indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
     copy_plugin(craft_collection, hookless, skip=('hooks/hooks.json',))
     return hooked, hookless
 

@@ -262,11 +262,41 @@ def test_the_shipped_arm_is_claude_code_only():
         bridge.Bridge().install_shipped('opencode', Path('C:/Users/me/root'))
 
 
-def test_the_shipped_arm_runs_the_plugin_unchanged_in_the_uv_run_form(built, tmp_path):
+def plugin_files(root: Path) -> set[str]:
+    return {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
+
+
+def clone_plugin_files() -> set[str]:
+    craft = variable('TOOLFRAME_CRAFT_COLLECTION')
+    listed = subprocess.run(['git', '-C', str(craft), 'ls-files', '-z', '--', 'plugins/engineering-discipline'],
+                            capture_output=True, check=True).stdout.decode('utf-8').split('\0')
+    return {Path(rel).relative_to('plugins/engineering-discipline').as_posix() for rel in filter(None, listed)}
+
+
+def test_the_shipped_hooks_file_is_the_clone_s_cut_down_to_its_uv_rule(built, tmp_path):
+    hooked, _ = bridge_setup.build_shipped(tmp_path / 'shipped', craft_collection=built['craft'])
+    clone_text = (clone_plugin() / 'hooks' / 'hooks.json').read_text(encoding='utf-8')
+    original = json.loads(clone_text)
+    shipped_text = (hooked / 'hooks' / 'hooks.json').read_text(encoding='utf-8')
+    shipped = json.loads(shipped_text)
+    # Only the PreToolUse group that runs uv_enforce.py, as the clone holds it; every other top-level key kept.
+    assert shipped == {**original, 'hooks': {'PreToolUse': [bridge_setup.uv_group(original)]}}
+    assert set(shipped['hooks']) == {'PreToolUse'}
+    entry = bridge_setup.uv_entry(shipped)
+    assert entry == {'type': 'command', 'command': 'uv',
+                     'args': ['run', '--no-project', '--', 'python', '${CLAUDE_PLUGIN_ROOT}/hooks/uv_enforce.py']}
+    # The group's text, matcher and entry, byte for byte as the clone writes it.
+    group_text = json.dumps(bridge_setup.uv_group(original), indent=2, ensure_ascii=False).replace('\n', '\n      ')
+    assert '      ' + group_text in clone_text
+    assert '      ' + group_text in shipped_text
+    assert b'\r' not in (hooked / 'hooks' / 'hooks.json').read_bytes()
+
+
+def test_every_other_file_of_the_shipped_arm_is_the_clone_s(built, tmp_path):
     hooked, hookless = bridge_setup.build_shipped(tmp_path / 'shipped', craft_collection=built['craft'])
-    plugin = clone_plugin()
-    assert (hooked / 'hooks' / 'hooks.json').read_bytes() == (plugin / 'hooks' / 'hooks.json').read_bytes()
-    entry = bridge_setup.uv_entry(json.loads((hooked / 'hooks' / 'hooks.json').read_text(encoding='utf-8')))
-    assert entry['command'] == 'uv' and entry['args'][:2] == ['run', '--no-project']
-    assert not (hookless / 'hooks' / 'hooks.json').exists()
-    assert (hookless / 'hooks' / 'uv_enforce.py').is_file()
+    plugin, listed = clone_plugin(), clone_plugin_files()
+    assert plugin_files(hooked) == listed
+    assert plugin_files(hookless) == listed - {'hooks/hooks.json'}
+    for rel in listed - {'hooks/hooks.json'}:
+        assert (hooked / rel).read_bytes() == (plugin / rel).read_bytes(), rel
+        assert (hookless / rel).read_bytes() == (plugin / rel).read_bytes(), rel
