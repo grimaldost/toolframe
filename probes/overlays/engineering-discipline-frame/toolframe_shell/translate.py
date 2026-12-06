@@ -6,7 +6,7 @@ map beside it as `toolframe_shell/map.toml`.
 Run by its path, it reads the harness's native input on stdin and its map (`map.toml` beside it, with tomllib),
 builds the contract event (`toolframe/event.py` describes it), imports the dispatcher, the one thing it takes from
 the venv, and hands it the event with the handler modules its arguments name. The dispatcher's answer is its
-answer. It uses the standard library otherwise, so under `-I` nothing of the shell root is imported from the venv
+answer; anything the dispatcher call raises, a `SystemExit` included, is answered with the dispatcher's own deny. It uses the standard library otherwise, so under `-I` nothing of the shell root is imported from the venv
 and no translator or map is read from anywhere but the shell root.
 
 The map says, per field of the event, where the value comes from in the native input:
@@ -119,7 +119,12 @@ def main(argv: list[str] | None = None, *, stdin=None, stdout=None, stderr=None)
     import toolframe.dispatch as dispatch
 
     modules = loaded_modules()
-    code = dispatch.main(event, harness=mapping['harness'], handlers=handlers, stdout=stdout, stderr=stderr)
+    try:
+        code = dispatch.main(event, harness=mapping['harness'], handlers=handlers, stdout=stdout, stderr=stderr)
+    except BaseException as error:  # nothing raised below the dispatcher, a SystemExit included, leaves without a deny
+        code = dispatch.answer(mapping['harness'], 'deny',
+                               f'{dispatch.TAG} the dispatcher failed ({type(error).__name__}: {error}), '
+                               'so the call is denied', stdout or sys.stdout, stderr or sys.stderr)
     if trace:
         line = {'translator': __file__, 'map': str(MAP), 'harness': mapping['harness'], 'executable': sys.executable,
                 'prefix': sys.prefix, 'tool_use_id': event.get('tool_use_id'),

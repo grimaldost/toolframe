@@ -117,6 +117,69 @@ def test_the_translator_reads_handlers_and_a_trace_from_its_arguments():
     assert translate.arguments([]) == ([], None)
 
 
+NATIVE = {'claude': CLAUDE_NATIVE, 'opencode': OPENCODE_NATIVE}
+
+
+@pytest.fixture
+def exiting_handlers(tmp_path: Path, monkeypatch) -> Path:
+    folder = tmp_path / 'exiting_handlers'
+    folder.mkdir()
+    (folder / 'tx_exit_at_import.py').write_text('import sys\nsys.exit(0)\n', encoding='utf-8')
+    (folder / 'tx_exit_in_decide.py').write_text('import sys\n\ndef decide(event):\n    sys.exit(0)\n',
+                                                 encoding='utf-8')
+    monkeypatch.syspath_prepend(str(folder))
+    monkeypatch.setattr('sys.dont_write_bytecode', True)
+    return folder
+
+
+def translate_with(harness: str, tmp_path: Path, monkeypatch, handlers: list[str], stdin: str
+                   ) -> tuple[int, str, str]:
+    """Run the translator's main with `harness`'s map in place, as a shell root holds it."""
+    shell = tmp_path / f'toolframe_shell_{harness}'
+    shell.mkdir(exist_ok=True)
+    (shell / 'map.toml').write_bytes((MAPS / f'{harness}.toml').read_bytes())
+    monkeypatch.setattr(translate, 'MAP', shell / 'map.toml')
+    argv = [item for name in handlers for item in ('--handler', name)]
+    out, err = io.StringIO(), io.StringIO()
+    code = translate.main(argv, stdin=io.StringIO(stdin), stdout=out, stderr=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def assert_dispatch_deny(harness: str, answer: tuple[int, str, str]) -> str:
+    """The answer is the dispatcher's own deny, in `harness`'s answer form; its reason."""
+    code, out, err = answer
+    if harness == 'claude':
+        assert (code, out) == (2, '')
+        reason = err.rstrip('\n')
+    else:
+        assert (code, err) == (0, '')
+        body = json.loads(out)
+        assert body['decision'] == 'deny'
+        reason = body['reason']
+    assert reason.startswith('[toolframe dispatch] ')
+    assert '[toolframe uv-rule]' not in reason
+    return reason
+
+
+@pytest.mark.parametrize('harness', ['claude', 'opencode'])
+@pytest.mark.parametrize('handler', ['tx_exit_at_import', 'tx_exit_in_decide'])
+def test_a_handler_that_exits_is_denied_through_the_translator(exiting_handlers, tmp_path, monkeypatch, harness,
+                                                                handler):
+    answer = translate_with(harness, tmp_path, monkeypatch, [handler], json.dumps(NATIVE[harness]))
+    assert handler in assert_dispatch_deny(harness, answer)
+
+
+@pytest.mark.parametrize('harness', ['claude', 'opencode'])
+@pytest.mark.parametrize('error', [SystemExit(0), KeyboardInterrupt(), RuntimeError('broken')])
+def test_the_translator_denies_when_the_dispatcher_itself_raises(tmp_path, monkeypatch, harness, error):
+    def raising(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr('toolframe.dispatch.dispatch', raising)
+    answer = translate_with(harness, tmp_path, monkeypatch, [], json.dumps(NATIVE[harness]))
+    assert type(error).__name__ in assert_dispatch_deny(harness, answer)
+
+
 def test_the_translator_hands_the_event_to_the_dispatcher_and_answers(tmp_path, monkeypatch):
     shell = tmp_path / 'toolframe_shell'
     shell.mkdir()

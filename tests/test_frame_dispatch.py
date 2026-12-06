@@ -28,6 +28,9 @@ def handlers(tmp_path: Path, monkeypatch) -> Path:
         'h_raise': "def decide(event):\n    raise RuntimeError('broken')\n",
         'h_nothing': "def decide(event):\n    return None\n",
         'h_bad_import': "import a_module_that_is_not_there\n",
+        'h_exit_at_import': "import sys\nsys.exit(0)\n",
+        'h_exit_in_decide': "import sys\n\ndef decide(event):\n    sys.exit(0)\n",
+        'h_interrupt_in_decide': "def decide(event):\n    raise KeyboardInterrupt\n",
     }
     for name, source in sources.items():
         (folder / f'{name}.py').write_text(textwrap.dedent(source), encoding='utf-8')
@@ -101,6 +104,34 @@ def test_to_the_opencode_bridge_every_answer_is_an_explicit_decision(handlers):
     assert run('opencode', ['h_allow']) == (0, '{"decision": "allow"}\n', '')
     code, out, err = run('opencode', ['h_bad_import'])
     assert code == 0 and out.startswith('{"decision": "deny", "reason": "[toolframe dispatch] ') and err == ''
+
+
+def test_a_handler_that_exits_at_import_is_denied_with_the_dispatchers_token(handlers):
+    decision, reason = dispatch.dispatch(EVENT, ['h_exit_at_import'])
+    assert decision == 'deny'
+    assert reason.startswith('[toolframe dispatch] the handler h_exit_at_import could not be imported (SystemExit')
+    assert '[toolframe uv-rule]' not in reason
+
+
+def test_a_handler_that_exits_in_decide_is_denied_with_the_dispatchers_token(handlers):
+    decision, reason = dispatch.dispatch(EVENT, ['h_exit_in_decide'])
+    assert decision == 'deny'
+    assert reason.startswith('[toolframe dispatch] the handler h_exit_in_decide failed (SystemExit')
+
+
+def test_a_handler_interrupted_in_decide_is_denied(handlers):
+    decision, reason = dispatch.dispatch(EVENT, ['h_interrupt_in_decide'])
+    assert decision == 'deny'
+    assert reason.startswith('[toolframe dispatch] the handler h_interrupt_in_decide failed (KeyboardInterrupt')
+
+
+@pytest.mark.parametrize('name', ['h_exit_at_import', 'h_exit_in_decide'])
+def test_a_handler_that_exits_is_a_deny_in_both_answer_forms(handlers, name):
+    code, out, err = run('claude', [name])
+    assert (code, out) == (2, '') and err.startswith('[toolframe dispatch] the handler ')
+    code, out, err = run('opencode', [name])
+    assert code == 0 and err == ''
+    assert out.startswith('{"decision": "deny", "reason": "[toolframe dispatch] the handler ')
 
 
 def test_an_unknown_harness_is_refused(handlers):

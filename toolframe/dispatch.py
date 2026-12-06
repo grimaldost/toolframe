@@ -6,7 +6,9 @@ handler modules (importable through the venv) and the harness whose answer it gi
 
 An event that breaks the contract, a handler that cannot be imported, one that fails and one that gives no decision
 are block-policy errors: the call is denied with a reason that begins with `[toolframe dispatch]`, never with a
-handler's own token.
+handler's own token. A handler fails by any exception, `BaseException` included: a `SystemExit` from a module that
+calls `sys.exit`, or a `KeyboardInterrupt`, would otherwise end the process with its own code, and in Claude Code an
+exit 0 is an allow.
 
 The answer: in Claude Code a deny exits 2 with the reason on stderr, and an allow exits 0 with no output, so the
 call goes on to the permission layer; to the opencode bridge every answer is one JSON object on stdout, an explicit
@@ -33,12 +35,12 @@ def dispatch(event, handlers) -> tuple[str, str | None]:
     for name in handlers:
         try:
             handler = importlib.import_module(name)
-        except Exception as error:  # a handler that does not import blocks the call
+        except BaseException as error:  # a handler that does not import, or exits while importing, blocks the call
             return 'deny', (f'{TAG} the handler {name} could not be imported ({type(error).__name__}: {error}), '
                             'so the call is denied')
         try:
             result = handler.decide(event)
-        except Exception as error:  # a handler that fails blocks the call
+        except BaseException as error:  # a handler that fails, exits or is interrupted blocks the call
             return 'deny', f'{TAG} the handler {name} failed ({type(error).__name__}: {error}), so the call is denied'
         if result == ('allow', None):
             continue
