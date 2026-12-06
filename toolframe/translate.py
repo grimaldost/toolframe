@@ -6,8 +6,9 @@ map beside it as `toolframe_shell/map.toml`.
 Run by its path, it reads the harness's native input on stdin and its map (`map.toml` beside it, with tomllib),
 builds the contract event (`toolframe/event.py` describes it), imports the dispatcher, the one thing it takes from
 the venv, and hands it the event with the handler modules its arguments name. The dispatcher's answer is its
-answer; anything the dispatcher call raises, a `SystemExit` included, is answered with the dispatcher's own deny. It uses the standard library otherwise, so under `-I` nothing of the shell root is imported from the venv
-and no translator or map is read from anywhere but the shell root.
+answer; anything the dispatcher call raises, a `SystemExit` included, is answered with the dispatcher's own deny.
+It uses the standard library otherwise, so under `-I` nothing of the shell root is imported from the venv and no
+translator or map is read from anywhere but the shell root.
 
 The map says, per field of the event, where the value comes from in the native input:
 
