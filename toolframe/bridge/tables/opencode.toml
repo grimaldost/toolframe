@@ -1,0 +1,33 @@
+# The type table of the opencode adapter: per opencode version, every tool that version offers (`known`), and, for
+# each tool a rule can name by type, its profile and the field of its input the profile reads.
+#
+# opencode 2.2.5: the tools offered to the model in a home with Code Mode's `execute`, `opencode_worktree_create`,
+# `opencode_session_move` and image generation switched off, as harness-kit's homes switch them off. A model call to
+# `bash` runs as `shell` and its event names `shell`, so `bash` is not a tool here.
+schema = 1
+
+[[version]]
+opencode = "2.2.5"
+known = [
+    "edit",
+    "glob",
+    "grep",
+    "opencode_list_mcp_resources",
+    "opencode_models",
+    "opencode_read_mcp_resource",
+    "opencode_session_rename",
+    "opencode_worktree_list",
+    "opencode_worktree_remove",
+    "question",
+    "read",
+    "shell",
+    "skill",
+    "subagent",
+    "webfetch",
+    "websearch",
+    "write",
+]
+
+[version.typed.shell]
+profile = "shell"
+command_field = "command"

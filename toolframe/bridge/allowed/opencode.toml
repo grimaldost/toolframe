@@ -1,0 +1,6 @@
+# The hook entries the opencode adapter may run. Each `[[row]]` names one entry of a plugin's hooks file, the plugin
+# version and hooks digest the parity test admitted, the entry's event, matcher, command and arguments as the hooks
+# file writes them, the types it covers, and its parity record's file name under `parity/`. Rows are written only
+# from passing parity records; `python -m toolframe.bridge.allowed --check` holds them to those records.
+schema = 1
+harness = "opencode"

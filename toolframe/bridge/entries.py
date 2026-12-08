@@ -1,0 +1,316 @@
+"""Hook entries: a plugin's hooks file, the list's rows, the digests, and running entries and reading their endings.
+
+- A plugin root holds `.claude-plugin/plugin.json` (its `name` and `version`) and `hooks/hooks.json`. Each command
+  entry of the hooks file has an id, `<plugin name>/<script stem>-<event>`: the stem is the file name, without
+  `.py`, of the script the entry's command runs (for a command that runs no script, the command's file name without
+  its extension), and the event is `pre` (PreToolUse), `post` (PostToolUse), `prompt`
+  (UserPromptSubmit), or the event's name in kebab case for any other event.
+- A digest is the lowercase hex SHA-256 of, for each file in order of its path relative to the digest's root (as a
+  POSIX string, sorted as Python sorts strings): that path, one NUL byte, the file's bytes with every CRLF read as LF,
+  and one NUL byte. A plugin's hooks digest is taken over `hooks/hooks.json` and `hooks/*.py`.
+- An entry runs as its hooks file writes it: its `command` and `args`, with `${CLAUDE_PLUGIN_ROOT}` and
+  `${CLAUDE_PLUGIN_DATA}` expanded and nothing else, in the runner's environment plus those two variables, the
+  payload on stdin. The listed entries of one call run at once.
+- An entry's ending: exit 2 is a deny with its stderr as the reason; exit 0 with stdout JSON whose
+  `hookSpecificOutput.permissionDecision` is `deny`, or whose `decision` is `block`, is a deny with its reason;
+  `ask` is reported as `ask`; `allow`, no decision, empty or non-JSON stdout is no opinion; any other exit code, a
+  start failure or a timeout is a failure.
+
+Standard library only; imported by the runner as a sibling module, and loaded by file by `allowed.py`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_TIMEOUT_S = 60
+NAMED_EVENTS = {'PreToolUse': 'pre', 'PostToolUse': 'post', 'UserPromptSubmit': 'prompt'}
+ROW_FIELDS = ('entry', 'plugin', 'plugin_version', 'hooks_digest', 'event', 'matcher', 'command', 'types',
+              'parity_record')
+# How long the runner waits for an ended entry's output pipes to close, should a process it started keep them open.
+PIPE_GRACE_S = 2.0
+
+
+class ReadError(Exception):
+    """A plugin root, hooks file or list that cannot be read as the runner needs it."""
+
+
+# ---- digests
+
+
+def digest(root: Path, rels: list[str]) -> str:
+    """The digest of the files `rels` (POSIX paths relative to `root`); a missing file raises FileNotFoundError."""
+    total = hashlib.sha256()
+    for rel in sorted(rels):
+        data = (Path(root) / rel).read_bytes().replace(b'\r\n', b'\n')
+        total.update(rel.encode('utf-8') + b'\0' + data + b'\0')
+    return total.hexdigest()
+
+
+def hooks_digest(root: Path) -> str:
+    hooks = Path(root) / 'hooks'
+    rels = [f'hooks/{p.name}' for p in hooks.glob('*.py') if p.is_file()]
+    if (hooks / 'hooks.json').is_file():
+        rels.append('hooks/hooks.json')
+    return digest(root, rels)
+
+
+# ---- entries and plugins
+
+
+def event_suffix(event: str) -> str:
+    return NAMED_EVENTS.get(event) or re.sub(r'(?<!^)(?=[A-Z])', '-', event).lower()
+
+
+def script_stem(command: str, args: list | None) -> str:
+    for item in reversed([command, *(args or [])]):
+        if str(item).lower().endswith('.py'):
+            return re.split(r'[\\/]', str(item))[-1][:-3]
+    name = re.split(r'[\\/]', str(command))[-1]
+    return name.rsplit('.', 1)[0] if '.' in name[1:] else name
+
+
+@dataclass
+class Entry:
+    plugin: str
+    event: str
+    matcher: str
+    kind: str
+    command: str
+    args: list | None
+    timeout: float | None
+
+    @property
+    def id(self) -> str:
+        return f'{self.plugin}/{script_stem(self.command, self.args)}-{event_suffix(self.event)}'
+
+
+@dataclass
+class Plugin:
+    name: str
+    version: str
+    root: Path
+    entries: list[Entry]
+    digest: str
+
+
+def read_plugin(root: Path) -> Plugin:
+    root = Path(root)
+    try:
+        meta = json.loads((root / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))
+        hooks = json.loads((root / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ReadError(f'the plugin root {root} cannot be read: {error}') from error
+    meta = meta if isinstance(meta, dict) else {}
+    name, version = meta.get('name'), meta.get('version')
+    if not isinstance(name, str) or not name or not isinstance(version, str):
+        raise ReadError(f'the plugin root {root} has no name and version in .claude-plugin/plugin.json')
+    events = hooks.get('hooks') if isinstance(hooks, dict) else None
+    if not isinstance(events, dict):
+        raise ReadError(f'the hooks file of {root} holds no hooks object')
+    entries = []
+    for event, groups in events.items():
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            matcher = group.get('matcher', '')
+            for item in group.get('hooks') or []:
+                if not isinstance(item, dict):
+                    continue
+                args = item.get('args')
+                timeout = item.get('timeout')
+                entries.append(Entry(name, event, matcher if isinstance(matcher, str) else str(matcher),
+                                     str(item.get('type')), str(item.get('command', '')),
+                                     list(args) if isinstance(args, list) else None,
+                                     timeout if isinstance(timeout, (int, float)) and not isinstance(timeout, bool)
+                                     else None))
+    return Plugin(name, version, root, entries, hooks_digest(root))
+
+
+def read_list(path: Path) -> list[dict]:
+    """The list's rows; a list that is not this harness's, of schema 1, with whole rows, raises ReadError."""
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ReadError(f'the list {path} cannot be read: {error}') from error
+    if data.get('schema') != 1 or data.get('harness') != 'opencode':
+        raise ReadError(f'the list {path} is not an opencode list of schema 1')
+    rows = data.get('row', [])
+    for row in rows:
+        missing = [name for name in ROW_FIELDS if name not in row]
+        if missing:
+            raise ReadError(f'a row of the list {path} lacks {", ".join(missing)}')
+    return rows
+
+
+def row_matches(row: dict, entry: Entry) -> bool:
+    return (row.get('entry') == entry.id and row.get('event') == entry.event and row.get('matcher', '') ==
+            entry.matcher and row.get('command') == entry.command and row.get('args') == entry.args)
+
+
+# ---- running entries
+
+
+def expand(value: str, root: str, data: str) -> str:
+    return str(value).replace('${CLAUDE_PLUGIN_ROOT}', root).replace('${CLAUDE_PLUGIN_DATA}', data)
+
+
+def _kill_tree(process: subprocess.Popen) -> None:
+    try:
+        if os.name == 'nt':
+            system = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
+            subprocess.run([str(Path(system) / 'System32' / 'taskkill.exe'), '/F', '/T', '/PID', str(process.pid)],
+                           capture_output=True, timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _reader(stream, sink: list) -> threading.Thread:
+    def read() -> None:
+        try:
+            sink.append(stream.read())
+        except (OSError, ValueError):
+            pass
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    return thread
+
+
+def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None, timeout_s: float,
+            shell: bool = False) -> dict:
+    """Run one process; return its code (or why there is none), its stdout and stderr, and its milliseconds."""
+    started = time.monotonic()
+    flags = {}
+    if os.name == 'nt':
+        flags['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        flags['start_new_session'] = True
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=env, cwd=cwd, shell=shell, **flags)
+    except (OSError, ValueError) as error:
+        return {'start_error': str(error), 'ms': round((time.monotonic() - started) * 1000)}
+    out: list = []
+    err: list = []
+    readers = [_reader(process.stdout, out), _reader(process.stderr, err)]
+    try:
+        process.stdin.write(payload)
+        process.stdin.close()
+    except OSError:
+        pass
+    timed_out = False
+    try:
+        process.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(process)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    for thread in readers:
+        thread.join(PIPE_GRACE_S)
+    ms = round((time.monotonic() - started) * 1000)
+    text = (lambda parts: b''.join(parts).decode('utf-8', 'replace'))
+    return {'code': None if timed_out else process.returncode, 'timed_out': timed_out, 'stdout': text(out),
+            'stderr': text(err), 'ms': ms}
+
+
+def read_ending(entry_id: str, result: dict, timeout_s: float) -> dict:
+    """The ending of one entry's run, by the reading rules above."""
+    ending = {'entry': entry_id, 'ending': 'failure', 'exit_code': result.get('code'), 'cause': None,
+              'ms': result.get('ms', 0), 'reason': ''}
+    if 'start_error' in result:
+        ending.update(cause='start', exit_code=None, reason=f'did not start: {result["start_error"]}')
+        return ending
+    if result.get('timed_out'):
+        ending.update(cause='timeout', exit_code=None, reason=f'ran past its {timeout_s:g} s timeout')
+        return ending
+    code, stdout, stderr = result['code'], result['stdout'], result['stderr']
+    if code == 2:
+        ending.update(ending='deny', reason=stderr.strip() or 'exited 2 with no reason on stderr')
+        return ending
+    if code != 0:
+        tail = stderr.strip()[-400:]
+        ending.update(cause='exit', reason=f'exited {code}, which is not a decision' + (f': {tail}' if tail else ''))
+        return ending
+    try:
+        answer = json.loads(stdout) if stdout.strip() else None
+    except ValueError:
+        answer = None
+        ending.update(ending='no-opinion', reason='exit 0 with stdout that is not JSON')
+        return ending
+    specific = answer.get('hookSpecificOutput') if isinstance(answer, dict) else None
+    decision = specific.get('permissionDecision') if isinstance(specific, dict) else None
+    reason = specific.get('permissionDecisionReason') if isinstance(specific, dict) else None
+    if decision == 'deny':
+        ending.update(ending='deny', reason=str(reason or answer.get('reason') or 'denied with no reason'))
+    elif decision == 'ask':
+        ending.update(ending='ask', reason=f'{reason or "the entry asked for confirmation"} (the entry asked for '
+                                           "confirmation; opencode's execute.before has no ask channel, so the "
+                                           'bridge denies the call)')
+    elif isinstance(answer, dict) and answer.get('decision') == 'block':
+        ending.update(ending='deny', reason=str(answer.get('reason') or 'blocked with no reason'))
+    else:
+        ending.update(ending='no-opinion',
+                      reason='' if answer is not None or not stdout.strip() else 'exit 0 with stdout that is not JSON')
+    return ending
+
+
+def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict, cwd: str | None,
+              timeout_s: float) -> dict:
+    root_text, data_text = str(root), str(data)
+    try:
+        Path(data).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # A data folder that cannot be made is the entry's to find.
+    entry_env = dict(env, CLAUDE_PLUGIN_ROOT=root_text, CLAUDE_PLUGIN_DATA=data_text)
+    if entry.kind != 'command':
+        return read_ending(entry.id, {'start_error': f'an entry of type {entry.kind} cannot run here', 'ms': 0},
+                           timeout_s)
+    command = expand(entry.command, root_text, data_text)
+    if entry.args is None:
+        result = run_one(command, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s, shell=True)
+    else:
+        found = shutil.which(command, path=entry_env.get('PATH', os.defpath))
+        if found is None:
+            result = {'start_error': f'{command} was not found', 'ms': 0}
+        else:
+            argv = [found, *(expand(arg, root_text, data_text) for arg in entry.args)]
+            result = run_one(argv, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s)
+    return read_ending(entry.id, result, timeout_s)
+
+
+def run_all(jobs: list[dict]) -> list[dict]:
+    """Run every job (the keyword arguments of `run_entry`) at once; the endings in the jobs' order."""
+    endings: list = [None] * len(jobs)
+
+    def work(index: int, job: dict) -> None:
+        try:
+            endings[index] = run_entry(**job)
+        except Exception as error:  # noqa: BLE001 - an entry the runner could not run is that entry's failure.
+            endings[index] = read_ending(job['entry'].id, {'start_error': repr(error), 'ms': 0}, job['timeout_s'])
+
+    threads = [threading.Thread(target=work, args=(i, job), daemon=True) for i, job in enumerate(jobs)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return endings
