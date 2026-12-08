@@ -38,10 +38,16 @@ import json
 import os
 import re
 import sys
+import time
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -57,6 +63,8 @@ TAG = '[toolframe bridge]'
 COMMANDS = ('plan', 'pre', 'post', 'prompt', 'status')
 TABLE = HERE / 'tables' / 'opencode.toml'
 LOG = 'bridge-log.jsonl'
+LOG_LOCK = 'bridge-log.lock'
+LOG_LOCK_WAIT_S = 10.0
 MARKS = 'prompt-marks'
 ADAPTER = 'adapter.json'
 LAST_PLAN = 'last-plan.json'
@@ -228,15 +236,53 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _lock(handle: int) -> bool:
+    try:
+        if os.name == 'nt':
+            os.lseek(handle, 0, os.SEEK_SET)
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(handle: int) -> None:
+    try:
+        if os.name == 'nt':
+            os.lseek(handle, 0, os.SEEK_SET)
+            msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 def append_log(data: Path, line: dict) -> None:
+    """Append one line under the log's lock (byte 0 of `bridge-log.lock`, exclusive), since an append is not atomic
+    across processes on Windows; after LOG_LOCK_WAIT_S without the lock, the line is written anyway."""
     try:
         data.mkdir(parents=True, exist_ok=True)
         encoded = (json.dumps(line) + '\n').encode('utf-8')
-        handle = os.open(data / LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        lock = os.open(data / LOG_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            os.write(handle, encoded)
+            deadline = time.monotonic() + LOG_LOCK_WAIT_S
+            locked = _lock(lock)
+            while not locked and time.monotonic() < deadline:
+                time.sleep(0.01)
+                locked = _lock(lock)
+            try:
+                handle = os.open(data / LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+                try:
+                    os.write(handle, encoded)
+                finally:
+                    os.close(handle)
+            finally:
+                if locked:
+                    _unlock(lock)
         finally:
-            os.close(handle)
+            os.close(lock)
     except OSError:
         pass  # The log is evidence beside the decision; losing a line changes no decision.
 

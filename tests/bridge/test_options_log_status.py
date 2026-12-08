@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import time
 from datetime import datetime
 
-from tests.bridge.helpers import Bridge, make_plugin, recording, rows_for, standin
+from tests.bridge.helpers import Bridge, envelope, make_plugin, recording, rows_for, shell_event, standin
 
 TAG = '[toolframe bridge]'
 LOG_KEYS = {'time', 'source', 'command', 'native_session_id', 'root_session_id', 'root_lookup', 'call_id', 'tool',
@@ -155,3 +158,67 @@ def test_status_reads_nothing_on_stdin_and_exits_0_with_plain_text(tmp_path):
     text, done, _ = bridge.run('status')
     assert done.returncode == 0
     assert text.strip() and not text.lstrip().startswith('{')
+
+
+# ---- the log across processes
+
+
+def test_parallel_pre_calls_write_one_whole_line_each(tmp_path):
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    calls = [f'call_{n}' for n in range(12)]
+    processes = []
+    for call in calls:
+        process = subprocess.Popen(bridge.argv('pre'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, encoding='utf-8')
+        processes.append(process)
+    for process, call in zip(processes, calls):
+        process.communicate(json.dumps(envelope(shell_event('echo x', call=call), bridge.work)), timeout=120)
+        assert process.returncode == 0
+    lines = (bridge.data / 'bridge-log.jsonl').read_text(encoding='utf-8').splitlines()
+    pre = [json.loads(line) for line in lines if '"pre"' in line]
+    assert sorted(line['call_id'] for line in pre) == sorted(calls)
+
+
+def hold(path):
+    """Take the log's lock as the runner takes it: byte 0 of the lock file, exclusive."""
+    handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    if os.name == 'nt':
+        import msvcrt
+        os.lseek(handle, 0, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+def release(handle) -> None:
+    if os.name == 'nt':
+        import msvcrt
+        os.lseek(handle, 0, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    os.close(handle)
+
+
+def test_a_log_append_waits_for_the_log_s_lock(tmp_path):
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    handle = hold(bridge.data / 'bridge-log.lock')
+    try:
+        process = subprocess.Popen(bridge.argv('pre'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, encoding='utf-8')
+        process.stdin.write(json.dumps(envelope(shell_event('echo x'), bridge.work)))
+        process.stdin.close()
+        time.sleep(2.5)
+        assert [line for line in bridge.log() if line['command'] == 'pre'] == [], 'appended under a held lock'
+    finally:
+        release(handle)
+    process.wait(timeout=60)
+    process.stdout.close()
+    process.stderr.close()
+    assert process.returncode == 0
+    assert len([line for line in bridge.log() if line['command'] == 'pre']) == 1
