@@ -389,7 +389,7 @@ class Facts:
         against_agent_folder = facts.same_folder(resolved_base, directory)
         roots = {d.get('sessionID') for _, d in befores if isinstance(d.get('sessionID'), str)}
         scrub = self.scrub(item, roots=roots)
-        for rep, (name, sub, absolute) in enumerate(facts.WORKDIR_SUBCASES, 1):
+        for rep, (name, _, absolute) in enumerate(facts.WORKDIR_SUBCASES, 1):
             call = self.call(item, 'main', rep - 1)
             before = next(((p, d) for p, d in befores if d.get('id') == call), None)
             create = creates.get(call)
@@ -406,15 +406,22 @@ class Facts:
                                f"{create[1].get('cwd')!r}")
             if not (result and 'toolframe-probe' in result[0]):
                 reasons.append("the probe command's output is not in its tool result")
-            runs_in = given[name] if absolute else (str(Path(directory) / sub) if directory and against_agent_folder
-                                                   else None)
             unresolved = ("the relative workdir's resolution was not shown: the resolution probe's error text did not "
                           'name a folder under the agent folder')
             inconclusive = [] if absolute or against_agent_folder else [unresolved]
+            # The raw cwd of shell.create.before is relative for a relative workdir; the folder the command runs in
+            # is that cwd for an absolute workdir, and that cwd resolved against the agent folder, as the resolution
+            # probe's error text shows opencode resolves it, for a relative one.
             create_cwd = create[1].get('cwd') if create else None
+            if not isinstance(create_cwd, str):
+                observed_cwd = None
+            elif absolute:
+                observed_cwd = create_cwd
+            else:
+                observed_cwd = str(Path(directory) / create_cwd) if directory and against_agent_folder else None
             fields = {'workdir_given': given[name], 'workdir_absolute': absolute,
                       'event_input': before[1].get('input') if before else None,
-                      'create_before_cwd': create_cwd, 'agent_folder': directory, 'runs_in': runs_in,
+                      'create_before_cwd': create_cwd, 'agent_folder': directory, 'observed_cwd': observed_cwd,
                       'call_id': call}
             if not absolute:
                 fields.update(resolution_probe_workdir=facts.RESOLUTION_PROBE, resolution_probe_call=probe_call,
@@ -426,13 +433,13 @@ class Facts:
                 try:
                     payload_rel = self.write_payload('opencode', fact, name, facts.probe_id(self.prefix, fact), rep,
                                                      before[1], scrub, hook_event='execute.before',
-                                                     agent_folder=directory, observed_cwd=create_cwd,
-                                                     runs_in=runs_in)
+                                                     agent_folder=directory, observed_cwd=observed_cwd,
+                                                     create_before_cwd=create_cwd)
                 except ValueError as error:
                     reasons.append(f'payload file not written: {error}')
             fields['payload_file'] = payload_rel
             observed = {'event_input': fields['event_input'], 'create_before_cwd': create_cwd,
-                        'tool_result': result[0][:2000] if result else None, 'runs_in': runs_in}
+                        'tool_result': result[0][:2000] if result else None, 'observed_cwd': observed_cwd}
             if not absolute:
                 observed['resolution_probe_result'] = probe_result[0][:2000] if probe_result else None
             self.write_record(item, fact=fact, rep=rep, subcase=name, command=facts.PROBE_COMMAND,

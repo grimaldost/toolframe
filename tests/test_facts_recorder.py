@@ -600,6 +600,38 @@ def test_a_claude_cwd_record_that_does_not_count_writes_no_payload_file():
     assert [p['subcase'] for p in driver.payload_files] == ['cd-alone']
 
 
+def claude_cwd_record(later_cwd: Path, cd_result: str = '') -> dict:
+    """The record `record_claude_cwd` writes for a `cd sub` whose later call's PreToolUse `cwd` is `later_cwd`."""
+    driver = canned_driver('claude')
+    events = [(Path('1-PreToolUse.json'), dict(claude_event('cd sub'), cwd=str(WORK))),
+              (Path('2-PostToolUse.json'), dict(claude_event('cd sub', event='PostToolUse'), cwd=str(later_cwd))),
+              (Path('3-PreToolUse.json'), dict(claude_event('echo toolframe-probe'), cwd=str(later_cwd),
+                                               tool_use_id='toolu_tf_main_1'))]
+    item = canned_item([], {'toolu_tf_main_0': cd_result, 'toolu_tf_main_1': 'toolframe-probe'}, harness='claude',
+                       claude_events=events)
+    driver.record_claude_cwd(item, 1, 'cd-alone', 'cd sub')
+    (rec,) = driver.records
+    return rec
+
+
+def test_a_claude_cwd_record_expects_one_of_the_counting_readings_and_a_start_folder_reading_names_its_stop():
+    start = claude_cwd_record(WORK)
+    moved = claude_cwd_record(WORK / 'sub')
+    reset = claude_cwd_record(WORK, f'Shell cwd was reset to {WORK}')
+    for rec in (start, moved, reset):
+        assert rec['expected']['cwd_after_cd'] == ['moved', 'start-folder']
+    # A start-folder reading counts and stays visible: its observed reading is one the record expects, and the
+    # record names the stop it calls for.
+    assert start['fields']['cwd_after_cd'] == 'start-folder'
+    assert start['fields']['cwd_after_cd'] in start['expected']['cwd_after_cd']
+    assert not start['reasons'] and not start['inconclusive']
+    assert 'start folder' in start['fields']['stop'] and start['observed']['stop'] == start['fields']['stop']
+    # A moved reading counts and calls for no stop; a reset does not count.
+    assert moved['fields']['cwd_after_cd'] == 'moved' and moved['fields']['stop'] is None
+    assert not moved['reasons'] and not moved['inconclusive']
+    assert reset['fields']['cwd_after_cd'] == 'reset' and reset['inconclusive'] and reset['fields']['stop'] is None
+
+
 def shell_key_item(events: list) -> dict:
     return canned_item(events, {'call_tf_main_0': 'toolframe-probe', 'call_tf_main_1': 'toolframe-probe'},
                        context={'directory': str(WORK), 'env_shell': None, 'ctx_keys': ['app', 'tool', 'session'],
@@ -698,7 +730,7 @@ def test_the_relative_workdir_record_says_the_agent_folder_equals_the_process_fo
     assert relative['fields']['resolution_error_folder'] == str(WORK / 'sub-missing')
     assert relative['fields']['relative_resolved_against'] == (
         'agent folder (equal to the process working folder in this run)')
-    assert relative['fields']['runs_in'] == str(WORK / 'sub-rel')
+    assert relative['fields']['observed_cwd'] == str(WORK / 'sub-rel')
 
 
 def test_a_workdir_call_s_create_event_is_the_one_after_its_execute_before():
@@ -710,6 +742,38 @@ def test_a_workdir_call_s_create_event_is_the_one_after_its_execute_before():
     assert absolute['evidence']['shell_create_recording'] == '1002-0003-shell.create.before.json'
     assert relative['evidence']['shell_create_recording'] == '1005-0006-shell.create.before.json'
     assert [absolute['reasons'], relative['reasons']] == [[], []]
+
+
+def test_a_workdir_record_s_observed_cwd_is_the_folder_the_command_ran_in_and_the_raw_cwd_is_kept_apart():
+    driver = canned_driver('opencode')
+    item, given = workdir_item(workdir_events())
+    driver.record_shell_workdir(item, given)
+    absolute, relative = driver.records
+    # Absolute: the folder shell.create.before names. Relative: its raw cwd resolved against the agent folder.
+    assert absolute['fields']['observed_cwd'] == str(WORK / 'sub-abs')
+    assert relative['fields']['observed_cwd'] == str(WORK / 'sub-rel')
+    assert absolute['fields']['create_before_cwd'] == str(WORK / 'sub-abs')
+    assert relative['fields']['create_before_cwd'] == 'sub-rel'
+    for rec in (absolute, relative):
+        assert rec['observed']['observed_cwd'] == rec['fields']['observed_cwd']
+        assert 'runs_in' not in rec['fields'] and 'runs_in' not in rec['observed']
+    files = {p['subcase']: p for p in driver.payload_files}
+    assert files['workdir-absolute']['observed_cwd'] == str(WORK / 'sub-abs')
+    assert files['workdir-relative']['observed_cwd'] == str(WORK / 'sub-rel')
+    assert files['workdir-relative']['create_before_cwd'] == 'sub-rel'
+    assert files['workdir-absolute']['create_before_cwd'] == str(WORK / 'sub-abs')
+    assert all('runs_in' not in p for p in driver.payload_files)
+
+
+def test_a_relative_workdir_whose_resolution_was_not_shown_has_no_observed_cwd():
+    driver = canned_driver('opencode')
+    item, given = workdir_item(workdir_events())
+    item['log'][0]['body']['messages'][-1]['content'] = 'some other error'
+    driver.record_shell_workdir(item, given)
+    _, relative = driver.records
+    assert relative['fields']['observed_cwd'] is None
+    assert relative['fields']['create_before_cwd'] == 'sub-rel'
+    assert relative['inconclusive']
 
 
 def test_the_offered_tools_are_those_of_the_code_mode_off_home_and_the_code_mode_on_list_is_kept_apart():
@@ -1057,3 +1121,16 @@ def test_the_workdir_payload_files_carry_the_workdir_as_given_and_the_agent_fold
     for data in (absolute, relative):
         assert data['agent_folder'] == '<cwd>'
         assert 'observed_cwd' in data
+
+
+def test_the_workdir_payload_files_observed_cwd_is_the_folder_the_command_ran_in():
+    """`observed_cwd` is an absolute folder (a leading placeholder): for the relative workdir, its raw cwd resolved
+    against the agent folder; the raw cwd of shell.create.before is kept as `create_before_cwd`."""
+    folder = FACT_FOLDERS['opencode']
+    absolute = json.loads((folder / 'shell-workdir-workdir-absolute.json').read_text(encoding='utf-8'))
+    relative = json.loads((folder / 'shell-workdir-workdir-relative.json').read_text(encoding='utf-8'))
+    assert relative['create_before_cwd'] == 'sub-rel'
+    assert relative['observed_cwd'] == '<cwd>\\sub-rel'
+    assert absolute['observed_cwd'] == absolute['create_before_cwd'] == '<cwd>\\sub-abs'
+    for data in (absolute, relative):
+        assert 'runs_in' not in data
