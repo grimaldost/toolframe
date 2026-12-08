@@ -80,6 +80,32 @@ def test_the_mark_s_file_name_replaces_characters_outside_the_safe_set(tmp_path)
     assert (bridge.data / 'prompt-marks' / 'ses_a_b_c').is_file()
 
 
+@pytest.mark.parametrize('session', ['', '.', '..', '...'])
+def test_a_watched_call_whose_root_id_names_no_mark_is_refused(tmp_path, session):
+    bridge = gate_bridge(tmp_path, pre_args=())
+    answer = bridge.pre('echo x', session=session)
+    assert answer['decision'] == 'deny', answer
+    assert 'failure' in answer['refusals']
+    assert any(r.startswith(TAG) and 'mark' in r for r in answer['reasons']), answer
+
+
+@pytest.mark.parametrize('session', ['', '.', '..'])
+def test_a_prompt_whose_root_id_names_no_mark_is_refused(tmp_path, session):
+    bridge = gate_bridge(tmp_path, pre_args=())
+    answer = bridge.prompt('"words"', session=session)
+    assert answer['clean'] is False
+    assert answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(TAG) and 'mark' in answer['reasons'][0], answer
+
+
+def test_any_path_at_the_mark_s_name_counts_as_a_mark(tmp_path):
+    bridge = gate_bridge(tmp_path, pre_args=())
+    bridge.mark('ses_root').mkdir(parents=True)
+    refused = bridge.pre('echo x')
+    assert refused['decision'] == 'deny' and refused['refusals'] == ['mark'], refused
+    assert any(r.startswith(NOT_RECORDED) for r in refused['reasons'])
+
+
 def test_a_subagent_call_is_refused_by_its_root_session_s_mark(tmp_path):
     bridge = gate_bridge(tmp_path, '--exit', '1', pre_args=())
     bridge.prompt('"words"', session='ses_root')

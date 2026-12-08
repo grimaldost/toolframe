@@ -241,12 +241,25 @@ def append_log(data: Path, line: dict) -> None:
         pass  # The log is evidence beside the decision; losing a line changes no decision.
 
 
-def mark_path(data: Path, root_id: object) -> Path:
-    return data / MARKS / UNSAFE.sub('_', str(root_id))
+def mark_path(data: Path, root_id: object) -> Path | None:
+    """The mark's path for a root session, or None when the id names no mark: not a string, or a name that would be
+    empty or only dots, which would name the marks folder or one above it."""
+    if not isinstance(root_id, str):
+        return None
+    name = UNSAFE.sub('_', root_id)
+    if not name.strip('.'):
+        return None
+    return data / MARKS / name
+
+
+NO_MARK = (f'{TAG} the root session id names no prompt mark (it is empty, only dots, or not a string), so the '
+           'session\'s prompt record cannot be kept and the call is refused')
 
 
 def write_mark(data: Path, root_id: object, cause: str) -> None:
     path = mark_path(data, root_id)
+    if path is None:
+        raise ValueError(NO_MARK)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({'time': now(), 'cause': cause}), encoding='utf-8')
 
@@ -429,7 +442,11 @@ def run_pre(options: dict, envelope: dict, data: Path) -> dict:
             if 'failure' not in refusals:
                 refusals.append('failure')
     mark = mark_path(data, payload.session_id(envelope))
-    if kind in plan.watched and mark.is_file() and not control:
+    if kind in plan.watched and mark is None:
+        reasons.append(NO_MARK)
+        if 'failure' not in refusals:
+            refusals.append('failure')
+    elif kind in plan.watched and mark.exists() and not control:
         try:
             cause = json.loads(mark.read_text(encoding='utf-8')).get('cause', '')
         except (OSError, ValueError, AttributeError):
@@ -466,6 +483,10 @@ def run_post(options: dict, envelope: dict, data: Path) -> dict:
 def run_prompt(options: dict, envelope: dict, data: Path) -> dict:
     event = event_of(envelope)
     root_id = payload.session_id(envelope)
+    if mark_path(data, root_id) is None:
+        append_log(data, log_line(None, 'prompt', envelope, call_id=event.get('messageID'), refusals=['failure'],
+                                  tests=test_options(options)))
+        return {'entries': [], 'clean': False, 'reasons': [NO_MARK], 'refusals': ['failure']}
     write_mark(data, root_id, 'the prompt entries were running')
     plan = build_plan(options, envelope.get('harness_version'), envelope.get('harness_version_source'))
     problem = envelope_problem('prompt', envelope)
@@ -484,7 +505,7 @@ def run_prompt(options: dict, envelope: dict, data: Path) -> dict:
         failed = [f'{e["entry"]} {e["reason"] or e["ending"]}' for e in endings if e['exit_code'] != 0]
         cause = '; '.join(failed + (['a listed plugin whose digest differs did not run'] if unrun else []))
     if clean:
-        mark_path(data, root_id).unlink(missing_ok=True)
+        mark_path(data, root_id).unlink(missing_ok=True)  # an id that names no mark returned above
     else:
         write_mark(data, root_id, cause)
     append_log(data, log_line(plan, 'prompt', envelope, call_id=event.get('messageID'), endings=endings))
