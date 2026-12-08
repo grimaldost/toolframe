@@ -179,6 +179,14 @@
       "edit",
       "glob",
       "grep",
+      "opencode_list_mcp_resources",
+      "opencode_models",
+      "opencode_read_mcp_resource",
+      "opencode_session_move",
+      "opencode_session_rename",
+      "opencode_worktree_create",
+      "opencode_worktree_list",
+      "opencode_worktree_remove",
       "question",
       "read",
       "shell",
@@ -186,12 +194,48 @@
       "subagent",
       "webfetch",
       "websearch",
-      "write",
-      "execute"
+      "write"
     ]
   },
   "hook_event": "plugin setup",
   "offered_tools": [
+    "edit",
+    "glob",
+    "grep",
+    "opencode_list_mcp_resources",
+    "opencode_models",
+    "opencode_read_mcp_resource",
+    "opencode_session_move",
+    "opencode_session_rename",
+    "opencode_worktree_create",
+    "opencode_worktree_list",
+    "opencode_worktree_remove",
+    "question",
+    "read",
+    "shell",
+    "skill",
+    "subagent",
+    "webfetch",
+    "websearch",
+    "write"
+  ],
+  "code_mode_off_setting": {
+    "permissions": [
+      {
+        "action": "execute",
+        "resource": "*",
+        "effect": "deny"
+      }
+    ],
+    "policies": [
+      {
+        "action": "tool.use",
+        "resource": "execute:*",
+        "effect": "deny"
+      }
+    ]
+  },
+  "offered_tools_code_mode_on": [
     "edit",
     "glob",
     "grep",
