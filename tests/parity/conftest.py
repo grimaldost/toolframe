@@ -1,0 +1,59 @@
+"""Fixtures of the parity tests: the craft-collection clone the replay reads, and one whole replay of the committed
+adapter, run once for the module that reads it."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+BRIDGE = REPO / 'toolframe' / 'bridge'
+RECORD_NAMES = sorted([
+    'engineering-discipline--uv_enforce-pre.json',
+    'session-workflow--series_guard-pre.json',
+    'session-workflow--series_guard-post.json',
+    'session-workflow--owner_acts_gate-pre.json',
+    'session-workflow--owner_acts_gate-prompt.json',
+])
+
+
+def craft_root() -> Path:
+    value = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    if not value:
+        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is not set: the parity replay runs the hook scripts of that clone')
+    if not shutil.which('uv'):
+        pytest.skip('uv is not on PATH: the published entries run `uv run`')
+    if not shutil.which('node'):
+        pytest.fail('node is not on PATH: the replay drives the opencode plugin under Node')
+    return Path(value)
+
+
+def run_parity(craft: Path, adapter: Path, out: Path, *extra: str, timeout: float = 5400) -> dict:
+    """Run the replay's entry point; its exit code, output, wall time and the records it wrote, by file name."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.bridge.parity', '--craft', str(craft),
+                           '--adapter', str(adapter), '--out', str(out), *extra],
+                          cwd=REPO, capture_output=True, text=True, encoding='utf-8', env=env, timeout=timeout,
+                          check=False)
+    records = {path.name: json.loads(path.read_text(encoding='utf-8')) for path in sorted(out.glob('*.json'))}
+    return {'code': done.returncode, 'stdout': done.stdout, 'stderr': done.stderr, 'records': records,
+            'wall_s': time.monotonic() - started}
+
+
+@pytest.fixture(scope='session')
+def craft() -> Path:
+    return craft_root()
+
+
+@pytest.fixture(scope='session')
+def replay(craft, tmp_path_factory) -> dict:
+    """One whole replay of the committed adapter against the clone, into a temporary folder."""
+    return run_parity(craft, BRIDGE, tmp_path_factory.mktemp('parity-out'))
