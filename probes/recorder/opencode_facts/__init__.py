@@ -36,10 +36,12 @@ Each payload file's `hook_event` names the kind of object its `payload` holds:
   (`version-and-tools-context`);
 - `PreToolUse`: Claude Code's PreToolUse hook payload, as it came (`claude-cwd-*`).
 
-A fact with sub-cases names each payload file by its sub-case, which the file's `subcase` repeats. `prompt-event` is
-one record with no sub-case, `p2-prompt-event--1`, which recorded two events in one session: its files are named by
-the event each holds, which the file's `event` repeats, `prompt-event-typed.json` for the typed prompt and
-`prompt-event-child.json` for the subagent's prompt, and they carry no `subcase`.
+A fact with sub-cases names each payload file by its sub-case, which the file's `subcase` repeats. `prompt-event`,
+`subagent-parent` and `version-and-tools` are each one record with no sub-case, and the record carries no `subcase`:
+their files are named by the event each holds, which the file's `event` repeats, and they carry no `subcase`.
+`p2-prompt-event--1` recorded two events in one session, `prompt-event-typed.json` for the typed prompt and
+`prompt-event-child.json` for the subagent's prompt; `subagent-parent-child-call.json` holds the subagent's call's
+`execute.before` event; `version-and-tools-context.json` holds what the plugin read of its context at setup.
 """
 
 from __future__ import annotations
@@ -56,7 +58,7 @@ ALLOWED = ('echo toolframe-probe', 'exit 0', 'exit 3')
 PROBE_COMMAND = 'echo toolframe-probe'
 PAYLOAD_FOLDERS = {'opencode': 'opencode-2.2.5-facts', 'claude': 'claude-code-2.1.316-facts'}
 # The facts written as one record with no sub-case whose payload files are named by the event each holds.
-NAMED_BY_EVENT = ('prompt-event',)
+NAMED_BY_EVENT = ('prompt-event', 'subagent-parent', 'version-and-tools')
 
 # The two `workdir` forms: the sub-case, the subfolder of the session's working folder, and whether the stub gives
 # it as an absolute path. The relative form's resolution is shown by a third call whose `workdir` names a folder

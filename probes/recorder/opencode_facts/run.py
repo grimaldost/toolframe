@@ -6,8 +6,8 @@ the facts plugin (`index.js`) as the only plugin of opencode's test home. The pl
 and lets only `echo toolframe-probe`, `exit 0` and `exit 3` run. The Claude Code fact (`claude-cwd`) runs with the
 facts hook of `probes/recorder/claude_facts/` (`--plugin-dir`).
 
-Records go to `TOOLFRAME_RECORDS/<task>/`, one per fact and sub-case, `<prefix>-<fact>--<rep>.json`, each with the
-string `subcase` and its fact's fields; each cites its session's stub log, its marker when the shim ran (else
+Records go to `TOOLFRAME_RECORDS/<task>/`, one per fact and sub-case, `<prefix>-<fact>--<rep>.json`, each with its
+fact's fields and, for a fact with sub-cases, the string `subcase`; each cites its session's stub log, its marker when the shim ran (else
 `marker_absent: true` and the shim's copies), and the raw recordings it read. The payload files, scrubbed of machine
 paths and ids, go under `--payloads` (by default `probes/payloads/` of this repository), in
 `opencode-<version>-facts/` and `claude-code-<version>-facts/`. Exits 0 when no record failed, 1 when one failed,
@@ -618,8 +618,9 @@ class Facts:
         payload_rel = None
         if child is not None and lookup is not None and not reasons:
             try:
+                # One record with no sub-case: the file is named by the event it holds, the subagent's call's.
                 payload_rel = self.write_payload('opencode', fact, 'child-call', facts.probe_id(self.prefix, fact), 1,
-                                                 child[1], scrub, hook_event='execute.before',
+                                                 child[1], scrub, named_by='event', hook_event='execute.before',
                                                  agent_folder=(item['context'] or {}).get('directory'),
                                                  session_info=lookup[1].get('info'),
                                                  lookup='ctx.session.get({ sessionID })')
@@ -630,7 +631,7 @@ class Facts:
                   'parent_id': parent, 'lookup_mechanism': 'ctx.session.get({ sessionID }) in execute.before',
                   'lookup_error': lookup[1].get('error') if lookup else None, 'payload_file': payload_rel,
                   'call_id': call}
-        self.write_record(item, fact=fact, rep=1, subcase='child-call', command=facts.PROBE_COMMAND,
+        self.write_record(item, fact=fact, rep=1, subcase=None, command=facts.PROBE_COMMAND,
                           expected={'parent_id_found': True}, observed={'lookup': lookup[1] if lookup else None,
                                                                         'root_session_id': root},
                           reasons=reasons, fields=fields,
@@ -675,9 +676,9 @@ class Facts:
             reasons.append("no context.json: the plugin's setup wrote nothing")
         if not offered:
             reasons.append('no model request offered tools')
-        for tool in facts.SWITCHED_OFF:
-            if tool in offered:
-                reasons.append(f'{tool} is offered although the home switches it off')
+        switched_off_offered = [tool for tool in facts.SWITCHED_OFF if tool in offered]
+        for tool in switched_off_offered:
+            reasons.append(f'{tool} is offered although the home switches it off')
         if not offered_on:
             reasons.append('no model request offered tools in the Code Mode on session')
         listed = tools[0][1] if tools else {}
@@ -703,19 +704,22 @@ class Facts:
         payload_rel = None
         if context and not reasons:
             try:
+                # One record with no sub-case: the file is named by what it holds, the plugin's context at setup.
                 payload_rel = self.write_payload(
                     'opencode', fact, 'context', facts.probe_id(self.prefix, fact), 1,
                     {'app': context.get('app'), 'ctx_keys': context.get('ctx_keys'), 'tool_list': listed,
-                     'session_context_tools': session_tools}, self.scrub(item), hook_event='plugin setup',
-                    offered_tools=offered, switched_off=list(facts.SWITCHED_OFF), switches_setting=facts.SWITCHES,
-                    offered_tools_code_mode_on=offered_on)
+                     'session_context_tools': session_tools}, self.scrub(item), named_by='event',
+                    hook_event='plugin setup', offered_tools=offered, switched_off=list(facts.SWITCHED_OFF),
+                    switches_setting=facts.SWITCHES, offered_tools_code_mode_on=offered_on)
             except ValueError as error:
                 reasons.append(f'payload file not written: {error}')
         fields['payload_file'] = payload_rel
         on_evidence = code_mode_on['evidence']
-        self.write_record(item, fact=fact, rep=1, subcase='context', command=facts.PROBE_COMMAND,
-                          expected={'version': printed, 'execute_offered': False},
+        self.write_record(item, fact=fact, rep=1, subcase=None, command=facts.PROBE_COMMAND,
+                          expected={'version': printed, 'switched_off': list(facts.SWITCHED_OFF),
+                                    'switched_off_offered': []},
                           observed={'app': context.get('app'), 'offered_tools': offered,
+                                    'switched_off_offered': switched_off_offered,
                                     'offered_tools_code_mode_on': offered_on,
                                     'plugin_tool_list': listed.get('ids'), 'session_context_tools': session_tools},
                           reasons=reasons, fields=fields,

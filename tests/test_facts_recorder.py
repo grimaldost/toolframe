@@ -767,6 +767,21 @@ def test_a_record_naming_a_switched_off_tool_among_the_offered_tools_of_the_swit
     both = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED + [tool])
     driver.record_version_and_tools(both, code_mode_on=both)
     assert any(tool in reason for reason in driver.records[0]['reasons'])
+    assert driver.records[0]['observed']['switched_off_offered'] == [tool]
+
+
+def test_the_version_and_tools_record_expects_none_of_the_switched_off_tools_offered():
+    """The record fails when any switched-off tool is offered, so its `expected` names every one of them."""
+    driver = canned_driver('opencode')
+    context = {'directory': str(WORK), 'app': {'name': 'cli', 'version': '2.2.5', 'channel': 'latest'}}
+    off = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED)
+    on = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED + ['execute'])
+    driver.record_version_and_tools(off, code_mode_on=on)
+    (rec,) = driver.records
+    assert rec['reasons'] == []
+    assert rec['expected'] == {'version': '2.2.5', 'switched_off': list(opencode_facts.SWITCHED_OFF),
+                               'switched_off_offered': []}
+    assert rec['observed']['switched_off_offered'] == []
 
 
 def test_the_version_and_tools_sessions_keep_their_home_config_and_only_the_first_home_is_switched(tmp_path):
@@ -856,6 +871,36 @@ def test_the_prompt_event_record_carries_no_subcase_and_its_files_are_named_by_t
     assert rec['subcase'] is None
     assert [(p['fact'], p['subcase'], p['rep'], p.get('named_by')) for p in driver.payload_files] == [
         ('prompt-event', 'typed', 1, 'event'), ('prompt-event', 'child', 1, 'event')]
+
+
+def test_the_facts_written_as_one_record_are_prompt_event_subagent_parent_and_version_and_tools():
+    assert opencode_facts.NAMED_BY_EVENT == ('prompt-event', 'subagent-parent', 'version-and-tools')
+
+
+def test_the_subagent_parent_record_carries_no_subcase_and_its_file_is_named_by_the_event_it_holds():
+    driver = canned_driver('opencode')
+    events = [before('call_tf_main_0', tool='subagent'),
+              ('execute.before', dict(before('call_tf_sub_0')[1], sessionID='ses_child')),
+              ('lookup', {'sessionID': 'ses_child', 'id': 'call_tf_sub_0', 'ms': 0, 'parentID': 'ses_root'})]
+    driver.record_subagent_parent(canned_item(events, {'call_tf_sub_0': 'toolframe-probe'}))
+    (rec,) = driver.records
+    assert rec['reasons'] == []
+    assert rec['subcase'] is None
+    assert [(p['fact'], p['subcase'], p['rep'], p.get('named_by')) for p in driver.payload_files] == [
+        ('subagent-parent', 'child-call', 1, 'event')]
+
+
+def test_the_version_and_tools_record_carries_no_subcase_and_its_file_is_named_by_the_event_it_holds():
+    driver = canned_driver('opencode')
+    context = {'directory': str(WORK), 'app': {'name': 'cli', 'version': '2.2.5', 'channel': 'latest'}}
+    off = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED)
+    on = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED + ['execute'])
+    driver.record_version_and_tools(off, code_mode_on=on)
+    (rec,) = driver.records
+    assert rec['reasons'] == []
+    assert rec['subcase'] is None
+    assert [(p['fact'], p['subcase'], p['rep'], p.get('named_by')) for p in driver.payload_files] == [
+        ('version-and-tools', 'context', 1, 'event')]
 
 
 def test_a_payload_file_named_by_its_event_carries_the_event_and_no_subcase(tmp_path):
