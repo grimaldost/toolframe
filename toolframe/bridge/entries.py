@@ -16,7 +16,8 @@
 - An entry's ending: exit 2 is a deny with its stderr as the reason; exit 0 with stdout JSON whose
   `hookSpecificOutput.permissionDecision` is `deny`, or whose `decision` is `block`, is a deny with its reason;
   `ask` is reported as `ask`; `allow`, no decision, empty or non-JSON stdout is no opinion; any other exit code, a
-  start failure or a timeout is a failure.
+  start failure or a timeout is a failure, and so is an entry whose output a process it started still holds open
+  after it exited (its process tree is then killed, as on a timeout).
 
 Standard library only; imported by the runner as a sibling module, and loaded by file by `allowed.py`.
 """
@@ -186,6 +187,57 @@ def _kill_tree(process: subprocess.Popen) -> None:
         pass
 
 
+def _windows_children(pid: int) -> list[int]:
+    """The ids of the running processes whose parent is `pid`, read from a process snapshot (Windows only)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry32(ctypes.Structure):
+        _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ProcessID', wintypes.DWORD),
+                    ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', wintypes.DWORD),
+                    ('cntThreads', wintypes.DWORD), ('th32ParentProcessID', wintypes.DWORD),
+                    ('pcPriClassBase', ctypes.c_long), ('dwFlags', wintypes.DWORD),
+                    ('szExeFile', ctypes.c_wchar * 260)]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry32)]
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry32)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+        return []
+    found = []
+    entry = Entry32()
+    entry.dwSize = ctypes.sizeof(Entry32)
+    try:
+        more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32ParentProcessID == pid and entry.th32ProcessID != pid:
+                found.append(int(entry.th32ProcessID))
+            more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return found
+
+
+def _kill_descendants(process: subprocess.Popen) -> None:
+    """Kill the processes an entry that has exited left behind: its process group, or on Windows each of its
+    children's trees, since the exited entry's own tree can no longer be named by its id."""
+    try:
+        if os.name == 'nt':
+            system = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
+            for child in _windows_children(process.pid):
+                subprocess.run([str(Path(system) / 'System32' / 'taskkill.exe'), '/F', '/T', '/PID', str(child)],
+                               capture_output=True, timeout=10,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
+        pass
+
+
 def _reader(stream, sink: list) -> threading.Thread:
     def read() -> None:
         try:
@@ -231,10 +283,16 @@ def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None
             pass
     for thread in readers:
         thread.join(PIPE_GRACE_S)
+    output_open = not timed_out and any(thread.is_alive() for thread in readers)
+    if output_open:
+        # A process the entry started still holds its output: kill what is left of the tree, as on a timeout.
+        _kill_descendants(process)
+        for thread in readers:
+            thread.join(PIPE_GRACE_S)
     ms = round((time.monotonic() - started) * 1000)
     text = (lambda parts: b''.join(parts).decode('utf-8', 'replace'))
-    return {'code': None if timed_out else process.returncode, 'timed_out': timed_out, 'stdout': text(out),
-            'stderr': text(err), 'ms': ms}
+    return {'code': None if timed_out else process.returncode, 'timed_out': timed_out, 'output_open': output_open,
+            'stdout': text(out), 'stderr': text(err), 'ms': ms}
 
 
 def read_ending(entry_id: str, result: dict, timeout_s: float) -> dict:
@@ -248,6 +306,10 @@ def read_ending(entry_id: str, result: dict, timeout_s: float) -> dict:
         ending.update(cause='timeout', exit_code=None, reason=f'ran past its {timeout_s:g} s timeout')
         return ending
     code, stdout, stderr = result['code'], result['stdout'], result['stderr']
+    if result.get('output_open'):
+        ending.update(cause='exit', reason=f'exited {code}, but its output did not close after it exited (a process '
+                                           'it started kept it open), so what it wrote cannot be read whole')
+        return ending
     if code == 2:
         ending.update(ending='deny', reason=stderr.strip() or 'exited 2 with no reason on stderr')
         return ending

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -23,9 +24,13 @@ def main() -> int:
     parser.add_argument('--stderr', default='')
     parser.add_argument('--record', default=None)
     parser.add_argument('--exit-from-env', default=None)
+    parser.add_argument('--no-stdin', action='store_true', help='never read stdin')
+    parser.add_argument('--hold-stdout', type=float, default=0.0,
+                        help='leave a child that keeps stdout open this many seconds, then writes --hold-marker')
+    parser.add_argument('--hold-marker', default=None)
     args = parser.parse_args()
     started = time.time()
-    text = sys.stdin.read()
+    text = '' if args.no_stdin else sys.stdin.read()
     if args.record:
         try:
             payload = json.loads(text)
@@ -47,6 +52,12 @@ def main() -> int:
     sys.stderr.write(args.stderr)
     sys.stdout.flush()
     sys.stderr.flush()
+    if args.hold_stdout:
+        code = (f'import time, pathlib; time.sleep({args.hold_stdout!r}); '
+                f'pathlib.Path({args.hold_marker!r}).write_text("held")' if args.hold_marker
+                else f'import time; time.sleep({args.hold_stdout!r})')
+        subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL, stdout=sys.stdout,
+                         stderr=subprocess.DEVNULL)
     if args.exit_from_env and os.environ.get(args.exit_from_env):
         return int(os.environ[args.exit_from_env])
     return args.exit

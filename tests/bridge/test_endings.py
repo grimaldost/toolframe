@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -177,6 +178,25 @@ def test_a_timeout_is_a_failure_that_refuses_the_call(tmp_path):
     assert answer['decision'] == 'deny'
     assert answer['reasons'][0].startswith(TAG) and 'demo/slow-pre' in answer['reasons'][0]
     assert elapsed < 10
+
+
+def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path):
+    # The entry prints a deny and exits 0, but a process it started keeps its stdout open: what it printed cannot be
+    # read whole, so the entry has not decided, and the call is refused rather than let through.
+    marker = tmp_path / 'descendant-lived.txt'
+    out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': 'no'}})
+    bridge = one_entry_bridge(tmp_path, standin('gate', '--stdout', out, '--hold-stdout', '8',
+                                                '--hold-marker', str(marker)))
+    started = time.monotonic()
+    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
+    assert ending(answer)['ending'] == 'failure', answer
+    assert ending(answer)['cause'] == 'exit'
+    assert 'did not close' in ending(answer)['reason']
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(TAG) and 'demo/gate-pre' in answer['reasons'][0]
+    assert elapsed < 7, elapsed
+    time.sleep(max(0.0, 11 - (time.monotonic() - started)))
+    assert not marker.exists(), 'the descendant holding the output was not killed'
 
 
 def test_every_listed_entry_runs_and_every_deny_reason_is_given(tmp_path):
