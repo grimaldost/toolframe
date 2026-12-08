@@ -192,12 +192,12 @@ def test_a_prompt_becomes_the_prompt_event_in_the_quote_pair_opencode_adds(text)
 # ---- judging a record
 
 
-def pre_call(command: str, direct: str, opencode: str) -> dict:
-    return {'command': command, 'direct': direct, 'opencode': opencode}
+def pre_call(command: str, direct: str, opencode: str, tool: str = 'Bash', **exits) -> dict:
+    return {'command': command, 'tool': tool, 'direct': direct, 'opencode': opencode, **exits}
 
 
-ROW = {'entry': 'session-workflow/series_guard-pre', 'command': 'cd x; gh pr create', 'direction': 'opencode allows',
-       'reason': 'The bash reading finds no create.'}
+ROW = {'entry': 'session-workflow/series_guard-pre', 'command': 'cd x; gh pr create', 'tool': 'Bash',
+       'direction': 'opencode allows', 'reason': 'The bash reading finds no create.'}
 
 
 def judge(calls, *, entry='session-workflow/series_guard-pre', listed=(ROW,), pinned=None, pre_passed=True,
@@ -279,13 +279,129 @@ def test_a_result_or_prompt_entry_fails_when_its_plugin_s_pre_records_fail():
     assert any('PreToolUse' in problem for problem in result['problems'])
 
 
+def test_a_result_or_prompt_entry_fails_when_no_pre_tool_use_record_of_its_plugin_was_judged():
+    calls = [pre_call('gh pr create', 'clean', 'clean')]
+    result = judge(calls, entry=POST, listed=(), pre_passed=None)
+    assert result['verdict'] == 'fail'
+    assert any('no PreToolUse record of the plugin judged' in problem for problem in result['problems']), \
+        result['problems']
+
+
+# ---- the channel of a deny
+
+
+def test_a_direct_json_deny_against_an_opencode_exit_2_deny_is_a_difference():
+    result = judge([pre_call('a', 'deny', 'deny', direct_exit=0, opencode_exit=2)], listed=())
+    assert result['verdict'] == 'fail'
+    assert any('channel' in problem for problem in result['problems']), result['problems']
+
+
+def test_a_deny_on_the_same_channel_on_both_sides_is_equal():
+    calls = [pre_call('a', 'deny', 'deny', direct_exit=0, opencode_exit=0),
+             pre_call('b', 'deny', 'deny', direct_exit=2, opencode_exit=2)]
+    result = judge(calls, listed=())
+    assert result['verdict'] == 'pass', result['problems']
+    assert result['counts']['equal'] == 2
+
+
+def test_a_channel_difference_is_not_absorbed_by_a_listed_row():
+    row = {**ROW, 'direction': 'opencode allows'}
+    calls = [pre_call('cd x; gh pr create', 'deny', 'deny', direct_exit=0, opencode_exit=2),
+             pre_call('cd x; gh pr create', 'deny', 'no-opinion', direct_exit=0, opencode_exit=0)]
+    result = judge(calls, listed=(row,))
+    assert result['verdict'] == 'fail'
+    assert result['counts']['listed'] == 1
+
+
+# ---- the adapter's enforcing layer: the runner's combined decision and the plugin's throw
+
+
+def line(*endings, decision='none', refusals=()) -> dict:
+    return {'source': 'runner', 'command': 'pre', 'call_id': 'call_1', 'entries': list(endings),
+            'decision': decision, 'refusals': list(refusals)}
+
+
+def ending(kind: str, reason: str = '', entry: str = 'p/x-pre', code: int | None = 0) -> dict:
+    return {'entry': entry, 'ending': kind, 'exit_code': code, 'cause': None, 'ms': 5, 'reason': reason}
+
+
+def outcome(thrown: bool, message: str | None = None) -> dict:
+    return {'thrown': thrown, 'message': message, 'ms': 5}
+
+
+def test_a_line_whose_deny_ending_the_plugin_threw_with_is_consistent():
+    deny = line(ending('deny', 'the gate says no'), ending('no-opinion', entry='q/y-pre'), decision='deny')
+    assert parity.enforcement_problems('PreToolUse', deny, outcome(True, 'the gate says no')) == []
+    allow = line(ending('no-opinion'), ending('no-opinion', entry='q/y-pre'))
+    assert parity.enforcement_problems('PreToolUse', allow, outcome(False)) == []
+
+
+@pytest.mark.parametrize('kind', ['deny', 'ask', 'failure'])
+def test_a_line_with_a_denying_ending_and_decision_none_is_a_problem(kind):
+    problems = parity.enforcement_problems('PreToolUse', line(ending(kind, 'r')), outcome(False))
+    assert any('decision' in problem for problem in problems), problems
+
+
+def test_a_line_with_refusals_and_decision_none_is_a_problem():
+    problems = parity.enforcement_problems('PreToolUse', line(ending('no-opinion'), refusals=['mark']), outcome(False))
+    assert any('decision' in problem for problem in problems), problems
+
+
+def test_a_line_with_refusals_and_no_denying_ending_may_decide_deny():
+    refused = line(ending('no-opinion'), decision='deny', refusals=['mark'])
+    assert parity.enforcement_problems('PreToolUse', refused, outcome(True, '[toolframe bridge] mark')) == []
+
+
+def test_a_line_that_decides_deny_with_no_denying_ending_or_refusal_is_a_problem():
+    problems = parity.enforcement_problems('PreToolUse', line(ending('no-opinion'), decision='deny'),
+                                           outcome(True, 'x'))
+    assert any('decision' in problem for problem in problems), problems
+
+
+def test_a_deny_the_plugin_did_not_throw_on_is_a_problem():
+    problems = parity.enforcement_problems('PreToolUse', line(ending('deny', 'no'), decision='deny'), outcome(False))
+    assert any('did not throw' in problem for problem in problems), problems
+
+
+def test_a_throw_on_a_call_the_runner_did_not_deny_is_a_problem():
+    problems = parity.enforcement_problems('PreToolUse', line(ending('no-opinion')), outcome(True, 'boom'))
+    assert any('threw' in problem for problem in problems), problems
+
+
+def test_a_thrown_message_that_lacks_a_denying_entry_s_reason_is_a_problem():
+    denied = line(ending('deny', 'first reason'), ending('deny', 'second reason', entry='q/y-pre'), decision='deny')
+    problems = parity.enforcement_problems('PreToolUse', denied, outcome(True, 'first reason'))
+    assert any('second reason' in problem for problem in problems), problems
+
+
+def test_a_pre_tool_use_call_with_no_runner_log_line_is_a_problem():
+    assert parity.enforcement_problems('PreToolUse', None, outcome(True, 'x'))
+
+
+@pytest.mark.parametrize('event', ['PostToolUse', 'UserPromptSubmit'])
+def test_a_result_or_prompt_hook_that_threw_is_a_problem_and_one_that_did_not_is_not(event):
+    assert parity.enforcement_problems(event, None, outcome(False)) == []
+    problems = parity.enforcement_problems(event, None, outcome(True, 'boom'))
+    assert any('threw' in problem for problem in problems), problems
+
+
 # ---- the listed rows
 
 
-def test_every_listed_row_names_a_listed_entry_a_direction_and_a_reason():
+def test_the_series_row_s_command_sent_as_bash_in_the_same_direction_is_an_unlisted_difference():
+    row = next(r for r in parity.LISTED_ROWS if r['entry'] == 'session-workflow/series_guard-pre')
+    as_bash = pre_call(row['command'], 'deny', 'no-opinion', tool='Bash')
+    result = judge([as_bash], listed=parity.LISTED_ROWS)
+    assert result['verdict'] == 'fail'
+    assert result['counts']['listed'] == 0
+    assert any('not listed' in problem for problem in result['problems']), result['problems']
+
+
+def test_every_listed_row_names_a_listed_entry_a_tool_a_direction_and_a_reason():
     assert parity.LISTED_ROWS
     for row in parity.LISTED_ROWS:
         assert row['entry'] in parity.TARGETS, row
+        assert row['tool'] in ('Bash', 'PowerShell'), row
         assert row['direction'] in ('opencode allows', 'opencode denies'), row
         assert isinstance(row['command'], str) and row['command'], row
         assert row['reason'].strip() and row['reason'].isascii(), row

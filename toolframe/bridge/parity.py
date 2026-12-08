@@ -33,22 +33,37 @@ The calls:
   then sends it through the plugin. Each fixture instance gets its own plugin instance, set up when its first call
   is replayed with that call's folder as the session's folder, and its own fresh data folder; each call runs, on both
   sides, under the environment the fixture gives it, the direct side keeping the fixture's own `CLAUDE_PLUGIN_DATA`.
+  Every second `PreToolUse` and `PostToolUse` call of each fixture session, by its order in that session and
+  starting with the second, comes on the opencode side from a child session of it (`<session>-child`, which the
+  stand-in context gives the session as its parent), so the plugin's root lookup is on the compared path; Claude
+  Code gives a subagent's call the main session's id, so the direct side is unchanged. Prompts stay on the root.
 
 Every listed entry for the call's event and type runs on each opencode call. A `PreToolUse` entry's opencode decision
 is its own ending in the runner's log line for the call, matched by the call's id; decisions compare as deny or no
-opinion (`ask` reads as deny). The `PostToolUse` and `UserPromptSubmit` entries decide nothing: on both sides their
-own ending must be exit 0 with empty stdout (on the opencode side, which logs no stdout, exit 0 with no opinion and
-no reason), and their record passes only when every `PreToolUse` record of the same plugin in the run passes, since
-their state shows only in those later decisions. A failure on either side, a call with no log line, or a line that
-lacks an entry the plan lists for the call's event and type, fails the entry's record. Every difference must be one
-of `LISTED_ROWS` (the two-dialect reading of a command whose shell is not known), in its direction; a difference not
-listed fails, and so does a listed row that no longer differs.
+opinion (`ask` reads as deny), and two denies compare by their channel too (exit 0 with a JSON deny, or exit 2). The
+`PostToolUse` and `UserPromptSubmit` entries decide nothing: on both sides their own ending must be exit 0 with empty
+stdout (on the opencode side, which logs no stdout, exit 0 with no opinion and no reason), and their record passes
+only when at least one `PreToolUse` record of the same plugin was judged in the run and every such record passes,
+since their state shows only in those later decisions. A failure on either side, a call with no log line, or a line
+that lacks an entry the plan lists for the call's event and type, fails the entry's record. Every difference must be
+one of `LISTED_ROWS` (the two-dialect reading of a command whose shell is not known), matched by its command, the tool
+Claude Code read it in, and its direction; a difference not listed fails, and so does a listed row that no longer
+differs.
+
+The adapter's enforcing layer is compared too, on every replayed call. For a `PreToolUse` call the runner's log line
+must decide deny exactly when one of its endings is a deny, an ask or a failure, or its refusals are not empty; the
+plugin's `execute.before` must throw exactly when that decision is deny, and its message must hold each denying
+entry's reason. A `PostToolUse` or `UserPromptSubmit` hook must not throw. A mismatch fails every record of the call's
+plugin and event. The plan the plugin built must report the opencode version the replay drives, and the records take
+their opencode version from it.
 
 Skipped, each class counted on its own, and counted in every record of the test module that made the call: a call to
 a file tool (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), which the type table does not type in this phase; a
 payload that is not a JSON object; a payload with no string `session_id`; a result carrying `backgroundTaskId`, which
 opencode has no counterpart for; and a call naming a tool other than Claude Code's shell and file tools, which no
 listed entry's matcher names. Any other call that is not replayed fails the run.
+
+The clone's two plugin folders must show no change before the run, and no new path after it, ignored files included.
 
 The first passing run fixes each record's counts: a run whose counts differ from those of the record under
 `<adapter>/allowed/parity/` for the same plugin version and hooks digest fails.
@@ -100,11 +115,13 @@ CONCURRENCY = 8
 
 # The differences the two-dialect reading makes: a call Claude Code reads in its tool's one dialect, read on opencode
 # in both, since no rule read from opencode 2.2.5's event can tell the program. Each row: the entry, the command, the
-# direction (which side the opencode decision moved to) and why.
+# tool Claude Code read it in (its dialect), the direction (which side the opencode decision moved to) and why. A
+# difference matches a row only by all three of command, tool and direction.
 LISTED_ROWS: tuple[dict, ...] = (
     {
         'entry': 'session-workflow/series_guard-pre',
         'command': 'Set-Location ..\\or; gh pr create --fill',
+        'tool': 'PowerShell',
         'direction': 'opencode allows',
         'reason': 'Claude Code reads this PowerShell call in PowerShell, which finds the create in the recorded '
                   'repository; the series gate denies on opencode only when both readings deny, and the bash '
@@ -116,6 +133,7 @@ LISTED_ROWS: tuple[dict, ...] = (
         'command': "cat > fix.ps1 <<'EOF'\nclaude plugin update x@y\nsetx FOO 1\n"
                    "[Environment]::SetEnvironmentVariable('BAR', '1', 'User')\n"
                    'git config --global user.name "A B"\nEOF',
+        'tool': 'Bash',
         'direction': 'opencode denies',
         'reason': 'Claude Code reads this Bash call in bash, where a heredoc writes a script to a file; the owner '
                   'gate denies on opencode when either reading denies, and the PowerShell reading has no heredoc '
@@ -193,6 +211,49 @@ def ending_clean(ending: dict | None) -> bool:
             and not ending.get('reason'))
 
 
+DENYING = ('deny', 'ask', 'failure')
+
+
+def _short(text: object) -> str:
+    text = str(text)
+    return repr(text if len(text) <= 200 else text[:197] + '...')
+
+
+def enforcement_problems(event_name: str, line: dict | None, outcome: dict) -> list[str]:
+    """What the adapter's enforcing layer did wrong on one replayed call, or nothing.
+
+    For a `PreToolUse` call, `line` is the runner's log line for it and `outcome` the plugin hook's
+    (`{thrown, message}`): the line's decision must be `deny` exactly when one of its endings is a deny, an ask or a
+    failure or its refusals are not empty; the plugin must have thrown exactly when that decision is `deny`; and a
+    thrown message must hold each denying entry's reason. For a `PostToolUse` or `UserPromptSubmit` call the plugin's
+    hook must not have thrown."""
+    thrown = not isinstance(outcome, dict) or bool(outcome.get('thrown'))
+    message = str(outcome.get('message') or '') if isinstance(outcome, dict) else ''
+    if event_name != 'PreToolUse':
+        return [f'the plugin\'s {HOOKS[event_name]} hook threw ({_short(message)}), where it must not throw'] if thrown \
+            else []
+    if not isinstance(line, dict):
+        return ['the runner wrote no log line for the call, so its decision and the plugin\'s throw cannot be compared']
+    endings = [ending for ending in line.get('entries') or [] if isinstance(ending, dict)]
+    denying = [ending for ending in endings if ending.get('ending') in DENYING]
+    expected = 'deny' if denying or line.get('refusals') else 'none'
+    decision = line.get('decision')
+    problems = []
+    if decision != expected:
+        problems.append(f'the runner\'s decision is {decision!r}, where its endings and refusals make it {expected!r}')
+    if decision == 'deny' and not thrown:
+        problems.append('the runner\'s decision is deny, and the plugin\'s execute.before did not throw')
+    elif decision != 'deny' and thrown:
+        problems.append(f'the plugin\'s execute.before threw ({_short(message)}), and the runner\'s decision is '
+                        f'{decision!r}, not deny')
+    if thrown:
+        for ending in denying:
+            reason = str(ending.get('reason') or '')
+            if reason not in message:
+                problems.append(f'the plugin threw without the reason of {ending.get("entry")}: {_short(reason)}')
+    return problems
+
+
 # ---- a Claude Code call as opencode delivers it
 
 
@@ -239,12 +300,15 @@ def _label(call: dict) -> str:
 
 
 def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict], pinned: dict | None,
-          pre_passed: bool) -> dict:
+          pre_passed: bool | None) -> dict:
     """The counts, listed rows, verdict and problems of one entry's record.
 
-    `calls` holds one `{command, direct, opencode}` per replayed call: for a PreToolUse entry each side is `deny`,
-    `no-opinion` or `failure`; for the others `clean` or `unclean`; the opencode side is `missing` when its log line
-    is absent or lacks a listed entry (with the details in `note`)."""
+    `calls` holds one `{command, tool, direct, opencode, direct_exit, opencode_exit}` per replayed call: for a
+    PreToolUse entry each side is `deny`, `no-opinion` or `failure`; for the others `clean` or `unclean`; the opencode
+    side is `missing` when its log line is absent or lacks a listed entry (with the details in `note`). `tool` is the
+    tool Claude Code read the call in, and the exits are each side's exit code, which tell a deny's channel (exit 0
+    with a JSON deny, or exit 2). `pre_passed` is whether the PreToolUse records of the entry's plugin judged in the
+    same run all passed, and None when none was judged."""
     deciding = entry.endswith('-pre')
     rows = [row for row in listed_rows if row['entry'] == entry]
     seen = [0] * len(rows)
@@ -269,11 +333,17 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
             problems.append(f'{_label(call)}: Claude Code {direct}, opencode {opencode}; a failure decides nothing')
             continue
         if direct == opencode:
+            if direct == 'deny' and call.get('direct_exit') != call.get('opencode_exit'):
+                problems.append(f'{_label(call)}: both sides deny, on another channel (Claude Code exit '
+                                f'{call.get("direct_exit")}, opencode exit {call.get("opencode_exit")}), a difference '
+                                'not listed')
+                continue
             counts['equal'] += 1
             continue
         direction = DIRECTIONS[1] if opencode == 'deny' else DIRECTIONS[0]
         match = next((i for i, row in enumerate(rows)
-                      if row['command'] == call['command'] and row['direction'] == direction), None)
+                      if row['command'] == call['command'] and row['tool'] == call.get('tool')
+                      and row['direction'] == direction), None)
         if match is None:
             problems.append(f'{_label(call)}: Claude Code {direct}, opencode {opencode} ({direction}), a difference '
                             'not listed')
@@ -285,7 +355,10 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
             problems.append(f'listed row {_label(row)} ({row["direction"]}) no longer differs')
     if counts['calls'] == 0:
         problems.append('no call was replayed for this entry')
-    if not deciding and not pre_passed:
+    if not deciding and pre_passed is None:
+        problems.append('no PreToolUse record of the plugin judged this entry\'s state in this run, and that state '
+                        'shows only in those decisions')
+    elif not deciding and not pre_passed:
         problems.append('a PreToolUse record of the same plugin did not pass, and this entry\'s state shows only in '
                         'those decisions')
     if pinned is not None and dict(pinned) != counts:
@@ -299,6 +372,7 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
 # Imports the plugin once and keeps plugin instances, each set up with its own stand-in context; reads one JSON
 # request per line on stdin and answers one JSON line on stdout. `env` replaces the process environment before a
 # setup or a call, so the runner the plugin starts, and the entries below it, run under the fixture's environment.
+# `parents` (at setup, and added to at a call) maps a child session to its parent for the stand-in `ctx.session.get`.
 DRIVER = r'''
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -323,7 +397,7 @@ const handle = async (message) => {
   if (message.op === "setup") {
     setEnv(message.env);
     const hooks = {};
-    const parents = message.parents ?? {};
+    const parents = { ...(message.parents ?? {}) };
     const ctx = {
       location: { directory: message.directory },
       options: message.options,
@@ -338,12 +412,14 @@ const handle = async (message) => {
       },
     };
     await plugin.setup(ctx);
-    instances.set(message.key, { hooks });
+    instances.set(message.key, { hooks, parents });
     return { hooks: Object.keys(hooks) };
   }
   if (message.op === "call") {
     setEnv(message.env);
-    return callHook(instances.get(message.key), message.hook, message.event);
+    const instance = instances.get(message.key);
+    if (instance && message.parents) Object.assign(instance.parents, message.parents);
+    return callHook(instance, message.hook, message.event);
   }
   if (message.op === "batch") {
     setEnv(message.env);
@@ -457,14 +533,21 @@ class Instance:
             self.plan = json.loads((self.data / 'last-plan.json').read_text(encoding='utf-8'))
         except (OSError, ValueError) as error:
             raise RunError(f'the plugin set up with no plan from the runner: {error}') from error
+        version = self.plan.get('harness_version')
+        if run.plan_version is None:
+            run.plan_version = version
+        if version != VERSION:
+            raise RunError(f'the plugin\'s plan reports opencode {version!r}, not the replayed {VERSION}')
         if self.plan.get('ok') is not True:
             raise RunError(f'the plugin\'s plan failed: {self.plan.get("error")}')
         self.offset = 0
         self.lines: dict[tuple[str, str], dict] = {}
 
-    def call(self, hook: str, event: dict, env: dict) -> dict:
+    def call(self, hook: str, event: dict, env: dict, parents: dict | None = None) -> dict:
+        """Run one hook of the plugin on one event; its outcome, `{thrown, message, ms}`. `parents` adds child
+        sessions to the stand-in context's map first."""
         return self.run.node.request({'op': 'call', 'key': self.key, 'hook': hook, 'event': event,
-                                      'env': node_env(env)}, timeout=300)
+                                      'env': node_env(env), 'parents': parents or {}}, timeout=300)
 
     def batch(self, calls: list[dict], env: dict) -> list[dict]:
         return self.run.node.request({'op': 'batch', 'key': self.key, 'calls': calls, 'env': node_env(env),
@@ -492,18 +575,25 @@ class Instance:
                         self.lines[(line.get('command'), line.get('call_id'))] = line
         return self.lines.get((command, call_id))
 
-    def value(self, event_name: str, call_id: str, entry: str) -> tuple[str, str]:
-        """The opencode side of one call for `entry`, read from the runner's log line, and a note when missing."""
+    def value(self, event_name: str, call_id: str, entry: str) -> tuple[str, str, int | None]:
+        """The opencode side of one call for `entry`, read from the runner's log line: its decision, a note when
+        missing, and the entry's exit code."""
         line = self._line(RUNNER_COMMANDS[event_name], call_id)
         if line is None:
-            return 'missing', 'no log line'
+            return 'missing', 'no log line', None
         endings = {e.get('entry'): e for e in line.get('entries', []) if isinstance(e, dict)}
         lacking = [name for name in self.planned(event_name) if name not in endings]
         if lacking or entry not in endings:
-            return 'missing', f'its log line lacks {", ".join(lacking or [entry])}'
+            return 'missing', f'its log line lacks {", ".join(lacking or [entry])}', None
+        code = endings[entry].get('exit_code')
         if event_name == 'PreToolUse':
-            return ending_decision(endings[entry]), ''
-        return ('clean' if ending_clean(endings[entry]) else 'unclean'), ''
+            return ending_decision(endings[entry]), '', code
+        return ('clean' if ending_clean(endings[entry]) else 'unclean'), '', code
+
+    def enforce(self, event_name: str, call_id: str, outcome: dict) -> list[str]:
+        """The problems of the adapter's enforcing layer on one call (`enforcement_problems`)."""
+        line = self._line(RUNNER_COMMANDS[event_name], call_id) if event_name == 'PreToolUse' else None
+        return enforcement_problems(event_name, line, outcome)
 
 
 # ---- the corpora
@@ -558,7 +648,10 @@ class Run:
         self.calls: dict[str, list[dict]] = {entry: [] for entry in selected}
         self.skips: dict[str, dict] = {}
         self.problems: dict[str, list[str]] = {}
+        # The enforcing layer's problems, by the call's plugin and event: each is a problem of every record of both.
+        self.enforcement: dict[tuple[str, str], list[str]] = {}
         self.elapsed: dict[str, float] = {}
+        self.plan_version: str | None = None
         self.count = 0
 
     def next_id(self, prefix: str) -> str:
@@ -567,6 +660,10 @@ class Run:
 
     def close(self) -> None:
         self.node.close()
+
+    def enforced(self, plugin: str, event_name: str, label: str, problems: list[str]) -> None:
+        if problems:
+            self.enforcement.setdefault((plugin, event_name), []).extend(f'{label}: {p}' for p in problems)
 
     # -- uv_enforce
 
@@ -640,20 +737,23 @@ class Run:
         direct_data.mkdir(parents=True, exist_ok=True)
         direct_env = dict(env, CLAUDE_PLUGIN_DATA=str(direct_data))
 
-        def direct(call) -> str:
+        def direct(call) -> tuple[str, int]:
             command, _, _, cwd, session = call
             body = {'session_id': session, 'hook_event_name': 'PreToolUse', 'cwd': cwd, 'tool_name': 'Bash',
                     'tool_input': {'command': command}}
             done = subprocess.run([sys.executable, str(script)], input=json.dumps(body).encode('utf-8'),
                                   capture_output=True, env=direct_env, timeout=120, check=False)
-            return direct_decision(done.returncode, done.stdout)
+            return direct_decision(done.returncode, done.stdout), done.returncode
 
         with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
             directs = list(pool.map(direct, calls))
-        instance.batch([{'hook': 'execute.before', 'event': call[2]} for call in calls], env)
-        for call, decided in zip(calls, directs):
-            opencode, note = instance.value('PreToolUse', call[1], entry)
-            self.calls[entry].append({'command': call[0], 'direct': decided, 'opencode': opencode, 'note': note})
+        outcomes = instance.batch([{'hook': 'execute.before', 'event': call[2]} for call in calls], env)
+        for call, (decided, code), outcome in zip(calls, directs, outcomes):
+            opencode, note, opencode_code = instance.value('PreToolUse', call[1], entry)
+            self.calls[entry].append({'command': call[0], 'tool': 'Bash', 'direct': decided, 'opencode': opencode,
+                                      'note': note, 'direct_exit': code, 'opencode_exit': opencode_code})
+            self.enforced('engineering-discipline', 'PreToolUse', _label({'command': call[0]}),
+                          instance.enforce('PreToolUse', call[1], outcome))
         instance.drop()
 
     # -- the session-workflow gates
@@ -666,6 +766,7 @@ class Run:
         skips = self.skips.setdefault(corpus, dict.fromkeys(SKIPS, 0))
         problems = self.problems.setdefault(corpus, [])
         boxes: dict[int, tuple[object, Instance]] = {}
+        sent: dict[tuple[int, str], int] = {}  # the PreToolUse and PostToolUse calls replayed per fixture session
 
         def replay(box, data: bytes, proc, env: dict) -> None:
             kind = classify(data)
@@ -696,10 +797,22 @@ class Run:
                     boxes[id(box)] = (box, Instance(self, f'{corpus}-{len(boxes) + 1}', cwd, env))
                 instance = boxes[id(box)][1]
                 hook, event = to_event(payload, call_id=call_id, agent_folder=instance.agent_folder)
-                instance.call(hook, event, env)
-                opencode, note = instance.value(event_name, call_id, entry) if entry in self.calls else ('', '')
+                parents = None
+                if event_name != 'UserPromptSubmit':
+                    # Every second tool call of a fixture session comes from a child session of it, as a subagent's
+                    # call does: the plugin must judge it under the root's id, which Claude Code's payload carries.
+                    session = payload['session_id']
+                    sent[(id(box), session)] = sent.get((id(box), session), 0) + 1
+                    if sent[(id(box), session)] % 2 == 0:
+                        event['sessionID'] = f'{session}-child'
+                        parents = {event['sessionID']: session}
+                outcome = instance.call(hook, event, env, parents)
+                self.enforced('session-workflow', event_name, _label({'command': label}),
+                              instance.enforce(event_name, call_id, outcome))
+                opencode, note, opencode_code = (instance.value(event_name, call_id, entry) if entry in self.calls
+                                                 else ('', '', None))
             except RunError as error:
-                opencode, note = 'missing', str(error)
+                opencode, note, opencode_code = 'missing', str(error), None
             if entry not in self.calls:
                 return
             code, stdout = proc.returncode, _bytes(proc.stdout)
@@ -707,7 +820,9 @@ class Run:
                 decided = direct_decision(code, stdout)
             else:
                 decided = 'clean' if direct_clean(code, stdout) else 'unclean'
-            self.calls[entry].append({'command': label, 'direct': decided, 'opencode': opencode, 'note': note})
+            self.calls[entry].append({'command': label, 'tool': payload.get('tool_name'), 'direct': decided,
+                                      'opencode': opencode, 'note': note, 'direct_exit': code,
+                                      'opencode_exit': opencode_code})
 
         if fixture_name == 'Box':
             def wrapped(box, flag, payload, mode=None, raw=None):
@@ -801,11 +916,15 @@ def craft_commit(craft: Path) -> str:
     return sha
 
 
-def craft_changes(craft: Path) -> str:
-    """What `git status` shows changed in the two plugins' folders of the clone, or '' when they are clean."""
-    done = subprocess.run(['git', '-C', str(craft), 'status', '--porcelain', '--', 'plugins/engineering-discipline',
-                           'plugins/session-workflow'], capture_output=True, text=True, check=False)
-    return done.stdout.strip() if done.returncode == 0 else f'git status failed: {done.stderr.strip()}'
+def craft_status(craft: Path) -> list[str]:
+    """`git status` of the two plugins' folders of the clone, one line per path, ignored files included and each
+    untracked or ignored file named on its own (so a new file in a folder that was already ignored shows)."""
+    done = subprocess.run(['git', '-C', str(craft), 'status', '--porcelain', '--ignored', '--untracked-files=all',
+                           '--', 'plugins/engineering-discipline', 'plugins/session-workflow'],
+                          capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise RunError(f'git status failed in the clone: {done.stderr.strip()}')
+    return [line for line in done.stdout.splitlines() if line.strip()]
 
 
 def pinned_counts(adapter: Path, name: str, plugin) -> dict | None:
@@ -849,9 +968,11 @@ def write_record(path: Path, record: dict) -> None:
 def replay(craft: Path, adapter: Path, out: Path, selected: list[str]) -> tuple[list[dict], list[dict]]:
     """Run the replay; the records and their rows, in the order of `TARGETS`."""
     sha = craft_commit(craft)
-    before = craft_changes(craft)
-    if before:
-        raise RunError(f'the clone\'s plugin folders have changes, so no commit describes what would run:\n{before}')
+    before = craft_status(craft)
+    changed = [line for line in before if not line.startswith('!! ')]
+    if changed:
+        raise RunError('the clone\'s plugin folders have changes, so no commit describes what would run:\n'
+                       + '\n'.join(changed))
     digest = _load(adapter / 'allowed.py', f'_parity_bridge_allowed_{abs(hash(str(adapter)))}').adapter_digest(adapter)
     if digest is None:
         raise RunError('the adapter digest of the bridge folder is unreadable: one of its files is absent')
@@ -875,7 +996,10 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str]) -> tuple[
                 run.elapsed[corpus] = round(time.monotonic() - started, 1)
         finally:
             run.close()
-        after = craft_changes(craft)
+        try:
+            after = '\n'.join(line for line in craft_status(craft) if line not in set(before))
+        except RunError as error:
+            after = str(error)
         judged: dict[str, dict] = {}
         order = [e for e in TARGETS if e in selected and e.endswith('-pre')]
         order += [e for e in TARGETS if e in selected and not e.endswith('-pre')]
@@ -884,16 +1008,20 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str]) -> tuple[
             corpus = next(name for name, entries, _ in CORPORA if entry in entries)
             plugin = run.plugins[entry.split('/')[0]]
             name = record_name(entry)
-            pre_passed = all(judged[e]['verdict'] == 'pass' for e in judged
-                             if e.startswith(plugin.name + '/') and e.endswith('-pre'))
+            pre_verdicts = [judged[e]['verdict'] for e in judged
+                            if e.startswith(plugin.name + '/') and e.endswith('-pre')]
+            pre_passed = all(verdict == 'pass' for verdict in pre_verdicts) if pre_verdicts else None
             result = judge(entry, run.calls[entry], run.skips.get(corpus, {}), listed_rows=list(LISTED_ROWS),
                            pinned=pinned_counts(adapter, name, plugin), pre_passed=pre_passed)
-            problems = [*run.problems.get(corpus, []), *result['problems']]
+            event_name = next(event for event, suffix in SUFFIXES.items() if entry.endswith('-' + suffix))
+            problems = [*run.problems.get(corpus, []), *run.enforcement.get((plugin.name, event_name), []),
+                        *result['problems']]
             if after:
                 problems.append(f'the clone\'s plugin folders changed during the run:\n{after}')
             judged[entry] = {'verdict': 'fail' if problems else 'pass'}
             record = {'craft_collection_sha': sha, 'plugin': plugin.name, 'plugin_version': plugin.version,
-                      'hooks_digest': plugin.digest, 'opencode_version': VERSION, 'table_row': VERSION,
+                      'hooks_digest': plugin.digest, 'opencode_version': run.plan_version,
+                      'table_row': run.plan_version,
                       'adapter_digest': digest, 'counts': result['counts'], 'listed_rows': result['listed_rows'],
                       'elapsed_s': run.elapsed.get(corpus, 0.0), 'verdict': judged[entry]['verdict']}
             if problems:

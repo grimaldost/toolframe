@@ -48,6 +48,29 @@ def run_parity(craft: Path, adapter: Path, out: Path, *extra: str, timeout: floa
             'wall_s': time.monotonic() - started}
 
 
+PATCHED_MAIN = '''
+import sys
+from toolframe.bridge import parity
+{patch}
+sys.exit(parity.main(sys.argv[1:]))
+'''
+
+
+def run_parity_patched(patch: str, craft: Path, adapter: Path, out: Path, *extra: str,
+                       timeout: float = 5400) -> dict:
+    """Run the replay's entry point with `patch` (Python source run after `parity` is imported) applied first, in a
+    process of its own; the same result as `run_parity`."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, '-B', '-c', PATCHED_MAIN.format(patch=patch), '--craft', str(craft),
+                           '--adapter', str(adapter), '--out', str(out), *extra],
+                          cwd=REPO, capture_output=True, text=True, encoding='utf-8', env=env, timeout=timeout,
+                          check=False)
+    records = {path.name: json.loads(path.read_text(encoding='utf-8')) for path in sorted(out.glob('*.json'))}
+    return {'code': done.returncode, 'stdout': done.stdout, 'stderr': done.stderr, 'records': records,
+            'wall_s': time.monotonic() - started}
+
+
 @pytest.fixture(scope='session')
 def craft() -> Path:
     return craft_root()
