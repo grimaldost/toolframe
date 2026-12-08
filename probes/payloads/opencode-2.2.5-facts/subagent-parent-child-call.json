@@ -1,0 +1,50 @@
+{
+  "record": "p2-subagent-parent--1",
+  "fact": "subagent-parent",
+  "event": "child-call",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "payload": {
+    "tool": "shell",
+    "sessionID": "<subagent-session-id>",
+    "agent": "general",
+    "messageID": "<message-id>",
+    "id": "call_tf_sub_0",
+    "input": {
+      "command": "echo toolframe-probe"
+    }
+  },
+  "hook_event": "execute.before",
+  "agent_folder": "<cwd>",
+  "session_info": {
+    "id": "<subagent-session-id>",
+    "parentID": "<session-id>",
+    "projectID": "<project-id>",
+    "agent": "general",
+    "model": {
+      "id": "stub-model",
+      "providerID": "stub",
+      "variant": "default"
+    },
+    "cost": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "time": {
+      "created": 1796748993832,
+      "updated": 1796748995869,
+      "busy": 1796748995849
+    },
+    "title": "toolframe probe",
+    "location": {
+      "directory": "<cwd>"
+    }
+  },
+  "lookup": "ctx.session.get({ sessionID })"
+}

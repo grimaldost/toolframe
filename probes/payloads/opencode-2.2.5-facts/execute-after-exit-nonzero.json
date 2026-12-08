@@ -1,0 +1,44 @@
+{
+  "record": "p2-execute-after--2",
+  "fact": "execute-after",
+  "subcase": "exit-nonzero",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "payload": {
+    "tool": "shell",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_1",
+    "input": {
+      "command": "exit 3"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "exit": 3,
+        "truncated": false,
+        "output": "(no output)",
+        "status": "completed"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "(no output)"
+        },
+        {
+          "type": "text",
+          "text": "Exited with code 3"
+        }
+      ],
+      "metadata": {
+        "status": "completed",
+        "truncated": false,
+        "exit": 3
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "agent_folder": "<cwd>",
+  "error_text": null
+}

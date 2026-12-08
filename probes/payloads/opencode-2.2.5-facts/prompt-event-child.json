@@ -1,0 +1,18 @@
+{
+  "record": "p2-prompt-event--1",
+  "fact": "prompt-event",
+  "event": "child",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "payload": {
+    "sessionID": "<subagent-session-id>",
+    "messageID": "<message-id>",
+    "prompt": {
+      "text": "You are a subagent spawned by another session.\n[toolframe-conv:sub] Run the scripted tool calls."
+    },
+    "delivery": "steer"
+  },
+  "hook_event": "session prompt",
+  "agent_folder": "<cwd>",
+  "given_prompt": "[toolframe-conv:sub] Run the scripted tool calls."
+}

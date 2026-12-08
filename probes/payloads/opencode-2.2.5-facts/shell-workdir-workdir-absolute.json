@@ -1,0 +1,22 @@
+{
+  "record": "p2-shell-workdir--1",
+  "fact": "shell-workdir",
+  "subcase": "workdir-absolute",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "payload": {
+    "tool": "shell",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_0",
+    "input": {
+      "command": "echo toolframe-probe",
+      "workdir": "<cwd>\\sub-abs"
+    }
+  },
+  "hook_event": "execute.before",
+  "agent_folder": "<cwd>",
+  "observed_cwd": "<cwd>\\sub-abs",
+  "runs_in": "<cwd>\\sub-abs"
+}
