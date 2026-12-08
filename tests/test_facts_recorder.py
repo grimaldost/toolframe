@@ -449,6 +449,28 @@ def test_the_debug_log_lines_kept_are_the_shell_folder_ones_and_the_skill_folder
     }
 
 
+def test_the_claude_session_temporary_folder_is_in_the_test_home_and_does_not_hold_the_working_folder(tmp_path):
+    """The temporary folder Claude Code gets (TMP and TEMP) lies in the session's test home, made before the run,
+    and the session's working folder lies outside it, so a shell mount of the temporary folder does not cover it."""
+    from probes import homes
+    from probes.recorder.run import index_env
+
+    user_temp = tmp_path / 'user-temp'
+    folder = user_temp / 'probe-root' / 'run' / 'session'
+    environ = {'SYSTEMROOT': 'C:/Windows', 'TMP': str(user_temp), 'TEMP': str(user_temp),
+               'TOOLFRAME_PYTHON': 'C:/Users/me/uv/python/cpython-3.14.3-windows-x86_64-none/python.exe'}
+    # The layout and the call the recorder's session opener uses: `<session>/home` and `<session>/work`.
+    test_home = homes.TestHome(folder / 'home').create()
+    work = folder / 'work'
+    env = homes.harness_env(test_home, harness='claude', stub_url='http://127.0.0.1:9', path='x',
+                            extra=index_env(), environ=environ)
+    for name in ('TMP', 'TEMP'):
+        temp = Path(env[name])
+        assert temp.is_relative_to(test_home.dir), name
+        assert temp.is_dir(), name
+        assert not work.is_relative_to(temp), name
+
+
 def test_the_claude_recording_of_a_command_is_the_first_of_its_event():
     from probes.recorder.claude_facts import run as claude_run
 
