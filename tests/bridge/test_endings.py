@@ -315,6 +315,31 @@ def test_post_refuses_an_envelope_whose_event_or_tool_cannot_be_read(tmp_path, s
     assert bridge.recorded('demo', 'record_pr') == []
 
 
+BAD_SHELL_INPUTS = {
+    'command-missing': {'workdir': 'sub'},
+    'command-a-list': {'command': ['echo', 'x']},
+    'command-a-number': {'command': 3},
+    'command-null': {'command': None},
+    'input-a-string': 'echo x',
+    'input-missing': ...,
+}
+
+
+@pytest.mark.parametrize('shape', BAD_SHELL_INPUTS)
+def test_pre_refuses_a_shell_call_whose_command_cannot_be_read(tmp_path, shape):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    event = shell_event('echo x')
+    if BAD_SHELL_INPUTS[shape] is ...:
+        del event['input']
+    else:
+        event['input'] = BAD_SHELL_INPUTS[shape]
+    answer = bridge.run('pre', envelope_data=envelope(event, bridge.work))[0]
+    assert answer['decision'] == 'deny', answer
+    assert answer['reasons'] == [f"{TAG} the shell call's command cannot be read"]
+    assert answer['refusals'] == ['failure']
+    assert bridge.recorded('demo', 'gate') == []
+
+
 def test_a_well_formed_pre_for_a_known_unwatched_tool_still_answers_none(tmp_path):
     bridge = one_entry_bridge(tmp_path, recording('gate'))
     answer = bridge.pre('x', tool='read')

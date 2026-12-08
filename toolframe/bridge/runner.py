@@ -401,6 +401,12 @@ def run_pre(options: dict, envelope: dict, data: Path) -> dict:
         return finish('deny', [f'{TAG} opencode {plan.version} has no row in the type table, so no known tool fills '
                                f'the watched types {", ".join(plan.watched)}'], [], ['failure'])
     typed = plan.typed.get(tool) if kind else None
+    if kind == 'shell':
+        # With no string command the payload would carry no profile, and the gates would find no call to judge.
+        raw_input = event.get('input')
+        field_name = (typed or {}).get('command_field', 'command')
+        if not isinstance(raw_input, dict) or not isinstance(raw_input.get(field_name), str):
+            return finish('deny', [f"{TAG} the shell call's command cannot be read"], [], ['failure'])
     body = payload.pre_tool_use(envelope, typed=typed, shell=shell_answer(envelope, kind), adapter=read_adapter(data))
     tool_input = event.get('input') if isinstance(event.get('input'), dict) else {}
     if kind == 'shell' and canary.denies(tool_input.get('command'), body.get('cwd')):
