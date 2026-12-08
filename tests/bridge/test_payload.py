@@ -75,7 +75,7 @@ def test_a_shell_call_s_cwd_is_the_folder_its_command_runs_in(bridge, name):
     got = seen(bridge, 'pre_seen')
     assert got['tool_input'] == event['input']
     assert got['tool_input']['workdir'] == event['input']['workdir']
-    assert ntpath.normcase(got['cwd']) == ntpath.normcase(data['runs_in'])
+    assert ntpath.normcase(got['cwd']) == ntpath.normcase(data['observed_cwd'])
     assert got['toolframe']['agent_folder'] == data['agent_folder']
 
 
