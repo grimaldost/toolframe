@@ -82,6 +82,7 @@ def test_the_committed_list_is_empty_and_the_check_says_so():
 def test_an_empty_list_in_a_copy_checks_0_with_its_adapter_file_absent(tmp_path):
     folder = tmp_path / 'bridge'
     shutil.copytree(BRIDGE, folder, ignore=shutil.ignore_patterns('__pycache__'))
+    (folder / 'opencode' / 'index.js').unlink(missing_ok=True)
     assert not (folder / 'opencode' / 'index.js').exists()
     done = check(folder)
     assert done.returncode == 0 and 'empty' in done.stdout
