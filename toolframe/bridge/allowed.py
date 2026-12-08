@@ -4,8 +4,9 @@
 `allowed/opencode.toml`, the parity records under `allowed/parity/` and the adapter's files, all relative to this
 module's own folder, so a copy of the bridge folder checks itself. It exits non-zero, naming each problem, when:
 
-- a row's `parity_record` is not its own record's plain file name, the entry id with `/` read as `--` and `.json`
-  added;
+- a row's `parity_record` is not its own record's name, the entry id with `/` read as `--` and `.json` added, or
+  that name is not one plain file name on both path styles (it holds a slash, a backslash or a colon, or is `.`
+  or `..`);
 - a row's parity record is absent, lacks a field the records carry, or did not pass;
 - a row's `types` are not a non-empty list of the profiles the type table names for its record's opencode version
   (or, for a UserPromptSubmit row, not the empty list), or its record's `table_row` does not name the type table's
@@ -105,6 +106,10 @@ def check(folder: Path = HERE) -> tuple[list[str], int]:
         expected = str(row['entry']).replace('/', '--') + '.json'
         if name != expected:
             problems.append(f'{where}: its parity_record {name!r} is not its own record, {expected}')
+            continue
+        if any(mark in name for mark in ('/', '\\', ':')) or name in ('.', '..'):
+            problems.append(f'{where}: its parity_record {name!r} is not one plain file name under '
+                            f'{PARITY.as_posix()}/')
             continue
         path = folder / PARITY / name
         try:

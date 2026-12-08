@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tomllib
@@ -192,6 +193,25 @@ def test_a_row_whose_record_is_not_a_plain_file_name_fails(tmp_path, name):
     (fixture.folder / 'allowed' / 'alpha--uv_enforce-pre.json').write_text(
         json.dumps(fixture.records['alpha--uv_enforce-pre.json']), encoding='utf-8')
     fails(fixture, 'alpha/uv_enforce-pre', 'parity_record')
+
+
+def test_a_row_whose_entry_id_gives_a_record_name_outside_the_parity_folder_fails(tmp_path):
+    """An entry id with a backslash `..` names, on Windows, a record outside allowed/parity/; the check refuses it."""
+    fixture = Fixture(tmp_path)
+    outside = row('demo\\..\\..\\outside', 'gate', '4' * 64)
+    assert outside['entry'] == 'demo\\..\\..\\outside/gate-pre'
+    assert outside['parity_record'] == 'demo\\..\\..\\outside--gate-pre.json'
+    fixture.rows.append(outside)
+    fixture.write()
+    passing = record(outside, fixture.digest)
+    (fixture.folder / 'allowed' / 'parity' / outside['parity_record']).write_text(json.dumps(passing),
+                                                                                  encoding='utf-8')
+    if os.name == 'nt':
+        assert (fixture.folder / 'allowed' / 'outside--gate-pre.json').is_file()
+    done = check(fixture.folder)
+    assert done.returncode != 0, done.stdout
+    assert 'demo\\..\\..\\outside/gate-pre' in done.stdout, done.stdout
+    assert 'plain file name' in done.stdout, done.stdout
 
 
 @pytest.mark.parametrize('types', [[], ['Shell'], ['shell', 'file.modify'], [3]])
