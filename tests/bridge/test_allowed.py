@@ -1,0 +1,280 @@
+"""The list's check, `python -m toolframe.bridge.allowed --check`, on the committed list and on fixture copies."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from tests.bridge.helpers import BRIDGE, REPO, c1_digest, python, write_list
+
+ADAPTER = ['runner.py', 'payload.py', 'entries.py', 'shell_rule.py', 'canary.py', 'tables/opencode.toml',
+           'opencode/index.js']
+CRAFT = 'a' * 40
+
+
+def check(folder: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([python(), '-I', str(folder / 'allowed.py'), '--check'], capture_output=True, text=True,
+                          encoding='utf-8', timeout=60)
+
+
+def table_row(version: str = '2.2.5') -> dict:
+    """The committed type table's row for `version`, read from the file itself."""
+    table = tomllib.loads((BRIDGE / 'tables' / 'opencode.toml').read_text(encoding='utf-8'))
+    return next(row for row in table['version'] if row['opencode'] == version)
+
+
+def record(row: dict, adapter_digest: str, **changes) -> dict:
+    data = {'craft_collection_sha': CRAFT, 'plugin': row['plugin'], 'plugin_version': row['plugin_version'],
+            'hooks_digest': row['hooks_digest'], 'opencode_version': '2.2.5',
+            'table_row': table_row(),
+            'adapter_digest': adapter_digest,
+            'counts': {'calls': 10, 'equal': 9, 'listed': 1, 'skip_file_tool': 0, 'skip_unreadable': 0,
+                       'skip_no_session': 0, 'skip_background': 0, 'skip_foreign_tool': 0},
+            'listed_rows': [{'command': 'x', 'direction': 'opencode denies', 'reason': 'two dialects'}],
+            'elapsed_s': 1.5, 'verdict': 'pass'}
+    data.update(changes)
+    return data
+
+
+def row(plugin: str, entry: str, digest: str) -> dict:
+    return {'entry': f'{plugin}/{entry}-pre', 'plugin': plugin, 'plugin_version': '1.0.0', 'hooks_digest': digest,
+            'event': 'PreToolUse', 'matcher': 'Bash|PowerShell', 'command': 'uv',
+            'args': ['run', '--no-project', '--', 'python', '${CLAUDE_PLUGIN_ROOT}/hooks/' + entry + '.py'],
+            'types': ['shell'], 'parity_record': f'{plugin}--{entry}-pre.json'}
+
+
+class Fixture:
+    """A copy of the bridge folder with an adapter file per name, two rows and their passing records."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.folder = tmp_path / 'bridge'
+        shutil.copytree(BRIDGE, self.folder, ignore=shutil.ignore_patterns('__pycache__'))
+        (self.folder / 'opencode').mkdir(exist_ok=True)
+        (self.folder / 'opencode' / 'index.js').write_text('// a stand-in plugin file\n', encoding='utf-8')
+        self.digest = c1_digest(self.folder, ADAPTER)
+        self.rows = [row('alpha', 'uv_enforce', '1' * 64), row('beta', 'series_guard', '2' * 64)]
+        self.records = {r['parity_record']: record(r, self.digest) for r in self.rows}
+
+    def write(self) -> Fixture:
+        write_list(self.folder / 'allowed' / 'opencode.toml', self.rows)
+        parity = self.folder / 'allowed' / 'parity'
+        if parity.exists():
+            shutil.rmtree(parity)
+        parity.mkdir(parents=True)
+        for name, data in self.records.items():
+            (parity / name).write_text(json.dumps(data, indent=2), encoding='utf-8')
+        return self
+
+
+def test_the_committed_list_is_empty_and_the_check_says_so():
+    done = subprocess.run([python(), '-B', '-m', 'toolframe.bridge.allowed', '--check'], cwd=REPO,
+                          capture_output=True, text=True, encoding='utf-8', timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert 'empty' in done.stdout
+
+
+def test_an_empty_list_in_a_copy_checks_0_with_its_adapter_file_absent(tmp_path):
+    folder = tmp_path / 'bridge'
+    shutil.copytree(BRIDGE, folder, ignore=shutil.ignore_patterns('__pycache__'))
+    assert not (folder / 'opencode' / 'index.js').exists()
+    done = check(folder)
+    assert done.returncode == 0 and 'empty' in done.stdout
+
+
+def test_a_consistent_fixture_checks_0(tmp_path):
+    done = check(Fixture(tmp_path).write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_the_adapter_digest_is_the_rule_over_the_listed_files(tmp_path):
+    fixture = Fixture(tmp_path)
+    from toolframe.bridge import allowed
+    assert allowed.adapter_digest(fixture.folder) == fixture.digest
+    assert tuple(allowed.ADAPTER_FILES) == tuple(ADAPTER)
+
+
+def fails(fixture: Fixture, *needles: str) -> str:
+    done = check(fixture.write().folder)
+    assert done.returncode != 0, done.stdout
+    for needle in needles:
+        assert needle in done.stdout + done.stderr, (needle, done.stdout)
+    return done.stdout
+
+
+def test_a_row_with_no_record_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    del fixture.records['beta--series_guard-pre.json']
+    fails(fixture, 'beta--series_guard-pre.json')
+
+
+def test_a_row_whose_record_did_not_pass_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.records['beta--series_guard-pre.json']['verdict'] = 'fail'
+    fails(fixture, 'beta--series_guard-pre.json')
+
+
+def test_a_row_whose_record_names_another_plugin_version_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.records['alpha--uv_enforce-pre.json']['plugin_version'] = '0.9.0'
+    fails(fixture, 'alpha', '0.9.0')
+
+
+def test_a_row_whose_record_names_another_hooks_digest_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.records['alpha--uv_enforce-pre.json']['hooks_digest'] = '3' * 64
+    fails(fixture, 'alpha', '3' * 64)
+
+
+@pytest.mark.parametrize('field, value', [('craft_collection_sha', 'b' * 40), ('opencode_version', '2.2.6'),
+                                          ('adapter_digest', 'c' * 64)])
+def test_rows_whose_records_disagree_fail(tmp_path, field, value):
+    fixture = Fixture(tmp_path)
+    fixture.records['beta--series_guard-pre.json'][field] = value
+    fails(fixture, field)
+
+
+def test_an_adapter_file_edited_after_the_records_fails(tmp_path):
+    fixture = Fixture(tmp_path).write()
+    with open(fixture.folder / 'payload.py', 'a', encoding='utf-8') as handle:
+        handle.write('# edited\n')
+    fails(fixture, 'adapter')
+
+
+def test_an_adapter_file_absent_makes_the_digest_unreadable_and_fails(tmp_path):
+    fixture = Fixture(tmp_path).write()
+    (fixture.folder / 'opencode' / 'index.js').unlink()
+    fails(fixture, 'opencode/index.js')
+
+
+def test_a_record_missing_a_fixed_field_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    del fixture.records['alpha--uv_enforce-pre.json']['counts']['skip_background']
+    fails(fixture, 'skip_background')
+
+
+def prompt_row(plugin: str, entry: str, digest: str) -> dict:
+    data = row(plugin, entry, digest)
+    data.update(entry=f'{plugin}/{entry}-prompt', event='UserPromptSubmit', matcher='', types=[],
+                parity_record=f'{plugin}--{entry}-prompt.json')
+    return data
+
+
+def with_prompt_row(fixture: Fixture) -> Fixture:
+    extra = prompt_row('beta', 'owner_acts_gate', '2' * 64)
+    fixture.rows.append(extra)
+    fixture.records[extra['parity_record']] = record(extra, fixture.digest)
+    return fixture
+
+
+def test_a_consistent_fixture_with_a_prompt_row_and_no_types_checks_0(tmp_path):
+    done = check(with_prompt_row(Fixture(tmp_path)).write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_row_naming_another_entry_s_record_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['parity_record'] = 'beta--series_guard-pre.json'
+    fails(fixture, 'alpha/uv_enforce-pre', 'alpha--uv_enforce-pre.json')
+
+
+@pytest.mark.parametrize('name', ['../alpha--uv_enforce-pre.json', 'sub/alpha--uv_enforce-pre.json'])
+def test_a_row_whose_record_is_not_a_plain_file_name_fails(tmp_path, name):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['parity_record'] = name
+    (fixture.folder / 'allowed' / 'sub').mkdir(parents=True, exist_ok=True)
+    (fixture.folder / 'allowed' / 'sub' / 'alpha--uv_enforce-pre.json').write_text(
+        json.dumps(fixture.records['alpha--uv_enforce-pre.json']), encoding='utf-8')
+    (fixture.folder / 'allowed' / 'alpha--uv_enforce-pre.json').write_text(
+        json.dumps(fixture.records['alpha--uv_enforce-pre.json']), encoding='utf-8')
+    fails(fixture, 'alpha/uv_enforce-pre', 'parity_record')
+
+
+def test_a_row_whose_entry_id_gives_a_record_name_outside_the_parity_folder_fails(tmp_path):
+    """An entry id with a backslash `..` names, on Windows, a record outside allowed/parity/; the check refuses it."""
+    fixture = Fixture(tmp_path)
+    outside = row('demo\\..\\..\\outside', 'gate', '4' * 64)
+    assert outside['entry'] == 'demo\\..\\..\\outside/gate-pre'
+    assert outside['parity_record'] == 'demo\\..\\..\\outside--gate-pre.json'
+    fixture.rows.append(outside)
+    fixture.write()
+    passing = record(outside, fixture.digest)
+    (fixture.folder / 'allowed' / 'parity' / outside['parity_record']).write_text(json.dumps(passing),
+                                                                                  encoding='utf-8')
+    if os.name == 'nt':
+        assert (fixture.folder / 'allowed' / 'outside--gate-pre.json').is_file()
+    done = check(fixture.folder)
+    assert done.returncode != 0, done.stdout
+    assert 'demo\\..\\..\\outside/gate-pre' in done.stdout, done.stdout
+    assert 'plain file name' in done.stdout, done.stdout
+
+
+@pytest.mark.parametrize('types', [[], ['Shell'], ['shell', 'file.modify'], [3]])
+def test_a_tool_row_whose_types_are_not_profiles_of_the_table_fails(tmp_path, types):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['types'] = types
+    fails(fixture, 'alpha/uv_enforce-pre', 'types')
+
+
+def test_a_prompt_row_with_types_fails(tmp_path):
+    fixture = with_prompt_row(Fixture(tmp_path))
+    fixture.rows[-1]['types'] = ['shell']
+    fails(fixture, 'beta/owner_acts_gate-prompt', 'types')
+
+
+def test_a_row_whose_types_are_not_a_list_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['types'] = 'shell'
+    fails(fixture, 'types')
+
+
+def test_a_record_whose_table_row_is_not_the_table_s_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    changed = table_row()
+    changed['known'] = [name for name in changed['known'] if name != 'read']
+    fixture.records['alpha--uv_enforce-pre.json']['table_row'] = changed
+    fails(fixture, 'alpha/uv_enforce-pre', 'table_row')
+
+
+def test_records_that_name_the_table_row_by_its_version_check_0(tmp_path):
+    fixture = Fixture(tmp_path)
+    for data in fixture.records.values():
+        data['table_row'] = '2.2.5'
+    done = check(fixture.write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_list_with_a_prompt_row_whose_records_name_the_table_row_by_its_version_checks_0(tmp_path):
+    fixture = with_prompt_row(Fixture(tmp_path))
+    for data in fixture.records.values():
+        data['table_row'] = '2.2.5'
+    done = check(fixture.write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize('value', ['2.2.6', '', None, 225, ['2.2.5'], {'opencode': '2.2.5'}])
+def test_a_record_whose_table_row_names_no_row_of_its_version_fails(tmp_path, value):
+    fixture = Fixture(tmp_path)
+    fixture.records['alpha--uv_enforce-pre.json']['table_row'] = value
+    fails(fixture, 'alpha/uv_enforce-pre', 'table_row')
+
+
+def test_records_of_a_version_with_no_table_row_fail(tmp_path):
+    fixture = Fixture(tmp_path)
+    for data in fixture.records.values():
+        data['opencode_version'] = '9.9.9'
+    fails(fixture, '9.9.9')
+
+
+def test_a_crlf_copy_of_the_adapter_files_keeps_the_digest(tmp_path):
+    fixture = Fixture(tmp_path).write()
+    for name in ADAPTER:
+        path = fixture.folder / name
+        path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+    done = check(fixture.folder)
+    assert done.returncode == 0, done.stdout

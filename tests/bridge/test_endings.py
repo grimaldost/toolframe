@@ -1,0 +1,370 @@
+"""How the runner reads each entry's ending, runs the listed entries at once, and decides a `pre` call."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+
+import pytest
+
+from tests.bridge.helpers import Bridge, envelope, make_plugin, recording, rows_for, shell_event, standin
+
+TAG = '[toolframe bridge]'
+
+
+def one_entry_bridge(tmp_path, entry: dict, event: str = 'PreToolUse', **options) -> Bridge:
+    root = make_plugin(tmp_path / 'roots', 'demo', {event: [{'matcher': 'Bash|PowerShell', 'hooks': [entry]}]})
+    return Bridge(tmp_path, [root], rows_for(root), **options)
+
+
+def ending(answer: dict) -> dict:
+    assert len(answer['entries']) == 1, answer
+    return answer['entries'][0]
+
+
+def test_exit_2_is_a_deny_with_its_stderr_as_the_reason(tmp_path):
+    bridge = one_entry_bridge(tmp_path, standin('gate', '--exit', '2', '--stderr', 'no pip here'))
+    answer = bridge.pre('pip install requests')
+    assert ending(answer)['ending'] == 'deny'
+    assert ending(answer)['exit_code'] == 2
+    assert ending(answer)['reason'] == 'no pip here'
+    assert answer['decision'] == 'deny'
+    assert 'no pip here' in answer['reasons']
+
+
+def test_exit_0_with_a_deny_decision_is_a_deny_with_its_reason(tmp_path):
+    out = json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                             'permissionDecisionReason': 'governed act'}})
+    answer = one_entry_bridge(tmp_path, standin('gate', '--stdout', out)).pre('claude plugin update a@b')
+    assert ending(answer)['ending'] == 'deny'
+    assert ending(answer)['reason'] == 'governed act'
+    assert answer['decision'] == 'deny' and answer['reasons'] == ['governed act']
+
+
+def test_exit_0_with_decision_block_is_a_deny_with_its_reason(tmp_path):
+    out = json.dumps({'decision': 'block', 'reason': 'blocked here'})
+    answer = one_entry_bridge(tmp_path, standin('gate', '--stdout', out)).pre('echo x')
+    assert ending(answer)['ending'] == 'deny'
+    assert answer['decision'] == 'deny' and answer['reasons'] == ['blocked here']
+
+
+def test_ask_is_reported_as_ask_and_decided_as_a_deny_that_says_so(tmp_path):
+    out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'ask', 'permissionDecisionReason': 'sure?'}})
+    answer = one_entry_bridge(tmp_path, standin('gate', '--stdout', out)).pre('echo x')
+    assert ending(answer)['ending'] == 'ask'
+    assert answer['decision'] == 'deny'
+    [reason] = answer['reasons']
+    assert 'sure?' in reason and 'ask' in reason
+
+
+@pytest.mark.parametrize('stdout', [
+    json.dumps({'hookSpecificOutput': {'permissionDecision': 'allow'}}),
+    json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse'}}),
+    '',
+    'plain words, not JSON',
+    '[1, 2]',
+])
+def test_exit_0_with_allow_no_decision_empty_or_non_json_stdout_is_no_opinion(tmp_path, stdout):
+    bridge = one_entry_bridge(tmp_path, standin('gate', '--stdout', stdout))
+    answer = bridge.pre('echo x')
+    assert ending(answer)['ending'] == 'no-opinion'
+    assert ending(answer)['exit_code'] == 0
+    assert answer['decision'] == 'none' and answer['reasons'] == []
+    [line] = [line for line in bridge.log() if line['command'] == 'pre']
+    assert line['entries'][0]['ending'] == 'no-opinion'
+
+
+def test_another_exit_code_is_a_failure_that_refuses_the_call_naming_the_entry(tmp_path):
+    answer = one_entry_bridge(tmp_path, standin('gate', '--exit', '1', '--stderr', 'boom')).pre('echo x')
+    assert ending(answer)['ending'] == 'failure'
+    assert ending(answer)['cause'] == 'exit' and ending(answer)['exit_code'] == 1
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['failure']
+    [reason] = answer['reasons']
+    assert reason.startswith(TAG) and 'demo/gate-pre' in reason
+
+
+def test_a_start_failure_refuses_the_call_naming_the_entry(tmp_path):
+    entry = {'type': 'command', 'command': str(tmp_path / 'missing' / 'no-such-program.exe'), 'args': ['x']}
+    answer = one_entry_bridge(tmp_path, entry).pre('echo x')
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'start'
+    assert ending(answer)['exit_code'] is None
+    assert answer['decision'] == 'deny'
+    assert answer['reasons'][0].startswith(TAG) and 'demo/no-such-program-pre' in answer['reasons'][0]
+
+
+def test_a_command_not_on_the_path_is_a_start_failure(tmp_path):
+    entry = {'type': 'command', 'command': 'toolframe-no-such-command', 'args': []}
+    answer = one_entry_bridge(tmp_path, entry).pre('echo x')
+    assert ending(answer)['cause'] == 'start'
+    assert answer['decision'] == 'deny'
+
+
+NO_CWD_SEARCH = 'NoDefaultCurrentDirectoryInExePath'
+
+
+def command_file(folder, name: str, code: int, stderr: str = '') -> None:
+    """A command `name` in `folder` that writes `stderr` and exits `code`: a .cmd on Windows, a shell script elsewhere."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == 'nt':
+        lines = ([f'@echo {stderr} 1>&2'] if stderr else []) + [f'@exit /b {code}']
+        (folder / f'{name}.cmd').write_text('\r\n'.join(lines) + '\r\n', encoding='ascii')
+    else:
+        path = folder / name
+        path.write_text('#!/bin/sh\n' + (f'echo {stderr} >&2\n' if stderr else '') + f'exit {code}\n',
+                        encoding='ascii')
+        path.chmod(0o755)
+
+
+def name_on_path_bridge(tmp_path, path_value: str) -> tuple[Bridge, dict]:
+    entry = {'type': 'command', 'command': 'tfgate', 'args': ['x']}
+    bridge = one_entry_bridge(tmp_path, entry)
+    env = {'PATH': path_value}
+    return bridge, env
+
+
+def test_a_command_in_the_runner_s_working_folder_never_replaces_the_one_on_the_path(tmp_path):
+    # A file the agent could write in the folder the runner runs in must not stand in for a listed entry's command.
+    # The runner and its entries run in the agent's folder, where the agent can write.
+    command_file(tmp_path / 'bin', 'tfgate', 2, 'the real gate denies')
+    bridge, env = name_on_path_bridge(tmp_path, str(tmp_path / 'bin') + os.pathsep + os.environ.get('PATH', ''))
+    command_file(bridge.work, 'tfgate', 0)
+    answer = bridge.run('pre', env, envelope(shell_event('echo x'), bridge.work), cwd=bridge.work,
+                        env_drop=(NO_CWD_SEARCH,))[0]
+    assert ending(answer)['ending'] == 'deny', answer
+    assert answer['decision'] == 'deny' and answer['reasons'] == ['the real gate denies']
+
+
+def test_a_relative_path_element_is_never_searched(tmp_path):
+    bridge, env = name_on_path_bridge(tmp_path, os.pathsep.join(['.', 'sub', '', os.environ.get('PATH', '')]))
+    command_file(bridge.work, 'tfgate', 0)
+    command_file(bridge.work / 'sub', 'tfgate', 0)
+    answer = bridge.run('pre', env, envelope(shell_event('echo x'), bridge.work), cwd=bridge.work,
+                        env_drop=(NO_CWD_SEARCH,))[0]
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'start', answer
+    assert answer['decision'] == 'deny' and answer['reasons'][0].startswith(TAG)
+
+
+def test_a_command_with_a_relative_folder_is_a_start_failure(tmp_path):
+    entry = {'type': 'command', 'command': 'sub/tfgate' + ('.cmd' if os.name == 'nt' else ''), 'args': ['x']}
+    bridge = one_entry_bridge(tmp_path, entry)
+    command_file(bridge.work / 'sub', 'tfgate', 0)
+    answer = bridge.run('pre', None, envelope(shell_event('echo x'), bridge.work), cwd=bridge.work,
+                        env_drop=(NO_CWD_SEARCH,))[0]
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'start', answer
+
+
+def test_an_entry_with_no_args_is_a_start_failure_and_never_runs_through_a_shell(tmp_path):
+    marker = tmp_path / 'ran.txt'
+    entry = {'type': 'command', 'command': f'echo ran > "{marker}"'}
+    answer = one_entry_bridge(tmp_path, entry).pre('echo x')
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'start', answer
+    assert answer['decision'] == 'deny' and answer['reasons'][0].startswith(TAG)
+    assert not marker.exists()
+
+
+def test_every_entry_runs_with_the_current_folder_kept_out_of_its_command_search(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    bridge.run('pre', None, envelope(shell_event('echo x'), bridge.work), env_drop=(NO_CWD_SEARCH,))
+    [seen] = bridge.recorded('demo', 'gate')
+    assert seen['env'][NO_CWD_SEARCH] == '1'
+
+
+def test_a_timeout_is_a_failure_that_refuses_the_call(tmp_path):
+    bridge = one_entry_bridge(tmp_path, standin('slow', '--sleep', '20', timeout=1))
+    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout'
+    assert answer['decision'] == 'deny'
+    assert answer['reasons'][0].startswith(TAG) and 'demo/slow-pre' in answer['reasons'][0]
+    assert elapsed < 10
+
+
+def test_an_entry_that_never_reads_a_large_payload_still_times_out(tmp_path):
+    # A payload larger than the pipe's buffer, sent to an entry that does not read it, must not hold the runner
+    # past the entry's own timeout.
+    bridge = one_entry_bridge(tmp_path, standin('deaf', '--no-stdin', '--sleep', '20', timeout=1))
+    command = 'echo ' + 'x' * (1200 * 1024)
+    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event(command), bridge.work), timeout=60)
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
+    assert answer['decision'] == 'deny'
+    assert elapsed < 15, elapsed
+
+
+def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path):
+    # The entry prints a deny and exits 0, but a process it started keeps its stdout open: what it printed cannot be
+    # read whole, so the entry has not decided, and the call is refused rather than let through.
+    marker = tmp_path / 'descendant-lived.txt'
+    out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': 'no'}})
+    bridge = one_entry_bridge(tmp_path, standin('gate', '--stdout', out, '--hold-stdout', '8',
+                                                '--hold-marker', str(marker)))
+    started = time.monotonic()
+    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
+    assert ending(answer)['ending'] == 'failure', answer
+    assert ending(answer)['cause'] == 'exit'
+    assert 'did not close' in ending(answer)['reason']
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(TAG) and 'demo/gate-pre' in answer['reasons'][0]
+    assert elapsed < 7, elapsed
+    time.sleep(max(0.0, 11 - (time.monotonic() - started)))
+    assert not marker.exists(), 'the descendant holding the output was not killed'
+
+
+def test_every_listed_entry_runs_and_every_deny_reason_is_given(tmp_path):
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [standin('first', '--exit', '2', '--stderr', 'one'),
+                                                         standin('second', '--exit', '2', '--stderr', 'two')]}]}
+    root = make_plugin(tmp_path / 'roots', 'demo', hooks)
+    answer = Bridge(tmp_path, [root], rows_for(root)).pre('echo x')
+    assert sorted(e['entry'] for e in answer['entries']) == ['demo/first-pre', 'demo/second-pre']
+    assert sorted(answer['reasons']) == ['one', 'two']
+
+
+def test_two_entries_that_each_sleep_one_second_end_in_under_1_8_seconds(tmp_path):
+    """Load-sensitive: the bound includes the runner's start, two digests and two interpreter starts, so a CPU
+    frequency cap, a scan of the new files or another run sharing the machine can push it past 1.8 s. Run the suite
+    alone; the start-time check below tells serial running (starts a second apart) from a slow machine."""
+    if not os.environ.get('TOOLFRAME_PYTHON'):
+        pytest.skip('TOOLFRAME_PYTHON is not set: the timing test runs the stand-ins under the exact interpreter')
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [recording('sleep_a', '--sleep', '1')]},
+                            {'matcher': 'Bash', 'hooks': [recording('sleep_b', '--sleep', '1')]}]}
+    root = make_plugin(tmp_path / 'roots', 'demo', hooks)
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge.run('pre', envelope_data=envelope(shell_event('echo warm'), bridge.work))
+    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
+    assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion']
+    assert all(e['ms'] >= 1000 for e in answer['entries'])
+    starts = [bridge.recorded('demo', name)[-1]['started'] for name in ('sleep_a', 'sleep_b')]
+    assert abs(starts[0] - starts[1]) < 0.5, starts
+    assert elapsed < 1.8, elapsed
+
+
+def test_entries_get_the_plugin_root_and_data_folder_expanded_and_in_their_environment(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    bridge.pre('echo x')
+    [seen] = bridge.recorded('demo', 'gate')
+    root = str(tmp_path / 'roots' / 'demo')
+    data = str(bridge.data / 'plugins' / 'demo')
+    assert os.path.normcase(seen['env']['CLAUDE_PLUGIN_ROOT']) == os.path.normcase(root)
+    assert os.path.normcase(seen['env']['CLAUDE_PLUGIN_DATA']) == os.path.normcase(data)
+    assert seen['argv'][1].replace('\\', '/').endswith('/plugins/demo/gate.jsonl')
+
+
+def test_entries_match_by_the_row_s_types_never_by_the_matcher(tmp_path):
+    # The matcher names Claude Code's tools; opencode's `shell` call still runs the entry its row types `shell`.
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    bridge.pre('echo x', tool='shell')
+    assert len(bridge.recorded('demo', 'gate')) == 1
+
+
+def test_a_known_tool_with_no_watched_type_runs_no_entry(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    answer = bridge.pre('x', tool='read')
+    assert answer['decision'] == 'none' and answer['entries'] == []
+    assert bridge.recorded('demo', 'gate') == []
+    [line] = [line for line in bridge.log() if line['command'] == 'pre']
+    assert line['tool'] == 'read' and line['type'] is None
+
+
+def test_post_reports_the_endings_and_never_decides(tmp_path):
+    bridge = one_entry_bridge(tmp_path, standin('record_pr', '--exit', '2', '--stderr', 'late'), event='PostToolUse')
+    answer = bridge.post('gh pr create')
+    assert 'decision' not in answer
+    assert ending(answer)['ending'] == 'deny'
+    assert answer['clean'] is False
+
+
+def test_post_is_clean_when_every_listed_entry_ran_and_exited_0(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('record_pr'), event='PostToolUse')
+    answer = bridge.post('gh pr create', output='https://github.com/o/r/pull/1')
+    assert answer['clean'] is True
+    [seen] = bridge.recorded('demo', 'record_pr')
+    assert seen['payload']['hook_event_name'] == 'PostToolUse'
+
+
+def test_post_with_a_failing_entry_is_not_clean_and_refuses_nothing(tmp_path):
+    bridge = one_entry_bridge(tmp_path, standin('record_pr', '--exit', '1'), event='PostToolUse')
+    answer = bridge.post('gh pr create')
+    assert answer['clean'] is False and ending(answer)['ending'] == 'failure'
+    assert set(answer) == {'entries', 'clean'}
+
+
+BAD_TOOL_EVENTS = {
+    'event-missing': ...,
+    'event-null': None,
+    'event-a-string': 'shell',
+    'event-a-list': [{'tool': 'shell'}],
+    'tool-missing': {'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+    'tool-null': {'tool': None, 'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+    'tool-a-number': {'tool': 3, 'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+    'tool-empty': {'tool': '', 'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+}
+
+
+def bad_envelope(bridge: Bridge, event) -> dict:
+    data = envelope(shell_event('echo x'), bridge.work)
+    if event is ...:
+        del data['event']
+    else:
+        data['event'] = event
+    return data
+
+
+@pytest.mark.parametrize('shape', BAD_TOOL_EVENTS)
+def test_pre_refuses_an_envelope_whose_event_or_tool_cannot_be_read(tmp_path, shape):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    answer = bridge.run('pre', envelope_data=bad_envelope(bridge, BAD_TOOL_EVENTS[shape]))[0]
+    assert answer['decision'] == 'deny', answer
+    assert answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(f'{TAG} the envelope'), answer
+    assert bridge.recorded('demo', 'gate') == []
+    [line] = [line for line in bridge.log() if line['command'] == 'pre']
+    assert line['decision'] == 'deny' and line['refusals'] == ['failure']
+
+
+@pytest.mark.parametrize('shape', BAD_TOOL_EVENTS)
+def test_post_refuses_an_envelope_whose_event_or_tool_cannot_be_read(tmp_path, shape):
+    bridge = one_entry_bridge(tmp_path, recording('record_pr'), event='PostToolUse')
+    answer = bridge.run('post', envelope_data=bad_envelope(bridge, BAD_TOOL_EVENTS[shape]))[0]
+    assert answer['clean'] is False and answer['entries'] == [], answer
+    assert answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(f'{TAG} the envelope'), answer
+    assert bridge.recorded('demo', 'record_pr') == []
+
+
+BAD_SHELL_INPUTS = {
+    'command-missing': {'workdir': 'sub'},
+    'command-a-list': {'command': ['echo', 'x']},
+    'command-a-number': {'command': 3},
+    'command-null': {'command': None},
+    'input-a-string': 'echo x',
+    'input-missing': ...,
+}
+
+
+@pytest.mark.parametrize('shape', BAD_SHELL_INPUTS)
+def test_pre_refuses_a_shell_call_whose_command_cannot_be_read(tmp_path, shape):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    event = shell_event('echo x')
+    if BAD_SHELL_INPUTS[shape] is ...:
+        del event['input']
+    else:
+        event['input'] = BAD_SHELL_INPUTS[shape]
+    answer = bridge.run('pre', envelope_data=envelope(event, bridge.work))[0]
+    assert answer['decision'] == 'deny', answer
+    assert answer['reasons'] == [f"{TAG} the shell call's command cannot be read"]
+    assert answer['refusals'] == ['failure']
+    assert bridge.recorded('demo', 'gate') == []
+
+
+def test_a_well_formed_pre_for_a_known_unwatched_tool_still_answers_none(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    answer = bridge.pre('x', tool='read')
+    assert answer == {'decision': 'none', 'reasons': [], 'entries': [], 'refusals': []}
+
+
+def test_a_malformed_envelope_is_answered_with_a_refusal_not_a_crash(tmp_path):
+    bridge = one_entry_bridge(tmp_path, standin('gate'))
+    done = subprocess.run(bridge.argv('pre'), input='not json', capture_output=True, text=True, encoding='utf-8')
+    assert done.returncode == 0, done.stderr
+    answer = json.loads(done.stdout)
+    assert answer['decision'] == 'deny' and answer['reasons'][0].startswith(TAG)
