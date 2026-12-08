@@ -10,7 +10,8 @@ The facts, each one probe id `<prefix>-<fact>`, in this order:
   of double quotes, whether a root-session message the person did not type fires the hook, and whether opencode waits
   for the hook before the model request;
 - `subagent-parent`: `ctx.session.get` of a subagent's session, its `parentID`, and the time the lookup takes;
-- `version-and-tools`: how a plugin reads the running opencode's version, and the tools it offers;
+- `version-and-tools`: how a plugin reads the running opencode's version, and the tools it offers in a test home
+  whose Code Mode is off (`CODE_MODE_OFF`), with the list a home with Code Mode on offers kept apart;
 - `shell-key`: the program `shell.create.before` names for a `shell` call and a `bash` call under the config key
   `shell` (a pwsh path, a Git Bash path; the test home's global config, a project's `.opencode/opencode.jsonc`) and
   under `SHELL` set to Git Bash, and how a plugin reads those inputs;
@@ -20,6 +21,23 @@ The facts, each one probe id `<prefix>-<fact>`, in this order:
 Only `echo toolframe-probe`, `exit 0` and `exit 3` run; the facts plugin denies any other shell call and rewrites any
 other shell command to `exit 0` in `shell.create.before`. The error ending is a `workdir` that does not exist, which
 opencode refuses before any program starts.
+
+Each payload file's `hook_event` names the kind of object its `payload` holds:
+
+- `execute.before`: the event of opencode's `execute.before` hook, as it came (`shell-workdir-*`,
+  `subagent-parent-child-call`);
+- `execute.after`: the event of opencode's `execute.after` hook, as it came (`execute-after-*`);
+- `shell.create.before`: the event of the shell domain's `create.before` hook, as it came, before the plugin's
+  rewrite (`shell-key-*`);
+- `session prompt`: the event of the session's `prompt` hook, as it came (`prompt-event-*`);
+- `plugin setup`: not an event but an object the recorder composes from what the plugin read at setup and from its
+  hooks: `ctx.app`, the context's keys, `ctx.tool.list()`, and the tools the session's `context` hook named
+  (`version-and-tools-context`);
+- `PreToolUse`: Claude Code's PreToolUse hook payload, as it came (`claude-cwd-*`).
+
+`prompt-event-child.json` holds the subagent's prompt event, which the same session as the typed prompt recorded:
+its `record` is the typed prompt's, `p2-prompt-event--1`, whose `subcase` is `typed`, while the file's own
+`subcase`, `child`, names the event it holds, so that the two prompt events of one record get two files.
 """
 
 from __future__ import annotations
@@ -56,6 +74,28 @@ SHELL_KEY_CONFIGS = (
     ('env-gitbash', 'env', 'gitbash'),
 )
 SHELL_KEY_TOOLS = ('shell', 'bash')
+# How a plugin can read the resolved `shell` key: it cannot, since the plugin context has no config domain. The
+# facts plugin parsed these two files itself, the only sources measured; the rest were not measured.
+SHELL_KEY_RESOLUTION = 'not-readable'
+SHELL_KEY_SOURCES_READ = (
+    'OPENCODE_CONFIG_DIR/opencode.jsonc (the test home global config), parsed by the plugin as plain JSON',
+    '<ctx.location.directory>/.opencode/opencode.jsonc (the project config), parsed by the plugin as plain JSON',
+)
+SHELL_KEY_SOURCES_NOT_MEASURED = (
+    'opencode.json (global and project), beside or instead of opencode.jsonc',
+    'the XDG config folder (XDG_CONFIG_HOME/opencode)',
+    'a config file named by OPENCODE_CONFIG',
+    'config content given in OPENCODE_CONFIG_CONTENT',
+    'JSONC syntax in a config file: comments and trailing commas',
+    'precedence when the global key, the project key and SHELL are set together',
+)
+# Code Mode's `execute` tool switched off as harness-kit's homes switch it: a `permissions` rule at the end of the
+# permissions, which keeps the tool from being offered, and a `tool.use` deny among the policies.
+CODE_MODE_OFF = {
+    'permissions': [{'action': 'execute', 'resource': '*', 'effect': 'deny'}],
+    'policies': [{'action': 'tool.use', 'resource': 'execute:*', 'effect': 'deny'}],
+}
+CODE_MODE_ON = 'no permissions rule and no policy for execute: the test home configuration of the other facts'
 PROMPT_WAIT_MS = 2000
 # What marks a root-session message the person did not type, in the request that carries it: the notice of a
 # background shell's end, and the summary request of a compaction.

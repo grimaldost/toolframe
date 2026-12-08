@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -482,6 +483,301 @@ def test_the_claude_recording_of_a_command_is_the_first_of_its_event():
     assert claude_run.pick(events, 'PostToolUse', 'echo toolframe-probe') is None
 
 
+# ---- the drivers' record logic, fed canned sessions (events plus a stub log)
+
+
+def canned_driver(kind: str):
+    """A driver of the facts (`opencode` or `claude`) that runs nothing and writes nothing: it keeps each payload
+    file and each record it would write."""
+    from probes.recorder.claude_facts import run as claude_run
+    from probes.recorder.opencode_facts import run as facts_run
+
+    base = claude_run.ClaudeFacts if kind == 'claude' else facts_run.Facts
+
+    class Driver(base):
+        def __init__(self) -> None:
+            self.prefix = 'p2'
+            self.payload_files: list[dict] = []
+            self.records: list[dict] = []
+            self.verdicts: list[str] = []
+
+        def version(self, harness: str) -> str:
+            return '2.1.316' if harness == 'claude' else '2.2.5'
+
+        def rel(self, path: Path) -> str:
+            return Path(path).name
+
+        def scrub(self, item, **_):
+            return lambda value: value
+
+        def write_payload(self, harness, fact, subcase, probe, rep, payload, scrub, **extra):
+            self.payload_files.append({'fact': fact, 'subcase': subcase, 'rep': rep, 'payload': payload, **extra})
+            return f'probes/payloads/{fact}-{subcase}.json'
+
+        def write_record(self, item, **fields):
+            self.records.append(fields)
+            return 'pass'
+
+    return Driver()
+
+
+WORK = Path('C:/probe/run/session/work')
+SHELL_TOOLS_OFFERED = ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch',
+                       'websearch', 'write']
+
+
+def canned_item(events: list, results: dict | None = None, *, harness: str = 'opencode', context: dict | None = None,
+                offered: list | None = None, claude_events: list = (), debug: dict | None = None) -> dict:
+    """A session as a driver reads it after its launch: the events in the order the plugin wrote them, and a stub
+    log whose one request carries `results` (call id: tool result text) and offers `offered`."""
+    from probes import stub_model
+
+    wire = 'anthropic' if harness == 'claude' else 'chat'
+    messages: list = [{'role': 'user', 'content': f'{stub_model.token("main")} Run the scripted tool calls.'}]
+    for call, text in (results or {}).items():
+        if wire == 'chat':
+            messages.append({'role': 'tool', 'tool_call_id': call, 'content': text})
+        else:
+            messages.append({'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': call,
+                                                          'content': text, 'is_error': False}]})
+    body = {'messages': messages, 'tools': [{'type': 'function', 'function': {'name': n}} for n in offered or []]}
+    log = [{'t': 1.0, 'kind': 'POST', 'path': '/v1/chat/completions', 'conversation': 'main', 'body': body}]
+    session = SimpleNamespace(harness=harness, workdir=WORK)
+    return {'opened': SimpleNamespace(wire=wire, session=session), 'session': session, 'log': log,
+            'events': [(Path(f'{1000 + i}-{i + 1:04d}-{kind}.json'), kind, data) for i, (kind, data) in
+                       enumerate(events)],
+            'context': context if context is not None else {'directory': str(WORK)}, 'problems': [],
+            'evidence': {'stub_log': 'stub.jsonl'},
+            'claude_events': list(claude_events), 'debug': debug or {'cwd': [], 'skills': []}}
+
+
+def before(call: str, tool: str = 'shell', **input_: str) -> tuple[str, dict]:
+    return 'execute.before', {'tool': tool, 'sessionID': 'ses_root', 'agent': 'build', 'messageID': 'msg_1',
+                              'id': call, 'input': {'command': 'echo toolframe-probe', **input_}}
+
+
+def create(shell: str, cwd: str = str(WORK), command: str = 'echo toolframe-probe') -> tuple[str, dict]:
+    return 'shell.create.before', {'command': command, 'cwd': cwd, 'timeout': 120000, 'shell': shell, 'env': {}}
+
+
+def after(call: str | None, command: str = 'echo toolframe-probe', exit_code: int | None = 0, tool: str = 'shell',
+          **extra) -> tuple[str, dict]:
+    event = {'tool': tool, 'sessionID': 'ses_root', 'agent': 'build', 'messageID': 'msg_1',
+             'input': {'command': command}, 'status': 'completed',
+             'result': {'output': {'exit': exit_code, 'output': ''}, 'metadata': {'exit': exit_code}}, **extra}
+    if call is not None:
+        event['id'] = call
+    if exit_code is None:
+        event.update(status='error', error={'_tag': 'Tool.Error', 'error': {}})
+        del event['result']
+    return 'execute.after', event
+
+
+PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+BASH = 'C:\\Program Files\\Git\\bin\\bash.exe'
+
+
+def test_a_claude_cwd_record_that_does_not_count_writes_no_payload_file():
+    driver = canned_driver('claude')
+    reset = f'Shell cwd was reset to {WORK}'
+    events = [(Path('1-PreToolUse.json'), dict(claude_event('cd sub'), cwd=str(WORK))),
+              (Path('2-PostToolUse.json'), dict(claude_event('cd sub', event='PostToolUse'), cwd=str(WORK))),
+              (Path('3-PreToolUse.json'), dict(claude_event('echo toolframe-probe'), cwd=str(WORK),
+                                               tool_use_id='toolu_tf_main_1'))]
+    item = canned_item([], {'toolu_tf_main_0': reset, 'toolu_tf_main_1': 'toolframe-probe'}, harness='claude',
+                       claude_events=events)
+    driver.record_claude_cwd(item, 1, 'cd-alone', 'cd sub')
+    (rec,) = driver.records
+    assert rec['fields']['cwd_after_cd'] == 'reset' and rec['inconclusive'] and not rec['reasons']
+    assert driver.payload_files == [] and rec['fields']['payload_file'] is None
+    # A record that counts still writes its payload file.
+    moved = [(p, dict(d, cwd=str(WORK / 'sub')) if d['tool_input']['command'] == 'echo toolframe-probe' else d)
+             for p, d in events]
+    item = canned_item([], {'toolu_tf_main_0': '', 'toolu_tf_main_1': 'toolframe-probe'}, harness='claude',
+                       claude_events=moved)
+    driver.record_claude_cwd(item, 2, 'cd-alone', 'cd sub')
+    assert driver.records[1]['fields']['cwd_after_cd'] == 'moved' and not driver.records[1]['inconclusive']
+    assert [p['subcase'] for p in driver.payload_files] == ['cd-alone']
+
+
+def shell_key_item(events: list) -> dict:
+    return canned_item(events, {'call_tf_main_0': 'toolframe-probe', 'call_tf_main_1': 'toolframe-probe'},
+                       context={'directory': str(WORK), 'env_shell': None, 'ctx_keys': ['app', 'tool', 'session'],
+                                'shell_key': {'global': PWSH, 'project': None}})
+
+
+def test_a_shell_key_record_says_the_resolved_key_is_not_readable_and_names_the_sources_read_and_not_measured():
+    driver = canned_driver('opencode')
+    events = [before('call_tf_main_0'), create(PWSH), after('call_tf_main_0'),
+              before('call_tf_main_1', tool='bash'), create(PWSH), after('call_tf_main_1', tool='bash')]
+    driver.record_shell_key(shell_key_item(events), 0, 'global-pwsh', 'global', PWSH)
+    for rec in driver.records:
+        fields = rec['fields']
+        assert fields['program'] == PWSH
+        assert fields['shell_key_resolution'] == 'not-readable'
+        assert fields['sources_read'] == list(opencode_facts.SHELL_KEY_SOURCES_READ)
+        assert len(fields['sources_read']) == 2
+        assert any('OPENCODE_CONFIG_DIR' in s for s in fields['sources_read'])
+        assert any('.opencode/opencode.jsonc' in s for s in fields['sources_read'])
+        text = ' '.join(fields['sources_not_measured'])
+        for named in ('opencode.json ', 'XDG', 'OPENCODE_CONFIG ', 'OPENCODE_CONFIG_CONTENT', 'comments',
+                      'trailing commas', 'precedence'):
+            assert named in text + ' ', named
+
+
+def test_a_shell_key_call_s_create_event_is_the_one_after_its_execute_before_never_the_one_at_its_index():
+    driver = canned_driver('opencode')
+    # Out of order (the bash call's events come first) and an extra create.before that follows no recorded call.
+    events = [create('C:\\other\\extra.exe'),
+              before('call_tf_main_1', tool='bash'), create(BASH), after('call_tf_main_1', tool='bash'),
+              before('call_tf_main_0'), create(PWSH), after('call_tf_main_0')]
+    driver.record_shell_key(shell_key_item(events), 0, 'global-pwsh', 'global', PWSH)
+    shell_call, bash_call = driver.records
+    assert shell_call['subcase'] == 'global-pwsh-shell-call' and shell_call['fields']['program'] == PWSH
+    assert bash_call['subcase'] == 'global-pwsh-bash-call' and bash_call['fields']['program'] == BASH
+    assert shell_call['evidence']['recording'] == '1005-0006-shell.create.before.json'
+    assert bash_call['evidence']['recording'] == '1002-0003-shell.create.before.json'
+
+
+def test_a_create_event_two_waiting_calls_could_own_is_given_to_neither():
+    driver = canned_driver('opencode')
+    events = [before('call_tf_main_0'), before('call_tf_main_1', tool='bash'), create(PWSH), create(BASH),
+              after('call_tf_main_0'), after('call_tf_main_1', tool='bash')]
+    driver.record_shell_key(shell_key_item(events), 0, 'global-pwsh', 'global', PWSH)
+    for rec in driver.records:
+        assert rec['fields']['program'] is None
+        assert any('shell.create.before' in reason for reason in rec['reasons'])
+
+
+def test_an_execute_after_record_pairs_its_event_by_the_call_id_never_by_its_index():
+    driver = canned_driver('opencode')
+    events = [before('call_tf_main_0', command='exit 0'), before('call_tf_main_1', command='exit 3'),
+              before('call_tf_main_2', command='exit 0', workdir='missing'),
+              # Out of order, with an extra event of another tool and one of a call the stub did not make.
+              after('call_tf_main_2', command='exit 0', exit_code=None),
+              after('call_tf_main_9', command='exit 0'),
+              after('call_tf_main_x', tool='read'),
+              after('call_tf_main_1', command='exit 3', exit_code=3),
+              after('call_tf_main_0', command='exit 0', exit_code=0)]
+    item = canned_item(events, {'call_tf_main_0': '', 'call_tf_main_1': '', 'call_tf_main_2': 'error'})
+    driver.record_execute_after(item)
+    found = {rec['subcase']: rec for rec in driver.records}
+    assert [rec['reasons'] for rec in driver.records] == [[], [], []]
+    assert found['exit-0']['fields']['exit_code'] == 0 and found['exit-0']['fields']['status'] == 'completed'
+    assert found['exit-nonzero']['fields']['exit_code'] == 3
+    assert found['error']['fields']['status'] == 'error'
+    assert found['error']['fields']['exit_code_in_event'] is False
+    assert {rec['fields']['event_call_id'] for rec in driver.records} == {
+        'call_tf_main_0', 'call_tf_main_1', 'call_tf_main_2'}
+
+
+def workdir_item(events: list) -> tuple[dict, dict]:
+    given = {'workdir-absolute': str(WORK / 'sub-abs'), 'workdir-relative': 'sub-rel'}
+    missing = 'Working directory does not exist: ' + str(WORK / 'sub-missing').replace('\\', '\\\\') + '"'
+    item = canned_item(events, {'call_tf_main_0': 'toolframe-probe', 'call_tf_main_1': 'toolframe-probe',
+                                'call_tf_main_2': '{"error": "' + missing + '}'},
+                       context={'directory': str(WORK)})
+    return item, given
+
+
+def workdir_events(extra_first: list = ()) -> list:
+    return [*extra_first,
+            before('call_tf_main_0', workdir=str(WORK / 'sub-abs')), create(PWSH, cwd=str(WORK / 'sub-abs')),
+            after('call_tf_main_0'),
+            before('call_tf_main_1', workdir='sub-rel'), create(PWSH, cwd='sub-rel'), after('call_tf_main_1'),
+            before('call_tf_main_2', command='exit 0', workdir='sub-missing'),
+            after('call_tf_main_2', command='exit 0', exit_code=None)]
+
+
+def test_the_relative_workdir_record_says_the_agent_folder_equals_the_process_folder_in_this_run():
+    driver = canned_driver('opencode')
+    item, given = workdir_item(workdir_events())
+    driver.record_shell_workdir(item, given)
+    absolute, relative = driver.records
+    assert [absolute['reasons'], relative['reasons']] == [[], []]
+    assert relative['fields']['resolution_error_folder'] == str(WORK / 'sub-missing')
+    assert relative['fields']['relative_resolved_against'] == (
+        'agent folder (equal to the process working folder in this run)')
+    assert relative['fields']['runs_in'] == str(WORK / 'sub-rel')
+
+
+def test_a_workdir_call_s_create_event_is_the_one_after_its_execute_before():
+    driver = canned_driver('opencode')
+    # An extra create.before with the same cwd as the absolute call's, before that call's execute.before.
+    item, given = workdir_item(workdir_events([create(PWSH, cwd=str(WORK / 'sub-abs'))]))
+    driver.record_shell_workdir(item, given)
+    absolute, relative = driver.records
+    assert absolute['evidence']['shell_create_recording'] == '1002-0003-shell.create.before.json'
+    assert relative['evidence']['shell_create_recording'] == '1005-0006-shell.create.before.json'
+    assert [absolute['reasons'], relative['reasons']] == [[], []]
+
+
+def test_the_offered_tools_are_those_of_the_code_mode_off_home_and_the_code_mode_on_list_is_kept_apart():
+    driver = canned_driver('opencode')
+    context = {'directory': str(WORK), 'app': {'name': 'cli', 'version': '2.2.5', 'channel': 'latest'},
+               'ctx_keys': ['app', 'tool'], 'exec_path': 'C:/bin/opencode.exe'}
+    tools = ('tools', {'source': 'ctx.tool.list()', 'ids': ['shell', 'patch'], 'names': ['shell', 'patch']})
+    off = canned_item([tools, ('context.tools', {'tools': SHELL_TOOLS_OFFERED})], context=context,
+                      offered=SHELL_TOOLS_OFFERED)
+    on = canned_item([tools, ('context.tools', {'tools': SHELL_TOOLS_OFFERED + ['execute']})], context=context,
+                     offered=SHELL_TOOLS_OFFERED + ['execute'])
+    on['evidence'] = {'stub_log': 'on-stub.jsonl'}
+    driver.record_version_and_tools(off, code_mode_on=on)
+    (rec,) = driver.records
+    fields = rec['fields']
+    assert rec['reasons'] == []
+    assert fields['offered_tools'] == SHELL_TOOLS_OFFERED and 'execute' not in fields['offered_tools']
+    assert fields['offered_tools_code_mode_on'] == SHELL_TOOLS_OFFERED + ['execute']
+    assert fields['code_mode_off_setting'] == opencode_facts.CODE_MODE_OFF
+    assert 'execute' in json.dumps(fields['code_mode_off_setting'])
+    assert fields['version_readable'] == 'context'
+    assert rec['evidence']['code_mode_on_stub_log'] == 'on-stub.jsonl'
+
+
+def test_code_mode_is_switched_off_by_a_permissions_rule_and_a_tool_use_deny_of_execute():
+    assert opencode_facts.CODE_MODE_OFF == {
+        'permissions': [{'action': 'execute', 'resource': '*', 'effect': 'deny'}],
+        'policies': [{'action': 'tool.use', 'resource': 'execute:*', 'effect': 'deny'}],
+    }
+
+
+def test_a_record_naming_execute_among_the_offered_tools_of_the_code_mode_off_home_fails():
+    driver = canned_driver('opencode')
+    context = {'directory': str(WORK), 'app': {'name': 'cli', 'version': '2.2.5', 'channel': 'latest'}}
+    both = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED + ['execute'])
+    driver.record_version_and_tools(both, code_mode_on=both)
+    assert any('execute' in reason for reason in driver.records[0]['reasons'])
+
+
+def test_the_typed_prompt_is_the_root_session_s_even_when_the_subagent_s_prompt_came_first():
+    driver = canned_driver('opencode')
+    typed_text = '"[toolframe-conv:main] Run the scripted tool calls."'
+    events = [('prompt', {'sessionID': 'ses_child', 'messageID': 'msg_c', 'prompt': {'text': 'sub'}}),
+              ('prompt', {'sessionID': 'ses_root', 'messageID': 'msg_r', 'prompt': {'text': typed_text}}),
+              ('prompt.timing', {'sessionID': 'ses_root', 'messageID': 'msg_r', 'start': 500, 'end': 900}),
+              before('call_tf_main_0')]
+    item = canned_item(events)
+    driver.record_prompt_event(item)
+    (rec,) = driver.records
+    assert rec['fields']['prompt_text'] == typed_text and rec['fields']['quoted'] is True
+    assert rec['fields']['root_session_prompts'] == 1 and rec['fields']['child_prompts'] == ['sub']
+    assert rec['fields']['awaited_before_model'] == 'yes'
+
+
+def test_the_subagent_s_lookup_is_the_one_of_its_call_beside_other_lookups():
+    driver = canned_driver('opencode')
+    events = [before('call_tf_main_0', tool='subagent'),
+              ('lookup', {'sessionID': 'ses_root', 'id': 'call_tf_main_7', 'ms': 3, 'parentID': None}),
+              ('execute.before', dict(before('call_tf_sub_0')[1], sessionID='ses_child')),
+              ('lookup', {'sessionID': 'ses_child', 'id': 'call_tf_sub_0', 'ms': 0, 'parentID': 'ses_root'})]
+    item = canned_item(events, {'call_tf_sub_0': 'toolframe-probe'})
+    driver.record_subagent_parent(item)
+    (rec,) = driver.records
+    assert rec['reasons'] == []
+    assert rec['fields']['parent_id_found'] is True and rec['fields']['lookup_ms'] == 0
+    assert rec['fields']['child_session_id'] == 'ses_child'
+
+
 # ---- the committed payload files of the facts
 
 FACT_FOLDERS = {'opencode': REPO / 'probes' / 'payloads' / 'opencode-2.2.5-facts',
@@ -496,13 +792,30 @@ def fact_files() -> list[tuple[Path, dict]]:
 
 
 def test_the_payload_files_of_every_recorded_sub_case_are_committed():
+    """Every opencode sub-case has its file; a Claude Code sub-case has one only when its record counts."""
     want = {FACT_FOLDERS['opencode'] / opencode_facts.payload_name(fact, sub)
             for fact, sub in opencode_facts.expected_payloads('opencode')}
-    want |= {FACT_FOLDERS['claude'] / opencode_facts.payload_name(fact, sub)
-             for fact, sub in opencode_facts.expected_payloads('claude')}
+    may = {FACT_FOLDERS['claude'] / opencode_facts.payload_name(fact, sub)
+           for fact, sub in opencode_facts.expected_payloads('claude')}
     found = {path for path, _ in fact_files()}
     assert sorted(str(p) for p in want - found) == []
-    assert sorted(str(p) for p in found - want) == []
+    assert sorted(str(p) for p in found - want - may) == []
+
+
+def test_a_claude_payload_file_is_committed_only_for_a_record_that_counts():
+    for path, data in fact_files():
+        if path.parent == FACT_FOLDERS['claude']:
+            assert data.get('cwd_after_cd') in ('moved', 'start-folder'), path.name
+
+
+def test_the_facts_module_docstring_names_every_hook_event_of_the_payload_files():
+    doc = opencode_facts.__doc__
+    events = {data.get('hook_event') for _, data in fact_files()} | {'PreToolUse'}
+    assert None not in events
+    for event in sorted(events):
+        assert f'`{event}`' in doc, event
+    # The subagent's prompt file comes from the typed prompt's record, and the docstring says why.
+    assert '`prompt-event-child.json`' in doc
 
 
 def test_every_fact_payload_file_loads_and_names_its_record():

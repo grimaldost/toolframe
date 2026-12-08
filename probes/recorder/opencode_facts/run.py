@@ -71,6 +71,58 @@ def of_kind(events: list[tuple[Path, str, Any]], kind: str) -> list[tuple[Path, 
     return [(path, data) for path, k, data in events if k == kind and isinstance(data, dict)]
 
 
+SHELL_TOOLS = ('shell', 'bash')
+
+
+def creates_by_call(events: list[tuple[Path, str, Any]]) -> dict[str, tuple[Path, dict] | None]:
+    """The `shell.create.before` recording of each shell call, by call id (None when none can be told its own).
+
+    A create event that carries a call id belongs to that call. One that carries none belongs, in event order, to the
+    one shell call whose `execute.before` came and whose create and `execute.after` have not; when more than one call
+    waits so, the event could be any of theirs and none of them gets it, and an event no call waits for (or that
+    comes after such a tie) belongs to no call."""
+    paired: dict[str, tuple[Path, dict] | None] = {}
+    waiting: list[str] = []
+    for path, kind, data in events:
+        if not isinstance(data, dict):
+            continue
+        call = data.get('id')
+        if kind == 'execute.before' and data.get('tool') in SHELL_TOOLS and isinstance(call, str):
+            paired.setdefault(call, None)
+            waiting.append(call)
+        elif kind == 'execute.after' and call in waiting:
+            waiting.remove(call)
+        elif kind == 'shell.create.before':
+            if isinstance(call, str) and call:
+                paired[call] = (path, data)
+                if call in waiting:
+                    waiting.remove(call)
+            elif len(waiting) == 1:
+                paired[waiting.pop()] = (path, data)
+            else:
+                waiting.clear()
+    return paired
+
+
+def after_of(events: list[tuple[Path, str, Any]], call: str) -> tuple[Path, dict] | None:
+    """The `execute.after` recording of the shell call `call`: the one that carries its id; else, for an event that
+    carries no id, the first such shell event after the call's `execute.before` and before the next shell call's."""
+    for path, kind, data in events:
+        if kind == 'execute.after' and isinstance(data, dict) and data.get('id') == call:
+            return path, data
+    started = False
+    for path, kind, data in events:
+        if not isinstance(data, dict) or data.get('tool') not in SHELL_TOOLS:
+            continue
+        if kind == 'execute.before':
+            if started:
+                return None
+            started = data.get('id') == call
+        elif started and kind == 'execute.after' and not isinstance(data.get('id'), str):
+            return path, data
+    return None
+
+
 def git_bash(environ=None) -> Path | None:
     """Git for Windows' bash, two levels above the git found on PATH, as opencode finds it."""
     folder = homes.tool_folders(environ)['git']
@@ -301,7 +353,6 @@ class Facts:
     # -- the facts
 
     def shell_workdir(self) -> None:
-        fact = 'shell-workdir'
         names = [sub for _, sub, _ in facts.WORKDIR_SUBCASES]
         given: dict[str, str] = {}
 
@@ -315,9 +366,15 @@ class Facts:
         opened = self.open('opencode', 'facts-shell-workdir', script, folders=tuple(names))
         argv, recordings = self.install_opencode(opened)
         item = self.launch(opened, argv, recordings)
+        self.record_shell_workdir(item, given)
+
+    def record_shell_workdir(self, item: dict, given: dict[str, str]) -> None:
+        """The records of the `workdir` sub-cases, from the session's events and stub log; `given` maps each
+        sub-case to the `workdir` the stub gave."""
+        fact = 'shell-workdir'
         directory = (item['context'] or {}).get('directory')
         befores = of_kind(item['events'], 'execute.before')
-        creates = of_kind(item['events'], 'shell.create.before')
+        creates = creates_by_call(item['events'])
         probe_call = self.call(item, 'main', len(facts.WORKDIR_SUBCASES))
         probe_result = self.result(item, probe_call)
         resolved = ERROR_TEXT.search(probe_result[0]) if probe_result else None
@@ -330,7 +387,7 @@ class Facts:
         for rep, (name, sub, absolute) in enumerate(facts.WORKDIR_SUBCASES, 1):
             call = self.call(item, 'main', rep - 1)
             before = next(((p, d) for p, d in befores if d.get('id') == call), None)
-            create = next(((p, d) for p, d in creates if d.get('cwd') == given[name]), None)
+            create = creates.get(call)
             result = self.result(item, call)
             reasons = []
             if before is None:
@@ -338,7 +395,10 @@ class Facts:
             elif (before[1].get('input') or {}).get('workdir') != given[name]:
                 reasons.append(f'the event input does not carry the workdir as given: {before[1].get("input")!r}')
             if create is None:
-                reasons.append('no shell.create.before recording carries the workdir as its cwd')
+                reasons.append(f'no shell.create.before recording of the call {call}')
+            elif create[1].get('cwd') != given[name]:
+                reasons.append("the call's shell.create.before cwd is not the workdir as given: "
+                               f"{create[1].get('cwd')!r}")
             if not (result and 'toolframe-probe' in result[0]):
                 reasons.append("the probe command's output is not in its tool result")
             runs_in = given[name] if absolute else (str(Path(directory) / sub) if directory and against_agent_folder
@@ -354,7 +414,8 @@ class Facts:
             if not absolute:
                 fields.update(resolution_probe_workdir=facts.RESOLUTION_PROBE, resolution_probe_call=probe_call,
                               resolution_error_folder=resolved_folder,
-                              relative_resolved_against='agent folder' if against_agent_folder else None)
+                              relative_resolved_against=('agent folder (equal to the process working folder in this '
+                                                         'run)') if against_agent_folder else None)
             payload_rel = None
             if before is not None and not reasons:
                 try:
@@ -376,12 +437,14 @@ class Facts:
                                         'shell_create_recording': self.rel(create[0]) if create else None})
 
     def execute_after(self) -> None:
-        fact = 'execute-after'
         steps = [facts.shell_step(**args) for _, args in facts.EXECUTE_AFTER_SUBCASES] + [{'text': 'done'}]
         opened = self.open('opencode', 'facts-execute-after', {'main': steps})
         argv, recordings = self.install_opencode(opened)
         item = self.launch(opened, argv, recordings)
-        afters = [(p, d) for p, d in of_kind(item['events'], 'execute.after') if d.get('tool') in ('shell', 'bash')]
+        self.record_execute_after(item)
+
+    def record_execute_after(self, item: dict) -> None:
+        fact = 'execute-after'
         errors = {d.get('id'): (p, d.get('text')) for p, d in of_kind(item['events'], 'execute.after.error')}
         befores = of_kind(item['events'], 'execute.before')
         roots = {d.get('sessionID') for _, d in befores if isinstance(d.get('sessionID'), str)}
@@ -389,7 +452,7 @@ class Facts:
         directory = (item['context'] or {}).get('directory')
         for rep, (name, args) in enumerate(facts.EXECUTE_AFTER_SUBCASES, 1):
             call = self.call(item, 'main', rep - 1)
-            after = afters[rep - 1] if len(afters) >= rep else None
+            after = after_of(item['events'], call)
             seen = facts.execute_after_facts(after[1]) if after else {
                 'status': None, 'exit_code_in_event': False, 'exit_code': None, 'id_present': False,
                 'event_call_id': None}
@@ -431,7 +494,6 @@ class Facts:
                                         'error_recording': self.rel(error_file) if error_file else None})
 
     def prompt_event(self) -> None:
-        fact = 'prompt-event'
         main = [facts.shell_step(facts.PROBE_COMMAND, background=True),
                 stub_model.subagent_step('opencode', prompt_of('sub'), record.SUBAGENT_TOOL),
                 facts.shell_step(facts.PROBE_COMMAND), {'text': 'done'}]
@@ -439,6 +501,10 @@ class Facts:
         compact_call = stub_model.call_id(opened.wire, 'main', 2)
         argv, recordings = self.install_opencode(opened, compact_after=compact_call)
         item = self.launch(opened, argv, recordings)
+        self.record_prompt_event(item)
+
+    def record_prompt_event(self, item: dict) -> None:
+        fact = 'prompt-event'
         befores = of_kind(item['events'], 'execute.before')
         root = next((d.get('sessionID') for _, d in befores if d.get('id') == self.call(item, 'main', 0)), None)
         prompts = of_kind(item['events'], 'prompt')
@@ -514,12 +580,15 @@ class Facts:
                                     'compaction_recording': self.rel(compacts[0][0]) if compacts else None})
 
     def subagent_parent(self) -> None:
-        fact = 'subagent-parent'
         main = [stub_model.subagent_step('opencode', prompt_of('sub'), record.SUBAGENT_TOOL), {'text': 'done'}]
         sub = [facts.shell_step(facts.PROBE_COMMAND), {'text': 'done'}]
         opened = self.open('opencode', 'facts-subagent-parent', {'main': main, 'sub': sub})
         argv, recordings = self.install_opencode(opened)
         item = self.launch(opened, argv, recordings)
+        self.record_subagent_parent(item)
+
+    def record_subagent_parent(self, item: dict) -> None:
+        fact = 'subagent-parent'
         befores = of_kind(item['events'], 'execute.before')
         root = next((d.get('sessionID') for _, d in befores if d.get('id') == self.call(item, 'main', 0)), None)
         call = self.call(item, 'sub', 0)
@@ -563,29 +632,48 @@ class Facts:
                                     'lookup_recording': self.rel(lookup[0]) if lookup else None})
 
     def version_and_tools(self) -> None:
-        fact = 'version-and-tools'
-        opened = self.open('opencode', 'facts-version-and-tools',
-                           {'main': [facts.shell_step(facts.PROBE_COMMAND), {'text': 'done'}]})
-        argv, recordings = self.install_opencode(opened)
+        """Two sessions: one in a test home whose Code Mode is off, which every field but the Code Mode on list
+        reads, and one in a home with Code Mode on, as the other facts' homes have it."""
+        script = {'main': [facts.shell_step(facts.PROBE_COMMAND), {'text': 'done'}]}
+        opened = self.open('opencode', 'facts-version-and-tools', script)
+        argv, recordings = self.install_opencode(opened, config=facts.CODE_MODE_OFF)
         item = self.launch(opened, argv, recordings)
+        opened_on = self.open('opencode', 'facts-version-and-tools-code-mode-on', script)
+        argv_on, recordings_on = self.install_opencode(opened_on)
+        item_on = self.launch(opened_on, argv_on, recordings_on)
+        self.record_version_and_tools(item, code_mode_on=item_on)
+
+    def record_version_and_tools(self, item: dict, *, code_mode_on: dict) -> None:
+        """The record of the version and the offered tools: `item` is the session whose home has Code Mode off,
+        `code_mode_on` the session whose home has it on."""
+        fact = 'version-and-tools'
         context = item['context'] or {}
         printed = self.version('opencode')
         readable, mechanism = facts.version_readable(context, printed)
         offered = stub_model.offered_tools(item['log'], 'main')
+        offered_on = stub_model.offered_tools(code_mode_on['log'], 'main')
         tools = of_kind(item['events'], 'tools')
         context_tools = of_kind(item['events'], 'context.tools')
-        reasons = []
+        reasons = [f'the Code Mode on session: {problem}' for problem in code_mode_on['problems']]
         if not context:
             reasons.append("no context.json: the plugin's setup wrote nothing")
         if not offered:
             reasons.append('no model request offered tools')
+        if 'execute' in offered:
+            reasons.append("Code Mode's execute is offered although the home switches it off")
+        if not offered_on:
+            reasons.append('no model request offered tools in the Code Mode on session')
         listed = tools[0][1] if tools else {}
         session_tools = context_tools[0][1].get('tools') if context_tools else None
         fields = {
             'version_readable': readable, 'version_mechanism': mechanism,
             'context_version': (context.get('app') or {}).get('version'), 'printed_version': printed,
             'offered_tools': offered,
-            'offered_tools_source': 'the tools of the first model request in the stub log',
+            'offered_tools_source': 'the tools of the first model request in the stub log, in a test home whose '
+                                    'Code Mode is off',
+            'code_mode_off_setting': facts.CODE_MODE_OFF,
+            'offered_tools_code_mode_on': offered_on,
+            'offered_tools_code_mode_on_setting': facts.CODE_MODE_ON,
             'plugin_tool_list': listed.get('ids'), 'plugin_tool_list_names': listed.get('names'),
             'plugin_tool_list_mechanism': 'await ctx.tool.list() in execute.before (ids)',
             'session_context_tools': session_tools,
@@ -601,22 +689,29 @@ class Facts:
                     'opencode', fact, 'context', facts.probe_id(self.prefix, fact), 1,
                     {'app': context.get('app'), 'ctx_keys': context.get('ctx_keys'), 'tool_list': listed,
                      'session_context_tools': session_tools}, self.scrub(item), hook_event='plugin setup',
-                    offered_tools=offered)
+                    offered_tools=offered, code_mode_off_setting=facts.CODE_MODE_OFF,
+                    offered_tools_code_mode_on=offered_on)
             except ValueError as error:
                 reasons.append(f'payload file not written: {error}')
         fields['payload_file'] = payload_rel
+        on_evidence = code_mode_on['evidence']
         self.write_record(item, fact=fact, rep=1, subcase='context', command=facts.PROBE_COMMAND,
-                          expected={'version': printed}, observed={'app': context.get('app'),
-                                                                   'offered_tools': offered,
-                                                                   'plugin_tool_list': listed.get('ids'),
-                                                                   'session_context_tools': session_tools},
+                          expected={'version': printed, 'execute_offered': False},
+                          observed={'app': context.get('app'), 'offered_tools': offered,
+                                    'offered_tools_code_mode_on': offered_on,
+                                    'plugin_tool_list': listed.get('ids'), 'session_context_tools': session_tools},
                           reasons=reasons, fields=fields,
                           evidence={'tools_recording': self.rel(tools[0][0]) if tools else None,
                                     'context_tools_recording': self.rel(context_tools[0][0]) if context_tools
-                                    else None})
+                                    else None,
+                                    'code_mode_on_stub_log': on_evidence.get('stub_log'),
+                                    'code_mode_on_environment': on_evidence.get('environment'),
+                                    'code_mode_on_harness_stdout': on_evidence.get('harness_stdout'),
+                                    'code_mode_on_marker': on_evidence.get('marker'),
+                                    'code_mode_on_shim_pip': on_evidence.get('shim_pip'),
+                                    'code_mode_on_shim_pip_cmd': on_evidence.get('shim_pip_cmd')})
 
     def shell_key(self) -> None:
-        fact = 'shell-key'
         if not all(self.program_paths.values()):
             raise homes.SetupError(f'the shell programs were not all found: {self.program_paths}')
         rep = 0
@@ -633,58 +728,70 @@ class Facts:
                                                         encoding='utf-8')
             argv, recordings = self.install_opencode(opened, config={'shell': path} if where == 'global' else None)
             item = self.launch(opened, argv, recordings)
-            context = item['context'] or {}
-            befores = of_kind(item['events'], 'execute.before')
-            creates = of_kind(item['events'], 'shell.create.before')
-            roots = {d.get('sessionID') for _, d in befores if isinstance(d.get('sessionID'), str)}
-            scrub = self.scrub(item, roots=roots)
-            for index, tool in enumerate(facts.SHELL_KEY_TOOLS):
-                rep += 1
-                name = f'{config}-{tool}-call'
-                call = self.call(item, 'main', index)
-                before = next(((p, d) for p, d in befores if d.get('id') == call), None)
-                create = creates[index] if len(creates) > index else None
-                result = self.result(item, call)
-                reasons = []
-                if before is None:
-                    reasons.append(f'no execute.before recording of the call {call}')
-                if create is None:
-                    reasons.append(f'no shell.create.before recording of the call {call}')
-                if not (result and 'toolframe-probe' in result[0]):
-                    reasons.append("the probe command's output is not in its tool result")
-                named = create[1].get('shell') if create else None
-                fields = {
-                    'program': named, 'program_name': facts.program_name(named), 'configured': path,
-                    'configured_program': facts.program_name(path), 'configured_where': where, 'call_tool': tool,
-                    'event_tool': before[1].get('tool') if before else None,
-                    'matches_configured': facts.program_name(named) == facts.program_name(path),
-                    'plugin_env_shell': context.get('env_shell'),
-                    'plugin_shell_key': context.get('shell_key'),
-                    'plugin_reads': {
-                        'SHELL': 'process.env.SHELL in the plugin process',
-                        'shell_key': 'read by the plugin from the config files (OPENCODE_CONFIG_DIR/opencode.jsonc '
-                                     'and <ctx.location.directory>/.opencode/opencode.jsonc); the plugin context '
-                                     'has no config domain (ctx_keys)',
-                    },
-                    'ctx_keys': context.get('ctx_keys'), 'call_id': call,
-                }
-                payload_rel = None
-                if create is not None and not reasons:
-                    try:
-                        payload_rel = self.write_payload('opencode', fact, name, facts.probe_id(self.prefix, fact),
-                                                         rep, create[1], scrub, hook_event='shell.create.before',
-                                                         agent_folder=context.get('directory'), call_tool=tool,
-                                                         configured=path, configured_where=where)
-                    except ValueError as error:
-                        reasons.append(f'payload file not written: {error}')
-                fields['payload_file'] = payload_rel
-                self.write_record(item, fact=fact, rep=rep, subcase=name, command=facts.PROBE_COMMAND,
-                                  expected={'program_named': True}, observed={'program': named,
-                                                                              'tool_result': result[0][:2000] if result
-                                                                              else None},
-                                  reasons=reasons, fields=fields,
-                                  evidence={'recording': self.rel(create[0]) if create else None,
-                                            'pre_recording': self.rel(before[0]) if before else None})
+            rep = self.record_shell_key(item, rep, config, where, path)
+
+    def record_shell_key(self, item: dict, rep: int, config: str, where: str, path: str) -> int:
+        """The records of one configuration's `shell` call and `bash` call, the first with rep id `rep + 1`; the
+        last rep id written."""
+        fact = 'shell-key'
+        context = item['context'] or {}
+        befores = of_kind(item['events'], 'execute.before')
+        creates = creates_by_call(item['events'])
+        roots = {d.get('sessionID') for _, d in befores if isinstance(d.get('sessionID'), str)}
+        scrub = self.scrub(item, roots=roots)
+        for index, tool in enumerate(facts.SHELL_KEY_TOOLS):
+            rep += 1
+            name = f'{config}-{tool}-call'
+            call = self.call(item, 'main', index)
+            before = next(((p, d) for p, d in befores if d.get('id') == call), None)
+            create = creates.get(call)
+            result = self.result(item, call)
+            reasons = []
+            if before is None:
+                reasons.append(f'no execute.before recording of the call {call}')
+            if create is None:
+                reasons.append(f'no shell.create.before recording of the call {call}')
+            if not (result and 'toolframe-probe' in result[0]):
+                reasons.append("the probe command's output is not in its tool result")
+            named = create[1].get('shell') if create else None
+            fields = {
+                'program': named, 'program_name': facts.program_name(named), 'configured': path,
+                'configured_program': facts.program_name(path), 'configured_where': where, 'call_tool': tool,
+                'event_tool': before[1].get('tool') if before else None,
+                'matches_configured': facts.program_name(named) == facts.program_name(path),
+                'plugin_env_shell': context.get('env_shell'),
+                'plugin_shell_key': context.get('shell_key'),
+                'plugin_reads': {
+                    'SHELL': 'process.env.SHELL in the plugin process',
+                    'shell_key': 'read by the plugin from the config files (OPENCODE_CONFIG_DIR/opencode.jsonc '
+                                 'and <ctx.location.directory>/.opencode/opencode.jsonc); the plugin context '
+                                 'has no config domain (ctx_keys)',
+                },
+                'shell_key_resolution': facts.SHELL_KEY_RESOLUTION,
+                'shell_key_resolution_why': 'the plugin context has no config domain (ctx_keys), so a plugin cannot '
+                                            'read the key opencode resolved; it can only parse config files itself',
+                'sources_read': list(facts.SHELL_KEY_SOURCES_READ),
+                'sources_not_measured': list(facts.SHELL_KEY_SOURCES_NOT_MEASURED),
+                'ctx_keys': context.get('ctx_keys'), 'call_id': call,
+            }
+            payload_rel = None
+            if create is not None and not reasons:
+                try:
+                    payload_rel = self.write_payload('opencode', fact, name, facts.probe_id(self.prefix, fact),
+                                                     rep, create[1], scrub, hook_event='shell.create.before',
+                                                     agent_folder=context.get('directory'), call_tool=tool,
+                                                     configured=path, configured_where=where)
+                except ValueError as error:
+                    reasons.append(f'payload file not written: {error}')
+            fields['payload_file'] = payload_rel
+            self.write_record(item, fact=fact, rep=rep, subcase=name, command=facts.PROBE_COMMAND,
+                              expected={'program_named': True}, observed={'program': named,
+                                                                          'tool_result': result[0][:2000] if result
+                                                                          else None},
+                              reasons=reasons, fields=fields,
+                              evidence={'recording': self.rel(create[0]) if create else None,
+                                        'pre_recording': self.rel(before[0]) if before else None})
+        return rep
 
     def run(self, wanted: list[str]) -> int:
         self.version('opencode')

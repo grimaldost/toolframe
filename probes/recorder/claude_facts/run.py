@@ -5,7 +5,8 @@ every Bash and PowerShell call, before and after). The stub asks the Bash tool t
 fixture subfolder `<session>/work/sub`, made before the session, then `echo toolframe-probe`. The record of each
 sub-case, `<prefix>-claude-cwd--<rep>`, carries `cwd_after_cd` (`moved`, `start-folder` or `reset`, read from the
 second call's PreToolUse `cwd` and the `cd`'s tool result, which the record keeps) and `cd_target`, the subfolder
-relative to the session's working folder. A `reset` record does not count: its verdict is `inconclusive`. Claude Code
+relative to the session's working folder. A `reset` record does not count: its verdict is `inconclusive`, and it
+writes no payload file, nor does any other record that does not count. Claude Code
 runs with `--debug`, and the record keeps the debug log's lines about the shell's folder and the skill folders it
 loads, with the log itself as evidence. Exits 0 when no record failed, 1 when one failed, 2 on a setup error.
 """
@@ -110,64 +111,70 @@ class ClaudeFacts(Facts):
             opened = self.open('claude', f'facts-claude-cwd-{name}', {'main': steps}, folders=(sub,))
             argv, recordings = self.install_claude(opened, sub)
             item = self.launch_claude(opened, argv, recordings)
-            work = opened.session.workdir
-            events = item['claude_events']
-            cd_pre = pick(events, 'PreToolUse', command)
-            cd_post = pick(events, 'PostToolUse', command)
-            probe_pre = pick(events, 'PreToolUse', facts.PROBE_COMMAND)
-            cd_call, probe_call = self.call(item, 'main', 0), self.call(item, 'main', 1)
-            cd_result = self.result(item, cd_call)
-            probe_result = self.result(item, probe_call)
-            cwd = probe_pre[1].get('cwd') if probe_pre else None
-            decision = claude_facts.cwd_after_cd(cwd, work, sub, cd_result[0] if cd_result else None)
-            reasons, inconclusive = [], []
-            if cd_pre is None:
-                reasons.append("no PreToolUse recording of the cd")
-            if cd_post is None:
-                reasons.append('no PostToolUse recording of the cd: it did not run')
-            if probe_pre is None:
-                reasons.append('no PreToolUse recording of the later call')
-            if probe_pre is not None and probe_pre[1].get('tool_use_id') != probe_call:
-                reasons.append("the later call's recording is not the stub's call")
-            if not (probe_result and 'toolframe-probe' in probe_result[0]):
-                reasons.append("the probe command's output is not in its tool result")
-            if decision is None and probe_pre is not None:
-                reasons.append(f'the later call\'s cwd {cwd!r} is neither the subfolder nor the working folder')
-            if decision == 'reset':
-                why = '; '.join(item['debug']['cwd'][:1]) or 'no line of the debug log names the shell folder'
-                inconclusive.append("the cd's tool result says Claude Code reset the shell's folder, so the record does "
-                                    f'not count (debug log: {why})')
-            fields = {
-                'cwd_after_cd': decision, 'cd_target': sub, 'cd_command': command,
-                'cwd_of_later_call': cwd, 'working_folder': str(work),
-                'cwd_of_cd_call': cd_pre[1].get('cwd') if cd_pre else None,
-                'cwd_after_cd_call_post': cd_post[1].get('cwd') if cd_post else None,
-                'cd_tool_result': cd_result[0][:2000] if cd_result else None,
-                'cd_tool_result_is_error': cd_result[1] if cd_result else None,
-                'call_ids': [cd_call, probe_call],
-                'debug_cwd_lines': item['debug']['cwd'],
-                'debug_skill_folders': item['debug']['skills'],
-            }
-            payload_rel = None
-            if probe_pre is not None and not reasons:
-                scrub = self.scrub(item)
-                try:
-                    payload_rel = self.write_payload('claude', FACT, name, facts.probe_id(self.prefix, FACT), rep,
-                                                     probe_pre[1], scrub, hook_event='PreToolUse',
-                                                     agent_folder=str(work), observed_cwd=cwd, cd_command=command,
-                                                     cd_target=sub, cwd_after_cd=decision)
-                except ValueError as error:
-                    reasons.append(f'payload file not written: {error}')
-            fields['payload_file'] = payload_rel
-            observed = {'cwd_after_cd': decision, 'cwd_of_later_call': cwd,
-                        'cd_tool_result': fields['cd_tool_result'],
-                        'probe_tool_result': probe_result[0][:2000] if probe_result else None}
-            self.write_record(item, fact=FACT, rep=rep, subcase=name, command=command,
-                              expected={'cwd_after_cd': 'moved', 'cd_target': sub}, observed=observed,
-                              reasons=reasons, inconclusive=inconclusive, fields=fields,
-                              evidence={'recording': self.rel(probe_pre[0]) if probe_pre else None,
-                                        'cd_recording': self.rel(cd_pre[0]) if cd_pre else None,
-                                        'cd_post_recording': self.rel(cd_post[0]) if cd_post else None})
+            self.record_claude_cwd(item, rep, name, command)
+
+    def record_claude_cwd(self, item: dict, rep: int, name: str, command: str) -> None:
+        """The record of one sub-case, from the session's hook recordings, stub log and debug lines."""
+        sub = claude_facts.SUBFOLDER
+        work = item['session'].workdir
+        events = item['claude_events']
+        cd_pre = pick(events, 'PreToolUse', command)
+        cd_post = pick(events, 'PostToolUse', command)
+        probe_pre = pick(events, 'PreToolUse', facts.PROBE_COMMAND)
+        cd_call, probe_call = self.call(item, 'main', 0), self.call(item, 'main', 1)
+        cd_result = self.result(item, cd_call)
+        probe_result = self.result(item, probe_call)
+        cwd = probe_pre[1].get('cwd') if probe_pre else None
+        decision = claude_facts.cwd_after_cd(cwd, work, sub, cd_result[0] if cd_result else None)
+        reasons, inconclusive = [], []
+        if cd_pre is None:
+            reasons.append("no PreToolUse recording of the cd")
+        if cd_post is None:
+            reasons.append('no PostToolUse recording of the cd: it did not run')
+        if probe_pre is None:
+            reasons.append('no PreToolUse recording of the later call')
+        if probe_pre is not None and probe_pre[1].get('tool_use_id') != probe_call:
+            reasons.append("the later call's recording is not the stub's call")
+        if not (probe_result and 'toolframe-probe' in probe_result[0]):
+            reasons.append("the probe command's output is not in its tool result")
+        if decision is None and probe_pre is not None:
+            reasons.append(f'the later call\'s cwd {cwd!r} is neither the subfolder nor the working folder')
+        if decision == 'reset':
+            why = '; '.join(item['debug']['cwd'][:1]) or 'no line of the debug log names the shell folder'
+            inconclusive.append("the cd's tool result says Claude Code reset the shell's folder, so the record does "
+                                f'not count (debug log: {why})')
+        fields = {
+            'cwd_after_cd': decision, 'cd_target': sub, 'cd_command': command,
+            'cwd_of_later_call': cwd, 'working_folder': str(work),
+            'cwd_of_cd_call': cd_pre[1].get('cwd') if cd_pre else None,
+            'cwd_after_cd_call_post': cd_post[1].get('cwd') if cd_post else None,
+            'cd_tool_result': cd_result[0][:2000] if cd_result else None,
+            'cd_tool_result_is_error': cd_result[1] if cd_result else None,
+            'call_ids': [cd_call, probe_call],
+            'debug_cwd_lines': item['debug']['cwd'],
+            'debug_skill_folders': item['debug']['skills'],
+        }
+        payload_rel = None
+        # A record that does not count (reset, or any other inconclusive ending) writes no payload file.
+        if probe_pre is not None and not reasons and not inconclusive:
+            scrub = self.scrub(item)
+            try:
+                payload_rel = self.write_payload('claude', FACT, name, facts.probe_id(self.prefix, FACT), rep,
+                                                 probe_pre[1], scrub, hook_event='PreToolUse',
+                                                 agent_folder=str(work), observed_cwd=cwd, cd_command=command,
+                                                 cd_target=sub, cwd_after_cd=decision)
+            except ValueError as error:
+                reasons.append(f'payload file not written: {error}')
+        fields['payload_file'] = payload_rel
+        observed = {'cwd_after_cd': decision, 'cwd_of_later_call': cwd,
+                    'cd_tool_result': fields['cd_tool_result'],
+                    'probe_tool_result': probe_result[0][:2000] if probe_result else None}
+        self.write_record(item, fact=FACT, rep=rep, subcase=name, command=command,
+                          expected={'cwd_after_cd': 'moved', 'cd_target': sub}, observed=observed,
+                          reasons=reasons, inconclusive=inconclusive, fields=fields,
+                          evidence={'recording': self.rel(probe_pre[0]) if probe_pre else None,
+                                    'cd_recording': self.rel(cd_pre[0]) if cd_pre else None,
+                                    'cd_post_recording': self.rel(cd_post[0]) if cd_post else None})
 
     def run_claude(self) -> int:
         self.version('claude')
