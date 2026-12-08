@@ -1,0 +1,27 @@
+{
+  "record": "p2-execute-after--3",
+  "fact": "execute-after",
+  "subcase": "error",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "payload": {
+    "tool": "shell",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_2",
+    "input": {
+      "command": "exit 0",
+      "workdir": "missing"
+    },
+    "status": "error",
+    "error": {
+      "_tag": "Tool.Error",
+      "message": "Unable to execute command: exit 0",
+      "error": {}
+    }
+  },
+  "hook_event": "execute.after",
+  "agent_folder": "<cwd>",
+  "error_text": "Unable to execute command: exit 0"
+}

@@ -1,0 +1,30 @@
+{
+  "record": "p2-claude-cwd--1",
+  "fact": "claude-cwd",
+  "subcase": "cd-alone",
+  "harness": "claude",
+  "harness_version": "2.1.316",
+  "payload": {
+    "session_id": "<session-id>",
+    "transcript_path": "<transcript-path>",
+    "cwd": "<cwd>",
+    "prompt_id": "<prompt-id>",
+    "permission_mode": "default",
+    "effort": {
+      "level": "medium"
+    },
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo toolframe-probe",
+      "description": "toolframe probe"
+    },
+    "tool_use_id": "toolu_tf_main_1"
+  },
+  "hook_event": "PreToolUse",
+  "agent_folder": "<cwd>",
+  "observed_cwd": "<cwd>",
+  "cd_command": "cd sub",
+  "cd_target": "sub",
+  "cwd_after_cd": "reset"
+}

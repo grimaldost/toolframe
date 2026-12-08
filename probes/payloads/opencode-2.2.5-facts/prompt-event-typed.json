@@ -1,0 +1,20 @@
+{
+  "record": "p2-prompt-event--1",
+  "fact": "prompt-event",
+  "subcase": "typed",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "payload": {
+    "sessionID": "<session-id>",
+    "messageID": "<message-id>",
+    "prompt": {
+      "text": "\"[toolframe-conv:main] Run the scripted tool calls.\"",
+      "files": []
+    },
+    "delivery": "steer"
+  },
+  "hook_event": "session prompt",
+  "agent_folder": "<cwd>",
+  "given_prompt": "[toolframe-conv:main] Run the scripted tool calls.",
+  "quoted": true
+}

@@ -1,0 +1,22 @@
+{
+  "record": "p2-shell-workdir--2",
+  "fact": "shell-workdir",
+  "subcase": "workdir-relative",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "payload": {
+    "tool": "shell",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_1",
+    "input": {
+      "command": "echo toolframe-probe",
+      "workdir": "sub-rel"
+    }
+  },
+  "hook_event": "execute.before",
+  "agent_folder": "<cwd>",
+  "observed_cwd": "sub-rel",
+  "runs_in": "<cwd>\\sub-rel"
+}
