@@ -325,8 +325,12 @@ def test_the_opencode_plugin_records_three_hooks_and_denies_with_the_same_text()
 # ---- the committed payload files
 
 
+# The command set's folders; the facts folders (`*-facts/`) hold other events, which their own tests check.
+PROBE_ROUND_FOLDERS = ('claude-code-2.1.316', 'opencode-2.2.5')
+
+
 def committed() -> list[tuple[Path, dict]]:
-    return recorder.load_payloads()
+    return [(path, data) for path, data in recorder.load_payloads() if path.parent.name in PROBE_ROUND_FOLDERS]
 
 
 def machine_names() -> list[str]:
