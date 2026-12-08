@@ -489,6 +489,8 @@ def main(argv: list[str]) -> int:
         print(f'usage: runner.py <{"|".join(COMMANDS)}> --options <options file>', file=sys.stderr)
         return 2
     command, options_path = argv[0], argv[2]
+    # No command search of this process, or of an entry it starts, looks in the current folder.
+    os.environ[entries.NO_CWD_SEARCH] = '1'
     if command == 'status':
         sys.stdout.write(run_status(options_path))
         return 0

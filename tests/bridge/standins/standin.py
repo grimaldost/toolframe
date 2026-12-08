@@ -36,7 +36,8 @@ def main() -> int:
             'argv': sys.argv[1:],
             'cwd': os.getcwd(),
             'started': started,
-            'env': {name: os.environ.get(name) for name in ('CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA')},
+            'env': {name: os.environ.get(name) for name in ('CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA',
+                                                            'NoDefaultCurrentDirectoryInExePath')},
         }
         with open(args.record, 'a', encoding='utf-8') as handle:
             handle.write(json.dumps(line) + '\n')

@@ -10,7 +10,9 @@
   and one NUL byte. A plugin's hooks digest is taken over `hooks/hooks.json` and `hooks/*.py`.
 - An entry runs as its hooks file writes it: its `command` and `args`, with `${CLAUDE_PLUGIN_ROOT}` and
   `${CLAUDE_PLUGIN_DATA}` expanded and nothing else, in the runner's environment plus those two variables, the
-  payload on stdin. The listed entries of one call run at once.
+  payload on stdin. The listed entries of one call run at once. The command is found as an absolute file, or in an
+  absolute folder of PATH, never in the current folder; an entry with no `args` is a start failure, since it would
+  run through a shell.
 - An entry's ending: exit 2 is a deny with its stderr as the reason; exit 0 with stdout JSON whose
   `hookSpecificOutput.permissionDecision` is `deny`, or whose `decision` is `block`, is a deny with its reason;
   `ask` is reported as `ask`; `allow`, no decision, empty or non-JSON stdout is no opinion; any other exit code, a
@@ -40,6 +42,8 @@ ROW_FIELDS = ('entry', 'plugin', 'plugin_version', 'hooks_digest', 'event', 'mat
               'parity_record')
 # How long the runner waits for an ended entry's output pipes to close, should a process it started keep them open.
 PIPE_GRACE_S = 2.0
+# Set, Windows and its cmd.exe leave the current folder out of a command search.
+NO_CWD_SEARCH = 'NoDefaultCurrentDirectoryInExePath'
 
 
 class ReadError(Exception):
@@ -274,6 +278,35 @@ def read_ending(entry_id: str, result: dict, timeout_s: float) -> dict:
     return ending
 
 
+def no_current_folder_search(env: dict) -> dict:
+    """`env` with Windows told to keep the current folder out of a command search (cmd.exe and the system both read
+    this variable), whatever case an existing key has."""
+    kept = {key: value for key, value in env.items() if key.upper() != NO_CWD_SEARCH.upper()}
+    kept[NO_CWD_SEARCH] = '1'
+    return kept
+
+
+def find_command(command: str, path_value: str | None) -> str | None:
+    """The absolute file a command names: itself when absolute, else the first match in an absolute PATH element.
+
+    The current folder, relative or empty PATH elements, and a command with a relative folder are never searched, so
+    a file written where the runner or an entry runs cannot stand in for a listed entry's command.
+    """
+    if os.path.isabs(command):
+        found = shutil.which(command)
+        return found if found and os.path.isabs(found) else None
+    if os.path.dirname(command) or not command:
+        return None
+    for element in (path_value or '').split(os.pathsep):
+        element = element.strip().strip('"')
+        if not element or not os.path.isabs(element):
+            continue
+        found = shutil.which(os.path.join(element, command))
+        if found and os.path.isabs(found):
+            return found
+    return None
+
+
 def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict, cwd: str | None,
               timeout_s: float) -> dict:
     root_text, data_text = str(root), str(data)
@@ -281,20 +314,23 @@ def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict
         Path(data).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass  # A data folder that cannot be made is the entry's to find.
-    entry_env = dict(env, CLAUDE_PLUGIN_ROOT=root_text, CLAUDE_PLUGIN_DATA=data_text)
+    entry_env = dict(no_current_folder_search(env), CLAUDE_PLUGIN_ROOT=root_text, CLAUDE_PLUGIN_DATA=data_text)
     if entry.kind != 'command':
         return read_ending(entry.id, {'start_error': f'an entry of type {entry.kind} cannot run here', 'ms': 0},
                            timeout_s)
-    command = expand(entry.command, root_text, data_text)
     if entry.args is None:
-        result = run_one(command, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s, shell=True)
+        # Run through a shell, the command would be searched for in the current folder first; no published entry
+        # has this form.
+        return read_ending(entry.id, {'start_error': 'an entry with no args would run through a shell, which the '
+                                                     'bridge does not do', 'ms': 0}, timeout_s)
+    command = expand(entry.command, root_text, data_text)
+    path_value = next((value for key, value in entry_env.items() if key.upper() == 'PATH'), os.defpath)
+    found = find_command(command, path_value)
+    if found is None:
+        result = {'start_error': f'{command} was not found in an absolute folder of PATH', 'ms': 0}
     else:
-        found = shutil.which(command, path=entry_env.get('PATH', os.defpath))
-        if found is None:
-            result = {'start_error': f'{command} was not found', 'ms': 0}
-        else:
-            argv = [found, *(expand(arg, root_text, data_text) for arg in entry.args)]
-            result = run_one(argv, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s)
+        argv = [found, *(expand(arg, root_text, data_text) for arg in entry.args)]
+        result = run_one(argv, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s)
     return read_ending(entry.id, result, timeout_s)
 
 

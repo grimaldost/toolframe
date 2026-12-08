@@ -100,6 +100,76 @@ def test_a_command_not_on_the_path_is_a_start_failure(tmp_path):
     assert answer['decision'] == 'deny'
 
 
+NO_CWD_SEARCH = 'NoDefaultCurrentDirectoryInExePath'
+
+
+def command_file(folder, name: str, code: int, stderr: str = '') -> None:
+    """A command `name` in `folder` that writes `stderr` and exits `code`: a .cmd on Windows, a shell script elsewhere."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == 'nt':
+        lines = ([f'@echo {stderr} 1>&2'] if stderr else []) + [f'@exit /b {code}']
+        (folder / f'{name}.cmd').write_text('\r\n'.join(lines) + '\r\n', encoding='ascii')
+    else:
+        path = folder / name
+        path.write_text('#!/bin/sh\n' + (f'echo {stderr} >&2\n' if stderr else '') + f'exit {code}\n',
+                        encoding='ascii')
+        path.chmod(0o755)
+
+
+def name_on_path_bridge(tmp_path, path_value: str) -> tuple[Bridge, dict]:
+    entry = {'type': 'command', 'command': 'tfgate', 'args': ['x']}
+    bridge = one_entry_bridge(tmp_path, entry)
+    env = {'PATH': path_value}
+    return bridge, env
+
+
+def test_a_command_in_the_runner_s_working_folder_never_replaces_the_one_on_the_path(tmp_path):
+    # A file the agent could write in the folder the runner runs in must not stand in for a listed entry's command.
+    # The runner and its entries run in the agent's folder, where the agent can write.
+    command_file(tmp_path / 'bin', 'tfgate', 2, 'the real gate denies')
+    bridge, env = name_on_path_bridge(tmp_path, str(tmp_path / 'bin') + os.pathsep + os.environ.get('PATH', ''))
+    command_file(bridge.work, 'tfgate', 0)
+    answer = bridge.run('pre', env, envelope(shell_event('echo x'), bridge.work), cwd=bridge.work,
+                        env_drop=(NO_CWD_SEARCH,))[0]
+    assert ending(answer)['ending'] == 'deny', answer
+    assert answer['decision'] == 'deny' and answer['reasons'] == ['the real gate denies']
+
+
+def test_a_relative_path_element_is_never_searched(tmp_path):
+    bridge, env = name_on_path_bridge(tmp_path, os.pathsep.join(['.', 'sub', '', os.environ.get('PATH', '')]))
+    command_file(bridge.work, 'tfgate', 0)
+    command_file(bridge.work / 'sub', 'tfgate', 0)
+    answer = bridge.run('pre', env, envelope(shell_event('echo x'), bridge.work), cwd=bridge.work,
+                        env_drop=(NO_CWD_SEARCH,))[0]
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'start', answer
+    assert answer['decision'] == 'deny' and answer['reasons'][0].startswith(TAG)
+
+
+def test_a_command_with_a_relative_folder_is_a_start_failure(tmp_path):
+    entry = {'type': 'command', 'command': 'sub/tfgate' + ('.cmd' if os.name == 'nt' else ''), 'args': ['x']}
+    bridge = one_entry_bridge(tmp_path, entry)
+    command_file(bridge.work / 'sub', 'tfgate', 0)
+    answer = bridge.run('pre', None, envelope(shell_event('echo x'), bridge.work), cwd=bridge.work,
+                        env_drop=(NO_CWD_SEARCH,))[0]
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'start', answer
+
+
+def test_an_entry_with_no_args_is_a_start_failure_and_never_runs_through_a_shell(tmp_path):
+    marker = tmp_path / 'ran.txt'
+    entry = {'type': 'command', 'command': f'echo ran > "{marker}"'}
+    answer = one_entry_bridge(tmp_path, entry).pre('echo x')
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'start', answer
+    assert answer['decision'] == 'deny' and answer['reasons'][0].startswith(TAG)
+    assert not marker.exists()
+
+
+def test_every_entry_runs_with_the_current_folder_kept_out_of_its_command_search(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    bridge.run('pre', None, envelope(shell_event('echo x'), bridge.work), env_drop=(NO_CWD_SEARCH,))
+    [seen] = bridge.recorded('demo', 'gate')
+    assert seen['env'][NO_CWD_SEARCH] == '1'
+
+
 def test_a_timeout_is_a_failure_that_refuses_the_call(tmp_path):
     bridge = one_entry_bridge(tmp_path, standin('slow', '--sleep', '20', timeout=1))
     answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
