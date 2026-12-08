@@ -728,25 +728,90 @@ def test_the_offered_tools_are_those_of_the_code_mode_off_home_and_the_code_mode
     assert rec['reasons'] == []
     assert fields['offered_tools'] == SHELL_TOOLS_OFFERED and 'execute' not in fields['offered_tools']
     assert fields['offered_tools_code_mode_on'] == SHELL_TOOLS_OFFERED + ['execute']
-    assert fields['code_mode_off_setting'] == opencode_facts.CODE_MODE_OFF
-    assert 'execute' in json.dumps(fields['code_mode_off_setting'])
+    assert fields['switched_off'] == list(opencode_facts.SWITCHED_OFF)
+    assert fields['switches_setting'] == opencode_facts.SWITCHES
     assert fields['version_readable'] == 'context'
     assert rec['evidence']['code_mode_on_stub_log'] == 'on-stub.jsonl'
 
 
-def test_code_mode_is_switched_off_by_a_permissions_rule_and_a_tool_use_deny_of_execute():
-    assert opencode_facts.CODE_MODE_OFF == {
-        'permissions': [{'action': 'execute', 'resource': '*', 'effect': 'deny'}],
-        'policies': [{'action': 'tool.use', 'resource': 'execute:*', 'effect': 'deny'}],
+def test_the_switches_are_harness_kit_s_four_each_a_permissions_rule_and_a_tool_use_deny_and_image_generation_off():
+    tools = ('execute', 'opencode_worktree_create', 'opencode_session_move', 'experimental_image_generate')
+    assert opencode_facts.SWITCHED_OFF == tools
+    assert opencode_facts.SWITCHES == {
+        'permissions': [{'action': tool, 'resource': '*', 'effect': 'deny'} for tool in tools],
+        'policies': [{'action': 'tool.use', 'resource': f'{tool}:*', 'effect': 'deny'} for tool in tools],
+        'experimental': {'image_generate': False},
     }
 
 
-def test_a_record_naming_execute_among_the_offered_tools_of_the_code_mode_off_home_fails():
+def test_the_switched_off_tools_are_those_harness_kit_s_homes_switch_off_at_the_pinned_clone():
+    import ast
+    import os
+
+    root = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    if not root:
+        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset: harness-kit is read from it')
+    source = Path(root) / 'harness-kit' / 'src' / 'harness_kit' / 'harnesses' / 'opencode.py'
+    tree = ast.parse(source.read_text(encoding='utf-8'))
+    (value,) = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == 'SWITCHED_OFF' for t in node.targets)]
+    assert ast.literal_eval(value) == opencode_facts.SWITCHED_OFF
+    assert "'experimental': {'image_generate': False}" in source.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('tool', ['execute', 'opencode_worktree_create', 'opencode_session_move',
+                                  'experimental_image_generate'])
+def test_a_record_naming_a_switched_off_tool_among_the_offered_tools_of_the_switched_home_fails(tool):
     driver = canned_driver('opencode')
     context = {'directory': str(WORK), 'app': {'name': 'cli', 'version': '2.2.5', 'channel': 'latest'}}
-    both = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED + ['execute'])
+    both = canned_item([], context=context, offered=SHELL_TOOLS_OFFERED + [tool])
     driver.record_version_and_tools(both, code_mode_on=both)
-    assert any('execute' in reason for reason in driver.records[0]['reasons'])
+    assert any(tool in reason for reason in driver.records[0]['reasons'])
+
+
+def test_the_version_and_tools_sessions_keep_their_home_config_and_only_the_first_home_is_switched(tmp_path):
+    """The first session's home carries harness-kit's switches, the Code Mode on session's carries none, and each
+    session's home config is copied into its evidence folder and cited by the record."""
+    from probes import homes
+
+    driver = canned_driver('opencode')
+    configs: list = []
+
+    def open_(harness, label, script, **_):
+        folder = tmp_path / label
+        test_home = homes.TestHome(folder / 'home').create()
+        (folder / 'evidence').mkdir()
+        session = SimpleNamespace(harness=harness, workdir=WORK, test_home=test_home.dir, evidence=folder / 'evidence')
+        return SimpleNamespace(session=session, wire='chat')
+
+    def install(opened, *, config=None, compact_after=None):
+        configs.append(config)
+        homes.write_opencode_config(homes.TestHome(opened.session.test_home), 'http://127.0.0.1:9', config)
+        return [], tmp_path
+
+    def launch(opened, argv, recordings):
+        tools = SHELL_TOOLS_OFFERED + ([] if configs[-1] else ['execute'])
+        item = canned_item([('context.tools', {'tools': tools})], offered=tools,
+                           context={'directory': str(WORK), 'app': {'version': '2.2.5'}})
+        item.update(opened=opened, session=opened.session)
+        return item
+
+    driver.open, driver.install_opencode, driver.launch = open_, install, launch
+    driver.version_and_tools()
+    assert configs == [opencode_facts.SWITCHES, None]
+    (rec,) = driver.records
+    assert rec['reasons'] == []
+    off, on = rec['evidence']['opencode_config'], rec['evidence']['code_mode_on_opencode_config']
+    assert [Path(off).name, Path(on).name] == ['opencode-config.jsonc', 'opencode-config.jsonc']
+    copies = sorted(tmp_path.glob('*/evidence/opencode-config.jsonc'))
+    assert len(copies) == 2
+    by_label = {copy.parent.parent.name: json.loads(copy.read_text(encoding='utf-8')) for copy in copies}
+    switched = by_label['facts-version-and-tools']
+    assert switched['permissions'] == opencode_facts.SWITCHES['permissions']
+    assert switched['policies'] == opencode_facts.SWITCHES['policies']
+    assert switched['experimental'] == {'image_generate': False}
+    assert 'permissions' not in by_label['facts-version-and-tools-code-mode-on']
+    assert not [key for key in rec['evidence'] if 'log' in key and key not in ('stub_log', 'code_mode_on_stub_log')]
 
 
 def test_the_typed_prompt_is_the_root_session_s_even_when_the_subagent_s_prompt_came_first():
@@ -776,6 +841,87 @@ def test_the_subagent_s_lookup_is_the_one_of_its_call_beside_other_lookups():
     assert rec['reasons'] == []
     assert rec['fields']['parent_id_found'] is True and rec['fields']['lookup_ms'] == 0
     assert rec['fields']['child_session_id'] == 'ses_child'
+
+
+def test_the_prompt_event_record_carries_no_subcase_and_its_files_are_named_by_the_event_each_holds():
+    driver = canned_driver('opencode')
+    typed_text = '"[toolframe-conv:main] Run the scripted tool calls."'
+    events = [('prompt', {'sessionID': 'ses_root', 'messageID': 'msg_r', 'prompt': {'text': typed_text}}),
+              ('prompt.timing', {'sessionID': 'ses_root', 'messageID': 'msg_r', 'start': 500, 'end': 900}),
+              before('call_tf_main_0'),
+              ('prompt', {'sessionID': 'ses_child', 'messageID': 'msg_c', 'prompt': {'text': 'sub'}})]
+    driver.record_prompt_event(canned_item(events))
+    (rec,) = driver.records
+    assert rec['reasons'] == []
+    assert rec['subcase'] is None
+    assert [(p['fact'], p['subcase'], p['rep'], p.get('named_by')) for p in driver.payload_files] == [
+        ('prompt-event', 'typed', 1, 'event'), ('prompt-event', 'child', 1, 'event')]
+
+
+def test_a_payload_file_named_by_its_event_carries_the_event_and_no_subcase(tmp_path):
+    from probes.recorder.opencode_facts import run as facts_run
+
+    driver = canned_driver('opencode')
+    driver.payloads, driver.names = tmp_path, []
+    folder = tmp_path / 'opencode-2.2.5-facts'
+    facts_run.Facts.write_payload(driver, 'opencode', 'prompt-event', 'child', 'p2-prompt-event', 1, {'text': 'x'},
+                                  lambda value: value, named_by='event', hook_event='session prompt')
+    data = json.loads((folder / 'prompt-event-child.json').read_text(encoding='utf-8'))
+    assert data['record'] == 'p2-prompt-event--1' and data['event'] == 'child' and 'subcase' not in data
+    facts_run.Facts.write_payload(driver, 'opencode', 'execute-after', 'exit-0', 'p2-execute-after', 1, {'id': 'x'},
+                                  lambda value: value)
+    data = json.loads((folder / 'execute-after-exit-0.json').read_text(encoding='utf-8'))
+    assert data['subcase'] == 'exit-0' and 'event' not in data
+
+
+def test_a_record_written_without_a_subcase_carries_no_subcase_field(tmp_path, monkeypatch, capsys):
+    from probes.recorder.opencode_facts import run as facts_run
+
+    monkeypatch.setenv('TOOLFRAME_OPENCODE_BIN', 'C:/bin/opencode-2.2.5.exe')
+    monkeypatch.setenv('TOOLFRAME_PYTHON', 'C:/py/python.exe')
+    driver = object.__new__(facts_run.Facts)
+    driver.prefix, driver.out, driver.settings = 'p2', tmp_path, SimpleNamespace(records=tmp_path)
+    driver.sha, driver.dirty, driver.craft = 'abc1234', False, '179981b'
+    driver.verdicts, driver.versions = [], {'opencode': '2.2.5'}
+    item = canned_item([])
+    item.update(launch=SimpleNamespace(exit_code=0, seconds=1.0, invocation='opencode run'), db={'written': []},
+                marker=[], foreign=[])
+    common = dict(command='echo toolframe-probe', expected={}, observed={}, reasons=[], evidence={}, fields={})
+    driver.write_record(item, fact='prompt-event', rep=1, subcase=None, **common)
+    driver.write_record(item, fact='execute-after', rep=1, subcase='exit-0', **common)
+    assert 'subcase' not in json.loads((tmp_path / 'p2-prompt-event--1.json').read_text(encoding='utf-8'))
+    assert json.loads((tmp_path / 'p2-execute-after--1.json').read_text(encoding='utf-8'))['subcase'] == 'exit-0'
+
+
+def test_a_shell_key_record_says_ctx_shell_s_other_members_were_not_enumerated_and_where_the_program_is_read():
+    driver = canned_driver('opencode')
+    events = [before('call_tf_main_0'), create(PWSH), after('call_tf_main_0'),
+              before('call_tf_main_1', tool='bash'), create(PWSH), after('call_tf_main_1', tool='bash')]
+    driver.record_shell_key(shell_key_item(events), 0, 'global-pwsh', 'global', PWSH)
+    for rec in driver.records:
+        fields = rec['fields']
+        assert any('ctx.shell' in s and 'not enumerated' in s for s in fields['sources_not_measured'])
+        assert fields['resolved_program_readable'] == {
+            'source': "the `shell` of the shell.create.before event, the program opencode resolved for the call",
+            'when': 'per call, after execute.before',
+        }
+
+
+def test_claude_s_debug_output_is_cited_under_a_key_without_log_in_its_name(tmp_path):
+    """The gate reads an evidence key with `log` in its name as a stub or proxy request log; the debug output is
+    not one."""
+    driver = canned_driver('claude')
+    session = SimpleNamespace(test_home=tmp_path / 'home', evidence=tmp_path / 'evidence')
+    debug = session.test_home / 'claude-config' / 'debug'
+    debug.mkdir(parents=True)
+    session.evidence.mkdir()
+    (debug / 'one.txt').write_text('2026-12-08T10:46:33.976Z [WARN] shell cwd read-back is not readable; ignoring\n',
+                                   encoding='utf-8')
+    driver.launch = lambda opened, argv, recordings: {'evidence': {'stub_log': 'stub.jsonl'}}
+    item = driver.launch_claude(SimpleNamespace(session=session), [], tmp_path / 'recordings')
+    assert item['evidence']['claude_debug'] == 'claude-debug.txt'
+    assert (session.evidence / 'claude-debug.txt').is_file()
+    assert [key for key in item['evidence'] if 'log' in key] == ['stub_log']
 
 
 # ---- the committed payload files of the facts
@@ -825,7 +971,10 @@ def test_every_fact_payload_file_loads_and_names_its_record():
         fact = next(f for f in opencode_facts.FACTS if path.stem.startswith(f + '-'))
         assert data['record'].startswith(f'p2-{fact}--'), path.name
         assert data['record'].rsplit('--', 1)[1].isdigit(), path.name
-        assert data['subcase'] == path.stem[len(fact) + 1:], path.name
+        # A fact with one record names its files by the event each holds; a fact with sub-cases, by the sub-case.
+        named_by = 'event' if fact in opencode_facts.NAMED_BY_EVENT else 'subcase'
+        assert data[named_by] == path.stem[len(fact) + 1:], path.name
+        assert ('subcase' in data) == (named_by == 'subcase'), path.name
 
 
 def test_no_fact_payload_file_names_a_home_path_or_a_machine_name():

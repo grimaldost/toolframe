@@ -295,9 +295,11 @@ class Facts:
         ids += [(session.stub_url, '<stub-url>'), (homes.FAKE_TOKEN, '<fake-key>'), *extra_ids]
         return recorder.Scrub(paths=paths, ids=ids, names=self.names)
 
-    def write_payload(self, harness: str, fact: str, subcase: str, probe: str, rep: int, payload: Any,
-                      scrub: recorder.Scrub, **extra: Any) -> str:
-        data = {'record': facts.record_ref(probe, rep), 'fact': fact, 'subcase': subcase, 'harness': harness,
+    def write_payload(self, harness: str, fact: str, name: str, probe: str, rep: int, payload: Any,
+                      scrub: recorder.Scrub, *, named_by: str = 'subcase', **extra: Any) -> str:
+        """Write the payload file `<fact>-<name>.json`; `name` is the record's sub-case, or, with `named_by`
+        `event`, the event the file holds, for a record with no sub-case. The file repeats it under that key."""
+        data = {'record': facts.record_ref(probe, rep), 'fact': fact, named_by: name, 'harness': harness,
                 'harness_version': self.version(harness), 'payload': scrub(payload)}
         for key, value in extra.items():
             data[key] = scrub(value) if isinstance(value, (str, dict, list)) else value
@@ -306,7 +308,7 @@ class Facts:
             raise ValueError(f'a machine path or name would remain in the payload file: {left[:3]}')
         folder = self.payloads / facts.PAYLOAD_FOLDERS[harness]
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / facts.payload_name(fact, subcase)
+        path = folder / facts.payload_name(fact, name)
         path.write_text(json.dumps(data, indent=2, ensure_ascii=True) + '\n', encoding='utf-8', newline='\n')
         try:
             return path.resolve().relative_to(REPO).as_posix()
@@ -315,17 +317,20 @@ class Facts:
 
     # -- the record
 
-    def write_record(self, item: dict, *, fact: str, rep: int, subcase: str, command: str, expected: Any,
+    def write_record(self, item: dict, *, fact: str, rep: int, subcase: str | None, command: str, expected: Any,
                      observed: dict, reasons: list[str], evidence: dict, fields: dict,
                      inconclusive: list[str] = ()) -> str:
+        """Write one record; only a fact with sub-cases gives `subcase`, and a record without one carries no
+        `subcase` field."""
         harness = item['session'].harness
         probe = facts.probe_id(self.prefix, fact)
         reasons = list(item['problems']) + list(reasons)
         verdict = 'fail' if reasons else ('inconclusive' if inconclusive else 'pass')
         cited = dict(item['evidence'])
         cited.update({k: v for k, v in evidence.items() if v})
-        extra = {'subcase': subcase, 'toolframe_dirty': self.dirty, 'exit': item['launch'].exit_code,
-                 'seconds': item['launch'].seconds, **homes.held_constant(harness), **fields}
+        extra = {} if subcase is None else {'subcase': subcase}
+        extra.update({'toolframe_dirty': self.dirty, 'exit': item['launch'].exit_code,
+                      'seconds': item['launch'].seconds, **homes.held_constant(harness), **fields})
         if harness == 'opencode':
             extra['real_opencode_db'] = item['db']
         if 'marker' not in cited:
@@ -540,13 +545,14 @@ class Facts:
         if typed is not None and not reasons:
             try:
                 probe = facts.probe_id(self.prefix, fact)
+                # One record with no sub-case: each file is named by the event it holds.
                 payload_rels.append(self.write_payload('opencode', fact, 'typed', probe, 1, typed[1], scrub,
-                                                       hook_event='session prompt', agent_folder=directory,
-                                                       given_prompt=given, quoted=is_quoted))
+                                                       named_by='event', hook_event='session prompt',
+                                                       agent_folder=directory, given_prompt=given, quoted=is_quoted))
                 if children:
                     payload_rels.append(self.write_payload('opencode', fact, 'child', probe, 1, children[0][1], scrub,
-                                                           hook_event='session prompt', agent_folder=directory,
-                                                           given_prompt=prompt_of('sub')))
+                                                           named_by='event', hook_event='session prompt',
+                                                           agent_folder=directory, given_prompt=prompt_of('sub')))
                 else:
                     reasons.append("no prompt event of the subagent's session")
             except ValueError as error:
@@ -571,7 +577,7 @@ class Facts:
         observed = {k: fields[k] for k in ('prompt_text', 'quoted', 'hook_start_ms', 'hook_end_ms',
                                            'prompt_request_times_s', 'untyped_seen', 'extra_root_prompts',
                                            'child_prompts')}
-        self.write_record(item, fact=fact, rep=1, subcase='typed', command=facts.PROBE_COMMAND,
+        self.write_record(item, fact=fact, rep=1, subcase=None, command=facts.PROBE_COMMAND,
                           expected={'typed_prompt_recorded': True, 'hook_wait_ms': facts.PROMPT_WAIT_MS},
                           observed=observed, reasons=reasons, inconclusive=inconclusive, fields=fields,
                           evidence={'recording': self.rel(typed[0]) if typed else None,
@@ -631,21 +637,31 @@ class Facts:
                           evidence={'recording': self.rel(child[0]) if child else None,
                                     'lookup_recording': self.rel(lookup[0]) if lookup else None})
 
+    def keep_opencode_config(self, item: dict) -> None:
+        """Copy the session's test-home opencode config into its evidence folder, cited as `opencode_config`."""
+        session = item['session']
+        source = homes.TestHome(session.test_home).opencode_config / 'opencode.jsonc'
+        copy = Path(session.evidence) / 'opencode-config.jsonc'
+        shutil.copyfile(source, copy)
+        item['evidence']['opencode_config'] = self.rel(copy)
+
     def version_and_tools(self) -> None:
-        """Two sessions: one in a test home whose Code Mode is off, which every field but the Code Mode on list
-        reads, and one in a home with Code Mode on, as the other facts' homes have it."""
+        """Two sessions: one in a test home rendered with harness-kit's switches, which every field but the Code
+        Mode on list reads, and one in a home with Code Mode on and no switch, as the other facts' homes have it."""
         script = {'main': [facts.shell_step(facts.PROBE_COMMAND), {'text': 'done'}]}
         opened = self.open('opencode', 'facts-version-and-tools', script)
-        argv, recordings = self.install_opencode(opened, config=facts.CODE_MODE_OFF)
+        argv, recordings = self.install_opencode(opened, config=facts.SWITCHES)
         item = self.launch(opened, argv, recordings)
+        self.keep_opencode_config(item)
         opened_on = self.open('opencode', 'facts-version-and-tools-code-mode-on', script)
         argv_on, recordings_on = self.install_opencode(opened_on)
         item_on = self.launch(opened_on, argv_on, recordings_on)
+        self.keep_opencode_config(item_on)
         self.record_version_and_tools(item, code_mode_on=item_on)
 
     def record_version_and_tools(self, item: dict, *, code_mode_on: dict) -> None:
-        """The record of the version and the offered tools: `item` is the session whose home has Code Mode off,
-        `code_mode_on` the session whose home has it on."""
+        """The record of the version and the offered tools: `item` is the session whose home carries harness-kit's
+        switches, `code_mode_on` the session whose home has Code Mode on and no switch."""
         fact = 'version-and-tools'
         context = item['context'] or {}
         printed = self.version('opencode')
@@ -659,8 +675,9 @@ class Facts:
             reasons.append("no context.json: the plugin's setup wrote nothing")
         if not offered:
             reasons.append('no model request offered tools')
-        if 'execute' in offered:
-            reasons.append("Code Mode's execute is offered although the home switches it off")
+        for tool in facts.SWITCHED_OFF:
+            if tool in offered:
+                reasons.append(f'{tool} is offered although the home switches it off')
         if not offered_on:
             reasons.append('no model request offered tools in the Code Mode on session')
         listed = tools[0][1] if tools else {}
@@ -669,9 +686,10 @@ class Facts:
             'version_readable': readable, 'version_mechanism': mechanism,
             'context_version': (context.get('app') or {}).get('version'), 'printed_version': printed,
             'offered_tools': offered,
-            'offered_tools_source': 'the tools of the first model request in the stub log, in a test home whose '
-                                    'Code Mode is off',
-            'code_mode_off_setting': facts.CODE_MODE_OFF,
+            'offered_tools_source': 'the tools of the first model request in the stub log, in a test home rendered '
+                                    "with every switch harness-kit's homes apply",
+            'switched_off': list(facts.SWITCHED_OFF),
+            'switches_setting': facts.SWITCHES,
             'offered_tools_code_mode_on': offered_on,
             'offered_tools_code_mode_on_setting': facts.CODE_MODE_ON,
             'plugin_tool_list': listed.get('ids'), 'plugin_tool_list_names': listed.get('names'),
@@ -689,7 +707,7 @@ class Facts:
                     'opencode', fact, 'context', facts.probe_id(self.prefix, fact), 1,
                     {'app': context.get('app'), 'ctx_keys': context.get('ctx_keys'), 'tool_list': listed,
                      'session_context_tools': session_tools}, self.scrub(item), hook_event='plugin setup',
-                    offered_tools=offered, code_mode_off_setting=facts.CODE_MODE_OFF,
+                    offered_tools=offered, switched_off=list(facts.SWITCHED_OFF), switches_setting=facts.SWITCHES,
                     offered_tools_code_mode_on=offered_on)
             except ValueError as error:
                 reasons.append(f'payload file not written: {error}')
@@ -704,6 +722,8 @@ class Facts:
                           evidence={'tools_recording': self.rel(tools[0][0]) if tools else None,
                                     'context_tools_recording': self.rel(context_tools[0][0]) if context_tools
                                     else None,
+                                    'opencode_config': item['evidence'].get('opencode_config'),
+                                    'code_mode_on_opencode_config': on_evidence.get('opencode_config'),
                                     'code_mode_on_stub_log': on_evidence.get('stub_log'),
                                     'code_mode_on_environment': on_evidence.get('environment'),
                                     'code_mode_on_harness_stdout': on_evidence.get('harness_stdout'),
@@ -772,6 +792,7 @@ class Facts:
                                             'read the key opencode resolved; it can only parse config files itself',
                 'sources_read': list(facts.SHELL_KEY_SOURCES_READ),
                 'sources_not_measured': list(facts.SHELL_KEY_SOURCES_NOT_MEASURED),
+                'resolved_program_readable': dict(facts.RESOLVED_PROGRAM_READABLE),
                 'ctx_keys': context.get('ctx_keys'), 'call_id': call,
             }
             payload_rel = None

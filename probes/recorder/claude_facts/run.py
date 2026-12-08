@@ -8,7 +8,7 @@ second call's PreToolUse `cwd` and the `cd`'s tool result, which the record keep
 relative to the session's working folder. A `reset` record does not count: its verdict is `inconclusive`, and it
 writes no payload file, nor does any other record that does not count. Claude Code
 runs with `--debug`, and the record keeps the debug log's lines about the shell's folder and the skill folders it
-loads, with the log itself as evidence. Exits 0 when no record failed, 1 when one failed, 2 on a setup error.
+loads, with a copy of the debug output itself as evidence, `claude_debug`. Exits 0 when no record failed, 1 when one failed, 2 on a setup error.
 """
 
 from __future__ import annotations
@@ -100,7 +100,8 @@ class ClaudeFacts(Facts):
         if text:
             copy = opened.session.evidence / 'claude-debug.txt'
             copy.write_text(text, encoding='utf-8')
-            item['evidence']['claude_debug_log'] = self.rel(copy)
+            # Cited as `claude_debug`: an evidence key with `log` in its name is read as a request log of the stub.
+            item['evidence']['claude_debug'] = self.rel(copy)
         return item
 
     def claude_cwd(self) -> None:

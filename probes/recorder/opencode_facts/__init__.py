@@ -11,7 +11,8 @@ The facts, each one probe id `<prefix>-<fact>`, in this order:
   for the hook before the model request;
 - `subagent-parent`: `ctx.session.get` of a subagent's session, its `parentID`, and the time the lookup takes;
 - `version-and-tools`: how a plugin reads the running opencode's version, and the tools it offers in a test home
-  whose Code Mode is off (`CODE_MODE_OFF`), with the list a home with Code Mode on offers kept apart;
+  rendered with every switch harness-kit's homes apply (`SWITCHES`), with the list a home with Code Mode on and no
+  switch offers kept apart;
 - `shell-key`: the program `shell.create.before` names for a `shell` call and a `bash` call under the config key
   `shell` (a pwsh path, a Git Bash path; the test home's global config, a project's `.opencode/opencode.jsonc`) and
   under `SHELL` set to Git Bash, and how a plugin reads those inputs;
@@ -35,9 +36,10 @@ Each payload file's `hook_event` names the kind of object its `payload` holds:
   (`version-and-tools-context`);
 - `PreToolUse`: Claude Code's PreToolUse hook payload, as it came (`claude-cwd-*`).
 
-`prompt-event-child.json` holds the subagent's prompt event, which the same session as the typed prompt recorded:
-its `record` is the typed prompt's, `p2-prompt-event--1`, whose `subcase` is `typed`, while the file's own
-`subcase`, `child`, names the event it holds, so that the two prompt events of one record get two files.
+A fact with sub-cases names each payload file by its sub-case, which the file's `subcase` repeats. `prompt-event` is
+one record with no sub-case, `p2-prompt-event--1`, which recorded two events in one session: its files are named by
+the event each holds, which the file's `event` repeats, `prompt-event-typed.json` for the typed prompt and
+`prompt-event-child.json` for the subagent's prompt, and they carry no `subcase`.
 """
 
 from __future__ import annotations
@@ -53,6 +55,8 @@ FACTS = ('shell-workdir', 'execute-after', 'prompt-event', 'subagent-parent', 'v
 ALLOWED = ('echo toolframe-probe', 'exit 0', 'exit 3')
 PROBE_COMMAND = 'echo toolframe-probe'
 PAYLOAD_FOLDERS = {'opencode': 'opencode-2.2.5-facts', 'claude': 'claude-code-2.1.316-facts'}
+# The facts written as one record with no sub-case whose payload files are named by the event each holds.
+NAMED_BY_EVENT = ('prompt-event',)
 
 # The two `workdir` forms: the sub-case, the subfolder of the session's working folder, and whether the stub gives
 # it as an absolute path. The relative form's resolution is shown by a third call whose `workdir` names a folder
@@ -88,12 +92,22 @@ SHELL_KEY_SOURCES_NOT_MEASURED = (
     'config content given in OPENCODE_CONFIG_CONTENT',
     'JSONC syntax in a config file: comments and trailing commas',
     'precedence when the global key, the project key and SHELL are set together',
+    'the members of ctx.shell other than its hook were not enumerated',
 )
-# Code Mode's `execute` tool switched off as harness-kit's homes switch it: a `permissions` rule at the end of the
-# permissions, which keeps the tool from being offered, and a `tool.use` deny among the policies.
-CODE_MODE_OFF = {
-    'permissions': [{'action': 'execute', 'resource': '*', 'effect': 'deny'}],
-    'policies': [{'action': 'tool.use', 'resource': 'execute:*', 'effect': 'deny'}],
+# What a plugin can read of the program opencode resolved: the create event names it, for each call, once the call's
+# execute.before has run.
+RESOLVED_PROGRAM_READABLE = {
+    'source': "the `shell` of the shell.create.before event, the program opencode resolved for the call",
+    'when': 'per call, after execute.before',
+}
+# The tools harness-kit's homes switch off, in its order, and the configuration that switches them off as harness-kit
+# renders it: a `permissions` rule per tool, which ends the permissions and keeps the tool from being offered, a
+# `tool.use` deny per tool among the policies, and the image tool's configuration key off.
+SWITCHED_OFF = ('execute', 'opencode_worktree_create', 'opencode_session_move', 'experimental_image_generate')
+SWITCHES = {
+    'permissions': [{'action': tool, 'resource': '*', 'effect': 'deny'} for tool in SWITCHED_OFF],
+    'policies': [{'action': 'tool.use', 'resource': f'{tool}:*', 'effect': 'deny'} for tool in SWITCHED_OFF],
+    'experimental': {'image_generate': False},
 }
 CODE_MODE_ON = 'no permissions rule and no policy for execute: the test home configuration of the other facts'
 PROMPT_WAIT_MS = 2000
