@@ -23,6 +23,9 @@ inside the answer.
 - `post` and `prompt` run the listed entries of their event and report the endings, since opencode cannot block
   there. `prompt` writes the session's mark before its entries run and clears it only when every listed
   UserPromptSubmit entry ended 0.
+- An envelope whose event is not an object, whose event names no tool (`pre`, `post`), or whose prompt text is not a
+  string (`prompt`) breaks the plugin's contract: the call is refused with `[toolframe bridge] the envelope ...` and
+  the refusal `failure`, and `prompt` leaves the session's mark.
 - `status` prints, for a person, the plan's entries and losses, the unknown tools the log holds, the refusals by
   failure, and the last ending of each entry.
 
@@ -314,6 +317,23 @@ def event_of(envelope: dict) -> dict:
     return event if isinstance(event, dict) else {}
 
 
+def envelope_problem(command: str, envelope: dict) -> str | None:
+    """Why the envelope of a `pre`, `post` or `prompt` cannot be read as the plugin's contract writes it, or None."""
+    event = envelope.get('event')
+    if not isinstance(event, dict):
+        return f'{TAG} the envelope\'s event is not an object, so the call cannot be read'
+    if command in ('pre', 'post'):
+        tool = event.get('tool')
+        if not isinstance(tool, str) or not tool:
+            return f'{TAG} the envelope\'s event names no tool, so the call cannot be typed'
+        return None
+    prompt = event.get('prompt')
+    text = prompt.get('text') if isinstance(prompt, dict) else prompt
+    if not isinstance(text, str):
+        return f'{TAG} the envelope\'s event holds no prompt text, so the prompt cannot be read'
+    return None
+
+
 def shell_answer(envelope: dict, kind: str | None) -> str | None:
     if kind != 'shell':
         return None
@@ -372,6 +392,9 @@ def run_pre(options: dict, envelope: dict, data: Path) -> dict:
                                   decision=decision, refusals=refusals))
         return {'decision': decision, 'reasons': reasons, 'entries': endings, 'refusals': refusals}
 
+    problem = envelope_problem('pre', envelope)
+    if problem:
+        return finish('deny', [problem], [], ['failure'])
     if not plan.ok:
         return finish('deny', [f'{TAG} the plan failed: {plan.error}'], [], ['failure'])
     if plan.row is None and plan.watched:
@@ -419,6 +442,11 @@ def run_post(options: dict, envelope: dict, data: Path) -> dict:
     kind = plan.type_of(tool)
     endings: list = []
     clean = plan.ok
+    problem = envelope_problem('post', envelope)
+    if problem:
+        append_log(data, log_line(plan, 'post', envelope, call_id=call_id, tool=tool, kind=kind,
+                                  refusals=['failure']))
+        return {'entries': [], 'clean': False, 'reasons': [problem], 'refusals': ['failure']}
     if plan.ok and kind is not None:
         typed = plan.typed.get(tool)
         body = payload.post_tool_use(envelope, typed=typed, shell=shell_answer(envelope, kind),
@@ -434,6 +462,11 @@ def run_prompt(options: dict, envelope: dict, data: Path) -> dict:
     root_id = payload.session_id(envelope)
     write_mark(data, root_id, 'the prompt entries were running')
     plan = build_plan(options, envelope.get('harness_version'), envelope.get('harness_version_source'))
+    problem = envelope_problem('prompt', envelope)
+    if problem:
+        write_mark(data, root_id, problem)
+        append_log(data, log_line(plan, 'prompt', envelope, call_id=event.get('messageID'), refusals=['failure']))
+        return {'entries': [], 'clean': False, 'reasons': [problem], 'refusals': ['failure']}
     endings: list = []
     clean = False
     cause = f'the plan failed: {plan.error}'

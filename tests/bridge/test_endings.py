@@ -252,6 +252,55 @@ def test_post_with_a_failing_entry_is_not_clean_and_refuses_nothing(tmp_path):
     assert set(answer) == {'entries', 'clean'}
 
 
+BAD_TOOL_EVENTS = {
+    'event-missing': ...,
+    'event-null': None,
+    'event-a-string': 'shell',
+    'event-a-list': [{'tool': 'shell'}],
+    'tool-missing': {'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+    'tool-null': {'tool': None, 'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+    'tool-a-number': {'tool': 3, 'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+    'tool-empty': {'tool': '', 'sessionID': 'ses_root', 'id': 'call_1', 'input': {'command': 'echo x'}},
+}
+
+
+def bad_envelope(bridge: Bridge, event) -> dict:
+    data = envelope(shell_event('echo x'), bridge.work)
+    if event is ...:
+        del data['event']
+    else:
+        data['event'] = event
+    return data
+
+
+@pytest.mark.parametrize('shape', BAD_TOOL_EVENTS)
+def test_pre_refuses_an_envelope_whose_event_or_tool_cannot_be_read(tmp_path, shape):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    answer = bridge.run('pre', envelope_data=bad_envelope(bridge, BAD_TOOL_EVENTS[shape]))[0]
+    assert answer['decision'] == 'deny', answer
+    assert answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(f'{TAG} the envelope'), answer
+    assert bridge.recorded('demo', 'gate') == []
+    [line] = [line for line in bridge.log() if line['command'] == 'pre']
+    assert line['decision'] == 'deny' and line['refusals'] == ['failure']
+
+
+@pytest.mark.parametrize('shape', BAD_TOOL_EVENTS)
+def test_post_refuses_an_envelope_whose_event_or_tool_cannot_be_read(tmp_path, shape):
+    bridge = one_entry_bridge(tmp_path, recording('record_pr'), event='PostToolUse')
+    answer = bridge.run('post', envelope_data=bad_envelope(bridge, BAD_TOOL_EVENTS[shape]))[0]
+    assert answer['clean'] is False and answer['entries'] == [], answer
+    assert answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(f'{TAG} the envelope'), answer
+    assert bridge.recorded('demo', 'record_pr') == []
+
+
+def test_a_well_formed_pre_for_a_known_unwatched_tool_still_answers_none(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    answer = bridge.pre('x', tool='read')
+    assert answer == {'decision': 'none', 'reasons': [], 'entries': [], 'refusals': []}
+
+
 def test_a_malformed_envelope_is_answered_with_a_refusal_not_a_crash(tmp_path):
     bridge = one_entry_bridge(tmp_path, standin('gate'))
     done = subprocess.run(bridge.argv('pre'), input='not json', capture_output=True, text=True, encoding='utf-8')

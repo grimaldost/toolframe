@@ -6,6 +6,8 @@ import json
 import subprocess
 import time
 
+import pytest
+
 from tests.bridge.helpers import Bridge, envelope, make_plugin, prompt_event, recording, rows_for, shell_event
 
 TAG = '[toolframe bridge]'
@@ -114,6 +116,30 @@ def test_the_prompt_payload_strips_opencode_s_quote_pair_and_carries_the_root_se
     assert payload['cwd'] == str(bridge.work)
     [line] = [line for line in bridge.log() if line['command'] == 'prompt']
     assert line['call_id'] == 'msg_9'
+
+
+BAD_PROMPT_EVENTS = {
+    'event-null': None,
+    'event-a-string': 'words',
+    'prompt-missing': {'sessionID': 'ses_root', 'messageID': 'msg_p'},
+    'text-missing': {'sessionID': 'ses_root', 'messageID': 'msg_p', 'prompt': {'files': []}},
+    'text-a-number': {'sessionID': 'ses_root', 'messageID': 'msg_p', 'prompt': {'text': 3, 'files': []}},
+    'text-a-list': {'sessionID': 'ses_root', 'messageID': 'msg_p', 'prompt': ['words']},
+}
+
+
+@pytest.mark.parametrize('shape', BAD_PROMPT_EVENTS)
+def test_prompt_refuses_an_envelope_whose_prompt_text_cannot_be_read_and_marks_the_session(tmp_path, shape):
+    bridge = gate_bridge(tmp_path, pre_args=())
+    data = envelope(prompt_event('"words"'), bridge.work)
+    data['event'] = BAD_PROMPT_EVENTS[shape]
+    data['root_session_id'] = 'ses_root'
+    answer = bridge.run('prompt', envelope_data=data)[0]
+    assert answer['clean'] is False and answer['entries'] == [], answer
+    assert answer['refusals'] == ['failure']
+    assert answer['reasons'][0].startswith(f'{TAG} the envelope'), answer
+    assert bridge.recorded('gates', 'words') == []
+    assert bridge.mark('ses_root').is_file()
 
 
 def test_a_prompt_without_the_quote_pair_is_kept_as_given(tmp_path):
