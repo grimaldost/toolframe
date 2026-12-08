@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -21,10 +22,16 @@ def check(folder: Path) -> subprocess.CompletedProcess:
                           encoding='utf-8', timeout=60)
 
 
+def table_row(version: str = '2.2.5') -> dict:
+    """The committed type table's row for `version`, read from the file itself."""
+    table = tomllib.loads((BRIDGE / 'tables' / 'opencode.toml').read_text(encoding='utf-8'))
+    return next(row for row in table['version'] if row['opencode'] == version)
+
+
 def record(row: dict, adapter_digest: str, **changes) -> dict:
     data = {'craft_collection_sha': CRAFT, 'plugin': row['plugin'], 'plugin_version': row['plugin_version'],
             'hooks_digest': row['hooks_digest'], 'opencode_version': '2.2.5',
-            'table_row': {'opencode': '2.2.5', 'typed': {'shell': {'profile': 'shell', 'command_field': 'command'}}},
+            'table_row': table_row(),
             'adapter_digest': adapter_digest,
             'counts': {'calls': 10, 'equal': 9, 'listed': 1, 'skip_file_tool': 0, 'skip_unreadable': 0,
                        'skip_no_session': 0, 'skip_background': 0, 'skip_foreign_tool': 0},
@@ -148,6 +155,77 @@ def test_a_record_missing_a_fixed_field_fails(tmp_path):
     fixture = Fixture(tmp_path)
     del fixture.records['alpha--uv_enforce-pre.json']['counts']['skip_background']
     fails(fixture, 'skip_background')
+
+
+def prompt_row(plugin: str, entry: str, digest: str) -> dict:
+    data = row(plugin, entry, digest)
+    data.update(entry=f'{plugin}/{entry}-prompt', event='UserPromptSubmit', matcher='', types=[],
+                parity_record=f'{plugin}--{entry}-prompt.json')
+    return data
+
+
+def with_prompt_row(fixture: Fixture) -> Fixture:
+    extra = prompt_row('beta', 'owner_acts_gate', '2' * 64)
+    fixture.rows.append(extra)
+    fixture.records[extra['parity_record']] = record(extra, fixture.digest)
+    return fixture
+
+
+def test_a_consistent_fixture_with_a_prompt_row_and_no_types_checks_0(tmp_path):
+    done = check(with_prompt_row(Fixture(tmp_path)).write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_row_naming_another_entry_s_record_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['parity_record'] = 'beta--series_guard-pre.json'
+    fails(fixture, 'alpha/uv_enforce-pre', 'alpha--uv_enforce-pre.json')
+
+
+@pytest.mark.parametrize('name', ['../alpha--uv_enforce-pre.json', 'sub/alpha--uv_enforce-pre.json'])
+def test_a_row_whose_record_is_not_a_plain_file_name_fails(tmp_path, name):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['parity_record'] = name
+    (fixture.folder / 'allowed' / 'sub').mkdir(parents=True, exist_ok=True)
+    (fixture.folder / 'allowed' / 'sub' / 'alpha--uv_enforce-pre.json').write_text(
+        json.dumps(fixture.records['alpha--uv_enforce-pre.json']), encoding='utf-8')
+    (fixture.folder / 'allowed' / 'alpha--uv_enforce-pre.json').write_text(
+        json.dumps(fixture.records['alpha--uv_enforce-pre.json']), encoding='utf-8')
+    fails(fixture, 'alpha/uv_enforce-pre', 'parity_record')
+
+
+@pytest.mark.parametrize('types', [[], ['Shell'], ['shell', 'file.modify'], [3]])
+def test_a_tool_row_whose_types_are_not_profiles_of_the_table_fails(tmp_path, types):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['types'] = types
+    fails(fixture, 'alpha/uv_enforce-pre', 'types')
+
+
+def test_a_prompt_row_with_types_fails(tmp_path):
+    fixture = with_prompt_row(Fixture(tmp_path))
+    fixture.rows[-1]['types'] = ['shell']
+    fails(fixture, 'beta/owner_acts_gate-prompt', 'types')
+
+
+def test_a_row_whose_types_are_not_a_list_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['types'] = 'shell'
+    fails(fixture, 'types')
+
+
+def test_a_record_whose_table_row_is_not_the_table_s_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    changed = table_row()
+    changed['known'] = [name for name in changed['known'] if name != 'read']
+    fixture.records['alpha--uv_enforce-pre.json']['table_row'] = changed
+    fails(fixture, 'alpha/uv_enforce-pre', 'table_row')
+
+
+def test_records_of_a_version_with_no_table_row_fail(tmp_path):
+    fixture = Fixture(tmp_path)
+    for data in fixture.records.values():
+        data['opencode_version'] = '9.9.9'
+    fails(fixture, '9.9.9')
 
 
 def test_a_crlf_copy_of_the_adapter_files_keeps_the_digest(tmp_path):

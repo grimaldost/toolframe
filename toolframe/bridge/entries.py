@@ -156,6 +156,8 @@ def read_list(path: Path) -> list[dict]:
         missing = [name for name in ROW_FIELDS if name not in row]
         if missing:
             raise ReadError(f'a row of the list {path} lacks {", ".join(missing)}')
+        if not isinstance(row['types'], list):
+            raise ReadError(f'the row {row["entry"]} of the list {path} has types that are not a list')
     return rows
 
 

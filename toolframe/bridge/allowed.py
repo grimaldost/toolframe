@@ -4,7 +4,12 @@
 `allowed/opencode.toml`, the parity records under `allowed/parity/` and the adapter's files, all relative to this
 module's own folder, so a copy of the bridge folder checks itself. It exits non-zero, naming each problem, when:
 
+- a row's `parity_record` is not its own record's plain file name, the entry id with `/` read as `--` and `.json`
+  added;
 - a row's parity record is absent, lacks a field the records carry, or did not pass;
+- a row's `types` are not a non-empty list of the profiles the type table names for its record's opencode version
+  (or, for a UserPromptSubmit row, not the empty list), or its record's `table_row` is not the type table's row for
+  that version, or the table has no row for it;
 - a row's record names a plugin, plugin version or hooks digest other than the row's;
 - the rows' records disagree among themselves on the craft-collection SHA, the opencode version or the adapter digest;
 - the adapter's files no longer hash to the records' adapter digest, or one of them is absent, which leaves the digest
@@ -22,12 +27,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ADAPTER_FILES = ('runner.py', 'payload.py', 'entries.py', 'shell_rule.py', 'canary.py', 'tables/opencode.toml',
                  'opencode/index.js')
 LIST = Path('allowed') / 'opencode.toml'
+TABLE = Path('tables') / 'opencode.toml'
 PARITY = Path('allowed') / 'parity'
 COUNTS = ('calls', 'equal', 'listed', 'skip_file_tool', 'skip_unreadable', 'skip_no_session', 'skip_background',
           'skip_foreign_tool')
@@ -54,17 +61,44 @@ def adapter_digest(folder: Path = HERE) -> str | None:
     return _entries(folder).digest(folder, list(ADAPTER_FILES))
 
 
+def _table_problems(where: str, name: str, row: dict, record: dict, table_rows: dict) -> list[str]:
+    """A row's types and its record's table row, read against the type table's row for the record's version."""
+    version = record['opencode_version']
+    wanted = table_rows.get(version)
+    if wanted is None:
+        return [f'{where}: the type table has no row for opencode {version}, which its parity record {name} names']
+    problems = []
+    if record['table_row'] != wanted:
+        problems.append(f'{where}: its parity record {name} holds a table_row that is not the type table\'s row for '
+                        f'opencode {version}')
+    profiles = {spec.get('profile') for spec in wanted.get('typed', {}).values() if isinstance(spec, dict)}
+    types = row['types']
+    if row['event'] == 'UserPromptSubmit':
+        if types != []:
+            problems.append(f'{where}: a UserPromptSubmit row has types {types}, where it must have none')
+    elif not types or not all(isinstance(t, str) and t in profiles for t in types):
+        problems.append(f'{where}: its types {types} are not a non-empty list of the profiles the type table '
+                        f'names for opencode {version} ({", ".join(sorted(profiles))})')
+    return problems
+
+
 def check(folder: Path = HERE) -> tuple[list[str], int]:
     """The problems found, and the number of rows read."""
     folder = Path(folder)
     rows = _entries(folder).read_list(folder / LIST)
     if not rows:
         return [], 0
+    table = tomllib.loads((folder / TABLE).read_text(encoding='utf-8'))
+    table_rows = {row.get('opencode'): row for row in table.get('version', []) if isinstance(row, dict)}
     problems: list[str] = []
     records: list[tuple[dict, dict]] = []
     for row in rows:
         name = row['parity_record']
         where = f'row {row["entry"]} ({row["plugin"]} {row["plugin_version"]})'
+        expected = str(row['entry']).replace('/', '--') + '.json'
+        if name != expected:
+            problems.append(f'{where}: its parity_record {name!r} is not its own record, {expected}')
+            continue
         path = folder / PARITY / name
         try:
             record = json.loads(path.read_text(encoding='utf-8'))
@@ -82,6 +116,7 @@ def check(folder: Path = HERE) -> tuple[list[str], int]:
         for key in ('plugin', 'plugin_version', 'hooks_digest'):
             if record[key] != row[key]:
                 problems.append(f'{where}: its parity record {name} names {key} {record[key]}, the row {row[key]}')
+        problems += _table_problems(where, name, row, record, table_rows)
         records.append((row, record))
     for key in SHARED:
         values = sorted({str(record[key]) for _, record in records})
