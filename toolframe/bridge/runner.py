@@ -265,12 +265,18 @@ def write_mark(data: Path, root_id: object, cause: str) -> None:
 
 
 def git_commit(folder: Path) -> tuple[str | None, str]:
-    """toolframe's commit, read from the git files of the repository holding `folder`, or (None, 'unreadable')."""
+    """toolframe's commit, read from the git files of the repository holding `folder`, or (None, 'unreadable').
+
+    The commit is read only when `folder` is that repository's `toolframe/bridge`; a bridge folder anywhere else
+    records none."""
     for parent in [folder, *folder.parents]:
         dotgit = parent / '.git'
         if dotgit.exists():
             break
     else:
+        return None, 'unreadable'
+    if os.path.normcase(str(folder)) != os.path.normcase(str(parent / 'toolframe' / 'bridge')):
+        # A bridge folder anywhere but toolframe/bridge sits in some other repository, whose commit is not toolframe's.
         return None, 'unreadable'
     try:
         if dotgit.is_file():
@@ -306,7 +312,7 @@ def git_commit(folder: Path) -> tuple[str | None, str]:
 
 def keep_adapter(data: Path) -> dict:
     sha, source = git_commit(HERE)
-    kept = {'adapter': sha, 'source': source}
+    kept = {'adapter': sha, 'source': source, 'bridge': str(HERE)}
     try:
         data.mkdir(parents=True, exist_ok=True)
         (data / ADAPTER).write_text(json.dumps(kept), encoding='utf-8')
@@ -316,10 +322,14 @@ def keep_adapter(data: Path) -> dict:
 
 
 def read_adapter(data: Path) -> str | None:
+    """The kept commit, read again when it was kept for another bridge folder or cannot be read."""
     try:
-        return json.loads((data / ADAPTER).read_text(encoding='utf-8')).get('adapter')
-    except (OSError, ValueError, AttributeError):
-        return keep_adapter(data)['adapter']
+        kept = json.loads((data / ADAPTER).read_text(encoding='utf-8'))
+        if isinstance(kept, dict) and kept.get('bridge') == str(HERE):
+            return kept.get('adapter')
+    except (OSError, ValueError):
+        pass
+    return keep_adapter(data)['adapter']
 
 
 # ---- the commands

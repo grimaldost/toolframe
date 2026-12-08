@@ -28,8 +28,9 @@ Every payload carries the extension object `toolframe`. Its fields and their sou
 - root_lookup: `ok` when the envelope's root lookup is `ok` or `not-needed` (a root session needs none), `failed`
   when the plugin's walk of `parentID` through `ctx.session.get` failed.
 - agent_folder: the agent's folder, `ctx.location.directory`, as the envelope gives it.
-- adapter: toolframe's commit, read from the bridge folder's git files when the plan was made; null outside a
-  repository.
+- adapter: toolframe's commit, read from the bridge folder's git files when the plan was made, and again when the
+  kept commit was read for another bridge folder; null outside a repository, and when the bridge folder is not
+  that repository's `toolframe/bridge`.
 
 Standard library only; imported by the runner as a sibling module.
 """
