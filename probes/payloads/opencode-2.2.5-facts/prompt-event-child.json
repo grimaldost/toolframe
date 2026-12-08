@@ -1,7 +1,7 @@
 {
   "record": "p2-prompt-event--1",
   "fact": "prompt-event",
-  "subcase": "child",
+  "event": "child",
   "harness": "opencode",
   "harness_version": "2.2.5",
   "payload": {

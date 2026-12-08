@@ -182,9 +182,7 @@
       "opencode_list_mcp_resources",
       "opencode_models",
       "opencode_read_mcp_resource",
-      "opencode_session_move",
       "opencode_session_rename",
-      "opencode_worktree_create",
       "opencode_worktree_list",
       "opencode_worktree_remove",
       "question",
@@ -205,9 +203,7 @@
     "opencode_list_mcp_resources",
     "opencode_models",
     "opencode_read_mcp_resource",
-    "opencode_session_move",
     "opencode_session_rename",
-    "opencode_worktree_create",
     "opencode_worktree_list",
     "opencode_worktree_remove",
     "question",
@@ -219,10 +215,31 @@
     "websearch",
     "write"
   ],
-  "code_mode_off_setting": {
+  "switched_off": [
+    "execute",
+    "opencode_worktree_create",
+    "opencode_session_move",
+    "experimental_image_generate"
+  ],
+  "switches_setting": {
     "permissions": [
       {
         "action": "execute",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "opencode_worktree_create",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "opencode_session_move",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "experimental_image_generate",
         "resource": "*",
         "effect": "deny"
       }
@@ -232,8 +249,26 @@
         "action": "tool.use",
         "resource": "execute:*",
         "effect": "deny"
+      },
+      {
+        "action": "tool.use",
+        "resource": "opencode_worktree_create:*",
+        "effect": "deny"
+      },
+      {
+        "action": "tool.use",
+        "resource": "opencode_session_move:*",
+        "effect": "deny"
+      },
+      {
+        "action": "tool.use",
+        "resource": "experimental_image_generate:*",
+        "effect": "deny"
       }
-    ]
+    ],
+    "experimental": {
+      "image_generate": false
+    }
   },
   "offered_tools_code_mode_on": [
     "edit",
