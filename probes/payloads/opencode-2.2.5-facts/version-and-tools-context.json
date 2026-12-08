@@ -1,7 +1,7 @@
 {
   "record": "p2-version-and-tools--1",
   "fact": "version-and-tools",
-  "subcase": "context",
+  "event": "context",
   "harness": "opencode",
   "harness_version": "2.2.5",
   "payload": {

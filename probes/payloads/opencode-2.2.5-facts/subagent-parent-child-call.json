@@ -1,7 +1,7 @@
 {
   "record": "p2-subagent-parent--1",
   "fact": "subagent-parent",
-  "subcase": "child-call",
+  "event": "child-call",
   "harness": "opencode",
   "harness_version": "2.2.5",
   "payload": {
@@ -37,9 +37,9 @@
       }
     },
     "time": {
-      "created": 1796727896261,
-      "updated": 1796727898293,
-      "busy": 1796727898270
+      "created": 1796748993832,
+      "updated": 1796748995869,
+      "busy": 1796748995849
     },
     "title": "toolframe probe",
     "location": {
