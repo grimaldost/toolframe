@@ -149,6 +149,16 @@ def test_the_shell_answer_is_the_copied_rule_s(bridge):
     assert seen(bridge, 'pre_seen')['toolframe']['shell'] == 'unknown'
 
 
+def test_an_empty_shell_input_reads_as_not_set_and_a_null_one_as_not_read(bridge):
+    # The envelope's convention: '' is a value read from opencode and found unset; null is a value not read.
+    event = load(FACTS / 'shell-workdir-workdir-absolute.json', bridge.work)['payload']
+    pwsh = r'C:\Program Files\PowerShell\7\pwsh.exe'
+    bridge.run('pre', envelope_data=envelope(event, bridge.work, config_shell=pwsh, env_shell=''))
+    assert seen(bridge, 'pre_seen')['toolframe']['shell'] == pwsh
+    bridge.run('pre', envelope_data=envelope(event, bridge.work, config_shell=pwsh, env_shell=None))
+    assert seen(bridge, 'pre_seen')['toolframe']['shell'] == 'unknown'
+
+
 # ---- the module itself
 
 
