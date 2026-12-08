@@ -8,8 +8,9 @@ module's own folder, so a copy of the bridge folder checks itself. It exits non-
   added;
 - a row's parity record is absent, lacks a field the records carry, or did not pass;
 - a row's `types` are not a non-empty list of the profiles the type table names for its record's opencode version
-  (or, for a UserPromptSubmit row, not the empty list), or its record's `table_row` is not the type table's row for
-  that version, or the table has no row for it;
+  (or, for a UserPromptSubmit row, not the empty list), or its record's `table_row` does not name the type table's
+  row for that version, or the table has no row for it; a `table_row` names the row either by its version label (the
+  row's `opencode` key, a string) or as a table equal to the whole row;
 - a row's record names a plugin, plugin version or hooks digest other than the row's;
 - the rows' records disagree among themselves on the craft-collection SHA, the opencode version or the adapter digest;
 - the adapter's files no longer hash to the records' adapter digest, or one of them is absent, which leaves the digest
@@ -62,13 +63,19 @@ def adapter_digest(folder: Path = HERE) -> str | None:
 
 
 def _table_problems(where: str, name: str, row: dict, record: dict, table_rows: dict) -> list[str]:
-    """A row's types and its record's table row, read against the type table's row for the record's version."""
+    """A row's types and its record's table row, read against the type table's row for the record's version.
+
+    The record's `table_row` names that row when it is the row's version label or a table equal to the whole row.
+    """
     version = record['opencode_version']
     wanted = table_rows.get(version)
     if wanted is None:
         return [f'{where}: the type table has no row for opencode {version}, which its parity record {name} names']
     problems = []
-    if record['table_row'] != wanted:
+    named = record['table_row']
+    by_label = isinstance(named, str) and named == wanted.get('opencode')
+    by_row = isinstance(named, dict) and named == wanted
+    if not (by_label or by_row):
         problems.append(f'{where}: its parity record {name} holds a table_row that is not the type table\'s row for '
                         f'opencode {version}')
     profiles = {spec.get('profile') for spec in wanted.get('typed', {}).values() if isinstance(spec, dict)}

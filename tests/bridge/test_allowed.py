@@ -221,6 +221,29 @@ def test_a_record_whose_table_row_is_not_the_table_s_fails(tmp_path):
     fails(fixture, 'alpha/uv_enforce-pre', 'table_row')
 
 
+def test_records_that_name_the_table_row_by_its_version_check_0(tmp_path):
+    fixture = Fixture(tmp_path)
+    for data in fixture.records.values():
+        data['table_row'] = '2.2.5'
+    done = check(fixture.write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_list_with_a_prompt_row_whose_records_name_the_table_row_by_its_version_checks_0(tmp_path):
+    fixture = with_prompt_row(Fixture(tmp_path))
+    for data in fixture.records.values():
+        data['table_row'] = '2.2.5'
+    done = check(fixture.write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize('value', ['2.2.6', '', None, 225, ['2.2.5'], {'opencode': '2.2.5'}])
+def test_a_record_whose_table_row_names_no_row_of_its_version_fails(tmp_path, value):
+    fixture = Fixture(tmp_path)
+    fixture.records['alpha--uv_enforce-pre.json']['table_row'] = value
+    fails(fixture, 'alpha/uv_enforce-pre', 'table_row')
+
+
 def test_records_of_a_version_with_no_table_row_fail(tmp_path):
     fixture = Fixture(tmp_path)
     for data in fixture.records.values():
