@@ -5,8 +5,10 @@ every Bash and PowerShell call, before and after). The stub asks the Bash tool t
 fixture subfolder `<session>/work/sub`, made before the session, then `echo toolframe-probe`. The record of each
 sub-case, `<prefix>-claude-cwd--<rep>`, carries `cwd_after_cd` (`moved`, `start-folder` or `reset`, read from the
 second call's PreToolUse `cwd` and the `cd`'s tool result, which the record keeps) and `cd_target`, the subfolder
-relative to the session's working folder. A `reset` record does not count: its verdict is `inconclusive`, and it
-writes no payload file, nor does any other record that does not count. Claude Code
+relative to the session's working folder. A record expects one of the readings that count (`moved`, `start-folder`);
+a `start-folder` reading counts and names, in `stop`, the stop it calls for, and `stop` is null otherwise. A `reset`
+record does not count: its verdict is `inconclusive`, and it writes no payload file, nor does any other record that
+does not count. Claude Code
 runs with `--debug`, and the record keeps the debug log's lines about the shell's folder and the skill folders it
 loads, with a copy of the debug output itself as evidence, `claude_debug`. Exits 0 when no record failed, 1 when one failed, 2 on a setup error.
 """
@@ -144,8 +146,10 @@ class ClaudeFacts(Facts):
             why = '; '.join(item['debug']['cwd'][:1]) or 'no line of the debug log names the shell folder'
             inconclusive.append("the cd's tool result says Claude Code reset the shell's folder, so the record does "
                                 f'not count (debug log: {why})')
+        # A start-folder reading counts, and calls for a stop: the payload's `cwd` would not follow the shell's folder.
+        stop = claude_facts.START_FOLDER_STOP if decision == 'start-folder' else None
         fields = {
-            'cwd_after_cd': decision, 'cd_target': sub, 'cd_command': command,
+            'cwd_after_cd': decision, 'stop': stop, 'cd_target': sub, 'cd_command': command,
             'cwd_of_later_call': cwd, 'working_folder': str(work),
             'cwd_of_cd_call': cd_pre[1].get('cwd') if cd_pre else None,
             'cwd_after_cd_call_post': cd_post[1].get('cwd') if cd_post else None,
@@ -167,11 +171,12 @@ class ClaudeFacts(Facts):
             except ValueError as error:
                 reasons.append(f'payload file not written: {error}')
         fields['payload_file'] = payload_rel
-        observed = {'cwd_after_cd': decision, 'cwd_of_later_call': cwd,
+        observed = {'cwd_after_cd': decision, 'stop': stop, 'cwd_of_later_call': cwd,
                     'cd_tool_result': fields['cd_tool_result'],
                     'probe_tool_result': probe_result[0][:2000] if probe_result else None}
         self.write_record(item, fact=FACT, rep=rep, subcase=name, command=command,
-                          expected={'cwd_after_cd': 'moved', 'cd_target': sub}, observed=observed,
+                          expected={'cwd_after_cd': list(claude_facts.COUNTING_READINGS), 'cd_target': sub},
+                          observed=observed,
                           reasons=reasons, inconclusive=inconclusive, fields=fields,
                           evidence={'recording': self.rel(probe_pre[0]) if probe_pre else None,
                                     'cd_recording': self.rel(cd_pre[0]) if cd_pre else None,

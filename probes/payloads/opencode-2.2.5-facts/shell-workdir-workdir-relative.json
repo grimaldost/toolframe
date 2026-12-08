@@ -17,6 +17,6 @@
   },
   "hook_event": "execute.before",
   "agent_folder": "<cwd>",
-  "observed_cwd": "sub-rel",
-  "runs_in": "<cwd>\\sub-rel"
+  "observed_cwd": "<cwd>\\sub-rel",
+  "create_before_cwd": "sub-rel"
 }

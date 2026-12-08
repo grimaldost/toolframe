@@ -42,6 +42,11 @@ their files are named by the event each holds, which the file's `event` repeats,
 `p2-prompt-event--1` recorded two events in one session, `prompt-event-typed.json` for the typed prompt and
 `prompt-event-child.json` for the subagent's prompt; `subagent-parent-child-call.json` holds the subagent's call's
 `execute.before` event; `version-and-tools-context.json` holds what the plugin read of its context at setup.
+
+A `shell-workdir-*` file and its record carry `observed_cwd`, the folder the command ran in: for an absolute
+`workdir`, the `cwd` `shell.create.before` names; for a relative one, that `cwd` resolved against the agent folder,
+as the error text of a `workdir` that does not exist shows opencode resolves it. The raw `cwd` of
+`shell.create.before`, relative for a relative `workdir`, is kept as `create_before_cwd`.
 """
 
 from __future__ import annotations

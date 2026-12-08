@@ -21,6 +21,11 @@ SUBCASES = (
     ('cd-then-echo', f'cd {SUBFOLDER} && {PROBE_COMMAND}'),
 )
 RESET_TEXT = 'Shell cwd was reset'
+# The readings of `cwd_after_cd` that count, which a record expects one of; `reset` does not count.
+COUNTING_READINGS = ('moved', 'start-folder')
+START_FOLDER_STOP = ("the later call's cwd stayed at the start folder after the cd, so a shell call's payload cwd as "
+                     'the folder the command runs in has no Claude Code reading to match: the choice of cwd is to be '
+                     'reviewed before the adapter is built')
 
 
 def cwd_after_cd(cwd: str | None, workdir: Path, subfolder: str, cd_result: str | None) -> str | None:
