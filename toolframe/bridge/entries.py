@@ -240,6 +240,17 @@ def _kill_descendants(process: subprocess.Popen) -> None:
         pass
 
 
+def _write_payload(stream, payload: bytes) -> None:
+    try:
+        stream.write(payload)
+    except (OSError, ValueError):
+        pass  # The entry closed its stdin or ended; its ending says what it did.
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
 def _reader(stream, sink: list) -> threading.Thread:
     def read() -> None:
         try:
@@ -268,11 +279,8 @@ def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None
     out: list = []
     err: list = []
     readers = [_reader(process.stdout, out), _reader(process.stderr, err)]
-    try:
-        process.stdin.write(payload)
-        process.stdin.close()
-    except OSError:
-        pass
+    # The payload goes in from its own thread, so the timeout below runs whatever the entry does with its stdin.
+    threading.Thread(target=_write_payload, args=(process.stdin, payload), daemon=True).start()
     timed_out = False
     try:
         process.wait(timeout=timeout_s)

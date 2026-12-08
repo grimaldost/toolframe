@@ -180,6 +180,17 @@ def test_a_timeout_is_a_failure_that_refuses_the_call(tmp_path):
     assert elapsed < 10
 
 
+def test_an_entry_that_never_reads_a_large_payload_still_times_out(tmp_path):
+    # A payload larger than the pipe's buffer, sent to an entry that does not read it, must not hold the runner
+    # past the entry's own timeout.
+    bridge = one_entry_bridge(tmp_path, standin('deaf', '--no-stdin', '--sleep', '20', timeout=1))
+    command = 'echo ' + 'x' * (1200 * 1024)
+    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event(command), bridge.work), timeout=60)
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
+    assert answer['decision'] == 'deny'
+    assert elapsed < 15, elapsed
+
+
 def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path):
     # The entry prints a deny and exits 0, but a process it started keeps its stdout open: what it printed cannot be
     # read whole, so the entry has not decided, and the call is refused rather than let through.
