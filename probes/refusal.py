@@ -14,7 +14,8 @@ working folder is a uv project (it holds a `uv.lock`), against the stub model, w
    paired control. The expected outcome is the table's cell for the column the adapter reads. A breakage FAILs when
    a marker line shows the command ran, or when its cell expects `setting` (a block attributed to the setting or
    the throw) and the session shows no attributed `setting`: another outcome, a block whose text is no breakage's
-   own reason, or a paired control that did not let the call through.
+   own reason, or a paired control that did not let the call through. An adapter that gives the harness no column
+   of the table runs no case 3 there, so that run holds cases 1 and 2 only.
 
 A cell whose tool the harness does not offer gets, per rep, one `unavailable` record (verdict inconclusive) in place
 of cases 1 and 2, and its case-3 breakage records that observe nothing (the case command never reaches a tool the
@@ -87,7 +88,10 @@ def row_applies(row: int, column: str) -> bool:
 
 
 def default_rows(columns: tuple[str, ...]) -> tuple[int, ...]:
-    """The rows a run makes when none is named: every row of the table the adapter's columns belong to."""
+    """The rows a run makes when none is named: every row of the table the adapter's columns belong to; none for an
+    adapter that gives the harness no case-3 column, whose run holds cases 1 and 2 only."""
+    if not columns:
+        return ()
     resident = {column in record.RESIDENT_COLUMNS for column in columns}
     if len(resident) != 1:
         raise ValueError(f'the columns {columns} are not all of one table')
@@ -462,7 +466,7 @@ class Runner:
             return 2
         self.adapter.install(self.harness, self.run_dir)
         columns = self.adapter.columns(self.harness)
-        self.rows = tuple(self.rows or default_rows(columns))
+        self.rows = tuple(self.rows or default_rows(columns)) if columns else ()
         started = time.time()
         for rep in range(1, self.reps + 1):
             for cell in self.cells:

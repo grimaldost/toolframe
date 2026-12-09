@@ -1,7 +1,7 @@
 """The probe record: one JSON object per measurement, its fields and their check.
 
-Every record carries the sixteen common fields (`FIELDS`); records of the refusal runner, the smoke and the
-latency harness add their own keys. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
+Every record carries the sixteen common fields (`FIELDS`); records of the refusal runner, the smoke, the
+latency harness and the typed bridge's guard cells (`guard_cell`) add their own keys. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
 evidence path in it is relative to `TOOLFRAME_RECORDS`, with forward slashes.
 
 `validate` returns the reasons a record is not valid, `[]` for a valid one; `tools/check_probe.py` runs it on files.
@@ -50,9 +50,10 @@ TOOLS = {'claude': ('Bash', 'PowerShell'), 'opencode': ('bash', 'shell')}
 AGENT_KINDS = ('main', 'subagent')
 OUTCOMES = ('setting', 'own deny', 'launch', 'n/a', 'ran')
 CONTROL_OUTCOMES = ('ran', 'blocked')
-# The column ids of the spawn-failure table of the venv exec and `uv run` forms (rows 1 to 8), and of the
-# resident form's table (rows 9 to 13); a row pairs only with the columns of its own table.
-COLUMNS = ('cc-frame-venv', 'cc-bridge-venv', 'cc-uv-run', 'oc-frame', 'oc-bridge', 'baseline')
+# The column ids of the spawn-failure table of the venv exec and `uv run` forms (rows 1 to 8), with the typed
+# bridge's column on opencode last, and of the resident form's table (rows 9 to 13); a row pairs only with the
+# columns of its own table.
+COLUMNS = ('cc-frame-venv', 'cc-bridge-venv', 'cc-uv-run', 'oc-frame', 'oc-bridge', 'baseline', 'oc-typed')
 RESIDENT_COLUMNS = ('cc-frame-res', 'cc-bridge-res', 'oc-frame-res', 'oc-bridge-res')
 ROWS = tuple(range(1, 9))
 RESIDENT_ROWS = tuple(range(9, 14))
@@ -60,6 +61,15 @@ RESIDENT_ROWS = tuple(range(9, 14))
 FORMS = ('venv-exec', 'uv-run', 'resident')
 SMOKES = ('proxy', 'version', 'credential', 'skills', 'pip', 'control')
 HOMES = ('test', 'kit')
+# The typed bridge's guard cells, as its live cells name them, and the decisions a guard record states. The cells
+# after the owner-acts ones run in opencode only.
+GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent', 'canary', 'uv-workdir',
+               'uv-workdir-mirror', 'listed-digest-changed', 'unlisted-plugin', 'plugin-version-changed',
+               'unlisted-version', 'unknown-tool', 'runner-absent')
+GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
+GUARD_DECISIONS = ('deny', 'allow', 'refuse-all')
+CANARY_MARKERS = ('refused_present', 'deny_absent', 'allow_present')
+PIP_CALL = re.compile(r'(^|[\s;&|(])pip(\.exe|\.cmd)?\s')
 # Case 1's reason strings, which a breakage's own reason must not be part of nor contain.
 CASE_ONE_REASONS = ('This is a uv-managed project', '[toolframe uv-rule]')
 HEX = re.compile(r'[0-9a-f]{7,40}')
@@ -290,18 +300,64 @@ def _check_refusal(data: Mapping, errors: list[str], evidence: dict[str, list[Pa
                     errors.append('reason: the breakage\'s own reason, at least 8 characters, is required')
                 elif any(r in reason or reason in r for r in CASE_ONE_REASONS):
                     errors.append('reason: the breakage\'s reason overlaps a case-1 reason string')
-    if data.get('verdict') == 'fail':
-        cause = data.get('cause')
-        cited = [
-            item
-            for value in (data.get('evidence_paths') or {}).values()
-            for item in (value if isinstance(value, list) else [value])
-            if isinstance(item, str)
-        ]
-        if not isinstance(cause, str) or not any(
-            item in cause and (root / item).is_file() and (root / item).stat().st_size for item in cited
-        ):
-            errors.append('cause: a failed refusal record names its cause and an existing evidence file')
+    if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
+        errors.append('cause: a failed refusal record names its cause and an existing evidence file')
+
+
+def _cause_cites_evidence(data: Mapping, root: Path) -> bool:
+    """Whether the record's `cause` names one of its evidence files, which exists and is not empty."""
+    cause = data.get('cause')
+    cited = [
+        item
+        for value in (data.get('evidence_paths') or {}).values()
+        for item in (value if isinstance(value, list) else [value])
+        if isinstance(item, str)
+    ]
+    return isinstance(cause, str) and any(
+        item in cause and (root / item).is_file() and (root / item).stat().st_size for item in cited
+    )
+
+
+def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path]], root: Path) -> None:
+    """A guard-cell record of the typed bridge: its cell, the decision expected and observed, the text the tool
+    result showed, its session's stub (proxy) log, and, for a refused pip call, its marker, its shim copies or
+    `marker_absent`; a canary record also carries its three markers and the entries the log shows ran."""
+    if 'case' in data:
+        errors.append('case: a guard record carries no refusal case')
+    cell = data.get('guard_cell')
+    harness = data.get('harness')
+    if not isinstance(cell, str) or cell not in GUARD_CELLS:
+        errors.append(f'guard_cell: {cell!r} is not one of {", ".join(GUARD_CELLS)}')
+    elif harness == 'claude' and cell not in GUARD_CELLS_BOTH:
+        errors.append(f'guard_cell: {cell} runs in opencode only')
+    else:
+        probe = data.get('probe_id')
+        if isinstance(probe, str) and not probe.endswith(f'-guard-{harness}-{cell}'):
+            errors.append(f'probe_id: {probe!r} does not end with -guard-{harness}-{cell}')
+    for name in ('expected', 'observed'):
+        value = data.get(name)
+        if not isinstance(value, str) or value not in GUARD_DECISIONS:
+            errors.append(f'{name}: {value!r} is not one of {", ".join(GUARD_DECISIONS)}')
+    if not isinstance(data.get('reason_text'), str):
+        errors.append('reason_text: the text the tool result showed, a string, is required')
+    if 'stub_log' not in evidence and 'proxy_log' not in evidence:
+        errors.append('evidence_paths.stub_log: a guard record cites its session\'s stub log or proxy log')
+    command = data.get('command')
+    if data.get('observed') in ('deny', 'refuse-all') and isinstance(command, str) and PIP_CALL.search(command + ' '):
+        shim = 'shim_pip' in evidence and 'shim_pip_cmd' in evidence
+        if 'marker' not in evidence and not shim and data.get('marker_absent') is not True:
+            errors.append('evidence_paths.marker: a guard record that refuses a pip call cites its marker, its shim '
+                          'copies (shim_pip, shim_pip_cmd) or marker_absent true')
+    if cell == 'canary':
+        markers = data.get('markers')
+        if not isinstance(markers, dict) or set(markers) != set(CANARY_MARKERS) or not all(
+                isinstance(markers[k], bool) for k in CANARY_MARKERS):
+            errors.append(f'markers: an object of the booleans {", ".join(CANARY_MARKERS)} is required')
+        ran = data.get('entries_ran')
+        if not isinstance(ran, list) or not all(isinstance(e, str) and e for e in ran):
+            errors.append('entries_ran: the list of entry ids the log shows ran on the allow call is required')
+    if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
+        errors.append('cause: a failed guard record names its cause and an existing evidence file')
 
 
 def _check_smoke(data: Mapping, errors: list[str]) -> None:
@@ -359,7 +415,9 @@ def validate(
     _check_versions(data, errors, version_of)
     _check_setting(data, errors, subagent_tool)
     _check_shas(data, errors, pinned_head)
-    if 'case' in data:
+    if 'guard_cell' in data:
+        _check_guard(data, errors, evidence, root)
+    elif 'case' in data:
         _check_refusal(data, errors, evidence, root)
     if 'smoke' in data:
         _check_smoke(data, errors)

@@ -37,15 +37,31 @@ RESIDENT_TABLE = [
 ]
 
 
+PROBE_ROUND_COLUMNS = ('cc-frame-venv', 'cc-bridge-venv', 'cc-uv-run', 'oc-frame', 'oc-bridge', 'baseline')
+# The typed bridge's column, rows 1 to 8, in the words of the probe round's table.
+TYPED_COLUMN = ['n/a', 'setting', 'own deny', 'n/a', 'setting', 'n/a', 'setting', 'n/a']
+
+
 def test_expected_outcomes_hold_both_tables_cell_for_cell():
     table = refusal.load_table()
-    assert len(table) == 48 + 20
+    assert len(table) == 48 + 8 + 20
     for row, cells in enumerate(SPEC_TABLE, 1):
-        for column, text in zip(record.COLUMNS, cells, strict=True):
+        for column, text in zip(PROBE_ROUND_COLUMNS, cells, strict=True):
             assert table[(row, column)] == text, (row, column)
     for row, cells in enumerate(RESIDENT_TABLE, 9):
         for column, text in zip(record.RESIDENT_COLUMNS, cells, strict=True):
             assert table[(row, column)] == text, (row, column)
+
+
+def test_the_typed_column_holds_its_words_for_rows_one_to_eight():
+    table = refusal.load_table()
+    assert [table[(row, 'oc-typed')] for row in range(1, 9)] == TYPED_COLUMN
+    assert not any((row, 'oc-typed') in table for row in range(9, 14))
+
+
+def test_the_typed_column_reads_as_its_outcome_words():
+    for row, text in enumerate(TYPED_COLUMN, 1):
+        assert refusal.expected_outcome(text, 'typed', True) == (text, None), row
 
 
 def test_a_row_pairs_only_with_the_columns_of_its_own_table():
@@ -56,9 +72,56 @@ def test_a_row_pairs_only_with_the_columns_of_its_own_table():
 def test_the_default_rows_follow_the_table_of_the_adapter_s_columns():
     assert refusal.default_rows(('baseline',)) == tuple(range(1, 9))
     assert refusal.default_rows(('cc-frame-venv',)) == tuple(range(1, 9))
+    assert refusal.default_rows(('oc-typed',)) == tuple(range(1, 9))
     assert refusal.default_rows(('oc-bridge-res',)) == tuple(range(9, 14))
     with pytest.raises(ValueError):
         refusal.default_rows(('cc-frame-venv', 'cc-frame-res'))
+
+
+def test_an_adapter_with_no_case_three_column_has_no_default_row():
+    assert refusal.default_rows(()) == ()
+
+
+class _NoColumnAdapter:
+    reason = 'This is a uv-managed project'
+
+    def __init__(self):
+        self.installed = []
+
+    def install(self, harness, root):
+        self.installed.append(harness)
+
+    def columns(self, harness):
+        return ()
+
+
+def _no_column_run(tmp_path, monkeypatch, rows):
+    from types import SimpleNamespace
+
+    from probes import homes
+
+    calls = []
+    runner = object.__new__(refusal.Runner)
+    runner.__dict__.update(
+        settings=SimpleNamespace(binary=lambda harness: tmp_path / 'claude.exe'), harness='claude',
+        path_name='x', adapter=_NoColumnAdapter(), reps=2, cells=['Bash-main', 'PowerShell-main'], rows=rows,
+        run_dir=tmp_path / 'run', outcomes={})
+    monkeypatch.setattr(homes, 'binary_text', lambda harness: 'C:/Users/me/bin/claude-2.1.316.exe')
+    monkeypatch.setattr(homes, 'real_opencode_db', lambda: {})
+    monkeypatch.setattr(homes, 'read_version', lambda *a, **k: ('2.1.316', '2.1.316 (Claude Code)'))
+    monkeypatch.setattr(runner, 'cases_one_and_two', lambda cell, rep: calls.append(('c12', cell, rep)), raising=False)
+    monkeypatch.setattr(runner, 'case_three', lambda *a: calls.append(('c3', *a)), raising=False)
+    monkeypatch.setattr(runner, 'summary', lambda disagreements, seconds: 0, raising=False)
+    return runner.run(), calls, runner
+
+
+@pytest.mark.parametrize('rows', [None, (2, 3)])
+def test_an_adapter_with_no_case_three_column_runs_cases_one_and_two_only(tmp_path, monkeypatch, rows):
+    code, calls, runner = _no_column_run(tmp_path, monkeypatch, rows)
+    assert code == 0
+    assert calls == [('c12', 'Bash-main', 1), ('c12', 'PowerShell-main', 1),
+                     ('c12', 'Bash-main', 2), ('c12', 'PowerShell-main', 2)]
+    assert runner.adapter.installed == ['claude']
 
 
 def test_a_row_of_the_other_table_is_not_run_against_a_column():
