@@ -5,8 +5,8 @@
 //
 // - options (`ctx.options`): `plugin_roots`, `data_folder`, `python` (an absolute interpreter path), `allowed_list`,
 //   and, in test homes only, `test_default_timeout_s` and `test_control`. At setup the plugin writes them to
-//   `<data_folder>/bridge-options.json`, once, and runs the runner's `plan`; if setup or `plan` fails, every call
-//   throws, a prompt included;
+//   `<data_folder>/bridge-options.json`, once, and runs the runner's `plan`; if setup or `plan` fails, every tool
+//   call throws, and the prompt hook does nothing (a throw there is opencode 2.2.5's HTTP 500, below);
 // - the files the plan is built from (the options file, the list, the type table and each plugin root's
 //   `.claude-plugin/plugin.json`) are kept by their SHA-256 at setup; the runner reads them again on every call, so
 //   before each runner call, and again after it answers, the plugin reads them again too, and a file that changed
@@ -27,14 +27,16 @@
 // - `execute.after`: for a watched type with a listed PostToolUse entry, starts `post` and waits for it; opencode
 //   offers no way to refuse there, so a failure is a written loss, not a throw;
 // - the session's `prompt` hook: a root session's prompt starts `prompt` and waits for it; when the answer does not
-//   report a clean run (`clean` exactly true), whatever the cause, the plugin writes the session's prompt mark. A
-//   child session's prompt is not sent; nor is a prompt whose root lookup failed, which marks its session. The
-//   plugin writes marks but never clears one: only the runner's clean `prompt` run does. The plugin also keeps, in
-//   memory, the root session ids whose last prompt was not recorded, whether or not the mark could be written, and
-//   refuses their watched calls itself until a prompt's answer is clean: the call's listed entries still run, and
-//   their reasons are shown beside the refusal. Under the test-only option `test_control` it refuses nothing, as
-//   the runner's mark refusal is off then too. The prompts of one session are judged one after another, in the
-//   order opencode delivered them;
+//   report a clean run (`clean` exactly true), whatever the cause, a file changed after setup included, the plugin
+//   writes the session's prompt mark and returns. The hook throws only when it cannot write that mark: opencode
+//   2.2.5 answers a prompt hook that throws with an HTTP 500 before any model request, so the turn makes no tool
+//   call and the refusal's reason reaches no one. A child session's prompt is not sent; nor is a prompt whose root
+//   lookup failed, which marks its session. The plugin writes marks but never clears one: only the runner's clean
+//   `prompt` run does. The plugin also keeps, in memory, the root session ids whose last prompt was not recorded,
+//   whether or not the mark could be written, and refuses their watched calls itself until a prompt's answer is
+//   clean: the call's listed entries still run, and their reasons are shown beside the refusal. Under the test-only
+//   option `test_control` it refuses nothing, as the runner's mark refusal is off then too. The prompts of one
+//   session are judged one after another, in the order opencode delivered them;
 // - the root session: `parentID` is walked through `ctx.session.get` for at most 4 levels within 1 s; the answer is
 //   kept per session for tool calls, every prompt walks it again, and a failed lookup is marked in the envelope,
 //   logged and tried again on the next call.
@@ -237,10 +239,8 @@ export default {
     const checkGuarded = (label, consequence) => {
       const changed = state.guarded.find(([path, digest]) => fingerprint(path) !== digest);
       if (!changed) return;
-      const error = new Error(`${TAG} ${changed[0]} changed after the plugin set up; the plan the plugin keeps was `
+      throw new Error(`${TAG} ${changed[0]} changed after the plugin set up; the plan the plugin keeps was `
         + `built from it, so ${consequence} and the call is refused until the file is restored`);
-      error.changedFile = true;
-      throw error;
     };
 
     const runRunner = async (command, body, timeoutMs) => {
@@ -459,9 +459,12 @@ export default {
       }
     });
 
+    // The prompt hook throws only when it cannot write the session's mark: opencode 2.2.5 answers a prompt hook that
+    // throws with an HTTP 500 before any model request, so no tool call is made and the refusal's reason reaches no
+    // one. After a failed setup it does nothing, since every tool call throws then.
     const judgePrompt = async (event) => {
       await ready;
-      if (state.failure) fail();
+      if (state.failure) return;
       const prompt = isObject(event) ? event : {};
       const root = await rootOf(prompt, prompt.messageID, null, true);
       if (root.lookup === "ok") {
@@ -476,13 +479,13 @@ export default {
         return;
       }
       let cause = null;
-      let changed = null;
       try {
         const answer = await runRunner("prompt", envelope(event, root), budgetMs("UserPromptSubmit", null));
         if (answer.clean !== true) cause = "the runner's prompt answer did not report a clean run";
       } catch (error) {
+        // A file changed after setup is one such failure: the mark is written, and the next watched call is refused
+        // naming the file.
         cause = text(error);
-        if (error?.changedFile) changed = error;
       }
       if (cause === null) {
         unrecorded.delete(root.id);
@@ -490,7 +493,6 @@ export default {
       }
       unrecorded.add(root.id);
       writeMark(root.id, cause);
-      if (changed) throw changed;
     };
 
     // The prompts of one session run one after another, in the order opencode delivered them, so the last delivered
