@@ -1,0 +1,123 @@
+"""The parity replay of the committed adapter against the craft-collection clone: one whole run, read here.
+
+Each listed entry's calls run two ways, directly as the script's own tests run it and through the opencode plugin
+under Node, and the run writes one record per entry; these tests read those records against the clone itself, against
+the committed records and against the committed list.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tomllib
+from pathlib import Path
+
+from tests.bridge import helpers
+from tests.parity.conftest import BRIDGE, RECORD_NAMES
+from toolframe.bridge import allowed, parity
+
+COUNT_KEYS = {'calls', 'equal', 'listed', 'skip_file_tool', 'skip_unreadable', 'skip_no_session', 'skip_background',
+              'skip_foreign_tool'}
+PLUGIN_OF = {name: name.split('--')[0] for name in RECORD_NAMES}
+
+
+def explain(replay: dict) -> str:
+    problems = {name: record.get('problems') for name, record in replay['records'].items()
+                if record.get('verdict') != 'pass'}
+    return f'exit {replay["code"]}\n{replay["stdout"][-4000:]}\n{replay["stderr"][-4000:]}\n{problems}'
+
+
+def test_the_replay_exits_0_with_one_passing_record_per_listed_entry(replay):
+    assert replay['code'] == 0, explain(replay)
+    assert sorted(replay['records']) == RECORD_NAMES
+    assert {name: record['verdict'] for name, record in replay['records'].items()} == dict.fromkeys(RECORD_NAMES,
+                                                                                                     'pass')
+
+
+def test_each_record_is_read_against_the_clone_at_its_commit_and_the_committed_adapter(replay, craft):
+    head = subprocess.run(['git', '-C', str(craft), 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    for name, record in replay['records'].items():
+        root = craft / 'plugins' / PLUGIN_OF[name]
+        meta = json.loads((root / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))
+        assert record['craft_collection_sha'] == head, name
+        assert (record['plugin'], record['plugin_version']) == (meta['name'], meta['version']), name
+        assert record['hooks_digest'] == helpers.hooks_digest(root), name
+        assert (record['opencode_version'], record['table_row']) == ('2.2.5', '2.2.5'), name
+        assert record['adapter_digest'] == allowed.adapter_digest(BRIDGE), name
+
+
+def test_each_record_counts_its_calls_equal_listed_and_each_skip_class(replay):
+    for name, record in replay['records'].items():
+        counts = record['counts']
+        assert set(counts) == COUNT_KEYS, name
+        assert all(isinstance(value, int) and value >= 0 for value in counts.values()), (name, counts)
+        assert counts['calls'] > 0, name
+        assert counts['equal'] + counts['listed'] == counts['calls'], (name, counts)
+        assert counts['listed'] == 0 or record['listed_rows'], name
+        assert isinstance(record['elapsed_s'], (int, float)) and record['elapsed_s'] > 0, name
+
+
+def test_the_records_of_one_test_module_share_its_skip_counts(replay):
+    """The skipped calls of a module reach no entry, so both records of the module carry the same skip counts."""
+    def skips(name: str) -> dict:
+        return {k: v for k, v in replay['records'][name]['counts'].items() if k.startswith('skip_')}
+
+    assert skips('session-workflow--series_guard-pre.json') == skips('session-workflow--series_guard-post.json')
+    assert skips('session-workflow--owner_acts_gate-pre.json') == skips(
+        'session-workflow--owner_acts_gate-prompt.json')
+    assert sum(skips('session-workflow--series_guard-pre.json').values()) > 0
+    assert sum(skips('session-workflow--owner_acts_gate-pre.json').values()) > 0
+
+
+def test_every_listed_row_of_an_entry_still_differs_and_the_uv_rule_lists_none(replay):
+    for name, record in replay['records'].items():
+        entry = name[:-len('.json')].replace('--', '/')
+        rows = [{k: row[k] for k in ('command', 'direction', 'reason')} for row in parity.LISTED_ROWS
+                if row['entry'] == entry]
+        assert record['listed_rows'] == rows, name
+        assert record['counts']['listed'] >= len(rows), name
+    uv = replay['records']['engineering-discipline--uv_enforce-pre.json']
+    assert uv['counts']['listed'] == 0 and uv['listed_rows'] == []
+    for name in ('session-workflow--series_guard-pre.json', 'session-workflow--owner_acts_gate-pre.json'):
+        assert replay['records'][name]['listed_rows'], name
+
+
+def without_time(record: dict) -> dict:
+    return {key: value for key, value in record.items() if key != 'elapsed_s'}
+
+
+def test_the_committed_records_are_the_ones_this_run_writes(replay):
+    committed = {path.name: json.loads(path.read_text(encoding='utf-8'))
+                 for path in sorted((BRIDGE / 'allowed' / 'parity').glob('*.json'))}
+    assert sorted(committed) == RECORD_NAMES
+    for name in RECORD_NAMES:
+        assert without_time(committed[name]) == without_time(replay['records'][name]), name
+
+
+def test_the_committed_list_holds_one_row_per_record_as_the_hooks_files_write_the_entries(craft):
+    data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
+    assert (data['schema'], data['harness']) == (1, 'opencode')
+    types = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': []}
+    expected = []
+    for plugin in ('engineering-discipline', 'session-workflow'):
+        expected += helpers.rows_for(craft / 'plugins' / plugin, types, only=set(parity.TARGETS))
+    key = (lambda row: row['entry'])
+    assert sorted(data['row'], key=key) == sorted(expected, key=key)
+    assert sorted(row['parity_record'] for row in data['row']) == RECORD_NAMES
+
+
+HOME_PATH = re.compile(r'[A-Za-z]:[\\/]|/home/|/Users/|AppData|[\\/]tmp[\\/]', re.IGNORECASE)
+
+
+def test_no_record_carries_a_home_path_or_the_machine_s_name(replay):
+    names = {value.lower() for value in (os.environ.get('COMPUTERNAME'), os.environ.get('USERNAME'),
+                                         os.environ.get('USER')) if value}
+    committed = sorted((BRIDGE / 'allowed' / 'parity').glob('*.json'))
+    texts = [path.read_text(encoding='utf-8') for path in committed]
+    texts += [json.dumps(record) for record in replay['records'].values()]
+    for text in texts:
+        assert not HOME_PATH.search(text), HOME_PATH.search(text)
+        assert not any(name in text.lower() for name in names)

@@ -1,0 +1,28 @@
+{
+  "craft_collection_sha": "efb3615fabf03f10a65cabcbfaab35213c2787f7",
+  "plugin": "session-workflow",
+  "plugin_version": "0.32.0",
+  "hooks_digest": "4da20c18b8d2d7c0991a2f28063ad90c8b7e971c821270ceefe0ac297dc2a9cf",
+  "opencode_version": "2.2.5",
+  "table_row": "2.2.5",
+  "adapter_digest": "24a74d28e6128adfb511f2f35589b41fa5cbddab32ea73bee5d177f82fcdaf2b",
+  "counts": {
+    "calls": 53,
+    "equal": 52,
+    "listed": 1,
+    "skip_file_tool": 1,
+    "skip_unreadable": 8,
+    "skip_no_session": 2,
+    "skip_background": 2,
+    "skip_foreign_tool": 0
+  },
+  "listed_rows": [
+    {
+      "command": "Set-Location ..\\or; gh pr create --fill",
+      "direction": "opencode allows",
+      "reason": "Claude Code reads this PowerShell call in PowerShell, which finds the create in the recorded repository; the series gate denies on opencode only when both readings deny, and the bash reading takes the backslash as an escape, reads the folder as ..or, which holds no repository, and so finds no create in a recorded repository."
+    }
+  ],
+  "elapsed_s": 76.7,
+  "verdict": "pass"
+}

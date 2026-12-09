@@ -1,0 +1,28 @@
+{
+  "craft_collection_sha": "efb3615fabf03f10a65cabcbfaab35213c2787f7",
+  "plugin": "session-workflow",
+  "plugin_version": "0.32.0",
+  "hooks_digest": "4da20c18b8d2d7c0991a2f28063ad90c8b7e971c821270ceefe0ac297dc2a9cf",
+  "opencode_version": "2.2.5",
+  "table_row": "2.2.5",
+  "adapter_digest": "24a74d28e6128adfb511f2f35589b41fa5cbddab32ea73bee5d177f82fcdaf2b",
+  "counts": {
+    "calls": 98,
+    "equal": 97,
+    "listed": 1,
+    "skip_file_tool": 39,
+    "skip_unreadable": 6,
+    "skip_no_session": 1,
+    "skip_background": 0,
+    "skip_foreign_tool": 0
+  },
+  "listed_rows": [
+    {
+      "command": "cat > fix.ps1 <<'EOF'\nclaude plugin update x@y\nsetx FOO 1\n[Environment]::SetEnvironmentVariable('BAR', '1', 'User')\ngit config --global user.name \"A B\"\nEOF",
+      "direction": "opencode denies",
+      "reason": "Claude Code reads this Bash call in bash, where a heredoc writes a script to a file; the owner gate denies on opencode when either reading denies, and the PowerShell reading has no heredoc and reads the body lines as commands, each opening with an owner act."
+    }
+  ],
+  "elapsed_s": 203.7,
+  "verdict": "pass"
+}

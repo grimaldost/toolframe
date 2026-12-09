@@ -186,10 +186,15 @@ def test_an_unreadable_plugin_root_makes_the_plan_fail(tmp_path):
     assert bridge.plan()['ok'] is False
 
 
-def test_the_committed_list_has_its_schema_and_no_row():
+def test_the_committed_list_has_its_schema_and_each_row_its_fields_and_parity_record():
     data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
     assert data['schema'] == 1 and data['harness'] == 'opencode'
-    assert data.get('row', []) == []
+    fields = {'entry', 'plugin', 'plugin_version', 'hooks_digest', 'event', 'matcher', 'command', 'args', 'types',
+              'parity_record'}
+    for row in data.get('row', []):
+        assert set(row) == fields, row
+        assert row['parity_record'] == row['entry'].replace('/', '--') + '.json'
+        assert (BRIDGE / 'allowed' / 'parity' / row['parity_record']).is_file(), row['parity_record']
 
 
 def test_the_type_table_has_one_row_for_2_2_5_with_every_offered_tool_and_shell_typed():

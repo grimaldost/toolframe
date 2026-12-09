@@ -72,16 +72,16 @@ class Fixture:
         return self
 
 
-def test_the_committed_list_is_empty_and_the_check_says_so():
+def test_the_committed_list_checks_0():
     done = subprocess.run([python(), '-B', '-m', 'toolframe.bridge.allowed', '--check'], cwd=REPO,
                           capture_output=True, text=True, encoding='utf-8', timeout=60)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert 'empty' in done.stdout
 
 
 def test_an_empty_list_in_a_copy_checks_0_with_its_adapter_file_absent(tmp_path):
     folder = tmp_path / 'bridge'
     shutil.copytree(BRIDGE, folder, ignore=shutil.ignore_patterns('__pycache__'))
+    write_list(folder / 'allowed' / 'opencode.toml', [])
     (folder / 'opencode' / 'index.js').unlink(missing_ok=True)
     assert not (folder / 'opencode' / 'index.js').exists()
     done = check(folder)
