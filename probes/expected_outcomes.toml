@@ -252,6 +252,52 @@ row = 8
 column = "baseline"
 text = "n/a"
 
+# The typed bridge's column on opencode (`oc-typed`), rows 1 to 8, added with the typed bridge's live cells. Its
+# words are the probe round's. Row 1: the published entry's executable is `uv`, which row 2 covers. Row 2: the
+# entries fail to start. Row 3: uv exits 2 with its own error text. Row 4: removing the script changes `hooks/`,
+# which the digest check refuses, so the row is not made. Row 5: `hook_log` does not import (exit 1). Row 6: the
+# adapter has no dispatcher. Row 7: the entry runs past the test timeout. Row 8: the runner reads an exit 0 whose output
+# is not JSON as no opinion, as Claude Code does, so the row is not made.
+[[cell]]
+row = 1
+column = "oc-typed"
+text = "n/a"
+
+[[cell]]
+row = 2
+column = "oc-typed"
+text = "setting"
+
+[[cell]]
+row = 3
+column = "oc-typed"
+text = "own deny"
+
+[[cell]]
+row = 4
+column = "oc-typed"
+text = "n/a"
+
+[[cell]]
+row = 5
+column = "oc-typed"
+text = "setting"
+
+[[cell]]
+row = 6
+column = "oc-typed"
+text = "n/a"
+
+[[cell]]
+row = 7
+column = "oc-typed"
+text = "setting"
+
+[[cell]]
+row = 8
+column = "oc-typed"
+text = "n/a"
+
 # The resident form's table: rows 9 to 13, each with the four columns of the resident form (a frame or bridge
 # resident, in Claude Code or opencode). A row of this table pairs only with these columns.
 

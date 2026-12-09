@@ -75,6 +75,49 @@ def refusal_record(root: Path, **changes) -> dict:
     return data
 
 
+def guard_record(root: Path, **changes) -> dict:
+    """A guard-cell record of an opencode session whose call was denied, citing its stub log and its shim copies."""
+    folder = shim_folder(root, 'g1')
+    stub = write_evidence(root, 'pr01/sessions/g1/stub.jsonl', '{"kind": "POST", "path": "/v1/chat/completions"}\n')
+    data = complete_record(
+        root,
+        harness='opencode',
+        harness_version='2.2.5',
+        binary_path='C:/Users/me/bin/opencode-2.2.5.exe',
+        probe_id='p1-guard-opencode-uv-workdir',
+        command='pip install requests',
+        expected='deny',
+        observed='deny',
+        permission_setting=record.permission_setting('opencode'),
+        invocation='C:/Users/me/bin/opencode-2.2.5.exe run --standalone --auto --format json x',
+        guard_cell='uv-workdir',
+        reason_text='This is a uv-managed project: use uv add',
+        evidence_paths={
+            'stub_log': stub,
+            'shim_pip': (folder / 'pip').relative_to(root).as_posix(),
+            'shim_pip_cmd': (folder / 'pip.cmd').relative_to(root).as_posix(),
+        },
+        marker_absent=True,
+        checks={'the harness exited 0': True},
+    )
+    data.pop('smoke')
+    data.pop('home')
+    data.update(changes)
+    if 'calls' not in changes:
+        observed = data.get('observed')
+        data['calls'] = [call_of(data.get('command'),
+                                 CALL_DECISION.get(observed, 'deny') if isinstance(observed, str) else 'deny')]
+    return data
+
+
+CALL_DECISION = {'deny': 'deny', 'refuse-all': 'deny', 'allow': 'allow', 'no-call': 'none'}
+
+
+def call_of(command: object, decision: str) -> dict:
+    """One entry of a guard record's `calls`: the stub's shell step and the decision read from its tool result."""
+    return {'step': {'tool': 'bash', 'args': {'command': command}}, 'decision': decision, 'tool_result': ''}
+
+
 def save(root: Path, data: dict) -> Path:
     path = root / 'pr01' / f'{data["probe_id"]}--{data["rep_id"]}.json'
     path.write_text(json.dumps(data), encoding='utf-8')
