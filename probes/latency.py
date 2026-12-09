@@ -1,8 +1,9 @@
 """The latency harness: `python probes/latency.py --harness <claude|opencode> --cell <rule-alone|all-plugins>
---warm N --cold N (--path <baseline|frame|bridge|shipped> | --plugin <folder>) [--log FILE] [--seed N]`.
+--warm N --cold N (--path <baseline|frame|bridge|shipped|typed> | --plugin <folder>) [--log FILE] [--seed N]`.
 
 It measures the added latency of one arm per tool call. `--path` loads `probes/paths/<path>.py` and nothing else of
-that package (`shipped` is the bridge adapter's shipped arm); `--plugin` loads one probe plugin of
+that package (`shipped` is the bridge adapter's shipped arm; `typed` is the typed bridge, the adapter in opencode and
+the plugins loaded natively in Claude Code); `--plugin` loads one probe plugin of
 `probes/plugins/`. Each session is a fresh harness start, in a test home under `TOOLFRAME_PROBE_ROOT`, against the
 stub model, whose script asks the harness's shell tool (Claude Code `Bash`, opencode `shell`, or `--tool`) to run
 `echo toolframe-probe` 8 times in the main conversation: the first call is a cold sample, the next 7 warm ones.
@@ -41,6 +42,13 @@ estimator and a two-level bootstrap), with its statistics in `probes/noise.py`:
   prefix `p8`, `p8-resident-lifecycle`. Exit 0 when it wrote them, 4 when runs remain, 5 when a window is open or a
   run is pending, 1 when a record it would write exists.
 - `--idle-reading`: one reading of each instrument signal on the idle machine, written as `<prefix>-idle-reading`.
+
+In opencode, an arm sample of the `typed` path counts only when the runner's log of its session (the file the launch
+facts name as `bridge_log`, relative to the test home) shows, on the lines whose `call_id` is the sample's call, each
+PreToolUse and PostToolUse entry the list admits for the session's plugin roots and the `shell` type, with a
+deciding ending: a sample that does not is excluded as `bridge-log`, and in the schedule mode a gated run with such an
+arm sample is void with the reason `bridge-log`. The typed cell's pooled record carries the veto, `veto_ms` 1000,
+in place of the probe round's budget.
 
 The instrument reads the CPU times through GetSystemTimes, the AC line state through GetSystemPowerStatus, and the
 process table through the Tool Help snapshot, with ctypes, from Python's standard library only.
@@ -81,6 +89,11 @@ CELLS = ('rule-alone', 'all-plugins')
 TOOLS = {'claude': 'Bash', 'opencode': 'shell'}
 WATCHED = ('probes/latency.py', 'probes/plugins/')
 WIRE = {'claude': 'anthropic', 'opencode': 'chat'}
+TYPED = 'typed'
+TYPED_VETO_MS = 1000
+CHECKED_EVENTS = {'PreToolUse': 'pre', 'PostToolUse': 'post'}
+DECIDED = ('deny', 'ask', 'no-opinion')
+BRIDGE_LOG = 'bridge-log'
 
 
 # ---- statistics
@@ -565,6 +578,8 @@ class Run:
         for line in mark_samples([{**common, **sample} for sample in samples], facts, timed.session.test_home, side):
             line['cold_after_canary'] = self.arm.label == 'baseline' and side == 'arm' and line['cold']
             out.append(line)
+        out = typed_marks(out, facts, timed.session.test_home, harness=self.harness, arm=self.arm.label, side=side,
+                          kept=kept_log(launch, self.settings.records) if self.arm.label == TYPED else None)
         return out, launch
 
     def resident_extra(self) -> dict:
@@ -779,6 +794,118 @@ def read_lines_tolerant(path: Path) -> list[dict]:
     return found
 
 
+# ---- the typed path in opencode: each arm sample's call in the runner's log
+
+
+def root_plugins(roots: list[str]) -> list[tuple[str, str]]:
+    """The name and version of each plugin root, from its `.claude-plugin/plugin.json`; an unreadable one raises
+    ValueError."""
+    found = []
+    for root in roots:
+        path = Path(root) / '.claude-plugin' / 'plugin.json'
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f'the plugin root {root} cannot be read: {error}') from error
+        if not isinstance(data, dict) or not isinstance(data.get('name'), str) \
+                or not isinstance(data.get('version'), str):
+            raise ValueError(f'the plugin root {root} names no plugin and version')
+        found.append((data['name'], data['version']))
+    return found
+
+
+def listed_entries(plugins: list[tuple[str, str]], listing: Path | None = None) -> dict[str, list[str]]:
+    """The entries the list admits for these plugins (name and version) on a `shell` call, by the runner command
+    whose log line shows them: `pre` for PreToolUse, `post` for PostToolUse, in the list's order."""
+    from probes.paths import typed_setup
+    from toolframe.bridge import entries
+
+    rows = entries.read_list(Path(listing) if listing else typed_setup.LIST)
+    wanted = set(plugins)
+    out: dict[str, list[str]] = {'pre': [], 'post': []}
+    for row in rows:
+        side = CHECKED_EVENTS.get(row['event'])
+        if side and 'shell' in row['types'] and (row['plugin'], row['plugin_version']) in wanted:
+            out[side].append(row['entry'])
+    return out
+
+
+def bridge_log_problems(lines: list[dict], call_id: str, wanted: dict[str, list[str]]) -> list[str]:
+    """Why the runner's log lines do not show call `call_id` running each wanted entry with a deciding ending (deny,
+    ask or no opinion); an empty list when they do. With no wanted PreToolUse entry, nothing can show the call ran."""
+    if not wanted.get('pre'):
+        return ['the list admits no PreToolUse entry for the session\'s plugin roots']
+    problems = []
+    for side in ('pre', 'post'):
+        names = wanted.get(side) or []
+        if not names:
+            continue
+        found = [x for x in lines if x.get('command') == side and x.get('call_id') == call_id]
+        if not found:
+            problems.append(f'no {side} line for call {call_id}, so {", ".join(names)} did not show')
+            continue
+        endings: dict[str, list] = {}
+        for item in found:
+            for ending in item.get('entries') or []:
+                if isinstance(ending, dict):
+                    endings.setdefault(ending.get('entry'), []).append(ending.get('ending'))
+        for name in names:
+            got = endings.get(name)
+            if not got:
+                problems.append(f'the {side} line of call {call_id} lacks {name}')
+            elif not any(value in DECIDED for value in got):
+                problems.append(f'{name} on the {side} of call {call_id} ended {got}, not a decision')
+    return problems
+
+
+def check_bridge_samples(samples: list[dict], log: Path | None, wanted: dict[str, list[str]], *,
+                         kept: str | None, problem: str | None = None) -> list[dict]:
+    """Each sample with the check of its call against the runner's log `log`: `bridge_log_ok`, its problems, and the
+    kept copy of the log (`kept`, relative to the records folder). A rejected sample not yet excluded is excluded as
+    `bridge-log`. With no log, or a `problem` found before reading it, every sample is rejected."""
+    present = log is not None and Path(log).is_file()
+    lines = read_lines_tolerant(log) if present else []
+    out = []
+    for sample in samples:
+        line = dict(sample)
+        if problem is not None:
+            problems = [problem]
+        elif not present:
+            problems = ['the runner log the launch names is absent']
+        else:
+            problems = bridge_log_problems(lines, sample['call_id'], wanted)
+        line['bridge_log'] = kept
+        line['bridge_log_ok'] = not problems
+        line['bridge_log_problems'] = problems
+        if problems and not line.get('excluded'):
+            line['excluded'], line['excluded_why'] = True, BRIDGE_LOG
+        out.append(line)
+    return out
+
+
+def typed_marks(samples: list[dict], facts: dict, test_home: Path, *, harness: str, arm: str, side: str,
+                kept: str | None) -> list[dict]:
+    """The per-sample check, on the arm samples of the typed path in opencode only: the log is the one the launch
+    facts name (`bridge_log`, relative to the test home), the entries those the list admits for the session's plugin
+    roots (`plugin_roots`). Every other sample is returned as it is."""
+    if harness != 'opencode' or arm != TYPED or side != 'arm':
+        return samples
+    rel = facts.get('bridge_log')
+    if not rel:
+        return check_bridge_samples(samples, None, {}, kept=kept, problem='the launch facts name no runner log')
+    try:
+        wanted = listed_entries(root_plugins(list(facts.get('plugin_roots') or [])))
+    except ValueError as error:
+        return check_bridge_samples(samples, None, {}, kept=kept, problem=str(error))
+    return check_bridge_samples(samples, Path(test_home) / rel, wanted, kept=kept)
+
+
+def kept_log(launch, records: Path) -> str | None:
+    """The kept copy of the session's runner log, relative to the records folder, when the launch kept one."""
+    path = (getattr(launch, 'evidence', None) or {}).get('bridge_log')
+    return _rel(path, records) if path else None
+
+
 # ---- the schedule
 
 FAILED_SESSIONS = 'failed-sessions.jsonl'
@@ -922,6 +1049,9 @@ class Schedule:
                 run['void'], run['pending'] = None, False
                 if key[0] == 'cell' and run['complete']:
                     reasons, pending = noise.void_reasons(run, windows=windows, defender=defender, threshold=threshold)
+                    if self.checked(key) and any(not x.get('bridge_log_ok') for x in run['samples']
+                                                 if not x.get('reference')):
+                        reasons = [*reasons, BRIDGE_LOG]
                     run['void'], run['pending'] = reasons or None, pending
                 found.append(run)
             runs[key] = found
@@ -930,6 +1060,11 @@ class Schedule:
             floor.setdefault(line['round'], []).append(line)
         floor = {r: lines[:FLOOR_SPAWNS] for r, lines in floor.items() if len(lines) >= FLOOR_SPAWNS}
         return State(runs=runs, floor=floor, entries=list(self.data['rounds']))
+
+    def checked(self, key) -> bool:
+        """Whether the runs of an entry carry the per-sample check of the runner's log: the typed path in opencode."""
+        entry = self.entry(key)
+        return entry['harness'] == 'opencode' and entry.get('path') == TYPED
 
     def append_entry(self, entry: dict) -> None:
         text = self.path.read_text(encoding='utf-8')
@@ -1288,7 +1423,8 @@ class Schedule:
         for line in mark_samples([{**common, **sample} for sample in samples], facts, timed.session.test_home, side):
             line['cold_after_canary'] = arm.label == 'baseline' and side == 'arm' and line['cold']
             out.append(line)
-        return out
+        return typed_marks(out, facts, timed.session.test_home, harness=harness, arm=arm.label, side=side,
+                           kept=kept_log(launch, self.settings.records) if arm.label == TYPED else None)
 
     # -- the cell records
 
@@ -1511,7 +1647,11 @@ class Schedule:
             observed = {'valid_runs': len(valid), 'runs': len(runs), 'voids_not_redone': count,
                         'no_verdict': nv, 'added_ms': extra['added_ms']}
             expected = {'estimator': 'pooled nearest-rank warm p95, arm minus reference, over the valid runs',
-                        'interval': 'two-level percentile bootstrap', 'resamples': noise.RESAMPLES, 'budget_ms': 250}
+                        'interval': 'two-level percentile bootstrap', 'resamples': noise.RESAMPLES}
+            if self.entry(key).get('path') == TYPED:
+                expected['veto_ms'] = TYPED_VETO_MS
+            else:
+                expected['budget_ms'] = 250
             rec = self._base(key, valid[-1] if valid else runs[-1], probe=f'{base_id}-pooled', rep=1, verdict=verdict,
                              observed=observed, expected=expected, logs=[log], extra=extra)
             out[rec.file_name()] = rec
@@ -1684,7 +1824,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--cell', choices=CELLS)
     parser.add_argument('--warm', type=int)
     parser.add_argument('--cold', type=int)
-    parser.add_argument('--path', choices=('baseline', 'frame', 'bridge', 'shipped'))
+    parser.add_argument('--path', choices=('baseline', 'frame', 'bridge', 'shipped', TYPED))
     parser.add_argument('--plugin', help='a folder of probes/plugins/')
     parser.add_argument('--log', help='the sample log; an existing one is resumed')
     parser.add_argument('--seed', type=int)
