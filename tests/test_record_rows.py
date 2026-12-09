@@ -159,6 +159,16 @@ def test_a_guard_decision_outside_the_three_is_refused(records_root, field, valu
     assert any(e.startswith(f'{field}:') for e in found), found
 
 
+def test_a_session_whose_calls_got_no_tool_result_is_observed_as_no_call_and_fails(records_root):
+    stub = guard(records_root)['evidence_paths']['stub_log']
+    failed = guard(records_root, observed='no-call', verdict='fail', command='echo x',
+                   cause=f'no call got a tool result (stub log {stub})')
+    assert errors(records_root, failed) == []
+    assert any(e.startswith('observed:') for e in errors(records_root, guard(records_root, observed='no-call',
+                                                                              command='echo x')))
+    assert any(e.startswith('expected:') for e in errors(records_root, guard(records_root, expected='no-call')))
+
+
 @pytest.mark.parametrize('value', [None, 3, ['x']])
 def test_a_guard_record_carries_its_reason_text(records_root, value):
     data = guard(records_root, reason_text=value)

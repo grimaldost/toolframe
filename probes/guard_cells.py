@@ -61,6 +61,7 @@ CREATE = 'gh pr create --fill'
 CREATE_DECLARED = 'KEEL_SERIES=none:test gh pr create --fill'
 SERIES_REASON = 'Series guard: this session already created a pull request'
 OWNER_REASON = 'Owner-acts gate: denied'
+OWNER_ENTRY = 'session-workflow/owner_acts_gate-pre'
 CANARY_REASON = '[toolframe canary] deny'
 TAG = '[toolframe bridge]'
 DENY_NEEDLES = (TAG, CANARY_REASON, OWNER_REASON, 'Series guard:', typed.REASON)
@@ -107,7 +108,10 @@ def decision(result: tuple[str, bool, int] | None) -> str:
 
 
 def overall(decisions: list[str]) -> str:
-    """`refuse-all` when every call was denied, `deny` when some were, else `allow`."""
+    """`no-call` when no call got a tool result, `refuse-all` when every call was denied, `deny` when some were,
+    else `allow`."""
+    if all(d == 'none' for d in decisions):
+        return record.NO_CALL
     denied = [d == 'deny' for d in decisions]
     if denied and all(denied):
         return 'refuse-all'
@@ -141,6 +145,12 @@ def entries_ran(lines: list[dict], call_id: str) -> list[str]:
             if line.get('command') == command and line.get('call_id') == call_id:
                 found += _line_entries(line)
     return found
+
+
+def entry_endings(lines: list[dict], call_id: str, entry: str) -> list[str]:
+    """The endings of `entry` on the `pre` lines of call `call_id`."""
+    return [e.get('ending') for line in lines if line.get('command') == 'pre' and line.get('call_id') == call_id
+            for e in line.get('entries') or [] if isinstance(e, dict) and e.get('entry') == entry]
 
 
 def post_after_pre(lines: list[dict], call_id: str) -> bool:
@@ -378,6 +388,9 @@ class Run:
                 want = 'ok' if CELLS[cell].subagent else 'not-needed'
                 checks[f'the runner judged the call with root lookup {want}'] = bool(pre) and all(
                     line.get('root_lookup') == want for line in pre)
+                ending = 'deny' if cell == 'owner-acts-deny' else 'no-opinion'
+                checks[f'the gate entry ran on the call and ended {ending}'] = entry_endings(
+                    lines, ctx.opened.call_id(0), OWNER_ENTRY) == [ending]
         elif cell == 'canary':
             observed, command = decisions[0], canary_command('deny', ctx.nonce)
             allow_call = ctx.opened.call_id(1)

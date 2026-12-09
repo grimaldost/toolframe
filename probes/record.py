@@ -68,6 +68,9 @@ GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-act
                'unlisted-version', 'unknown-tool', 'runner-absent')
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
 GUARD_DECISIONS = ('deny', 'allow', 'refuse-all')
+# What a guard record observes when no call of its session got a tool result: never a decision, so only a failed
+# record may carry it.
+NO_CALL = 'no-call'
 CANARY_MARKERS = ('refused_present', 'deny_absent', 'allow_present')
 PIP_CALL = re.compile(r'(^|[\s;&|(])pip(\.exe|\.cmd)?\s')
 # Case 1's reason strings, which a breakage's own reason must not be part of nor contain.
@@ -336,6 +339,10 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
             errors.append(f'probe_id: {probe!r} does not end with -guard-{harness}-{cell}')
     for name in ('expected', 'observed'):
         value = data.get(name)
+        if name == 'observed' and value == NO_CALL:
+            if data.get('verdict') != 'fail':
+                errors.append(f'observed: {NO_CALL} (no call got a tool result) is only a failed record\'s')
+            continue
         if not isinstance(value, str) or value not in GUARD_DECISIONS:
             errors.append(f'{name}: {value!r} is not one of {", ".join(GUARD_DECISIONS)}')
     if not isinstance(data.get('reason_text'), str):

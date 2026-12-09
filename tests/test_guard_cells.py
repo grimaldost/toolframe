@@ -42,7 +42,7 @@ def test_a_call_with_no_tool_result_reads_as_none():
 
 @pytest.mark.parametrize(('decisions', 'want'), [
     (['deny', 'deny'], 'refuse-all'), (['allow', 'allow'], 'allow'), (['deny', 'allow'], 'deny'),
-    (['allow', 'none'], 'allow'), (['none', 'none'], 'allow'), (['deny', 'none'], 'deny'),
+    (['allow', 'none'], 'allow'), (['none', 'none'], 'no-call'), (['deny', 'none'], 'deny'), ([], 'no-call'),
 ])
 def test_the_decision_over_every_call(decisions, want):
     assert guard_cells.overall(decisions) == want
@@ -76,6 +76,17 @@ def test_the_entries_that_ran_on_a_call_are_its_pre_entries_then_its_post_entrie
         'engineering-discipline/uv_enforce-pre', 'session-workflow/series_guard-pre', 'session-workflow/series_guard-post']
     assert guard_cells.post_after_pre(lines, 'c1') is True
     assert guard_cells.post_after_pre(list(reversed(lines)), 'c1') is False
+
+
+def test_an_entry_s_endings_on_a_call_are_read_from_its_pre_lines():
+    lines = [
+        {'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'deny'}]},
+        {'command': 'pre', 'call_id': 'c1', 'entries': [{'entry': 'x/y-pre', 'ending': 'deny'},
+                                                        {'entry': guard_cells.OWNER_ENTRY, 'ending': 'no-opinion'}]},
+        {'command': 'post', 'call_id': 'c1', 'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'failure'}]},
+    ]
+    assert guard_cells.entry_endings(lines, 'c1', guard_cells.OWNER_ENTRY) == ['no-opinion']
+    assert guard_cells.entry_endings(lines, 'c2', guard_cells.OWNER_ENTRY) == []
 
 
 def test_the_listed_entries_of_shell_are_read_from_the_committed_list():
