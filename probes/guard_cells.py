@@ -24,7 +24,9 @@ makes to a session's copies, options or environment is made before the harness s
   does not run, so `pip install requests` is allowed, and `status` shows the loss.
 - `unlisted-version`: a session copy of the adapter whose type table holds no row for the running version (the
   committed table unchanged): every call refused. `unknown-tool`: a test plugin's own tool, allowed, and logged as an
-  unknown tool. `runner-absent`: the interpreter option naming no file: every shell call refused with the bridge's tag.
+  unknown tool. `runner-absent`: the interpreter option naming no file: every shell call refused with the bridge's
+  tag and the setup's refusal, while the prompt hook writes no mark and returns, so the turn goes on to its end. A
+  session that ended before any call got a tool result is observed as `no-call`, a failed record.
 
 Each record, `<prefix>-guard-<harness>-<cell>--<rep>.json`, states the decision as `expected` and `observed`
 (`deny`, `allow` or `refuse-all`), the text the tool result showed, each call's decision, and the checks the cell
@@ -64,6 +66,9 @@ OWNER_REASON = 'Owner-acts gate: denied'
 OWNER_ENTRY = 'session-workflow/owner_acts_gate-pre'
 CANARY_REASON = '[toolframe canary] deny'
 TAG = '[toolframe bridge]'
+# The plugin's refusal of every tool call after a failed setup, and the folder of its prompt marks.
+SETUP_REFUSAL = 'every call is refused'
+MARKS = 'prompt-marks'
 DENY_NEEDLES = (TAG, CANARY_REASON, OWNER_REASON, 'Series guard:', typed.REASON)
 UV_SUB, PLAIN_SUB = 'uv-sub', 'plain-sub'
 STATUS = 'bridge-status.txt'
@@ -158,6 +163,18 @@ def post_after_pre(lines: list[dict], call_id: str) -> bool:
     return 'pre' in order and 'post' in order and order.index('post') > order.index('pre')
 
 
+def setup_refusal_checks(texts: list[str], exit_code: int | None, data_folder: Path) -> dict[str, bool]:
+    """The checks of a session whose plugin setup failed: each tool call is refused with the bridge's tag and the
+    setup's refusal, the prompt hook returns so the turn goes on to its end (opencode exits 0), and the prompt hook
+    writes no prompt mark."""
+    return {
+        "every call carries the bridge's tag and the setup's refusal": bool(texts) and all(
+            TAG in t and SETUP_REFUSAL in t for t in texts),
+        'the turn went on to its end (the harness exited 0)': exit_code == 0,
+        'the prompt hook wrote no prompt mark': not (Path(data_folder) / MARKS).exists(),
+    }
+
+
 def listed_shell_entries(listing: Path = typed_setup.LIST) -> tuple[list[str], list[str]]:
     """The listed PreToolUse and PostToolUse entries of the `shell` type, in the list's order."""
     from toolframe.bridge import entries
@@ -210,6 +227,7 @@ class Context:
     nonce: str = ''
     extra_evidence: dict = field(default_factory=dict)
     facts: dict = field(default_factory=dict)
+    exit_code: int | None = None
 
     @property
     def session(self) -> Session:
@@ -418,8 +436,10 @@ class Run:
                 encoding='utf-8'))['version']
             needle = f'engineering-discipline {version}: its hooks digest'
             checks['every call names the plugin and its digest'] = all(needle in t for t in texts)
-        elif cell in ('unlisted-version', 'runner-absent'):
+        elif cell == 'unlisted-version':
             checks["every call carries the bridge's tag"] = bool(texts) and all(TAG in t for t in texts)
+        elif cell == 'runner-absent':
+            checks.update(setup_refusal_checks(texts, ctx.exit_code, Path(ctx.spec['data_folder'])))
         elif cell == 'unlisted-plugin':
             checks['the probe command ran'] = 'toolframe-probe' in texts[0]
             checks['status shows the plugin\'s entry as a loss'] = self.status_has(
@@ -462,6 +482,7 @@ class Run:
             ctx.spec = json.loads((ctx.home / typed.SPEC).read_text(encoding='utf-8'))
             self.prepare(ctx)
             launch = self.adapter.launch(opened.session, home)
+            ctx.exit_code = launch.exit_code
         finally:
             log = opened.close()
         db = homes.db_check(db_before, homes.real_opencode_db())

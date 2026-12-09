@@ -89,6 +89,37 @@ def test_an_entry_s_endings_on_a_call_are_read_from_its_pre_lines():
     assert guard_cells.entry_endings(lines, 'c2', guard_cells.OWNER_ENTRY) == []
 
 
+SETUP_REFUSAL = ('{"error":{"type":"unknown","message":"[toolframe bridge] the runner\'s plan did not start: ENOENT; '
+                 'every call is refused"},"content":[]}')
+
+
+def test_a_failed_setup_holds_when_every_call_names_it_the_turn_ends_and_no_mark_is_written(tmp_path):
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL, SETUP_REFUSAL], 0, tmp_path)
+    assert checks and all(checks.values()), checks
+
+
+@pytest.mark.parametrize('texts', [
+    [SETUP_REFUSAL, '[toolframe bridge] prompt not recorded'],
+    [SETUP_REFUSAL, ''],
+    [],
+])
+def test_a_failed_setup_fails_when_a_call_does_not_name_the_setup_s_refusal(tmp_path, texts):
+    checks = guard_cells.setup_refusal_checks(texts, 0, tmp_path)
+    assert not all(checks.values()), checks
+
+
+def test_a_failed_setup_fails_when_the_turn_did_not_go_on(tmp_path):
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL], 1, tmp_path)
+    assert not all(checks.values()), checks
+
+
+def test_a_failed_setup_fails_when_the_prompt_hook_wrote_a_mark(tmp_path):
+    (tmp_path / 'prompt-marks').mkdir()
+    (tmp_path / 'prompt-marks' / 'ses_1').write_text('{}', encoding='utf-8')
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL], 0, tmp_path)
+    assert not all(checks.values()), checks
+
+
 def test_the_listed_entries_of_shell_are_read_from_the_committed_list():
     pre, post = guard_cells.listed_shell_entries()
     assert pre == ['engineering-discipline/uv_enforce-pre', 'session-workflow/series_guard-pre',
