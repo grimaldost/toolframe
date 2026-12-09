@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -141,8 +142,24 @@ def test_a_table_without_the_running_version_s_row_leaves_the_committed_table(tm
 # ---- stand-ins, fixture repository, test plugins
 
 
+def test_the_stand_ins_append_each_call_to_their_calls_file(tmp_path):
+    calls = tmp_path / 'evidence' / 'stand-in-calls.txt'
+    folder = typed_setup.write_stand_ins(tmp_path / 'bin', calls)
+    for argv in ([str(folder / 'gh.cmd'), 'pr', 'create', '--fill'], [str(folder / 'claude.cmd'), 'plugin', 'update',
+                                                                       'a@b']):
+        assert subprocess.run(['cmd', '/c', *argv], capture_output=True, check=False).returncode == 0
+    bash = shutil.which('bash')
+    if bash is None:
+        pytest.skip('no bash on PATH to run the sh stand-ins')
+    for argv in ([(folder / 'gh').as_posix(), 'pr', 'create', '--fill'], [(folder / 'claude').as_posix(), 'plugin',
+                                                                         'update', 'a@b']):
+        assert subprocess.run([bash, *argv], capture_output=True, check=False).returncode == 0
+    lines = [line.strip() for line in calls.read_text(encoding='utf-8').splitlines()]
+    assert lines == ['gh pr create --fill', 'claude plugin update a@b'] * 2
+
+
 def test_the_stand_in_gh_prints_the_pull_request_url_on_pr_create_only(tmp_path):
-    folder = typed_setup.write_stand_ins(tmp_path / 'bin')
+    folder = typed_setup.write_stand_ins(tmp_path / 'bin', tmp_path / 'stand-in-calls.txt')
     assert sorted(p.name for p in folder.iterdir()) == ['claude', 'claude.cmd', 'gh', 'gh.cmd']
     assert typed_setup.PULL_URL in (folder / 'gh').read_text(encoding='utf-8')
     assert b'\r\n' in (folder / 'gh.cmd').read_bytes() and b'\r' not in (folder / 'gh').read_bytes()

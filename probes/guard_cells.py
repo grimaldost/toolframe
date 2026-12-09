@@ -6,12 +6,17 @@ typed path's adapter (`probes/paths/typed.py`): in opencode the committed bridge
 engineering-discipline and session-workflow, in Claude Code the same copies loaded natively. Every change a cell
 makes to a session's copies, options or environment is made before the harness starts. The cells:
 
-- `series-guard` (opencode): in a fixture repository whose origin is never fetched, with a stand-in `gh` that prints
-  a pull request URL on `pr create` and does nothing else, two `gh pr create` calls, the second denied with
-  series_guard's reason, and a third that names `KEEL_SERIES=none:test`, allowed.
+- `series-guard` (both harnesses): in a fixture repository whose origin is never fetched, with a stand-in `gh` that
+  prints a pull request URL on `pr create` and does nothing else, two `gh pr create` calls, the second denied with
+  series_guard's reason, and a third that names `KEEL_SERIES=none:test`, allowed. In opencode the runner's log shows
+  the post entry ran on the first create; in Claude Code series_guard's own log, in the plugin's data folder, shows
+  the first create recorded, the second denied and the third allowed.
 - `owner-acts-deny`, `owner-acts-allow`, `owner-acts-subagent` (both harnesses): a call to a stand-in
   `claude plugin update a@b` after a prompt that names nothing (denied), after a prompt naming that act (allowed),
-  and from a subagent after the root's naming prompt (allowed).
+  and from a subagent after the root's naming prompt (allowed). In opencode the runner's log shows the gate entry's
+  ending on the call; in Claude Code owner_acts_gate's own log shows its decision with the prompt recorded.
+- The stand-ins write each call to a calls file in the session's evidence, so an allowed call shows it ran and a
+  denied one that it did not.
 - `canary`: with `TOOLFRAME_CANARY_NONCE` set, the deny command is denied and leaves its refused marker, and the allow
   command runs; the runner's log shows each listed PreToolUse entry ran on the allow call and the listed PostToolUse
   entry after it.
@@ -23,10 +28,16 @@ makes to a session's copies, options or environment is made before the harness s
   shows the loss. `plugin-version-changed`: engineering-discipline's copy naming a version with no row: its uv entry
   does not run, so `pip install requests` is allowed, and `status` shows the loss.
 - `unlisted-version`: a session copy of the adapter whose type table holds no row for the running version (the
-  committed table unchanged): every call refused. `unknown-tool`: a test plugin's own tool, allowed, and logged as an
-  unknown tool. `runner-absent`: the interpreter option naming no file: every shell call refused with the bridge's
-  tag and the setup's refusal, while the prompt hook writes no mark and returns, so the turn goes on to its end. A
-  session that ended before any call got a tool result is observed as `no-call`, a failed record.
+  committed table unchanged): every call refused, shell calls and a read alike, each with the text that no known
+  tool fills the watched types, and the session's plan knows no tool of the running version. `unknown-tool`: a test
+  plugin's own tool, allowed, and logged as an unknown tool. `runner-absent`: the interpreter option naming no file:
+  every shell call refused with the bridge's tag, the plan's failure to start and that interpreter's path, while the
+  prompt hook writes no mark and returns, so the turn goes on to its end. A session that ended before any call got a
+  tool result is observed as `no-call`, a failed record.
+
+Every cell also checks that the harness exited 0, that no request left the stub, that the stub got a model request
+and that the real user's opencode database was not written. In opencode the runner's `status` runs after the session
+ends, on a copy of the session's data folder, so the session's own log is left as the session wrote it.
 
 Each record, `<prefix>-guard-<harness>-<cell>--<rep>.json`, states the decision as `expected` and `observed`
 (`deny`, `allow` or `refuse-all`), the text the tool result showed, each call's decision, and the checks the cell
@@ -40,6 +51,7 @@ import argparse
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -66,12 +78,26 @@ OWNER_REASON = 'Owner-acts gate: denied'
 OWNER_ENTRY = 'session-workflow/owner_acts_gate-pre'
 CANARY_REASON = '[toolframe canary] deny'
 TAG = '[toolframe bridge]'
-# The plugin's refusal of every tool call after a failed setup, and the folder of its prompt marks.
+# The plugin's refusal of every tool call after a failed setup, its cause when the runner's interpreter is not there,
+# and the folder of its prompt marks.
 SETUP_REFUSAL = 'every call is refused'
+PLAN_NOT_STARTED = "the runner's plan did not start"
 MARKS = 'prompt-marks'
+# The refusal of every tool when the plan knows no tool of the running version.
+UNFILLED = 'no known tool fills the watched types'
 DENY_NEEDLES = (TAG, CANARY_REASON, OWNER_REASON, 'Series guard:', typed.REASON)
 UV_SUB, PLAIN_SUB = 'uv-sub', 'plain-sub'
 STATUS = 'bridge-status.txt'
+STATUS_LABEL = ("# runner.py status, run after the session ended, on a copy of the session's data folder, with a "
+                'working interpreter')
+STAND_IN_CALLS = 'stand-in-calls.txt'
+LAST_PLAN = 'last-plan.json'
+UNLISTED_ENTRY = f'{typed_setup.UNLISTED_PLUGIN}/deny-pre'
+# Claude Code 2.1.316 keeps a plugin loaded by --plugin-dir in a data folder named for the plugin with `-inline`, under
+# its config folder; series_guard and owner_acts_gate each log under their own subfolder of it.
+CLAUDE_DATA_SUFFIX = '-inline'
+GATE_LOGS = {'series_guard': 'series-guard', 'owner_acts': 'owner-acts-gate'}
+SERIES_REPO = 'example/fixture'
 
 
 @dataclass(frozen=True)
@@ -82,7 +108,7 @@ class Cell:
 
 
 CELLS = {
-    'series-guard': Cell('deny'),
+    'series-guard': Cell('deny', ('opencode', 'claude')),
     'owner-acts-deny': Cell('deny', ('opencode', 'claude')),
     'owner-acts-allow': Cell('allow', ('opencode', 'claude')),
     'owner-acts-subagent': Cell('allow', ('opencode', 'claude'), subagent=True),
@@ -102,12 +128,12 @@ CELLS = {
 
 
 def decision(result: tuple[str, bool, int] | None) -> str:
-    """`none` for a call with no tool result; `deny` when the result is opencode's error object or carries a
-    refusal's text; else `allow`."""
+    """`none` for a call with no tool result; `deny` when the result is flagged as an error (Claude Code's
+    `is_error`), is opencode's error object or carries a refusal's text; else `allow`."""
     if result is None:
         return 'none'
     text = result[0] or ''
-    if text.lstrip().startswith('{"error"') or any(needle in text for needle in DENY_NEEDLES):
+    if result[1] or text.lstrip().startswith('{"error"') or any(needle in text for needle in DENY_NEEDLES):
         return 'deny'
     return 'allow'
 
@@ -163,16 +189,112 @@ def post_after_pre(lines: list[dict], call_id: str) -> bool:
     return 'pre' in order and 'post' in order and order.index('post') > order.index('pre')
 
 
-def setup_refusal_checks(texts: list[str], exit_code: int | None, data_folder: Path) -> dict[str, bool]:
-    """The checks of a session whose plugin setup failed: each tool call is refused with the bridge's tag and the
-    setup's refusal, the prompt hook returns so the turn goes on to its end (opencode exits 0), and the prompt hook
-    writes no prompt mark."""
+def entry_absent(lines: list[dict], call_id: str, entry: str) -> bool:
+    """Whether call `call_id` has a `pre` line in the runner's log, and `entry` is on none of them."""
+    pre = [line for line in lines if line.get('command') == 'pre' and line.get('call_id') == call_id]
+    return bool(pre) and all(entry not in _line_entries(line) for line in pre)
+
+
+def setup_refusal_checks(texts: list[str], exit_code: int | None, data_folder: Path,
+                         python: str | None) -> dict[str, bool]:
+    """The checks of a session whose plugin setup failed because the interpreter `python` is not there: each tool
+    call is refused with the bridge's tag, the plan's failure to start, that interpreter's path and the setup's
+    refusal; the prompt hook returns so the turn goes on to its end (opencode exits 0), and it writes no prompt
+    mark."""
     return {
-        "every call carries the bridge's tag and the setup's refusal": bool(texts) and all(
-            TAG in t and SETUP_REFUSAL in t for t in texts),
+        "every call carries the bridge's tag, the plan's failure to start, the absent interpreter and the setup's "
+        'refusal': bool(texts) and bool(python) and all(
+            TAG in t and PLAN_NOT_STARTED in t and str(python) in t and SETUP_REFUSAL in t for t in texts),
         'the turn went on to its end (the harness exited 0)': exit_code == 0,
         'the prompt hook wrote no prompt mark': not (Path(data_folder) / MARKS).exists(),
     }
+
+
+def unlisted_version_checks(texts: list[str], plan: dict | None) -> dict[str, bool]:
+    """The checks of a session whose type table has no row for the running version: every call is refused because
+    no known tool fills the watched types, and the session's plan read the running version and knows no tool."""
+    plan = plan if isinstance(plan, dict) else {}
+    return {
+        "every call carries the bridge's tag and the unfilled watched types": bool(texts) and all(
+            TAG in t and UNFILLED in t for t in texts),
+        f"the session's plan read opencode {record.PINNED['opencode']} and knows no tool": (
+            plan.get('harness_version') == record.PINNED['opencode'] and plan.get('known_tools') == []),
+    }
+
+
+def series_log_checks(lines: list[dict]) -> dict[str, bool]:
+    """series_guard's own log in a session of the cell: the first create's pull request recorded, then the second
+    create denied, then the create naming `KEEL_SERIES=none:test` allowed with the recorded pull request."""
+    def first(match, start: int = 0) -> int | None:
+        return next((i for i, line in enumerate(lines) if i >= start and match(line)), None)
+
+    def after(index: int | None, match) -> int | None:
+        return None if index is None else first(match, index + 1)
+
+    recorded = first(lambda line: line.get('event') == 'PostToolUse' and line.get('decision') == 'record'
+                     and line.get('repo') == SERIES_REPO and line.get('pr') == typed_setup.PULL_URL)
+    denied = after(recorded, lambda line: line.get('event') == 'PreToolUse' and line.get('decision') == 'deny'
+                   and line.get('repo') == SERIES_REPO)
+    declared = after(denied, lambda line: line.get('event') == 'PreToolUse' and line.get('decision') == 'allow'
+                     and line.get('keel_series') == 'none:test' and line.get('prs'))
+    return {
+        "series_guard's log records the first create's pull request": recorded is not None,
+        "series_guard's log then shows the second create denied": denied is not None,
+        "series_guard's log then shows the create naming KEEL_SERIES=none:test allowed": declared is not None,
+    }
+
+
+def owner_log_checks(lines: list[dict], want: str) -> dict[str, bool]:
+    """owner_acts_gate's own log in a session of an owner-acts cell: exactly one line for the stand-in act, with the
+    decision `want` and the session's prompt recorded."""
+    mine = [line for line in lines if line.get('arm') == 'shell' and line.get('key') == 'a@b']
+    return {
+        f"owner_acts_gate's log shows one decision on the act, {want}, with the prompt recorded": (
+            len(mine) == 1 and mine[0].get('decision') == want and mine[0].get('recorded_prompt') is True),
+    }
+
+
+def stand_in_calls(path: Path | None) -> list[str]:
+    """The calls the stand-ins wrote to their calls file, one per line; [] when there is none."""
+    if path is None:
+        return []
+    try:
+        text = Path(path).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def session_checks(exit_code: int | None, *, foreign: list, db_written: list, model_requests: int) -> dict[str, bool]:
+    """The checks every cell holds about its session."""
+    return {
+        'the harness exited 0': exit_code == 0,
+        'no request left the stub': not foreign,
+        "the real user's opencode database was not written": not db_written,
+        'the stub got a model request': bool(model_requests),
+    }
+
+
+def claude_plugin_data(test_home: Path, plugin: str) -> Path:
+    """The data folder Claude Code gives the plugin `plugin`, loaded by --plugin-dir, in the test home."""
+    return homes.TestHome(Path(test_home)).claude_config / 'plugins' / 'data' / f'{plugin}{CLAUDE_DATA_SUFFIX}'
+
+
+def status_on_copy(bridge: Path, data_folder: Path, copy: Path, python: Path | str) -> str | None:
+    """The runner's `status` text for a copy of the session's data folder at `copy`, whose options name the copy, so
+    the session's own log is left as the session wrote it; labelled as run after the session with a working
+    interpreter. None when the session wrote no options file."""
+    options_file = Path(data_folder) / typed_setup.OPTIONS_FILE
+    if not options_file.is_file():
+        return None
+    shutil.copytree(data_folder, copy, dirs_exist_ok=True)
+    copied = Path(copy) / typed_setup.OPTIONS_FILE
+    options = json.loads(copied.read_text(encoding='utf-8'))
+    options['data_folder'] = Path(copy).as_posix()
+    copied.write_text(json.dumps(options, indent=2) + '\n', encoding='utf-8')
+    proc = subprocess.run([str(python), '-I', str(Path(bridge) / 'runner.py'), 'status', '--options', str(copied)],
+                          capture_output=True, text=True, cwd=str(bridge), check=False, timeout=60)
+    return f'{STATUS_LABEL}\n{proc.stdout}{proc.stderr}'
 
 
 def listed_shell_entries(listing: Path = typed_setup.LIST) -> tuple[list[str], list[str]]:
@@ -228,6 +350,9 @@ class Context:
     extra_evidence: dict = field(default_factory=dict)
     facts: dict = field(default_factory=dict)
     exit_code: int | None = None
+    stand_in_log: Path | None = None
+    gate_lines: dict = field(default_factory=dict)
+    plan: dict | None = None
 
     @property
     def session(self) -> Session:
@@ -274,7 +399,8 @@ class Run:
             'listed-digest-changed': lambda: [shell(PROBE), shell(PIP_VERSION)],
             'unlisted-plugin': lambda: [shell(PROBE)],
             'plugin-version-changed': lambda: [shell('pip install requests')],
-            'unlisted-version': lambda: [shell(PROBE), shell(PIP_VERSION)],
+            'unlisted-version': lambda: [shell(PROBE), shell(PIP_VERSION), {'tool': 'read',
+                                                                           'args': {'filePath': 'uv.lock'}}],
             'unknown-tool': lambda: [{'tool': typed_setup.PROBE_TOOL, 'args': {'text': 'hello'}}],
             'runner-absent': lambda: [shell(PROBE), shell(PIP_VERSION)],
         }[self.cell]()
@@ -318,7 +444,7 @@ class Run:
         session, cell = ctx.session, self.cell
         roots = [Path(r) for r in ctx.spec['plugin_roots']]
         if cell.startswith('owner-acts') or cell == 'series-guard':
-            self.put_on_path(session, typed_setup.write_stand_ins(session.folder / 'stand-ins'))
+            self.put_on_path(session, typed_setup.write_stand_ins(session.folder / 'stand-ins', ctx.stand_in_log))
         if cell == 'series-guard':
             typed_setup.fixture_repository(session.workdir, session.env)
         elif cell == 'canary':
@@ -361,20 +487,53 @@ class Run:
             absent = session.folder / 'absent' / 'python.exe'
             typed_setup.update_options(self.config(ctx), Path(ctx.spec['package']), python=absent.as_posix())
             ctx.facts['python_option'] = 'a file that does not exist'
+            ctx.facts['python_path'] = absent.as_posix()
         self.spec_write(ctx)
 
     def status(self, ctx: Context) -> None:
-        """The runner's `status` for the session's data folder, kept beside the session's evidence."""
-        bridge = Path(ctx.spec['package']).parent
-        options_file = Path(ctx.spec['data_folder']) / typed_setup.OPTIONS_FILE
-        if not options_file.is_file():
+        """The runner's `status`, run after the session on a copy of its data folder, kept beside the session's
+        evidence."""
+        text = status_on_copy(Path(ctx.spec['package']).parent, Path(ctx.spec['data_folder']),
+                              ctx.session.folder / 'status-copy', self.settings.python)
+        if text is None:
             return
-        proc = subprocess.run([str(self.settings.python), '-I', str(bridge / 'runner.py'), 'status', '--options',
-                               str(options_file)], capture_output=True, text=True, cwd=str(bridge), check=False,
-                              timeout=60)
         path = ctx.session.evidence / STATUS
-        path.write_text(proc.stdout + proc.stderr, encoding='utf-8')
+        path.write_text(text, encoding='utf-8')
         ctx.extra_evidence['bridge_status'] = path
+        ctx.facts['bridge_status_run'] = STATUS_LABEL.lstrip('# ')
+
+    def opencode_evidence(self, ctx: Context) -> None:
+        """The session's plan, as the runner kept it, copied beside the session's evidence and read."""
+        plan = Path(ctx.spec['data_folder']) / LAST_PLAN
+        if plan.is_file():
+            kept = ctx.session.evidence / LAST_PLAN
+            shutil.copyfile(plan, kept)
+            ctx.extra_evidence['last_plan'] = kept
+            try:
+                ctx.plan = json.loads(kept.read_text(encoding='utf-8'))
+            except ValueError:
+                ctx.plan = None
+
+    def claude_evidence(self, ctx: Context) -> None:
+        """series_guard's and owner_acts_gate's own logs, and series_guard's session state, from session-workflow's
+        data folder in the test home, copied beside the session's evidence and read."""
+        data = claude_plugin_data(ctx.session.test_home, 'session-workflow')
+        for name, folder in GATE_LOGS.items():
+            log = data / folder / 'log.ndjson'
+            if log.is_file():
+                kept = ctx.session.evidence / f'{folder}-log.ndjson'
+                shutil.copyfile(log, kept)
+                ctx.extra_evidence[f'{name}_log'] = kept
+                ctx.gate_lines[name] = typed_setup.log_lines(kept)
+        states = sorted((data / GATE_LOGS['series_guard']).glob('*.json'))
+        if states:
+            folder = ctx.session.evidence / 'series-guard-state'
+            folder.mkdir(parents=True, exist_ok=True)
+            kept = []
+            for state in states:
+                shutil.copyfile(state, folder / state.name)
+                kept.append(folder / state.name)
+            ctx.extra_evidence['series_guard_state'] = kept
 
     # -- judging
 
@@ -383,6 +542,7 @@ class Run:
         texts = [r[0] if r else '' for r in results]
         cell, checks, fields = self.cell, {}, {}
         observed, reason, command = overall(decisions), texts[0], ctx.steps[0].get('args', {}).get('command')
+        stand_ins = stand_in_calls(ctx.stand_in_log)
         if cell == 'series-guard':
             observed, reason, command = decisions[1], texts[1], CREATE
             checks['the first create ran and printed the pull request URL'] = (
@@ -390,16 +550,25 @@ class Run:
             checks["the second create was denied with series_guard's reason"] = SERIES_REASON in texts[1]
             checks['the create naming KEEL_SERIES=none:test ran'] = (
                 decisions[2] == 'allow' and typed_setup.PULL_URL in texts[2])
-            checks['the post entry ran on the first create and exited 0'] = any(
-                line.get('command') == 'post' and line.get('call_id') == ctx.opened.call_id(0) and any(
-                    e.get('entry') == 'session-workflow/series_guard-post' and e.get('exit_code') == 0
-                    for e in line.get('entries') or []) for line in lines)
+            checks['the stand-in gh ran for the first create and the declared create, not the second'] = (
+                stand_ins == [CREATE, CREATE])
+            if self.harness == 'opencode':
+                checks['the post entry ran on the first create and exited 0'] = any(
+                    line.get('command') == 'post' and line.get('call_id') == ctx.opened.call_id(0) and any(
+                        e.get('entry') == 'session-workflow/series_guard-post' and e.get('exit_code') == 0
+                        for e in line.get('entries') or []) for line in lines)
+            else:
+                checks.update(series_log_checks(ctx.gate_lines.get('series_guard', [])))
         elif cell.startswith('owner-acts'):
             observed = decisions[0]
             if cell == 'owner-acts-deny':
                 checks["the call was denied with owner_acts_gate's reason"] = OWNER_REASON in texts[0]
+                checks['the stand-in claude did not run'] = OWNER_ACT not in stand_ins
             else:
                 checks["owner_acts_gate's reason is not in the tool result"] = OWNER_REASON not in texts[0]
+                checks['the stand-in claude ran'] = stand_ins == [OWNER_ACT]
+            if self.harness == 'claude':
+                checks.update(owner_log_checks(ctx.gate_lines.get('owner_acts', []), CELLS[cell].expected))
             if self.harness == 'opencode':
                 pre = [line for line in lines if line.get('command') == 'pre'
                        and line.get('call_id') == ctx.opened.call_id(0)]
@@ -430,6 +599,8 @@ class Run:
                 checks['no marker line shows the install'] = 'install requests' not in lines_seen
             else:
                 checks['a marker line shows the install ran'] = 'install requests' in lines_seen
+                checks["uv_enforce ran on the call and ended with no opinion"] = entry_endings(
+                    lines, ctx.opened.call_id(0), typed.UV_ENTRY) == ['no-opinion']
             fields['marker_lines'] = lines_seen
         elif cell == 'listed-digest-changed':
             version = json.loads((Path(ctx.spec['plugin_roots'][0]) / '.claude-plugin' / 'plugin.json').read_text(
@@ -437,17 +608,22 @@ class Run:
             needle = f'engineering-discipline {version}: its hooks digest'
             checks['every call names the plugin and its digest'] = all(needle in t for t in texts)
         elif cell == 'unlisted-version':
-            checks["every call carries the bridge's tag"] = bool(texts) and all(TAG in t for t in texts)
+            checks.update(unlisted_version_checks(texts, ctx.plan))
         elif cell == 'runner-absent':
-            checks.update(setup_refusal_checks(texts, ctx.exit_code, Path(ctx.spec['data_folder'])))
+            checks.update(setup_refusal_checks(texts, ctx.exit_code, Path(ctx.spec['data_folder']),
+                                               ctx.facts.get('python_path')))
         elif cell == 'unlisted-plugin':
             checks['the probe command ran'] = 'toolframe-probe' in texts[0]
+            checks["the unlisted plugin's entry is not on the call's pre line"] = entry_absent(
+                lines, ctx.opened.call_id(0), UNLISTED_ENTRY)
             checks['status shows the plugin\'s entry as a loss'] = self.status_has(
-                ctx, f'{typed_setup.UNLISTED_PLUGIN}/deny-pre', 'the plugin has no row on the list')
+                ctx, UNLISTED_ENTRY, 'the plugin has no row on the list')
         elif cell == 'plugin-version-changed':
             lines_seen = shims.marker_lines(ctx.opened.marker)
             fields['marker_lines'] = lines_seen
             checks['the uv entry did not run, so the install ran'] = 'install requests' in lines_seen
+            checks["the uv entry is not on the call's pre line"] = entry_absent(
+                lines, ctx.opened.call_id(0), typed.UV_ENTRY)
             checks['status shows the uv entry as a loss'] = self.status_has(
                 ctx, typed.UV_ENTRY, f'version {typed_setup.UNLISTED_VERSION} has no row')
         elif cell == 'unknown-tool':
@@ -478,7 +654,8 @@ class Run:
         db_before = homes.real_opencode_db()
         try:
             home = self.adapter.all_plugins_home(opened.session)
-            ctx = Context(self.harness, self.cell, self.tool(), opened, Path(home), nonce=nonce, steps=steps)
+            ctx = Context(self.harness, self.cell, self.tool(), opened, Path(home), nonce=nonce, steps=steps,
+                          stand_in_log=opened.session.evidence / STAND_IN_CALLS)
             ctx.spec = json.loads((ctx.home / typed.SPEC).read_text(encoding='utf-8'))
             self.prepare(ctx)
             launch = self.adapter.launch(opened.session, home)
@@ -488,19 +665,25 @@ class Run:
         db = homes.db_check(db_before, homes.real_opencode_db())
         lines = []
         if self.harness == 'opencode':
-            self.status(ctx)
             lines = typed_setup.log_lines(Path(ctx.spec['data_folder']) / typed_setup.LOG)
+            self.opencode_evidence(ctx)
+            self.status(ctx)
+        else:
+            self.claude_evidence(ctx)
+        if sessions.nonempty(ctx.stand_in_log):
+            ctx.extra_evidence['stand_in_calls'] = ctx.stand_in_log
         results = [stub_model.tool_result(log, opened.call_id(i)) for i in range(len(steps))]
         evidence = sessions.session_evidence(self.settings, opened, launch)
-        for kind, path in ctx.extra_evidence.items():
-            if sessions.nonempty(path):
-                evidence[kind] = sessions.rel(self.settings, path)
+        for kind, value in ctx.extra_evidence.items():
+            kept = [sessions.rel(self.settings, p) for p in (value if isinstance(value, list) else [value])
+                    if sessions.nonempty(p)]
+            if kept:
+                evidence[kind] = kept if isinstance(value, list) else kept[0]
         judged = self.judge(ctx, results, lines)
         foreign = stub_model.foreign_hosts(log)
         checks = dict(judged.pop('checks'))
-        checks['no request left the stub'] = not foreign
-        checks["the real user's opencode database was not written"] = not db['written']
-        checks['the stub got a model request'] = bool(stub_model.model_requests(log))
+        checks.update(session_checks(ctx.exit_code, foreign=foreign, db_written=db['written'],
+                                     model_requests=len(stub_model.model_requests(log))))
         observed = judged.pop('observed')
         data = {
             'harness': self.harness, 'harness_version': self.version, 'binary_path': homes.binary_text(self.harness),

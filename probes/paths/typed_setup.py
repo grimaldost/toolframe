@@ -8,7 +8,8 @@ the live cells add around a session.
   opencode config with its options (the plugin roots, a data folder in the test home, the interpreter, the committed
   list) and, for a paired control or a breakage, the test-only options. A session copy of the adapter folder serves
   the cell whose type table has no row for the running version, the committed table unchanged.
-- Around a session: the stand-in `gh` and `claude` (sh scripts and `.cmd` files that do nothing else), the fixture
+- Around a session: the stand-in `gh` and `claude` (sh scripts and `.cmd` files that write each call to a calls file
+  and do nothing else), the fixture
   repository whose origin is never fetched, a test plugin with an entry that would deny if it ran, and an opencode
   test plugin that registers a tool of its own.
 - The runner's log: its lines, and the exit of one entry on one call.
@@ -150,26 +151,31 @@ def drop_version_row(bridge: Path, version: str) -> Path:
 # ---- around a session
 
 
-_GH_SH = f"""#!/bin/sh
-if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
+_GH_SH = f"""if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
   echo {PULL_URL}
 fi
-exit 0
 """
-_GH_CMD = f"""@echo off\r
-if "%~1"=="pr" if "%~2"=="create" echo {PULL_URL}\r
-exit /b 0\r
-"""
-_NOTHING_SH = '#!/bin/sh\nexit 0\n'
-_NOTHING_CMD = '@echo off\r\nexit /b 0\r\n'
+_GH_CMD = f'if "%~1"=="pr" if "%~2"=="create" echo {PULL_URL}\r\n'
 
 
-def write_stand_ins(folder: Path) -> Path:
+def _stand_in_sh(name: str, calls: Path, then: str) -> str:
+    return f'#!/bin/sh\nprintf \'%s\\n\' "{name} $*" >> \'{Path(calls).as_posix()}\'\n{then}exit 0\n'
+
+
+def _stand_in_cmd(name: str, calls: Path, then: str) -> str:
+    return f'@echo off\r\n>>"{Path(calls)}" echo {name} %*\r\n{then}exit /b 0\r\n'
+
+
+def write_stand_ins(folder: Path, calls: Path) -> Path:
     """The stand-in `gh` (prints the fixture's pull request URL on `pr create`, nothing else) and `claude` (does
-    nothing), each as a sh script and a `.cmd` file, in `folder`, which a session puts on its PATH."""
+    nothing), each as a sh script and a `.cmd` file, in `folder`, which a session puts on its PATH. Each appends one
+    line, its name and its arguments, to the file `calls`, so a cell can show which calls ran."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    for name, text in (('gh', _GH_SH), ('gh.cmd', _GH_CMD), ('claude', _NOTHING_SH), ('claude.cmd', _NOTHING_CMD)):
+    Path(calls).parent.mkdir(parents=True, exist_ok=True)
+    for name, text in (('gh', _stand_in_sh('gh', calls, _GH_SH)), ('gh.cmd', _stand_in_cmd('gh', calls, _GH_CMD)),
+                       ('claude', _stand_in_sh('claude', calls, '')),
+                       ('claude.cmd', _stand_in_cmd('claude', calls, ''))):
         (folder / name).write_bytes(text.encode('ascii'))
     return folder
 

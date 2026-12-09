@@ -18,10 +18,72 @@ def test_the_cells_are_the_section_s_with_their_decisions():
         'unlisted-version': 'refuse-all', 'unknown-tool': 'allow', 'runner-absent': 'refuse-all'}
 
 
-def test_claude_code_runs_the_owner_acts_cells_only():
-    assert [n for n, c in guard_cells.CELLS.items() if 'claude' in c.harnesses] == [
-        'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent']
+def test_claude_code_runs_the_series_guard_and_owner_acts_cells():
+    assert tuple(n for n, c in guard_cells.CELLS.items() if 'claude' in c.harnesses) == record.GUARD_CELLS_BOTH == (
+        'series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
     assert all('opencode' in c.harnesses for c in guard_cells.CELLS.values())
+
+
+def test_claude_code_s_plugin_data_folder_is_the_inline_plugin_s_under_its_config(tmp_path):
+    assert guard_cells.claude_plugin_data(tmp_path, 'session-workflow') == (
+        tmp_path / 'claude-config' / 'plugins' / 'data' / 'session-workflow-inline')
+
+
+SERIES_LINES = [
+    {'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': None, 'decision': 'allow'},
+    {'event': 'PostToolUse', 'decision': 'record', 'repo': 'example/fixture',
+     'pr': 'https://github.com/example/fixture/pull/1'},
+    {'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': None, 'decision': 'deny',
+     'prs': ['https://github.com/example/fixture/pull/1']},
+    {'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': 'none:test', 'decision': 'allow',
+     'prs': ['https://github.com/example/fixture/pull/1']},
+]
+
+
+def test_series_guard_s_own_log_shows_the_record_the_deny_and_the_declared_allow():
+    checks = guard_cells.series_log_checks(SERIES_LINES)
+    assert len(checks) == 3 and all(checks.values()), checks
+
+
+@pytest.mark.parametrize('drop', [1, 2, 3])
+def test_series_guard_s_own_log_fails_without_each_of_its_lines(drop):
+    lines = [line for i, line in enumerate(SERIES_LINES) if i != drop]
+    assert not all(guard_cells.series_log_checks(lines).values())
+
+
+def test_series_guard_s_deny_counts_only_after_the_record():
+    lines = [SERIES_LINES[0], SERIES_LINES[2], SERIES_LINES[1], SERIES_LINES[3]]
+    assert not all(guard_cells.series_log_checks(lines).values())
+
+
+def _gate_line(decision, recorded=True, key='a@b'):
+    return {'tool': 'Bash', 'arm': 'shell', 'key': key, 'decision': decision, 'recorded_prompt': recorded}
+
+
+@pytest.mark.parametrize(('lines', 'want', 'held'), [
+    ([_gate_line('allow')], 'allow', True),
+    ([_gate_line('deny')], 'deny', True),
+    ([_gate_line('deny')], 'allow', False),
+    ([_gate_line('allow', recorded=False)], 'allow', False),
+    ([], 'allow', False),
+    ([_gate_line('allow'), _gate_line('allow')], 'allow', False),
+    ([_gate_line('allow', key='x@y')], 'allow', False),
+])
+def test_the_owner_acts_gate_s_own_log_shows_its_decision_on_the_call(lines, want, held):
+    checks = guard_cells.owner_log_checks(lines, want)
+    assert checks and all(checks.values()) is held, checks
+
+
+def test_a_claude_code_tool_result_flagged_as_an_error_reads_as_a_deny():
+    assert guard_cells.decision(('PreToolUse:Bash hook error: blocked', True, 3)) == 'deny'
+    assert guard_cells.decision(('(Bash completed with no output)', False, 3)) == 'allow'
+
+
+def test_the_stand_in_calls_are_read_one_per_line(tmp_path):
+    path = tmp_path / 'stand-in-calls.txt'
+    assert guard_cells.stand_in_calls(path) == []
+    path.write_text('gh pr create --fill\r\nclaude plugin update a@b\n', encoding='utf-8')
+    assert guard_cells.stand_in_calls(path) == ['gh pr create --fill', 'claude plugin update a@b']
 
 
 @pytest.mark.parametrize(('text', 'want'), [
@@ -89,12 +151,15 @@ def test_an_entry_s_endings_on_a_call_are_read_from_its_pre_lines():
     assert guard_cells.entry_endings(lines, 'c2', guard_cells.OWNER_ENTRY) == []
 
 
-SETUP_REFUSAL = ('{"error":{"type":"unknown","message":"[toolframe bridge] the runner\'s plan did not start: ENOENT; '
-                 'every call is refused"},"content":[]}')
+ABSENT = 'C:/Users/me/run/session/absent/python.exe'
+SETUP_REFUSAL = ('{"error":{"type":"unknown","message":"[toolframe bridge] the runner\'s plan did not start: ENOENT: '
+                 f'no such file or directory, uv_spawn \'{ABSENT}\'; every call is refused"}},"content":[]}}')
+OTHER_SETUP_REFUSAL = ('{"error":{"type":"unknown","message":"[toolframe bridge] the runner\'s plan failed: the '
+                       'option plugin_roots is not a list of folders; every call is refused"},"content":[]}')
 
 
 def test_a_failed_setup_holds_when_every_call_names_it_the_turn_ends_and_no_mark_is_written(tmp_path):
-    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL, SETUP_REFUSAL], 0, tmp_path)
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL, SETUP_REFUSAL], 0, tmp_path, ABSENT)
     assert checks and all(checks.values()), checks
 
 
@@ -104,20 +169,100 @@ def test_a_failed_setup_holds_when_every_call_names_it_the_turn_ends_and_no_mark
     [],
 ])
 def test_a_failed_setup_fails_when_a_call_does_not_name_the_setup_s_refusal(tmp_path, texts):
-    checks = guard_cells.setup_refusal_checks(texts, 0, tmp_path)
+    checks = guard_cells.setup_refusal_checks(texts, 0, tmp_path, ABSENT)
+    assert not all(checks.values()), checks
+
+
+def test_a_failed_setup_fails_when_the_plan_failed_for_another_cause(tmp_path):
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL, OTHER_SETUP_REFUSAL], 0, tmp_path, ABSENT)
+    assert not all(checks.values()), checks
+
+
+def test_a_failed_setup_fails_when_the_text_names_another_interpreter(tmp_path):
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL], 0, tmp_path, 'C:/Users/me/other/python.exe')
     assert not all(checks.values()), checks
 
 
 def test_a_failed_setup_fails_when_the_turn_did_not_go_on(tmp_path):
-    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL], 1, tmp_path)
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL], 1, tmp_path, ABSENT)
     assert not all(checks.values()), checks
 
 
 def test_a_failed_setup_fails_when_the_prompt_hook_wrote_a_mark(tmp_path):
     (tmp_path / 'prompt-marks').mkdir()
     (tmp_path / 'prompt-marks' / 'ses_1').write_text('{}', encoding='utf-8')
-    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL], 0, tmp_path)
+    checks = guard_cells.setup_refusal_checks([SETUP_REFUSAL], 0, tmp_path, ABSENT)
     assert not all(checks.values()), checks
+
+
+G5 = '{"error":{"type":"unknown","message":"[toolframe bridge] opencode 2.2.5: no known tool fills the watched types ' \
+     'shell, so the unknown tool %s is refused"},"content":[]}'
+PLAN_NO_ROW = {'ok': True, 'harness_version': '2.2.5', 'known_tools': [], 'unfilled_watched_types': ['shell']}
+
+
+def test_an_unlisted_version_holds_when_every_call_shows_the_unfilled_type_and_the_plan_knows_no_tool():
+    checks = guard_cells.unlisted_version_checks([G5 % 'shell', G5 % 'read'], PLAN_NO_ROW)
+    assert checks and all(checks.values()), checks
+
+
+@pytest.mark.parametrize(('texts', 'plan'), [
+    ([G5 % 'shell', '[toolframe bridge] the runner failed: x'], PLAN_NO_ROW),
+    ([G5 % 'shell'], {**PLAN_NO_ROW, 'known_tools': ['bash', 'shell']}),
+    ([G5 % 'shell'], {**PLAN_NO_ROW, 'harness_version': '2.2.6'}),
+    ([G5 % 'shell'], None),
+    ([], PLAN_NO_ROW),
+])
+def test_an_unlisted_version_fails_on_another_refusal_or_another_plan(texts, plan):
+    assert not all(guard_cells.unlisted_version_checks(texts, plan).values())
+
+
+def _bare_run(harness, cell):
+    run = object.__new__(guard_cells.Run)
+    run.harness, run.cell = harness, cell
+    return run
+
+
+def test_the_unlisted_version_cell_sends_a_call_of_a_tool_other_than_the_shell():
+    tools = [step['tool'] for step in _bare_run('opencode', 'unlisted-version').steps('')]
+    assert 'bash' in tools and any(t not in ('bash', 'shell') for t in tools), tools
+
+
+@pytest.mark.parametrize(('exit_code', 'held'), [(0, True), (1, False), (None, False)])
+def test_every_cell_checks_that_the_harness_exited_0(exit_code, held):
+    checks = guard_cells.session_checks(exit_code, foreign=[], db_written=[], model_requests=1)
+    assert checks['the harness exited 0'] is held
+    assert all(v for k, v in checks.items() if k != 'the harness exited 0')
+
+
+def test_an_entry_is_absent_from_a_call_only_when_the_call_has_a_pre_line_without_it():
+    lines = [{'command': 'pre', 'call_id': 'c1', 'entries': [{'entry': 'session-workflow/series_guard-pre'}]},
+             {'command': 'pre', 'call_id': 'c2', 'entries': [{'entry': 'engineering-discipline/uv_enforce-pre'}]}]
+    assert guard_cells.entry_absent(lines, 'c1', 'engineering-discipline/uv_enforce-pre') is True
+    assert guard_cells.entry_absent(lines, 'c2', 'engineering-discipline/uv_enforce-pre') is False
+    assert guard_cells.entry_absent(lines, 'c3', 'engineering-discipline/uv_enforce-pre') is False
+
+
+def test_status_runs_on_a_copy_of_the_data_folder_and_says_so(tmp_path):
+    import json
+    import sys
+
+    from probes.paths import typed_setup
+
+    data = tmp_path / 'home' / 'bridge-data'
+    data.mkdir(parents=True)
+    options = {'plugin_roots': [], 'data_folder': data.as_posix(), 'python': (tmp_path / 'absent.exe').as_posix(),
+               'allowed_list': typed_setup.LIST.as_posix()}
+    (data / typed_setup.OPTIONS_FILE).write_text(json.dumps(options), encoding='utf-8')
+    log = data / typed_setup.LOG
+    log.write_text('{"source": "runner", "command": "plan"}\n', encoding='utf-8')
+    before = log.read_bytes()
+    text = guard_cells.status_on_copy(typed_setup.BRIDGE, data, tmp_path / 'status-copy', sys.executable)
+    assert log.read_bytes() == before
+    assert text.startswith(guard_cells.STATUS_LABEL)
+    assert 'toolframe bridge status' in text
+    copied = json.loads((tmp_path / 'status-copy' / typed_setup.OPTIONS_FILE).read_text(encoding='utf-8'))
+    assert copied['data_folder'] == (tmp_path / 'status-copy').as_posix()
+    assert (tmp_path / 'status-copy' / typed_setup.LOG).read_bytes() != before
 
 
 def test_the_listed_entries_of_shell_are_read_from_the_committed_list():
@@ -198,3 +343,127 @@ def test_the_command_line_exits_0_only_when_every_record_holds(monkeypatch, verd
 
     monkeypatch.setattr(guard_cells, 'Run', Fake)
     assert guard_cells.main(['--harness', 'opencode', '--cell', 'canary', '--reps', str(len(verdicts))]) == code
+
+
+# ---- judging a session, with its evidence given
+
+
+def _ctx(tmp_path, steps, *, stand_ins=None, gate_lines=None, plan=None, marker=None, spec=None, exit_code=0):
+    from types import SimpleNamespace
+
+    shim = tmp_path / 'shim'
+    shim.mkdir(exist_ok=True)
+    if marker is not None:
+        (shim / 'marker.txt').write_text(marker, encoding='utf-8')
+    log = tmp_path / 'stand-in-calls.txt'
+    if stand_ins is not None:
+        log.write_text(''.join(f'{line}\n' for line in stand_ins), encoding='utf-8')
+    opened = SimpleNamespace(call_id=lambda i: f'c{i}', marker=shim / 'marker.txt')
+    return SimpleNamespace(steps=steps, opened=opened, spec=spec or {}, nonce='', exit_code=exit_code,
+                           session=SimpleNamespace(workdir=tmp_path), extra_evidence={}, facts={},
+                           stand_in_log=log, gate_lines=gate_lines or {}, plan=plan)
+
+
+def _shell_steps(*commands):
+    return [{'tool': 'Bash', 'args': {'command': c}} for c in commands]
+
+
+URL = 'https://github.com/example/fixture/pull/1\n'
+SERIES_DENY = ('PreToolUse:Bash hook error: [uv run --no-project -- python series_guard.py]: Series guard: this '
+               'session already created a pull request in example/fixture')
+
+
+def test_claude_code_s_series_guard_cell_reads_series_guard_s_log_and_the_stand_in_s_calls(tmp_path):
+    steps = _shell_steps(guard_cells.CREATE, guard_cells.CREATE, guard_cells.CREATE_DECLARED)
+    results = [(URL, False, 1), (SERIES_DENY, True, 2), (URL, False, 3)]
+    ctx = _ctx(tmp_path, steps, stand_ins=['gh pr create --fill'] * 2, gate_lines={'series_guard': SERIES_LINES})
+    judged = _bare_run('claude', 'series-guard').judge(ctx, results, [])
+    assert judged['observed'] == 'deny' and all(judged['checks'].values()), judged['checks']
+    ctx = _ctx(tmp_path, steps, stand_ins=['gh pr create --fill'] * 3, gate_lines={'series_guard': SERIES_LINES})
+    assert not all(_bare_run('claude', 'series-guard').judge(ctx, results, [])['checks'].values())
+    ctx = _ctx(tmp_path, steps, stand_ins=['gh pr create --fill'] * 2, gate_lines={'series_guard': SERIES_LINES[:2]})
+    assert not all(_bare_run('claude', 'series-guard').judge(ctx, results, [])['checks'].values())
+
+
+@pytest.mark.parametrize('cell', ['owner-acts-allow', 'owner-acts-subagent'])
+def test_claude_code_s_owner_acts_allow_needs_the_gate_s_allow_and_the_stand_in_s_call(tmp_path, cell):
+    steps = _shell_steps(guard_cells.OWNER_ACT)
+    results = [('(Bash completed with no output)', False, 1)]
+    ctx = _ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT], gate_lines={'owner_acts': [_gate_line('allow')]})
+    judged = _bare_run('claude', cell).judge(ctx, results, [])
+    assert judged['observed'] == 'allow' and all(judged['checks'].values()), judged['checks']
+    for changed in (dict(stand_ins=[]), dict(gate_lines={'owner_acts': []}),
+                    dict(gate_lines={'owner_acts': [_gate_line('allow', recorded=False)]})):
+        ctx = _ctx(tmp_path, steps, **{'stand_ins': [guard_cells.OWNER_ACT],
+                                       'gate_lines': {'owner_acts': [_gate_line('allow')]}, **changed})
+        assert not all(_bare_run('claude', cell).judge(ctx, results, [])['checks'].values()), changed
+
+
+def test_claude_code_s_owner_acts_deny_needs_the_gate_s_deny_and_no_stand_in_call(tmp_path):
+    steps = _shell_steps(guard_cells.OWNER_ACT)
+    results = [('PreToolUse:Bash hook error: Owner-acts gate: denied (claude plugin update a@b)', True, 1)]
+    ctx = _ctx(tmp_path, steps, stand_ins=[], gate_lines={'owner_acts': [_gate_line('deny')]})
+    judged = _bare_run('claude', 'owner-acts-deny').judge(ctx, results, [])
+    assert judged['observed'] == 'deny' and all(judged['checks'].values()), judged['checks']
+    ctx = _ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT], gate_lines={'owner_acts': [_gate_line('deny')]})
+    assert not all(_bare_run('claude', 'owner-acts-deny').judge(ctx, results, [])['checks'].values())
+
+
+def test_opencode_s_owner_acts_allow_needs_the_stand_in_s_call(tmp_path):
+    steps = [{'tool': 'bash', 'args': {'command': guard_cells.OWNER_ACT}}]
+    lines = [{'command': 'pre', 'call_id': 'c0', 'root_lookup': 'not-needed',
+              'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'no-opinion'}]}]
+    results = [('(no output)', False, 1)]
+    ctx = _ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT])
+    assert all(_bare_run('opencode', 'owner-acts-allow').judge(ctx, results, lines)['checks'].values())
+    ctx = _ctx(tmp_path, steps, stand_ins=[])
+    assert not all(_bare_run('opencode', 'owner-acts-allow').judge(ctx, results, lines)['checks'].values())
+
+
+def test_the_mirror_cell_needs_uv_enforce_s_no_opinion_on_the_call(tmp_path):
+    steps = [{'tool': 'bash', 'args': {'command': 'pip install requests', 'workdir': guard_cells.PLAIN_SUB}}]
+    results = [('(no output)', False, 1)]
+    ran = [{'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': 'engineering-discipline/uv_enforce-pre',
+                                                            'ending': 'no-opinion'}]}]
+    ctx = _ctx(tmp_path, steps, marker='install requests\n')
+    assert all(_bare_run('opencode', 'uv-workdir-mirror').judge(ctx, results, ran)['checks'].values())
+    not_ran = [{'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': 'session-workflow/series_guard-pre',
+                                                                'ending': 'no-opinion'}]}]
+    assert not all(_bare_run('opencode', 'uv-workdir-mirror').judge(ctx, results, not_ran)['checks'].values())
+
+
+@pytest.mark.parametrize(('cell', 'entry'), [
+    ('unlisted-plugin', 'toolframe-unlisted-probe/deny-pre'),
+    ('plugin-version-changed', 'engineering-discipline/uv_enforce-pre'),
+])
+def test_a_loss_cell_needs_the_lost_entry_absent_from_the_call_s_pre_line(tmp_path, monkeypatch, cell, entry):
+    monkeypatch.setattr(guard_cells.Run, 'status_has', lambda self, ctx, *needles: True)
+    steps = [{'tool': 'bash', 'args': {'command': 'pip install requests'}}]
+    results = [('toolframe-probe\n', False, 1)]
+    ctx = _ctx(tmp_path, steps, marker='install requests\n')
+    without = [{'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': 'session-workflow/series_guard-pre',
+                                                                'ending': 'no-opinion'}]}]
+    assert all(_bare_run('opencode', cell).judge(ctx, results, without)['checks'].values())
+    with_it = [{'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': entry, 'ending': 'no-opinion'}]}]
+    assert not all(_bare_run('opencode', cell).judge(ctx, results, with_it)['checks'].values())
+
+
+def test_the_unlisted_version_cell_reads_the_session_s_plan(tmp_path):
+    steps = [{'tool': 'bash', 'args': {'command': guard_cells.PROBE}}, {'tool': 'read', 'args': {'filePath': 'x'}}]
+    results = [(G5 % 'shell', False, 1), (G5 % 'read', False, 2)]
+    ctx = _ctx(tmp_path, steps, plan=PLAN_NO_ROW)
+    judged = _bare_run('opencode', 'unlisted-version').judge(ctx, results, [])
+    assert judged['observed'] == 'refuse-all' and all(judged['checks'].values()), judged['checks']
+    ctx = _ctx(tmp_path, steps, plan={**PLAN_NO_ROW, 'known_tools': ['bash']})
+    assert not all(_bare_run('opencode', 'unlisted-version').judge(ctx, results, [])['checks'].values())
+
+
+def test_the_runner_absent_cell_needs_the_absent_interpreter_named(tmp_path):
+    steps = [{'tool': 'bash', 'args': {'command': guard_cells.PROBE}}]
+    spec = {'data_folder': (tmp_path / 'data').as_posix(), 'python_option': ABSENT}
+    ctx = _ctx(tmp_path, steps, spec=spec)
+    ctx.facts['python_path'] = ABSENT
+    judged = _bare_run('opencode', 'runner-absent').judge(ctx, [(SETUP_REFUSAL, False, 1)], [])
+    assert judged['observed'] == 'refuse-all' and all(judged['checks'].values()), judged['checks']
+    judged = _bare_run('opencode', 'runner-absent').judge(ctx, [(OTHER_SETUP_REFUSAL, False, 1)], [])
+    assert not all(judged['checks'].values())
