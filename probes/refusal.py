@@ -466,6 +466,9 @@ class Runner:
             return 2
         self.adapter.install(self.harness, self.run_dir)
         columns = self.adapter.columns(self.harness)
+        if self.rows and not columns:
+            raise homes.SetupError(f'the adapter {self.path_name} gives {self.harness} no case-3 column, so rows '
+                                   f'{", ".join(str(r) for r in self.rows)} would not run')
         self.rows = tuple(self.rows or default_rows(columns)) if columns else ()
         started = time.time()
         for rep in range(1, self.reps + 1):

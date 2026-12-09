@@ -115,13 +115,35 @@ def _no_column_run(tmp_path, monkeypatch, rows):
     return runner.run(), calls, runner
 
 
-@pytest.mark.parametrize('rows', [None, (2, 3)])
-def test_an_adapter_with_no_case_three_column_runs_cases_one_and_two_only(tmp_path, monkeypatch, rows):
-    code, calls, runner = _no_column_run(tmp_path, monkeypatch, rows)
+def test_an_adapter_with_no_case_three_column_runs_cases_one_and_two_only(tmp_path, monkeypatch):
+    code, calls, runner = _no_column_run(tmp_path, monkeypatch, None)
     assert code == 0
     assert calls == [('c12', 'Bash-main', 1), ('c12', 'PowerShell-main', 1),
                      ('c12', 'Bash-main', 2), ('c12', 'PowerShell-main', 2)]
     assert runner.adapter.installed == ['claude']
+
+
+def test_rows_asked_of_an_adapter_with_no_case_three_column_are_a_setup_error(tmp_path, monkeypatch):
+    from probes import homes
+
+    with pytest.raises(homes.SetupError, match=r'rows 2, 3') as raised:
+        _no_column_run(tmp_path, monkeypatch, (2, 3))
+    assert 'claude' in str(raised.value)
+
+
+def test_the_command_line_exits_2_when_rows_are_asked_of_an_adapter_with_no_case_three_column(monkeypatch, capsys):
+    from probes import homes
+
+    class Refusing:
+        def __init__(self, *args):
+            pass
+
+        def run(self):
+            raise homes.SetupError('the adapter x gives claude no case-3 column, so rows 2, 3 would not run')
+
+    monkeypatch.setattr(refusal, 'Runner', Refusing)
+    assert refusal.main(['--harness', 'claude', '--path', 'typed', '--rows', '2,3']) == 2
+    assert 'rows 2, 3' in capsys.readouterr().err
 
 
 def test_a_row_of_the_other_table_is_not_run_against_a_column():
