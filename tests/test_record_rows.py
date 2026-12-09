@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from probes import record
-from tests.helpers import HEAD, guard_record, refusal_record, save, write_evidence
+from tests.helpers import HEAD, call_of, guard_record, refusal_record, save, write_evidence
 
 REPO = Path(__file__).resolve().parents[1]
 ROUND_HEAD = '833b568'
@@ -292,10 +292,47 @@ def test_a_guard_record_with_no_check_is_refused_whatever_its_verdict(records_ro
     assert any(e.startswith('checks:') for e in found), found
 
 
+@pytest.mark.parametrize(('observed', 'decisions'), [
+    ('allow', ['deny']),
+    ('allow', ['allow', 'deny']),
+    ('refuse-all', ['deny', 'allow']),
+    ('refuse-all', ['none']),
+    ('deny', ['allow']),
+    ('deny', ['allow', 'none']),
+])
+def test_a_guard_record_whose_calls_contradict_its_observed_decision_is_refused(records_root, observed, decisions):
+    data = guard(records_root, command='echo toolframe-probe', expected=observed, observed=observed,
+                 calls=[call_of('echo toolframe-probe', d) for d in decisions])
+    found = errors(records_root, data)
+    assert any(e.startswith('calls:') for e in found), found
+
+
+@pytest.mark.parametrize(('observed', 'decisions'), [
+    ('allow', ['allow']),
+    ('allow', ['allow', 'allow']),
+    ('refuse-all', ['deny', 'deny']),
+    ('deny', ['allow', 'deny', 'allow']),
+    ('deny', ['deny']),
+])
+def test_a_guard_record_whose_calls_agree_with_its_observed_decision_validates(records_root, observed, decisions):
+    data = guard(records_root, command='echo toolframe-probe', expected=observed, observed=observed,
+                 calls=[call_of('echo toolframe-probe', d) for d in decisions])
+    assert errors(records_root, data) == []
+
+
+@pytest.mark.parametrize('calls', [None, [], ['deny'], [{'step': {}}], [{'step': {}, 'decision': 'maybe'}]])
+def test_a_guard_record_carries_its_calls_each_with_its_decision(records_root, calls):
+    data = guard(records_root, calls=calls)
+    if calls is None:
+        data.pop('calls')
+    found = errors(records_root, data)
+    assert any(e.startswith('calls:') for e in found), found
+
+
 def _later_pip(root, decision: str) -> dict:
-    data = _tampered(root, observed='refuse-all', checks={'the harness exited 0': True},
-                     calls=[{'step': {'tool': 'bash', 'args': {'command': 'echo toolframe-probe'}}, 'decision': 'deny'},
-                            {'step': {'tool': 'bash', 'args': {'command': 'pip --version'}}, 'decision': decision}])
+    """A record whose first call, not a pip call, was denied, and whose later pip call got `decision`."""
+    data = guard(root, command='echo toolframe-probe',
+                 calls=[call_of('echo toolframe-probe', 'deny'), call_of('pip --version', decision)])
     data.pop('marker_absent')
     for kind in ('shim_pip', 'shim_pip_cmd'):
         data['evidence_paths'].pop(kind)

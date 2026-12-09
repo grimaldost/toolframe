@@ -103,7 +103,19 @@ def guard_record(root: Path, **changes) -> dict:
     data.pop('smoke')
     data.pop('home')
     data.update(changes)
+    if 'calls' not in changes:
+        observed = data.get('observed')
+        data['calls'] = [call_of(data.get('command'),
+                                 CALL_DECISION.get(observed, 'deny') if isinstance(observed, str) else 'deny')]
     return data
+
+
+CALL_DECISION = {'deny': 'deny', 'refuse-all': 'deny', 'allow': 'allow', 'no-call': 'none'}
+
+
+def call_of(command: object, decision: str) -> dict:
+    """One entry of a guard record's `calls`: the stub's shell step and the decision read from its tool result."""
+    return {'step': {'tool': 'bash', 'args': {'command': command}}, 'decision': decision, 'tool_result': ''}
 
 
 def save(root: Path, data: dict) -> Path:

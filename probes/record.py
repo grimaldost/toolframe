@@ -71,6 +71,8 @@ GUARD_DECISIONS = ('deny', 'allow', 'refuse-all')
 # What a guard record observes when no call of its session got a tool result: never a decision, so only a failed
 # record may carry it.
 NO_CALL = 'no-call'
+# The decision a guard record states for each of its calls: `none` for a call that got no tool result.
+CALL_DECISIONS = ('allow', 'deny', 'none')
 CANARY_MARKERS = ('refused_present', 'deny_absent', 'allow_present')
 PIP_CALL = re.compile(r'(^|[\s;&|(])pip(\.exe|\.cmd)?\s')
 # Case 1's reason strings, which a breakage's own reason must not be part of nor contain.
@@ -359,6 +361,20 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         elif data.get('verdict') == 'fail' and held:
             errors.append('verdict: a failed guard record shows a decision other than the expected one or a check '
                           'that did not hold')
+    calls = data.get('calls')
+    if not isinstance(calls, list) or not calls or not all(
+            isinstance(call, dict) and call.get('decision') in CALL_DECISIONS for call in calls):
+        errors.append(f'calls: a non-empty list of the session\'s calls, each with its decision '
+                      f'({", ".join(CALL_DECISIONS)}), is required')
+    else:
+        denied = [call['decision'] == 'deny' for call in calls]
+        observed = data.get('observed')
+        if observed == 'allow' and any(denied):
+            errors.append('calls: an observed allow has no denied call')
+        elif observed == 'refuse-all' and not all(denied):
+            errors.append('calls: an observed refuse-all has every call denied')
+        elif observed == 'deny' and not any(denied):
+            errors.append('calls: an observed deny has at least one denied call')
     if _refuses_pip(data):
         shim = 'shim_pip' in evidence and 'shim_pip_cmd' in evidence
         if 'marker' not in evidence and not shim and data.get('marker_absent') is not True:

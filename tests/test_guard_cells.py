@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from probes import guard_cells, homes, record
-from tests.helpers import HEAD, guard_record
+from tests.helpers import HEAD, call_of, guard_record
 
 
 def test_the_cells_are_the_section_s_with_their_decisions():
@@ -296,7 +296,7 @@ def test_a_record_of_a_cell_validates(records_root):
 
 
 def test_a_cell_whose_observed_decision_differs_fails_and_names_its_cause(records_root):
-    data = guard_record(records_root)
+    data = guard_record(records_root, calls=[call_of('pip install requests', 'allow')])
     data.update(guard_cells.verdict_fields('deny', 'allow', checks={'the harness exited 0': True},
                                            cause_evidence=data['evidence_paths']['stub_log']))
     assert data['verdict'] == 'fail'
