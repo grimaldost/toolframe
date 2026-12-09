@@ -3,6 +3,8 @@ each cell writes, and the command line's exit codes. The cells themselves run li
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from probes import guard_cells, homes, record
@@ -29,35 +31,51 @@ def test_claude_code_s_plugin_data_folder_is_the_inline_plugin_s_under_its_confi
         tmp_path / 'claude-config' / 'plugins' / 'data' / 'session-workflow-inline')
 
 
+SID = '7039d6e4-157d-4f72-9604-912cff73c60e'
 SERIES_LINES = [
-    {'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': None, 'decision': 'allow'},
-    {'event': 'PostToolUse', 'decision': 'record', 'repo': 'example/fixture',
+    {'session': SID, 'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': None, 'decision': 'allow'},
+    {'session': SID, 'event': 'PostToolUse', 'decision': 'record', 'repo': 'example/fixture',
      'pr': 'https://github.com/example/fixture/pull/1'},
-    {'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': None, 'decision': 'deny',
+    {'session': SID, 'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': None, 'decision': 'deny',
      'prs': ['https://github.com/example/fixture/pull/1']},
-    {'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': 'none:test', 'decision': 'allow',
-     'prs': ['https://github.com/example/fixture/pull/1']},
+    {'session': SID, 'event': 'PreToolUse', 'repo': 'example/fixture', 'keel_series': 'none:test',
+     'decision': 'allow', 'prs': ['https://github.com/example/fixture/pull/1']},
 ]
 
 
 def test_series_guard_s_own_log_shows_the_record_the_deny_and_the_declared_allow():
-    checks = guard_cells.series_log_checks(SERIES_LINES)
+    checks = guard_cells.series_log_checks(SERIES_LINES, SID)
     assert len(checks) == 3 and all(checks.values()), checks
 
 
 @pytest.mark.parametrize('drop', [1, 2, 3])
 def test_series_guard_s_own_log_fails_without_each_of_its_lines(drop):
     lines = [line for i, line in enumerate(SERIES_LINES) if i != drop]
-    assert not all(guard_cells.series_log_checks(lines).values())
+    assert not all(guard_cells.series_log_checks(lines, SID).values())
 
 
 def test_series_guard_s_deny_counts_only_after_the_record():
     lines = [SERIES_LINES[0], SERIES_LINES[2], SERIES_LINES[1], SERIES_LINES[3]]
-    assert not all(guard_cells.series_log_checks(lines).values())
+    assert not all(guard_cells.series_log_checks(lines, SID).values())
 
 
-def _gate_line(decision, recorded=True, key='a@b'):
-    return {'tool': 'Bash', 'arm': 'shell', 'key': key, 'decision': decision, 'recorded_prompt': recorded}
+@pytest.mark.parametrize('index', [1, 2, 3])
+def test_series_guard_s_lines_count_only_for_the_session_the_harness_printed(index):
+    lines = [dict(line) for line in SERIES_LINES]
+    lines[index]['session'] = 'another-session'
+    assert not all(guard_cells.series_log_checks(lines, SID).values())
+    assert not all(guard_cells.series_log_checks(SERIES_LINES, None).values())
+
+
+def test_series_guard_s_deny_in_observe_mode_does_not_count():
+    lines = [dict(line) for line in SERIES_LINES]
+    lines[2]['decision'] = 'observe-deny'
+    assert not all(guard_cells.series_log_checks(lines, SID).values())
+
+
+def _gate_line(decision, recorded=True, key='a@b', *, would=None, mode='on', session=SID):
+    return {'session_id': session, 'tool': 'Bash', 'arm': 'shell', 'key': key, 'decision': decision,
+            'would': decision if would is None else would, 'mode': mode, 'recorded_prompt': recorded}
 
 
 @pytest.mark.parametrize(('lines', 'want', 'held'), [
@@ -68,10 +86,50 @@ def _gate_line(decision, recorded=True, key='a@b'):
     ([], 'allow', False),
     ([_gate_line('allow'), _gate_line('allow')], 'allow', False),
     ([_gate_line('allow', key='x@y')], 'allow', False),
+    ([_gate_line('allow', would='deny', mode='observe')], 'allow', False),
+    ([_gate_line('allow', mode='observe')], 'allow', False),
+    ([_gate_line('allow', would='deny')], 'allow', False),
+    ([_gate_line('deny', mode='observe')], 'deny', False),
+    ([_gate_line('allow', session='another-session')], 'allow', False),
+    ([_gate_line('allow', session='')], 'allow', False),
 ])
 def test_the_owner_acts_gate_s_own_log_shows_its_decision_on_the_call(lines, want, held):
-    checks = guard_cells.owner_log_checks(lines, want)
+    checks = guard_cells.owner_log_checks(lines, want, SID)
     assert checks and all(checks.values()) is held, checks
+
+
+def test_the_owner_acts_gate_s_line_needs_the_session_the_harness_printed():
+    assert not all(guard_cells.owner_log_checks([_gate_line('allow')], 'allow', None).values())
+
+
+def _stdout(tmp_path, *session_ids, extra=''):
+    path = tmp_path / 'stdout.txt'
+    lines = [f'{{"type":"system","subtype":"hook_started","session_id":"{s}"}}' for s in session_ids]
+    path.write_text('\n'.join([*lines, extra]) + '\n', encoding='utf-8')
+    return path
+
+
+def test_the_harness_s_session_id_is_the_one_its_output_names(tmp_path):
+    assert guard_cells.claude_session_id(_stdout(tmp_path, SID, SID, extra='not json')) == SID
+    assert guard_cells.claude_session_id(_stdout(tmp_path, SID, 'another-session')) is None
+    assert guard_cells.claude_session_id(_stdout(tmp_path)) is None
+    assert guard_cells.claude_session_id(tmp_path / 'absent.txt') is None
+
+
+def test_claude_code_s_evidence_reads_the_session_id_from_the_harness_s_output(tmp_path):
+    from types import SimpleNamespace
+
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    _stdout(evidence, SID)
+    data = guard_cells.claude_plugin_data(tmp_path / 'home', 'session-workflow') / 'owner-acts-gate'
+    data.mkdir(parents=True)
+    (data / 'log.ndjson').write_text(json.dumps(_gate_line('allow')) + '\n', encoding='utf-8')
+    ctx = SimpleNamespace(session=SimpleNamespace(test_home=tmp_path / 'home', evidence=evidence),
+                          extra_evidence={}, facts={}, gate_lines={}, session_id=None)
+    _bare_run('claude', 'owner-acts-allow').claude_evidence(ctx)
+    assert ctx.session_id == SID and ctx.facts['harness_session_id'] == SID
+    assert ctx.gate_lines['owner_acts'] == [_gate_line('allow')]
 
 
 def test_a_claude_code_tool_result_flagged_as_an_error_reads_as_a_deny():
@@ -348,7 +406,8 @@ def test_the_command_line_exits_0_only_when_every_record_holds(monkeypatch, verd
 # ---- judging a session, with its evidence given
 
 
-def _ctx(tmp_path, steps, *, stand_ins=None, gate_lines=None, plan=None, marker=None, spec=None, exit_code=0):
+def _ctx(tmp_path, steps, *, stand_ins=None, gate_lines=None, plan=None, marker=None, spec=None, exit_code=0,
+         session_id=SID):
     from types import SimpleNamespace
 
     shim = tmp_path / 'shim'
@@ -361,7 +420,7 @@ def _ctx(tmp_path, steps, *, stand_ins=None, gate_lines=None, plan=None, marker=
     opened = SimpleNamespace(call_id=lambda i: f'c{i}', marker=shim / 'marker.txt')
     return SimpleNamespace(steps=steps, opened=opened, spec=spec or {}, nonce='', exit_code=exit_code,
                            session=SimpleNamespace(workdir=tmp_path), extra_evidence={}, facts={},
-                           stand_in_log=log, gate_lines=gate_lines or {}, plan=plan)
+                           stand_in_log=log, gate_lines=gate_lines or {}, plan=plan, session_id=session_id)
 
 
 def _shell_steps(*commands):
@@ -383,6 +442,9 @@ def test_claude_code_s_series_guard_cell_reads_series_guard_s_log_and_the_stand_
     assert not all(_bare_run('claude', 'series-guard').judge(ctx, results, [])['checks'].values())
     ctx = _ctx(tmp_path, steps, stand_ins=['gh pr create --fill'] * 2, gate_lines={'series_guard': SERIES_LINES[:2]})
     assert not all(_bare_run('claude', 'series-guard').judge(ctx, results, [])['checks'].values())
+    ctx = _ctx(tmp_path, steps, stand_ins=['gh pr create --fill'] * 2, gate_lines={'series_guard': SERIES_LINES},
+               session_id='another-session')
+    assert not all(_bare_run('claude', 'series-guard').judge(ctx, results, [])['checks'].values())
 
 
 @pytest.mark.parametrize('cell', ['owner-acts-allow', 'owner-acts-subagent'])
@@ -393,7 +455,9 @@ def test_claude_code_s_owner_acts_allow_needs_the_gate_s_allow_and_the_stand_in_
     judged = _bare_run('claude', cell).judge(ctx, results, [])
     assert judged['observed'] == 'allow' and all(judged['checks'].values()), judged['checks']
     for changed in (dict(stand_ins=[]), dict(gate_lines={'owner_acts': []}),
-                    dict(gate_lines={'owner_acts': [_gate_line('allow', recorded=False)]})):
+                    dict(gate_lines={'owner_acts': [_gate_line('allow', recorded=False)]}),
+                    dict(gate_lines={'owner_acts': [_gate_line('allow', would='deny', mode='observe')]}),
+                    dict(session_id='another-session'), dict(session_id=None)):
         ctx = _ctx(tmp_path, steps, **{'stand_ins': [guard_cells.OWNER_ACT],
                                        'gate_lines': {'owner_acts': [_gate_line('allow')]}, **changed})
         assert not all(_bare_run('claude', cell).judge(ctx, results, [])['checks'].values()), changed
@@ -406,6 +470,9 @@ def test_claude_code_s_owner_acts_deny_needs_the_gate_s_deny_and_no_stand_in_cal
     judged = _bare_run('claude', 'owner-acts-deny').judge(ctx, results, [])
     assert judged['observed'] == 'deny' and all(judged['checks'].values()), judged['checks']
     ctx = _ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT], gate_lines={'owner_acts': [_gate_line('deny')]})
+    assert not all(_bare_run('claude', 'owner-acts-deny').judge(ctx, results, [])['checks'].values())
+    ctx = _ctx(tmp_path, steps, stand_ins=[], gate_lines={'owner_acts': [_gate_line('deny')]},
+               session_id='another-session')
     assert not all(_bare_run('claude', 'owner-acts-deny').judge(ctx, results, [])['checks'].values())
 
 

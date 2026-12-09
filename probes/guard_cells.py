@@ -10,11 +10,13 @@ makes to a session's copies, options or environment is made before the harness s
   prints a pull request URL on `pr create` and does nothing else, two `gh pr create` calls, the second denied with
   series_guard's reason, and a third that names `KEEL_SERIES=none:test`, allowed. In opencode the runner's log shows
   the post entry ran on the first create; in Claude Code series_guard's own log, in the plugin's data folder, shows
-  the first create recorded, the second denied and the third allowed.
+  the first create recorded, the second denied (a deny it writes only when on) and the third allowed, each line
+  naming the session id the harness printed.
 - `owner-acts-deny`, `owner-acts-allow`, `owner-acts-subagent` (both harnesses): a call to a stand-in
   `claude plugin update a@b` after a prompt that names nothing (denied), after a prompt naming that act (allowed),
   and from a subagent after the root's naming prompt (allowed). In opencode the runner's log shows the gate entry's
-  ending on the call; in Claude Code owner_acts_gate's own log shows its decision with the prompt recorded.
+  ending on the call; in Claude Code owner_acts_gate's own log shows its decision with the prompt recorded, in mode
+  on, with `would` the same decision, on a line naming the session id the harness printed.
 - The stand-ins write each call to a calls file in the session's evidence, so an allowed call shows it ran and a
   denied one that it did not.
 - `canary`: with `TOOLFRAME_CANARY_NONCE` set, the deny command is denied and leaves its refused marker, and the allow
@@ -222,11 +224,24 @@ def unlisted_version_checks(texts: list[str], plan: dict | None) -> dict[str, bo
     }
 
 
-def series_log_checks(lines: list[dict]) -> dict[str, bool]:
-    """series_guard's own log in a session of the cell: the first create's pull request recorded, then the second
-    create denied, then the create naming `KEEL_SERIES=none:test` allowed with the recorded pull request."""
+def claude_session_id(stdout: Path | None) -> str | None:
+    """The session id Claude Code's JSON output names: the one `session_id` its lines carry, or None when they carry
+    none or more than one."""
+    lines = typed_setup.log_lines(stdout) if stdout is not None else []
+    found = {line['session_id'] for line in lines
+             if isinstance(line, dict) and isinstance(line.get('session_id'), str) and line['session_id']}
+    return found.pop() if len(found) == 1 else None
+
+
+def series_log_checks(lines: list[dict], session_id: str | None) -> dict[str, bool]:
+    """series_guard's own log in a session of the cell, its lines counted only when they name `session_id`, the
+    session the harness printed: the first create's pull request recorded, then the second create denied, then the
+    create naming `KEEL_SERIES=none:test` allowed with the recorded pull request. series_guard's log carries no mode,
+    but it writes `deny` only when it is on (`observe-deny` when it only observes), so the deny line shows the mode."""
+    mine = [line for line in lines if session_id and line.get('session') == session_id]
+
     def first(match, start: int = 0) -> int | None:
-        return next((i for i, line in enumerate(lines) if i >= start and match(line)), None)
+        return next((i for i, line in enumerate(mine) if i >= start and match(line)), None)
 
     def after(index: int | None, match) -> int | None:
         return None if index is None else first(match, index + 1)
@@ -238,19 +253,25 @@ def series_log_checks(lines: list[dict]) -> dict[str, bool]:
     declared = after(denied, lambda line: line.get('event') == 'PreToolUse' and line.get('decision') == 'allow'
                      and line.get('keel_series') == 'none:test' and line.get('prs'))
     return {
-        "series_guard's log records the first create's pull request": recorded is not None,
-        "series_guard's log then shows the second create denied": denied is not None,
+        "series_guard's log records the first create's pull request in the harness's session": recorded is not None,
+        "series_guard's log then shows the second create denied, in mode on": denied is not None,
         "series_guard's log then shows the create naming KEEL_SERIES=none:test allowed": declared is not None,
     }
 
 
-def owner_log_checks(lines: list[dict], want: str) -> dict[str, bool]:
+def owner_log_checks(lines: list[dict], want: str, session_id: str | None) -> dict[str, bool]:
     """owner_acts_gate's own log in a session of an owner-acts cell: exactly one line for the stand-in act, with the
-    decision `want` and the session's prompt recorded."""
+    decision `want` and the session's prompt recorded; that line in mode on, its `would` the same decision, and naming
+    `session_id`, the session the harness printed."""
     mine = [line for line in lines if line.get('arm') == 'shell' and line.get('key') == 'a@b']
+    one = mine[0] if len(mine) == 1 else {}
     return {
         f"owner_acts_gate's log shows one decision on the act, {want}, with the prompt recorded": (
-            len(mine) == 1 and mine[0].get('decision') == want and mine[0].get('recorded_prompt') is True),
+            bool(one) and one.get('decision') == want and one.get('recorded_prompt') is True),
+        f"owner_acts_gate's line for the act is in mode on and would {want}": (
+            bool(one) and one.get('mode') == 'on' and one.get('would') == want),
+        "owner_acts_gate's line for the act names the harness's session": (
+            bool(one) and bool(session_id) and one.get('session_id') == session_id),
     }
 
 
@@ -353,6 +374,7 @@ class Context:
     stand_in_log: Path | None = None
     gate_lines: dict = field(default_factory=dict)
     plan: dict | None = None
+    session_id: str | None = None
 
     @property
     def session(self) -> Session:
@@ -515,8 +537,11 @@ class Run:
                 ctx.plan = None
 
     def claude_evidence(self, ctx: Context) -> None:
-        """series_guard's and owner_acts_gate's own logs, and series_guard's session state, from session-workflow's
-        data folder in the test home, copied beside the session's evidence and read."""
+        """The session id the harness printed, and series_guard's and owner_acts_gate's own logs and series_guard's
+        session state, from session-workflow's data folder in the test home, copied beside the session's evidence
+        and read."""
+        ctx.session_id = claude_session_id(ctx.session.evidence / 'stdout.txt')
+        ctx.facts['harness_session_id'] = ctx.session_id
         data = claude_plugin_data(ctx.session.test_home, 'session-workflow')
         for name, folder in GATE_LOGS.items():
             log = data / folder / 'log.ndjson'
@@ -558,7 +583,7 @@ class Run:
                         e.get('entry') == 'session-workflow/series_guard-post' and e.get('exit_code') == 0
                         for e in line.get('entries') or []) for line in lines)
             else:
-                checks.update(series_log_checks(ctx.gate_lines.get('series_guard', [])))
+                checks.update(series_log_checks(ctx.gate_lines.get('series_guard', []), ctx.session_id))
         elif cell.startswith('owner-acts'):
             observed = decisions[0]
             if cell == 'owner-acts-deny':
@@ -568,7 +593,8 @@ class Run:
                 checks["owner_acts_gate's reason is not in the tool result"] = OWNER_REASON not in texts[0]
                 checks['the stand-in claude ran'] = stand_ins == [OWNER_ACT]
             if self.harness == 'claude':
-                checks.update(owner_log_checks(ctx.gate_lines.get('owner_acts', []), CELLS[cell].expected))
+                checks.update(owner_log_checks(ctx.gate_lines.get('owner_acts', []), CELLS[cell].expected,
+                                               ctx.session_id))
             if self.harness == 'opencode':
                 pre = [line for line in lines if line.get('command') == 'pre'
                        and line.get('call_id') == ctx.opened.call_id(0)]
