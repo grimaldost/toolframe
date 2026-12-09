@@ -430,17 +430,31 @@ def test_the_runner_is_started_by_the_interpreter_option_with_I_in_the_bridge_fo
 
 
 def a_root_prompt() -> dict:
-    """A root session's prompt step: after a failed setup it throws as every tool call does."""
+    """A root session's prompt step, given last: after a failed setup it returns without a throw (see below)."""
     return prompt(helpers.prompt_event('hello', session='ses_root', message='m_setup'))
+
+
+def assert_every_tool_call_throws_and_the_prompt_returns(out: dict, home: Home, steps: int) -> None:
+    """After a failed setup, every tool call throws with the bridge's tag, and the root session's prompt, the last
+    step, returns without a throw, starts no runner and writes no mark. opencode 2.2.5 answers a prompt hook that
+    throws with an HTTP 500 before any model request, so a throw there would leave no tool call to refuse and the
+    refusal's reason would reach no one."""
+    assert len(out['results']) == steps
+    *calls, prompted = out['results']
+    for result in calls:
+        assert result['thrown'] is True and result['message'].startswith(TAG), result
+    assert prompted['thrown'] is False, prompted
+    assert home.runner_lines('prompt') == []
+    if isinstance(home, FakeHome):
+        assert home.starts('prompt') == []
+    assert not (home.data / 'prompt-marks').exists()
 
 
 def test_a_relative_interpreter_option_makes_every_call_throw(fake):
     fake.options['python'] = 'python'
     out = fake.run([before(shell_call()), before(shell_call(tool='read')), a_root_prompt()])
     assert fake.starts() == []
-    assert len(out['results']) == 3
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG)
+    assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 3)
 
 
 def test_parallel_calls_each_start_their_own_runner(fake):
@@ -575,9 +589,7 @@ def test_a_runner_that_does_not_start_at_setup_makes_every_call_throw(fake):
     fake.options['python'] = str(fake.folder / 'absent' / 'python.exe')
     out = fake.run([before(shell_call()), before({'tool': 'read', 'sessionID': 'ses_root', 'id': 'c2'}),
                     a_root_prompt()])
-    assert len(out['results']) == 3
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG)
+    assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 3)
     assert fake.starts() == []
 
 
@@ -693,9 +705,7 @@ def test_a_table_that_disagrees_with_the_plan_s_known_tools_makes_every_call_thr
     fake.control(plan={'answer': plan_answer(entries, known=['read', 'shell', 'something_else'])})
     out = fake.run([before(shell_call()), before({'tool': 'read', 'sessionID': 'ses_root', 'id': 'c2'}),
                     a_root_prompt()])
-    assert len(out['results']) == 3
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG)
+    assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 3)
     assert fake.starts('pre') == [] and fake.starts('prompt') == []
 
 
@@ -719,9 +729,7 @@ def test_a_plan_listing_a_known_tool_the_table_row_lacks_makes_every_call_throw(
     fake.control(plan={'answer': plan_answer(entries, known=['shell', 'not_in_the_row'])})
     out = fake.run([before(shell_call()), before({'tool': 'not_in_the_row', 'sessionID': 'ses_root', 'id': 'c2'}),
                     a_root_prompt()])
-    assert len(out['results']) == 3
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG), result['message']
+    assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 3)
     assert fake.starts('pre') == [] and fake.starts('prompt') == []
 
 
@@ -736,9 +744,7 @@ def test_a_type_table_the_plugin_cannot_read_makes_every_call_throw(fake, table)
         path.write_text('schema = = 1\n', encoding='utf-8')
     out = fake.run([before(shell_call()), before({'tool': 'read', 'sessionID': 'ses_root', 'id': 'c2'}),
                     a_root_prompt()])
-    assert len(out['results']) == 3
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG), result['message']
+    assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 3)
     assert fake.starts('pre') == [] and fake.starts('prompt') == []
 
 
@@ -759,9 +765,7 @@ def test_a_failed_plan_makes_every_call_throw(fake, mode):
     event_u = {'tool': 'my_plugin_tool', 'sessionID': 'ses_root', 'id': 'c3'}
     out = fake.run([before(shell_call()), before({'tool': 'read', 'sessionID': 'ses_root', 'id': 'c2'}),
                     before(event_u), a_root_prompt()])
-    assert len(out['results']) == 4
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG), result['message']
+    assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 4)
     assert fake.starts('pre') == [] and fake.starts('prompt') == []
 
 
@@ -769,19 +773,14 @@ def test_a_plan_the_real_runner_refuses_makes_every_call_throw(home):
     home.options['allowed_list'] = str(home.folder / 'no-such-list.toml')
     out = home.run([before(shell_call()), before({'tool': 'read', 'sessionID': 'ses_root', 'id': 'c2'}),
                     a_root_prompt()])
-    assert len(out['results']) == 3
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG)
-    assert home.runner_lines('prompt') == []
+    assert_every_tool_call_throws_and_the_prompt_returns(out, home, 3)
 
 
 def test_options_without_a_data_folder_make_every_call_throw(home):
     del home.options['data_folder']
     out = home.run([before(shell_call()), before({'tool': 'read', 'sessionID': 'ses_root', 'id': 'c2'}),
                     a_root_prompt()])
-    assert len(out['results']) == 3
-    for result in out['results']:
-        assert result['thrown'] is True and result['message'].startswith(TAG)
+    assert_every_tool_call_throws_and_the_prompt_returns(out, home, 3)
 
 
 # ---- the root session
@@ -1192,21 +1191,60 @@ def test_a_file_changed_while_pre_s_runner_runs_refuses_the_call(tmp_path):
     assert [line['call_id'] for line in home.runner_lines('pre')] == ['c1', 'c2', 'c3']
 
 
-def test_a_file_changed_after_setup_refuses_the_prompt_marks_its_session_and_fails_the_post(tmp_path):
+def test_a_file_changed_after_setup_marks_the_prompt_s_session_without_a_throw_and_fails_the_post(tmp_path):
+    # The prompt hook does not throw (opencode 2.2.5 answers a throwing prompt hook with an HTTP 500 before any model
+    # request): it writes the session's mark, and the next watched call is refused naming the changed file.
     root, rows = shell_plugin(tmp_path, post=helpers.recording('gate_post'),
                               prompt_entry=helpers.recording('gate_prompt'))
     home = Home(tmp_path / 'home', [root], rows)
     out = home.run([{'write': [str(home.list), 'schema = 1\nharness = "opencode"\n']},
                     prompt(helpers.prompt_event('hello', session='ses_root', message='m_1')),
-                    after(helpers.after_event('exit 0', session='ses_root'))])
-    _, prompted, posted = out['results']
-    assert prompted['thrown'] is True, prompted
-    assert prompted['message'].startswith(TAG) and 'changed after the plugin set up' in prompted['message']
-    assert home.mark('ses_root').exists()
+                    after(helpers.after_event('exit 0', session='ses_root')),
+                    before(shell_call(session='ses_root', call='c1'))])
+    _, prompted, posted, called = out['results']
+    assert prompted['thrown'] is False, prompted
+    mark = json.loads(home.mark('ses_root').read_text(encoding='utf-8'))
+    assert 'changed after the plugin set up' in mark['cause'], mark
     # A failed post is not thrown, since opencode cannot refuse after the call.
     assert posted['thrown'] is False
-    assert home.runner_lines('prompt') == [] and home.runner_lines('post') == []
+    assert called['thrown'] is True and called['message'].startswith(TAG), called
+    assert 'changed after the plugin set up' in called['message'] and str(home.list) in called['message'], called
+    assert 'prompt not recorded' in called['message'], called
+    assert home.runner_lines('prompt') == [] and home.runner_lines('post') == [] and home.runner_lines('pre') == []
     assert home.recorded('demo', 'gate_prompt') == [] and home.recorded('demo', 'gate_post') == []
+
+
+def test_a_file_changed_while_the_prompt_s_runner_runs_marks_its_session_without_a_throw(tmp_path):
+    # The listed prompt entry takes 2.5 s, so the list is rewritten after the plugin's check before the spawn, while
+    # the runner runs; the runner's clean run clears its own mark, and the plugin, finding the change after the
+    # answer, writes the mark again.
+    root, rows = shell_plugin(tmp_path, prompt_entry=helpers.standin('prompt_rule', '--sleep', '2.5'))
+    home = Home(tmp_path / 'home', [root], rows)
+    out = home.run([{'parallel': [prompt(helpers.prompt_event('hello', session='ses_root', message='m_1')),
+                                  {'delay_ms': 800, 'write': [str(home.list), 'schema = 1\nharness = "opencode"\n']}]},
+                    before(shell_call(session='ses_root', call='c1'))])
+    (prompted, _), called = out['results']
+    assert prompted['thrown'] is False, prompted
+    assert [line['call_id'] for line in home.runner_lines('prompt')] == ['m_1']
+    mark = json.loads(home.mark('ses_root').read_text(encoding='utf-8'))
+    assert 'changed after the plugin set up' in mark['cause'], mark
+    assert called['thrown'] is True and called['message'].startswith(TAG), called
+    assert 'changed after the plugin set up' in called['message'] and str(home.list) in called['message'], called
+    assert home.runner_lines('pre') == []
+
+
+def test_a_file_changed_after_setup_with_a_mark_that_cannot_be_written_still_throws_from_the_prompt(tmp_path):
+    # Its one way left to fail closed: with no mark, the earlier prompt would stay in force for a later process.
+    root, rows = shell_plugin(tmp_path, prompt_entry=helpers.recording('gate_prompt'))
+    home = Home(tmp_path / 'home', [root], rows)
+    marks = home.data / 'prompt-marks'
+    out = home.run([{'remove': str(marks)}, {'write': [str(marks), 'not a folder']},
+                    {'write': [str(home.list), 'schema = 1\nharness = "opencode"\n']},
+                    prompt(helpers.prompt_event('hello', session='ses_root', message='m_1'))])
+    prompted = out['results'][3]
+    assert prompted['thrown'] is True and prompted['message'].startswith(TAG), prompted
+    assert 'could not be written' in prompted['message'], prompted
+    assert home.runner_lines('prompt') == []
 
 
 # ---- the README
@@ -1334,6 +1372,15 @@ def test_the_readme_says_how_the_plugin_checks_files_and_refuses_a_marked_sessio
     text = README.read_text(encoding='utf-8')
     assert 'with no runner started' not in text
     assert phrase in text
+
+
+def test_the_readme_says_the_prompt_hook_throws_only_when_it_cannot_write_the_mark_and_why():
+    text = ' '.join(README.read_text(encoding='utf-8').split())
+    for gone in ('and so does every prompt', 'a prompt marks its session and throws'):
+        assert gone not in text, gone
+    for phrase in ('UnexpectedStatus: 500', 'writes no mark and returns without throwing',
+                   'refused naming the file', 'throws only when it cannot write the session\'s mark'):
+        assert phrase in text, phrase
 
 
 def test_the_readme_says_the_list_is_held_to_its_parity_records_as_a_gate_not_at_run_time():

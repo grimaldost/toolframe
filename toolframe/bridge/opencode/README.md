@@ -58,15 +58,21 @@ runner command. `status` and every log line show a test-only option whenever it 
   known tool's profile is the one the table's row for the plan's opencode version gives it; that row must list every
   tool the plan lists (it may list more). When setup fails in any way (an option missing, the options file not
   written, `plan` failing or answering `ok` false, the table not read in time, or the plan listing a known tool the
-  row does not list), every tool call throws, and so does every prompt.
+  row does not list), every tool call throws with `[toolframe bridge]` and the setup's failure. The prompt hook then
+  starts no runner, writes no mark and returns without throwing: opencode 2.2.5 answers a prompt hook that throws
+  with `UnexpectedStatus: 500` before any model request, so the turn would make no tool call, and the refusal's
+  reason would reach neither the person nor the model.
 - Setup awaits `plan` and the table read, each within 5 s and each followed, past that, by up to 5 s of stopping the
   process: about 20 s at worst. Whether opencode bounds a plugin's setup is unmeasured.
 - At setup the plugin also keeps the SHA-256 of each file the plan is built from: the options file, the list
   `allowed_list`, the type table and each plugin root's `.claude-plugin/plugin.json` (an absent file kept as
   absent). The runner reads them again on every call, so the plugin reads them again before every runner call
   (`pre`, `post`, `prompt`) and again after it answers, and a file that changed is a runner failure,
-  `[toolframe bridge] <file> changed after the plugin set up`: a tool call throws, a prompt marks its session and
-  throws, and a `post` fails.
+  `[toolframe bridge] <file> changed after the plugin set up`: a tool call throws, and a `post` fails. A prompt
+  whose file check fails, before the runner's `prompt` or after its answer, writes the session's `prompt not
+  recorded` mark and returns without throwing, for opencode 2.2.5's `UnexpectedStatus: 500` above; the session's
+  next call of a watched type is refused naming the file. The prompt hook throws only when it cannot write the
+  session's mark, its one way left to fail closed.
 - Each call that needs the runner starts its own runner process; parallel calls run their own runners at once.
 - The plugin waits for a runner command as long as the largest `timeout_s` among the plan's entries for the call's
   event and type (for `prompt`, the UserPromptSubmit entries), plus 5 s; with no such entry, as for `plan`, 5 s. Past

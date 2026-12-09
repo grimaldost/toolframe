@@ -5,7 +5,7 @@
   "hooks_digest": "8739cc4f297562004c9d781eec2e1245f6033a125529f474a75d4f4b3fcb741a",
   "opencode_version": "2.2.5",
   "table_row": "2.2.5",
-  "adapter_digest": "24a74d28e6128adfb511f2f35589b41fa5cbddab32ea73bee5d177f82fcdaf2b",
+  "adapter_digest": "9b8e0d074c270ec336a237f26e3a94177029c634a8991b2ac4a1bda136363389",
   "counts": {
     "calls": 2218,
     "equal": 2218,
@@ -17,6 +17,6 @@
     "skip_foreign_tool": 0
   },
   "listed_rows": [],
-  "elapsed_s": 487.8,
+  "elapsed_s": 1813.5,
   "verdict": "pass"
 }
