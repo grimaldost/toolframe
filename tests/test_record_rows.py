@@ -279,6 +279,19 @@ def test_a_guard_record_s_checks_are_booleans(records_root):
     assert any(e.startswith('checks:') for e in found), found
 
 
+@pytest.mark.parametrize('verdict', ['pass', 'fail'])
+@pytest.mark.parametrize('shape', ['missing', 'empty'])
+def test_a_guard_record_with_no_check_is_refused_whatever_its_verdict(records_root, verdict, shape):
+    data = _tampered(records_root, observed='refuse-all' if verdict == 'pass' else 'allow', verdict=verdict)
+    data['cause'] = f'the call ran, see {data["evidence_paths"]["stub_log"]}'
+    if shape == 'missing':
+        data.pop('checks')
+    else:
+        data['checks'] = {}
+    found = errors(records_root, data)
+    assert any(e.startswith('checks:') for e in found), found
+
+
 def _later_pip(root, decision: str) -> dict:
     data = _tampered(root, observed='refuse-all', checks={'the harness exited 0': True},
                      calls=[{'step': {'tool': 'bash', 'args': {'command': 'echo toolframe-probe'}}, 'decision': 'deny'},

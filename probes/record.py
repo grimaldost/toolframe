@@ -349,9 +349,9 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         errors.append('reason_text: the text the tool result showed, a string, is required')
     if 'stub_log' not in evidence and 'proxy_log' not in evidence:
         errors.append('evidence_paths.stub_log: a guard record cites its session\'s stub log or proxy log')
-    checks = data.get('checks', {})
-    if not isinstance(checks, dict) or not all(isinstance(v, bool) for v in checks.values()):
-        errors.append('checks: an object of booleans, one per check the cell holds, is required')
+    checks = data.get('checks')
+    if not isinstance(checks, dict) or not checks or not all(isinstance(v, bool) for v in checks.values()):
+        errors.append('checks: a non-empty object of booleans, one per check the cell holds, is required')
     else:
         held = data.get('observed') == data.get('expected') and all(checks.values())
         if data.get('verdict') == 'pass' and not held:

@@ -297,7 +297,7 @@ def test_a_record_of_a_cell_validates(records_root):
 
 def test_a_cell_whose_observed_decision_differs_fails_and_names_its_cause(records_root):
     data = guard_record(records_root)
-    data.update(guard_cells.verdict_fields('deny', 'allow', checks={},
+    data.update(guard_cells.verdict_fields('deny', 'allow', checks={'the harness exited 0': True},
                                            cause_evidence=data['evidence_paths']['stub_log']))
     assert data['verdict'] == 'fail'
     assert data['evidence_paths']['stub_log'] in data['cause']

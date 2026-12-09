@@ -98,6 +98,7 @@ def guard_record(root: Path, **changes) -> dict:
             'shim_pip_cmd': (folder / 'pip.cmd').relative_to(root).as_posix(),
         },
         marker_absent=True,
+        checks={'the harness exited 0': True},
     )
     data.pop('smoke')
     data.pop('home')
