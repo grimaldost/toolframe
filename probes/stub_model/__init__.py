@@ -196,11 +196,17 @@ class StubServer:
 # ---- scripts
 
 
-def shell_step(harness: str, tool: str, command: str) -> dict:
-    """A step asking the harness's shell tool `tool` to run `command`."""
+def shell_step(harness: str, tool: str, command: str, workdir: str | None = None) -> dict:
+    """A step asking the harness's shell tool `tool` to run `command`; in opencode, with `workdir`, in that folder
+    (opencode's shell input `workdir`). Claude Code's shell tools take no working folder: ValueError."""
     if harness == 'claude':
+        if workdir is not None:
+            raise ValueError(f'Claude Code\'s {tool} tool takes no workdir')
         return {'tool': tool, 'args': {'command': command, 'description': SUBAGENT_DESCRIPTION}}
-    return {'tool': tool, 'args': {'command': command}}
+    args = {'command': command}
+    if workdir is not None:
+        args['workdir'] = workdir
+    return {'tool': tool, 'args': args}
 
 
 def subagent_step(harness: str, prompt: str, subagent_tool: str) -> dict:

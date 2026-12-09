@@ -90,6 +90,29 @@ def test_chat_wire(stub):
     assert json.loads(call['function']['arguments'])['command'] == 'echo one'
 
 
+def test_an_opencode_shell_step_carries_a_workdir_when_given():
+    assert stub_model.shell_step('opencode', 'shell', 'pip install requests', workdir='uv-sub') == {
+        'tool': 'shell', 'args': {'command': 'pip install requests', 'workdir': 'uv-sub'}}
+    assert stub_model.shell_step('opencode', 'bash', 'echo x') == {'tool': 'bash', 'args': {'command': 'echo x'}}
+
+
+def test_a_claude_shell_step_takes_no_workdir():
+    with pytest.raises(ValueError, match='workdir'):
+        stub_model.shell_step('claude', 'Bash', 'echo x', workdir='uv-sub')
+
+
+def test_the_chat_wire_hands_the_workdir_to_the_shell_call(tmp_path):
+    script = {'main': [stub_model.shell_step('opencode', 'shell', 'pip install requests', workdir='uv-sub')]}
+    server = stub_model.StubServer(tmp_path / 'stub.jsonl', script).start()
+    try:
+        body = {'model': 'stub-model', 'tools': [{'type': 'function', 'function': {'name': 'shell'}}],
+                'messages': [{'role': 'user', 'content': stub_model.token('main')}]}
+        call = post(server.url, '/v1/chat/completions', body)['choices'][0]['message']['tool_calls'][0]
+    finally:
+        server.stop()
+    assert json.loads(call['function']['arguments']) == {'command': 'pip install requests', 'workdir': 'uv-sub'}
+
+
 def test_every_request_is_logged_and_proxied_ones_refused(stub):
     post(stub.url, '/v1/messages', anthropic(stub_model.token('main')))
     host, port = stub.url.removeprefix('http://').split(':')
