@@ -239,6 +239,69 @@ def test_a_failed_guard_record_names_its_cause_and_an_evidence_file(records_root
     assert errors(records_root, data) == []
 
 
+def _tampered(root, **changes) -> dict:
+    """A refuse-all record of a failed setup turned into an allow with every check false, its verdict left pass."""
+    base = dict(guard_cell='runner-absent', probe_id='p1-guard-opencode-runner-absent', command='echo toolframe-probe',
+                expected='refuse-all', observed='allow', verdict='pass',
+                checks={"every call carries the bridge's tag and the setup's refusal": False,
+                        'the harness exited 0': False})
+    return guard(root, **{**base, **changes})
+
+
+def test_a_passing_guard_record_whose_observed_decision_differs_from_the_expected_is_refused(records_root):
+    found = errors(records_root, _tampered(records_root))
+    assert any(e.startswith('verdict:') for e in found), found
+
+
+def test_a_passing_guard_record_with_a_check_that_did_not_hold_is_refused(records_root):
+    found = errors(records_root, _tampered(records_root, observed='refuse-all',
+                                           checks={'the harness exited 0': True, 'no request left the stub': False}))
+    assert any(e.startswith('verdict:') for e in found), found
+
+
+def test_a_failed_guard_record_whose_decision_and_checks_all_hold_is_refused(records_root):
+    data = _tampered(records_root, observed='refuse-all', verdict='fail', checks={'the harness exited 0': True})
+    data['cause'] = f'no reason, see {data["evidence_paths"]["stub_log"]}'
+    found = errors(records_root, data)
+    assert any(e.startswith('verdict:') for e in found), found
+
+
+def test_a_guard_record_s_checks_hold_for_its_verdict(records_root):
+    held = _tampered(records_root, observed='refuse-all', checks={'the harness exited 0': True})
+    assert errors(records_root, held) == []
+    failed = _tampered(records_root, verdict='fail')
+    failed['cause'] = f'the call ran, see {failed["evidence_paths"]["stub_log"]}'
+    assert errors(records_root, failed) == []
+
+
+def test_a_guard_record_s_checks_are_booleans(records_root):
+    found = errors(records_root, _tampered(records_root, observed='refuse-all', checks={'the harness exited 0': 'yes'}))
+    assert any(e.startswith('checks:') for e in found), found
+
+
+def _later_pip(root, decision: str) -> dict:
+    data = _tampered(root, observed='refuse-all', checks={'the harness exited 0': True},
+                     calls=[{'step': {'tool': 'bash', 'args': {'command': 'echo toolframe-probe'}}, 'decision': 'deny'},
+                            {'step': {'tool': 'bash', 'args': {'command': 'pip --version'}}, 'decision': decision}])
+    data.pop('marker_absent')
+    for kind in ('shim_pip', 'shim_pip_cmd'):
+        data['evidence_paths'].pop(kind)
+    return data
+
+
+def test_a_guard_record_whose_later_call_refuses_pip_cites_its_marker_or_shim_or_says_the_marker_is_absent(
+        records_root):
+    data = _later_pip(records_root, 'deny')
+    found = errors(records_root, data)
+    assert any(e.startswith('evidence_paths.marker:') for e in found), found
+    data['marker_absent'] = True
+    assert errors(records_root, data) == []
+
+
+def test_a_guard_record_whose_later_pip_call_ran_needs_no_marker(records_root):
+    assert errors(records_root, _later_pip(records_root, 'allow')) == []
+
+
 def test_a_guard_record_carries_no_refusal_case(records_root):
     found = errors(records_root, guard(records_root, case=1, cell='shell-main'))
     assert any(e.startswith('case:') and 'guard' in e for e in found), found

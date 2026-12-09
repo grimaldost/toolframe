@@ -349,8 +349,17 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         errors.append('reason_text: the text the tool result showed, a string, is required')
     if 'stub_log' not in evidence and 'proxy_log' not in evidence:
         errors.append('evidence_paths.stub_log: a guard record cites its session\'s stub log or proxy log')
-    command = data.get('command')
-    if data.get('observed') in ('deny', 'refuse-all') and isinstance(command, str) and PIP_CALL.search(command + ' '):
+    checks = data.get('checks', {})
+    if not isinstance(checks, dict) or not all(isinstance(v, bool) for v in checks.values()):
+        errors.append('checks: an object of booleans, one per check the cell holds, is required')
+    else:
+        held = data.get('observed') == data.get('expected') and all(checks.values())
+        if data.get('verdict') == 'pass' and not held:
+            errors.append('verdict: a passing guard record observes the expected decision and holds every check')
+        elif data.get('verdict') == 'fail' and held:
+            errors.append('verdict: a failed guard record shows a decision other than the expected one or a check '
+                          'that did not hold')
+    if _refuses_pip(data):
         shim = 'shim_pip' in evidence and 'shim_pip_cmd' in evidence
         if 'marker' not in evidence and not shim and data.get('marker_absent') is not True:
             errors.append('evidence_paths.marker: a guard record that refuses a pip call cites its marker, its shim '
@@ -365,6 +374,21 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
             errors.append('entries_ran: the list of entry ids the log shows ran on the allow call is required')
     if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
         errors.append('cause: a failed guard record names its cause and an existing evidence file')
+
+
+def _is_pip(command: object) -> bool:
+    return isinstance(command, str) and bool(PIP_CALL.search(command + ' '))
+
+
+def _refuses_pip(data: Mapping) -> bool:
+    """Whether a guard record refuses a pip call: its command, when it observed a deny, or any of its calls that was
+    denied."""
+    if data.get('observed') in ('deny', 'refuse-all') and _is_pip(data.get('command')):
+        return True
+    calls = data.get('calls')
+    return isinstance(calls, list) and any(
+        isinstance(call, dict) and call.get('decision') == 'deny'
+        and _is_pip(((call.get('step') or {}).get('args') or {}).get('command')) for call in calls)
 
 
 def _check_smoke(data: Mapping, errors: list[str]) -> None:
