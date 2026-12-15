@@ -281,16 +281,18 @@ across the rounds (`pr07/p7-floor--1.json` to `--3.json`).
   stayed on AC power, and that the other session had not been used despite one recorded activity at 23:56:49 UTC.
   Every run line read AC power online.
 - **A first window set aside.** A first measurement window, on 2026-12-12, read a pooled warm added p95 of
-  853.693 ms in the gated cell, with an interval upper end of 1,031.368 ms, just above the veto. The owner set it
-  aside because two other agent sessions were active during it, and its machine load was higher: its quiet windows
-  read up to 0.0557 and its sessions up to 0.226, against 0.0217 and 0.173 in the window that stands. Its records
-  are kept apart and are not cited here. The window that stands also recorded one activity of another session,
-  inside round 3, which the owner confirmed was not a use of that session.
+  853.693 ms in the gated cell, with an interval upper end of 1,031.368 ms, just above the veto. At that window's
+  end the owner chose to keep its runs, with the deviation recorded: two other agent sessions had been active
+  during it, against the start condition that none would run. After its result showed an interval straddling the
+  veto, the owner chose to measure again in a new window, given those two sessions and the window's higher machine
+  load: its quiet windows read up to 0.0557 and its sessions up to 0.226, against 0.0217 and 0.173 in the window
+  that stands. Its records are kept apart and are not cited here. The window that stands also recorded one
+  activity of another session, inside round 3, which the owner confirmed was not a use of that session.
 - **The schedule's span.** The schedule ran inside the window, from 22:45:04 UTC to 00:09:43 UTC, 1 h 25 min:
   - three gated rounds of 4 min 9 s to 4 min 16 s each;
   - then the two reported runs, of 6 min 29 s and 5 min 11 s.
-- **No recorded interruption.** No excluded time window was recorded (`windows` is empty in every record). One
-  other agent session showed one activity at 23:56:49 UTC, during round 3's run; at the window's end the owner
+- **No recorded interruption.** No excluded time window was recorded (`windows` is empty in every latency record).
+  One other agent session showed one activity at 23:56:49 UTC, during round 3's run; at the window's end the owner
   confirmed that session had not been in use. The quiet rule voided nothing.
 
 ### CPU the runs saw
