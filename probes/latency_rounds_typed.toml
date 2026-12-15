@@ -1,0 +1,75 @@
+# The typed bridge's measurement schedule, run by `probes/latency.py --schedule` and read by
+# `probes/latency.py --cell-records`.
+#
+# Expected, written before any data and unchanged after it: a warm added p95 of 300 to 700 ms in opencode for the
+# gated cell. The route: one Python start for the runner, the listed `uv run` PreToolUse entries at once (three),
+# then the awaited PostToolUse entry in its own `uv run`. The veto reads the upper end of the gated cell's two-level
+# interval against 1,000 ms.
+#
+# Cell (gated, the one entry the round order is drawn from): opencode's all-plugins cell of the typed path, the
+# adapter loading every listed entry of full copies of the pinned plugin folders, against the no-plugin reference
+# of its harness. Each scheduled round runs it once; the floor cell runs first in each round and is not an entry
+# here. An arm sample counts only when the runner's log shows its call running each listed PreToolUse and
+# PostToolUse entry with its ending; a gated run with one that does not is void and redone.
+#
+# Reported entries (run once each after the gated rounds, redo blocks and added rounds, at the size given; reported,
+# not gated): opencode's rule-alone cell of the typed path (the uv entry alone), and Claude Code's all-plugins cell
+# of the typed path (the same plugins loaded natively by --plugin-dir).
+#
+# threshold: the quiet-window CPU busy fraction above which a run is void, the last row of the void-threshold
+# amendment (0.30). The seed was chosen once, before any draw, and is not tuned.
+# The runner appends its [[rounds]] tables below the last entry.
+seed = 271093
+threshold = 0.30
+scheduled_rounds = 3
+sessions = 15
+gap_minutes = 30
+
+[[cells]]
+harness = "opencode"
+latency_cell = "all-plugins"
+path = "typed"
+
+[[reported]]
+harness = "opencode"
+latency_cell = "rule-alone"
+path = "typed"
+warm = 210
+cold = 30
+
+[[reported]]
+harness = "claude"
+latency_cell = "all-plugins"
+path = "typed"
+warm = 210
+cold = 30
+
+[[rounds]]
+round = 1
+kind = "scheduled"
+start = "2026-12-14T22:45:03.532963+00:00"
+end = "2026-12-14T22:49:19.222782+00:00"
+
+[[rounds]]
+round = 2
+kind = "scheduled"
+start = "2026-12-14T23:19:19.228402+00:00"
+end = "2026-12-14T23:23:27.991562+00:00"
+
+[[rounds]]
+round = 3
+kind = "scheduled"
+start = "2026-12-14T23:53:27.997288+00:00"
+end = "2026-12-14T23:57:41.890822+00:00"
+
+[[rounds]]
+kind = "reported"
+cell = 1
+start = "2026-12-14T23:57:51.972915+00:00"
+end = "2026-12-15T00:04:21.313626+00:00"
+
+[[rounds]]
+kind = "reported"
+cell = 2
+start = "2026-12-15T00:04:31.959713+00:00"
+end = "2026-12-15T00:09:42.939415+00:00"
