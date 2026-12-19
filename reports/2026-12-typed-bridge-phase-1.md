@@ -112,7 +112,9 @@ Set-Location ..\or; gh pr create --fill
 
 Reason: Claude Code reads this PowerShell call in PowerShell, which finds the create in the recorded repository;
 the series gate denies on opencode only when both readings deny, and the bash reading takes the backslash as an
-escape, reads the folder as ..or, which holds no repository, and so finds no create in a recorded repository.
+escape and resolves the folder to ..or under the starting folder, which does not exist, so the repository lookup
+climbs to the enclosing repository, the one the command runs from, which has no recorded pull request, and that
+reading allows.
 
 **owner-acts gate, before the call** (`session-workflow--owner_acts_gate-pre.json`). Direction: opencode denies.
 Command:
@@ -428,8 +430,9 @@ come to 1,386 by this rule. `allowed.py`, `status.py` and `parity.py` are not co
 
 ## What the next phase needs
 
-- **Which design to carry forward.** This is the owner's open question. The veto reading above does not reopen
-  the design choice on latency. If the added time matters in use, the first remedy to measure is a `post` that runs
+- **The design carried forward.** The typed bridge was chosen before this phase, and the choice stands: this
+  phase's results do not reopen it, and the veto reading above does not reopen it on latency. If the added time
+  matters in use, the first remedy to measure is a `post` that runs
   without being awaited, with `pre` waiting for the same session's pending `post`. It changes files of the adapter's digest, so the parity
   replay runs again and rewrites the list's rows.
 - **The launcher.** By the owner's choice, this phase built only the canary's deny and allow rule, and no real

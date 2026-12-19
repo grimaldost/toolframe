@@ -125,8 +125,9 @@ LISTED_ROWS: tuple[dict, ...] = (
         'direction': 'opencode allows',
         'reason': 'Claude Code reads this PowerShell call in PowerShell, which finds the create in the recorded '
                   'repository; the series gate denies on opencode only when both readings deny, and the bash '
-                  'reading takes the backslash as an escape, reads the folder as ..or, which holds no repository, '
-                  'and so finds no create in a recorded repository.',
+                  'reading takes the backslash as an escape and resolves the folder to ..or under the starting '
+                  'folder, which does not exist, so the repository lookup climbs to the enclosing repository, the '
+                  'one the command runs from, which has no recorded pull request, and that reading allows.',
     },
     {
         'entry': 'session-workflow/owner_acts_gate-pre',
