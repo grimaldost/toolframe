@@ -2,14 +2,37 @@
 
 It prints the plan's entries and losses, the digest refusals, the unknown tools the log holds, the refusals by
 failure, and the last decision of each entry (its ending on the last call it ran); each test-only option that is set
-appears on its own line as `test option: <name> = <value>`.
+appears on its own line as `test option: <name> = <value>`, `test_no_launcher` among them.
 
-Standard library only; imported by the runner as a sibling module.
+`run` builds the report from the options file, the last plan's version, the log and the kept adapter commit, and
+appends its own log line. Standard library only; imported by the runner as a sibling module.
 """
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
+
+import bridge_plan
+import datafolder
+import entries
+
+
+def run(options_path: str) -> str:
+    try:
+        options = bridge_plan.load_options(options_path)
+    except entries.ReadError as error:
+        return f'toolframe bridge status\nthe options cannot be read: {error}\n'
+    data = Path(options['data_folder'])
+    last = datafolder.read_last_plan(data)
+    plan = bridge_plan.build_plan(options, last.get('harness_version'), last.get('harness_version_source'))
+    text = render(plan.answer(), datafolder.read_log(data), options_path=options_path, planned=bool(last),
+                  adapter=datafolder.read_adapter(data))
+    datafolder.append_log(data, {'time': datafolder.now(), 'source': 'runner', 'command': 'status',
+                                 'native_session_id': None, 'root_session_id': None, 'root_lookup': None,
+                                 'call_id': None, 'tool': None, 'type': None, 'entries': [], 'decision': None,
+                                 'losses': plan.losses, 'refusals': [], 'test_options': plan.tests})
+    return text
 
 
 def render(plan: dict, log: list[dict], *, options_path: str, planned: bool, adapter: str | None) -> str:

@@ -65,7 +65,18 @@ const ctx = {
   },
 };
 if (spec.version !== null) ctx.app = { name: "cli", version: spec.version, channel: "latest" };
-const out = { id: null, hooks: [], setup_error: null, results: [], get_calls: getCalls };
+const out = { id: null, hooks: [], setup_error: null, results: [], get_calls: getCalls, transforms: [],
+  subscribed: 0, prompts: [], exports: [] };
+// The rest of the context opencode 2.2.5 offers a plugin, given only when a spec asks for it: the shell hook, the
+// bus subscription, the four content transforms and the session's prompt call.
+if (spec.full) {
+  ctx.shell = { hook: async (name, fn) => { hooks["shell." + name] = fn; } };
+  ctx.event = { subscribe: (arg) => { out.subscribed += 1; return (async function* () {})(); } };
+  for (const domain of ["skill", "command", "agent", "mcp"]) {
+    ctx[domain] = { transform: async (fn) => { out.transforms.push(domain); await fn({ domain }); } };
+  }
+  ctx.session.prompt = async (arg) => { out.prompts.push(arg); return { ok: true }; };
+}
 const call = async (step) => {
   const started = Date.now();
   if (step.sessions) sessions = step.sessions;
@@ -91,9 +102,15 @@ const call = async (step) => {
 try {
   const module = await import(pathToFileURL(plugin).href);
   out.id = module.default.id;
+  out.exports = Object.keys(module).sort();
   await module.default.setup(ctx);
   out.hooks = Object.keys(hooks);
   for (const step of spec.steps) {
+    if (step.send_prompt) {
+      await module.sendPrompt(...step.send_prompt);
+      out.results.push({ thrown: false, message: null, ms: 0 });
+      continue;
+    }
     out.results.push(step.parallel ? await Promise.all(step.parallel.map(call)) : await call(step));
   }
 } catch (error) {
@@ -196,13 +213,13 @@ def node_env(shell: str | None = None) -> dict:
 
 def run_plugin(folder: Path, steps: list, *, options: dict, directory: Path, version: str | None = '2.2.5',
                sessions: dict | None = None, plugin: Path = PLUGIN, shell: str | None = None,
-               timeout: float = 300) -> dict:
+               timeout: float = 300, full: bool = False) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     driver = folder / 'driver.mjs'
     driver.write_text(DRIVER, encoding='utf-8')
     spec = folder / f'spec-{time.monotonic_ns()}.json'
     spec.write_text(json.dumps({'options': options, 'directory': str(directory), 'version': version,
-                                'sessions': sessions or {}, 'steps': steps}), encoding='utf-8')
+                                'sessions': sessions or {}, 'steps': steps, 'full': full}), encoding='utf-8')
     done = subprocess.run([node(), str(driver), str(plugin), str(spec)], capture_output=True, text=True,
                           encoding='utf-8', timeout=timeout, env=node_env(shell), check=False)
     assert done.returncode == 0, (done.stdout, done.stderr)
@@ -397,7 +414,9 @@ def shell_call(command: str = 'echo hi', *, session: str = 'ses_root', call: str
 def test_the_plugin_is_a_promise_form_plugin_that_registers_its_three_hooks(home):
     out = home.run([])
     assert out['id'] == 'toolframe-bridge'
-    assert sorted(out['hooks']) == ['execute.after', 'execute.before', 'session.prompt']
+    # The three hooks that carry the entries; the session's context and idle hooks run none yet.
+    assert sorted(out['hooks']) == ['execute.after', 'execute.before', 'session.context',
+                                    'session.experimental.idle', 'session.prompt']
 
 
 def test_setup_runs_plan_once_and_writes_the_options_file_with_the_plugin_s_options(fake):
@@ -421,9 +440,9 @@ def test_the_runner_is_started_by_the_interpreter_option_with_I_in_the_bridge_fo
         assert line['isolated'] == 1
         assert Path(line['executable']) == Path(helpers.python())
         argv = line['orig_argv']
-        assert argv[1] == '-I'
-        assert Path(argv[2]) == copy / 'runner.py'
-        assert argv[3:] == [line['command'], '--options', str(fake.options_file)]
+        assert argv[1:3] == ['-I', '-B']
+        assert Path(argv[3]) == copy / 'runner.py'
+        assert argv[4:] == [line['command'], '--options', str(fake.options_file)]
         # The runner's own working folder is the bridge folder, never the agent's folder.
         assert Path(line['cwd']) == copy
         assert Path(line['cwd']) != fake.work

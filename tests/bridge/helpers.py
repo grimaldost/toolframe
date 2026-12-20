@@ -1,12 +1,13 @@
 """Builders for the runner's tests: plugin roots with stand-in hook scripts, candidate lists, options and envelopes.
 
 The digest and the entry ids here are computed by the tests' own reading of the rule (a SHA-256 over each file's
-relative path, a NUL, its bytes with CRLF read as LF, and a NUL, in path order), apart from the runner's code, so that
-a test checks the runner against the rule and not against itself.
+relative path, a NUL, its bytes with CRLF read as LF, and a NUL, in path order, over the files the hooks digest
+covers), apart from the runner's code, so that a test checks the runner against the rule and not against itself.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -41,10 +42,60 @@ def c1_digest(root: Path, rels: list[str]) -> str:
     return digest.hexdigest()
 
 
+def launched(root: Path) -> list[Path]:
+    """The scripts the hooks file's entries launch: each entry's last `.py` argument, the plugin root expanded."""
+    hooks = json.loads((Path(root) / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
+    found = []
+    for groups in hooks.values():
+        for group in groups:
+            for item in group['hooks']:
+                scripts = [str(a) for a in [item.get('command', ''), *item.get('args', [])] if str(a).endswith('.py')]
+                if scripts:
+                    path = Path(scripts[-1].replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
+                    if path.is_file() and Path(root).resolve() in path.resolve().parents:
+                        found.append(path)
+    return found
+
+
+def imported(path: Path, root: Path) -> set[Path]:
+    """The modules `path` imports, anywhere in its tree, from its own folder or the plugin's `hooks/` folder."""
+    names = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+        if isinstance(node, ast.Import):
+            names |= {alias.name.split('.')[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and not node.module:
+                names |= {alias.name for alias in node.names}
+            elif node.module:
+                names.add(node.module.split('.')[0])
+    found = set()
+    for name in names:
+        for folder in (path.parent, Path(root) / 'hooks'):
+            if (folder / f'{name}.py').is_file():
+                found.add(folder / f'{name}.py')
+                break
+    return found
+
+
+def hooks_files(root: Path) -> list[str]:
+    """The files the hooks digest covers: the hooks file, each launched script and the other files of its folder
+    but `test_*.py` and `conftest.py`, and the modules those import from their folder or `hooks/`, transitively."""
+    root = Path(root)
+    files = {root / 'hooks' / 'hooks.json'}
+    for script in launched(root):
+        files.add(script)
+        files |= {p for p in script.parent.iterdir() if p.is_file() and p.name != 'conftest.py'
+                  and not (p.name.startswith('test_') and p.suffix == '.py')}
+    todo = [p for p in files if p.suffix == '.py']
+    while todo:
+        for found in imported(todo.pop(), root) - files:
+            files.add(found)
+            todo.append(found)
+    return sorted(p.relative_to(root).as_posix() for p in files)
+
+
 def hooks_digest(root: Path) -> str:
-    hooks = Path(root) / 'hooks'
-    rels = ['hooks/hooks.json'] + [f'hooks/{p.name}' for p in hooks.glob('*.py') if p.is_file()]
-    return c1_digest(root, rels)
+    return c1_digest(root, hooks_files(root))
 
 
 def suffix(event: str) -> str:

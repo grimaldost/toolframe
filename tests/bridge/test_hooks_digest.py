@@ -1,0 +1,163 @@
+"""The hooks digest covers what a hook entry runs: the hooks file, every script an entry launches, the other files of
+that script's folder except tests, and the modules those files import from their own folder or the plugin's
+`hooks/` folder, wherever the import stands. A plugin root with no hooks file has no entries and no digest.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from tests.bridge import helpers
+from tests.bridge.helpers import Bridge, envelope, shell_event
+from toolframe.bridge import entries
+
+SCRIPT = '''import json, sys
+import helper
+
+
+def judge():
+    import late
+    return late.VALUE
+
+
+print(json.dumps({}))
+'''
+
+
+def fixture_plugin(folder: Path) -> Path:
+    """A plugin whose one entry launches a script outside `hooks/`, beside a data file, a module it imports at the
+    top, a test file, a conftest and a bytecode folder; the script imports a `hooks/` module inside a function."""
+    root = Path(folder) / 'fixture'
+    scripts = root / 'skills' / 'tool' / 'scripts'
+    (root / '.claude-plugin').mkdir(parents=True)
+    (root / 'hooks').mkdir()
+    scripts.mkdir(parents=True)
+    (root / '.claude-plugin' / 'plugin.json').write_text(json.dumps({'name': 'fixture', 'version': '1.0.0'}),
+                                                         encoding='utf-8')
+    hooks = {'hooks': {'UserPromptSubmit': [{'hooks': [{
+        'type': 'command', 'command': 'uv',
+        'args': ['run', '--no-project', '--', 'python', '${CLAUDE_PLUGIN_ROOT}/skills/tool/scripts/run.py']}]}]}}
+    (root / 'hooks' / 'hooks.json').write_text(json.dumps(hooks), encoding='utf-8')
+    (scripts / 'run.py').write_text(SCRIPT, encoding='utf-8')
+    (scripts / 'rules.json').write_text('{"rules": []}\n', encoding='utf-8')
+    (scripts / 'helper.py').write_text('from deep import THING\n', encoding='utf-8')
+    (scripts / 'test_run.py').write_text('def test_x():\n    pass\n', encoding='utf-8')
+    (scripts / 'conftest.py').write_text('', encoding='utf-8')
+    (scripts / '__pycache__').mkdir()
+    (scripts / '__pycache__' / 'run.cpython-314.pyc').write_bytes(b'\0')
+    (root / 'hooks' / 'late.py').write_text('VALUE = 1\n', encoding='utf-8')
+    (root / 'hooks' / 'deep.py').write_text('THING = 2\n', encoding='utf-8')
+    (root / 'hooks' / 'unused.py').write_text('NOTHING = 3\n', encoding='utf-8')
+    (root / 'hooks' / 'test_unused.py').write_text('', encoding='utf-8')
+    return root
+
+
+FIXTURE_FILES = ['hooks/deep.py', 'hooks/hooks.json', 'hooks/late.py', 'skills/tool/scripts/helper.py',
+                 'skills/tool/scripts/rules.json', 'skills/tool/scripts/run.py']
+
+
+def test_the_digest_covers_the_launched_script_its_folder_and_its_imports(tmp_path):
+    root = fixture_plugin(tmp_path)
+    assert entries.hooks_files(root) == FIXTURE_FILES
+    assert entries.hooks_digest(root) == helpers.c1_digest(root, FIXTURE_FILES)
+
+
+@pytest.mark.parametrize('rel', ['skills/tool/scripts/run.py', 'skills/tool/scripts/rules.json',
+                                 'skills/tool/scripts/helper.py', 'hooks/late.py', 'hooks/deep.py',
+                                 'hooks/hooks.json'])
+def test_the_digest_changes_when_a_covered_file_changes(tmp_path, rel):
+    root = fixture_plugin(tmp_path)
+    before = entries.hooks_digest(root)
+    with open(root / rel, 'a', encoding='utf-8') as handle:
+        handle.write('\n# changed\n')
+    assert entries.hooks_digest(root) != before
+
+
+@pytest.mark.parametrize('rel', ['skills/tool/scripts/test_run.py', 'skills/tool/scripts/conftest.py',
+                                 'skills/tool/scripts/__pycache__/run.cpython-314.pyc', 'hooks/unused.py',
+                                 'hooks/test_unused.py'])
+def test_the_digest_does_not_change_when_an_uncovered_file_changes(tmp_path, rel):
+    root = fixture_plugin(tmp_path)
+    before = entries.hooks_digest(root)
+    with open(root / rel, 'ab') as handle:
+        handle.write(b'\n# changed\n')
+    assert entries.hooks_digest(root) == before
+
+
+def test_a_script_in_hooks_covers_the_whole_hooks_folder_but_its_tests(tmp_path):
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.standin('gate_pre')]}]}
+    root = helpers.make_plugin(tmp_path, 'demo', hooks)
+    (root / 'hooks' / 'notes.txt').write_text('data\n', encoding='utf-8')
+    (root / 'hooks' / 'test_gate_pre.py').write_text('', encoding='utf-8')
+    assert entries.hooks_files(root) == ['hooks/gate_pre.py', 'hooks/hooks.json', 'hooks/notes.txt']
+
+
+def test_a_relative_import_resolves_in_the_importing_folder(tmp_path):
+    root = fixture_plugin(tmp_path)
+    scripts = root / 'skills' / 'tool' / 'scripts'
+    (scripts / 'run.py').write_text('from . import sibling\n', encoding='utf-8')
+    (scripts / 'sibling.py').write_text('', encoding='utf-8')
+    assert 'skills/tool/scripts/sibling.py' in entries.hooks_files(root)
+
+
+def test_a_root_with_no_hooks_file_has_no_entries_and_no_digest(tmp_path):
+    root = tmp_path / 'content-only'
+    (root / '.claude-plugin').mkdir(parents=True)
+    (root / '.claude-plugin' / 'plugin.json').write_text(json.dumps({'name': 'content-only', 'version': '0.1.0'}),
+                                                         encoding='utf-8')
+    plugin = entries.read_plugin(root)
+    assert (plugin.name, plugin.version, plugin.entries, plugin.digest) == ('content-only', '0.1.0', [], None)
+
+
+def test_a_plan_beside_a_root_with_no_hooks_file_judges_the_listed_root_as_before(tmp_path):
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.standin('gate_pre', '--exit', '2',
+                                                                           '--stderr', 'gate says no')]}]}
+    listed = helpers.make_plugin(tmp_path / 'roots', 'gates', hooks)
+    bare = tmp_path / 'roots' / 'bare'
+    (bare / '.claude-plugin').mkdir(parents=True)
+    (bare / '.claude-plugin' / 'plugin.json').write_text(json.dumps({'name': 'bare', 'version': '1.0.0'}),
+                                                         encoding='utf-8')
+    bridge = Bridge(tmp_path / 'b', [listed, bare], helpers.rows_for(listed))
+    plan = bridge.plan()
+    assert plan['ok'] is True, plan
+    assert [e['entry'] for e in plan['entries']] == ['gates/gate_pre-pre']
+    assert plan['losses'] == [] and plan['refusals'] == []
+    answer = bridge.pre('echo hi')
+    assert answer['decision'] == 'deny' and answer['reasons'] == ['gate says no']
+
+
+# ---- the four plugins of the craft-collection tree under test
+
+
+def craft() -> Path:
+    value = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    if not value:
+        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset: the craft-collection tree under test is unknown')
+    return Path(value)
+
+
+@pytest.mark.parametrize('plugin', ['engineering-discipline', 'session-workflow', 'humblepowers'])
+def test_each_craft_plugin_s_digest_covers_exactly_the_files_the_rule_names(plugin):
+    root = craft() / 'plugins' / plugin
+    assert entries.hooks_files(root) == helpers.hooks_files(root)
+    assert entries.hooks_digest(root) == helpers.c1_digest(root, helpers.hooks_files(root))
+
+
+def test_experiment_discipline_has_no_hooks_file_and_plans_nothing(tmp_path):
+    base = craft() / 'plugins'
+    roots = [base / name for name in ('engineering-discipline', 'session-workflow', 'humblepowers',
+                                      'experiment-discipline')]
+    assert not (roots[-1] / 'hooks' / 'hooks.json').exists()
+    bridge = Bridge(tmp_path / 'b', roots, [])
+    plan = bridge.plan()
+    assert plan['ok'] is True, plan
+    assert plan['entries'] == [] and plan['refusals'] == []
+    assert not [loss for loss in plan['losses'] if loss['plugin'] == 'experiment-discipline']
+    assert {loss['plugin'] for loss in plan['losses']} == {'engineering-discipline', 'session-workflow',
+                                                           'humblepowers'}
+    answer = bridge.run('pre', envelope_data=envelope(shell_event('echo hi'), bridge.work))[0]
+    assert answer['decision'] == 'none', answer

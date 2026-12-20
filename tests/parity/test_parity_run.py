@@ -14,9 +14,13 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from tests.bridge import helpers
 from tests.parity.conftest import BRIDGE, RECORD_NAMES
 from toolframe.bridge import allowed, parity
+
+pytestmark = pytest.mark.committed_list
 
 COUNT_KEYS = {'calls', 'equal', 'listed', 'skip_file_tool', 'skip_unreadable', 'skip_no_session', 'skip_background',
               'skip_foreign_tool'}

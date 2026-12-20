@@ -87,7 +87,8 @@ CALLS = 8
 RESAMPLES = 10000
 CELLS = ('rule-alone', 'all-plugins')
 TOOLS = {'claude': 'Bash', 'opencode': 'shell'}
-WATCHED = ('probes/latency.py', 'probes/plugins/')
+# The code a sample names: the harness, its probe plugins, the bridge it measures and the refusal paths it loads.
+WATCHED = ('probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/')
 WIRE = {'claude': 'anthropic', 'opencode': 'chat'}
 TYPED = 'typed'
 TYPED_VETO_MS = 1000
@@ -197,6 +198,17 @@ def kept_lines(log: Path, matches) -> list[dict]:
         if verdicts[sha]:
             kept.append(item)
     return kept
+
+
+def refuse_uncommitted(*, dirty: bool, allow_dirty: bool) -> None:
+    """Refuse a run, first or resumed, while the watched set holds uncommitted changes, since its samples must name
+    their code; `--allow-dirty` lets it run."""
+    if not dirty or allow_dirty:
+        return
+    changed = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain', '--', *WATCHED],
+                             capture_output=True, text=True, check=True).stdout.strip()
+    if changed:
+        raise homes.SetupError(f'uncommitted changes under {", ".join(WATCHED)}: samples must name their code')
 
 
 def tree_matches(sha: str) -> bool:
@@ -468,11 +480,7 @@ class Run:
         self.outlived, self.resident_sessions = 0, 0
 
     def run(self) -> int:
-        if self.dirty and not self.args.allow_dirty:
-            changed = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain', '--', *WATCHED],
-                                     capture_output=True, text=True, check=True).stdout.strip()
-            if changed:
-                raise homes.SetupError(f'uncommitted changes under {", ".join(WATCHED)}: samples must name their code')
+        refuse_uncommitted(dirty=self.dirty, allow_dirty=self.args.allow_dirty)
         lines: list[dict] = []
         if self.args.log and Path(self.args.log).is_file():
             log = Path(self.args.log)
@@ -1192,11 +1200,7 @@ class Schedule:
     def run(self, *, allow_dirty: bool = False) -> int:
         self.check_file()
         sha, dirty = sessions.toolframe_sha()
-        if dirty and not allow_dirty:
-            changed = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain', '--', *WATCHED],
-                                     capture_output=True, text=True, check=True).stdout.strip()
-            if changed:
-                raise homes.SetupError(f'uncommitted changes under {", ".join(WATCHED)}: samples must name their code')
+        refuse_uncommitted(dirty=dirty, allow_dirty=allow_dirty)
         self.sha, self.dirty = sha, dirty
         self.craft = sessions.craft_sha(self.settings)
         self.folder.mkdir(parents=True, exist_ok=True)

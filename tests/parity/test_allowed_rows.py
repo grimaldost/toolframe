@@ -10,7 +10,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.parity.conftest import BRIDGE, REPO, RECORD_NAMES
+
+pytestmark = pytest.mark.committed_list
 
 
 def check_committed() -> subprocess.CompletedProcess:

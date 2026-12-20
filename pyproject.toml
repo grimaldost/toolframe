@@ -16,3 +16,6 @@ default-groups = ["test"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-p no:cacheprovider"
+markers = [
+    "committed_list: replays or checks the committed list of hook entries; the build tasks' suite runs without these tests (-m \"not committed_list\"), and the acceptance tasks run them on the release candidate",
+]

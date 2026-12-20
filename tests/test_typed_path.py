@@ -46,6 +46,7 @@ def session(tmp_path: Path, harness: str = 'opencode', cell: str = 'shell-main')
 # ---- the plugin copies
 
 
+@pytest.mark.committed_list
 def test_a_plugin_copy_holds_the_clone_s_tracked_files_and_its_listed_digest(tmp_path):
     craft = variable('TOOLFRAME_CRAFT_COLLECTION')
     root = typed_setup.copy_plugin(craft, 'session-workflow', tmp_path / 'sw')
@@ -59,6 +60,7 @@ def test_a_plugin_copy_holds_the_clone_s_tracked_files_and_its_listed_digest(tmp
     assert typed_setup.unlisted(root, typed_setup.LIST) is None
 
 
+@pytest.mark.committed_list
 def test_a_copy_whose_hooks_file_was_edited_is_unlisted_by_its_digest(tmp_path):
     craft = variable('TOOLFRAME_CRAFT_COLLECTION')
     root = typed_setup.copy_plugin(craft, 'engineering-discipline', tmp_path / 'ed')
@@ -249,6 +251,7 @@ def test_the_typed_column_is_opencode_s_and_claude_code_has_none():
     assert set(adapter.columns('opencode')) <= set(record.COLUMNS)
 
 
+@pytest.mark.committed_list
 def test_the_opencode_all_plugins_home_loads_the_adapter_with_both_plugin_copies(tmp_path):
     variable('TOOLFRAME_CRAFT_COLLECTION')
     variable('TOOLFRAME_PYTHON')
@@ -270,6 +273,7 @@ def test_the_opencode_all_plugins_home_loads_the_adapter_with_both_plugin_copies
     assert spec['kind'] == 'all-plugins' and spec['harness'] == 'opencode'
 
 
+@pytest.mark.committed_list
 def test_the_opencode_rule_alone_home_loads_engineering_discipline_alone(tmp_path):
     variable('TOOLFRAME_CRAFT_COLLECTION')
     variable('TOOLFRAME_PYTHON')
@@ -281,6 +285,7 @@ def test_the_opencode_rule_alone_home_loads_engineering_discipline_alone(tmp_pat
     assert [Path(r).name for r in options['plugin_roots']] == ['engineering-discipline']
 
 
+@pytest.mark.committed_list
 def test_the_claude_home_loads_both_plugin_copies_by_plugin_dir(tmp_path):
     variable('TOOLFRAME_CRAFT_COLLECTION')
     variable('TOOLFRAME_PYTHON')
@@ -318,6 +323,7 @@ def _options(home):
 
 
 @pytest.mark.parametrize('row', [1, 4, 6, 8])
+@pytest.mark.committed_list
 def test_the_rows_the_column_reads_as_n_a_are_not_made(opencode_home, row):
     adapter, s, home = opencode_home
     before = dict(s.env)
@@ -327,6 +333,7 @@ def test_the_rows_the_column_reads_as_n_a_are_not_made(opencode_home, row):
     assert 'test_control' not in _options(home)
 
 
+@pytest.mark.committed_list
 def test_row_two_takes_uv_off_the_session_path(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 2, False)
@@ -335,6 +342,7 @@ def test_row_two_takes_uv_off_the_session_path(opencode_home):
     assert made.reasons == {'setting': typed.START_FAILURE}
 
 
+@pytest.mark.committed_list
 def test_row_three_points_uv_python_at_no_file(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 3, False)
@@ -343,6 +351,7 @@ def test_row_three_points_uv_python_at_no_file(opencode_home):
     assert typed.UV_INTERPRETER_ABSENT == 'No interpreter found at path'
 
 
+@pytest.mark.committed_list
 def test_row_five_keeps_the_script_s_folder_off_sys_path(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 5, False)
@@ -350,6 +359,7 @@ def test_row_five_keeps_the_script_s_folder_off_sys_path(opencode_home):
     assert made.reasons == {'setting': typed.EXIT_ONE}
 
 
+@pytest.mark.committed_list
 def test_row_seven_sets_the_test_default_timeout(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 7, False)
@@ -358,6 +368,7 @@ def test_row_seven_sets_the_test_default_timeout(opencode_home):
 
 
 @pytest.mark.parametrize('row', [2, 3, 5, 7])
+@pytest.mark.committed_list
 def test_a_paired_control_is_the_same_breakage_with_test_control_set(opencode_home, row):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, row, True)

@@ -14,15 +14,20 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+import pytest
+
 from tests.parity.conftest import BRIDGE, run_parity
+
+pytestmark = pytest.mark.committed_list
 
 POST_CALL = 'await runRunner("post", envelope(event, root), budgetMs("PostToolUse", profile));'
 DENY_THROW = 'if (answer.decision === "deny" && reasons !== null) {'
 NO_SESSION = 'if (typeof sessionID !== "string" || !sessionID) return failed("the event names no session");'
+# Each break: the plugin module that holds the line, the line, and what replaces it.
 BREAKS = {
-    'post': (POST_CALL, '// post is not started for a shell call'),
-    'no-throw': (DENY_THROW, DENY_THROW + ' return;'),
-    'no-root-lookup': (NO_SESSION, NO_SESSION + ' return { id: sessionID, lookup: "not-needed" };'),
+    'post': ('events/post.js', POST_CALL, '// post is not started for a shell call'),
+    'no-throw': ('events/pre.js', DENY_THROW, DENY_THROW + ' return;'),
+    'no-root-lookup': ('lib/roots.js', NO_SESSION, NO_SESSION + ' return { id: sessionID, lookup: "not-needed" };'),
 }
 SERIES = ('--entry', 'session-workflow/series_guard-pre', '--entry', 'session-workflow/series_guard-post')
 NAMES = ['session-workflow--series_guard-post.json', 'session-workflow--series_guard-pre.json']
@@ -32,8 +37,8 @@ def bridge_copy(folder: Path, *, broken: str | None) -> Path:
     copy = folder / 'bridge'
     shutil.copytree(BRIDGE, copy, ignore=shutil.ignore_patterns('__pycache__'))
     if broken:
-        old, new = BREAKS[broken]
-        plugin = copy / 'opencode' / 'index.js'
+        module, old, new = BREAKS[broken]
+        plugin = copy / 'opencode' / module
         text = plugin.read_text(encoding='utf-8')
         assert text.count(old) == 1, f'the plugin no longer has the line this test breaks ({broken})'
         plugin.write_text(text.replace(old, new), encoding='utf-8')

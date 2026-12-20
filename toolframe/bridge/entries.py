@@ -7,7 +7,9 @@
   (UserPromptSubmit), or the event's name in kebab case for any other event.
 - A digest is the lowercase hex SHA-256 of, for each file in order of its path relative to the digest's root (as a
   POSIX string, sorted as Python sorts strings): that path, one NUL byte, the file's bytes with every CRLF read as LF,
-  and one NUL byte. A plugin's hooks digest is taken over `hooks/hooks.json` and `hooks/*.py`.
+  and one NUL byte. A plugin's hooks digest is taken over the hooks file, every script a command entry launches, the
+  other files of that script's folder except tests, and the modules those files import from their own folder or
+  `hooks/` (`hooks_files`). A plugin root with no hooks file has no entries and no digest.
 - An entry runs as its hooks file writes it: its `command` and `args`, with `${CLAUDE_PLUGIN_ROOT}` and
   `${CLAUDE_PLUGIN_DATA}` expanded and nothing else, in the runner's environment plus those two variables, the
   payload on stdin. The listed entries of one call run at once. The command is found as an absolute file, or in an
@@ -24,6 +26,7 @@ Standard library only; imported by the runner as a sibling module, and loaded by
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -63,12 +66,98 @@ def digest(root: Path, rels: list[str]) -> str:
     return total.hexdigest()
 
 
-def hooks_digest(root: Path) -> str:
-    hooks = Path(root) / 'hooks'
-    rels = [f'hooks/{p.name}' for p in hooks.glob('*.py') if p.is_file()]
-    if (hooks / 'hooks.json').is_file():
-        rels.append('hooks/hooks.json')
-    return digest(root, rels)
+def _launched(root: Path, hooks: dict) -> list[Path]:
+    """The scripts the hooks file's command entries launch: each entry's last `.py` argument (or its command, when
+    that is a `.py` file), with `${CLAUDE_PLUGIN_ROOT}` read as the root; only existing files inside the root."""
+    found = []
+    events = hooks.get('hooks') if isinstance(hooks, dict) else None
+    for groups in (events or {}).values() if isinstance(events, dict) else []:
+        for group in groups if isinstance(groups, list) else []:
+            items = group.get('hooks') if isinstance(group, dict) else None
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                args = item.get('args') if isinstance(item.get('args'), list) else []
+                scripts = [str(a) for a in [item.get('command', ''), *args] if str(a).lower().endswith('.py')]
+                if not scripts:
+                    continue
+                path = Path(scripts[-1].replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
+                if not path.is_absolute():
+                    continue
+                try:
+                    path.resolve().relative_to(root.resolve())
+                except ValueError:
+                    continue
+                if path.is_file() and path not in found:
+                    found.append(path)
+    return found
+
+
+def _covered(path: Path) -> bool:
+    """A file of a launched script's folder that the digest covers: not a test file, not a conftest."""
+    return path.is_file() and not (path.name.startswith('test_') and path.suffix == '.py') \
+        and path.name != 'conftest.py'
+
+
+def _imports(path: Path, root: Path) -> list[Path]:
+    """The modules `path` imports, anywhere in its tree, that resolve to a `.py` file in its own folder or in the
+    plugin's `hooks/` folder. A file that does not parse imports nothing."""
+    try:
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return []
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names += [alias.name.split('.')[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                names.append(node.module.split('.')[0])
+            elif node.level:
+                names += [alias.name for alias in node.names]
+    found = []
+    for name in names:
+        for folder in (path.parent, root / 'hooks'):
+            candidate = folder / f'{name}.py'
+            if candidate.is_file():
+                if candidate not in found:
+                    found.append(candidate)
+                break
+    return found
+
+
+def hooks_files(root: Path) -> list[str]:
+    """The files the hooks digest covers, as sorted POSIX paths relative to the root; none without a hooks file.
+
+    They are `hooks/hooks.json`, every script a command entry launches, every other file in that script's folder
+    except `test_*.py`, `conftest.py` and folders such as `__pycache__`, and every module those files import by a
+    plain `import` or `from ... import`, wherever it stands in the module, that resolves to a `.py` file in the
+    importing file's folder or the plugin's `hooks/` folder, followed transitively."""
+    root = Path(root)
+    hooks_file = root / 'hooks' / 'hooks.json'
+    if not hooks_file.is_file():
+        return []
+    try:
+        hooks = json.loads(hooks_file.read_text(encoding='utf-8'))
+    except ValueError:
+        hooks = {}
+    files = {hooks_file}
+    for script in _launched(root, hooks):
+        files.add(script)
+        files.update(p for p in script.parent.iterdir() if _covered(p))
+    todo = [p for p in files if p.suffix == '.py']
+    while todo:
+        for found in _imports(todo.pop(), root):
+            if found not in files:
+                files.add(found)
+                todo.append(found)
+    return sorted(p.relative_to(root).as_posix() for p in files)
+
+
+def hooks_digest(root: Path) -> str | None:
+    """The plugin's hooks digest over `hooks_files`, or None for a root with no hooks file."""
+    rels = hooks_files(root)
+    return digest(root, rels) if rels else None
 
 
 # ---- entries and plugins
@@ -111,16 +200,21 @@ class Plugin:
 
 
 def read_plugin(root: Path) -> Plugin:
+    """A plugin root's name, version, entries and hooks digest. A root with no `hooks/hooks.json` is a plugin with
+    no entries and no digest (its digest is None)."""
     root = Path(root)
+    hooks_file = root / 'hooks' / 'hooks.json'
     try:
         meta = json.loads((root / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))
-        hooks = json.loads((root / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))
+        hooks = json.loads(hooks_file.read_text(encoding='utf-8')) if hooks_file.exists() else None
     except (OSError, ValueError) as error:
         raise ReadError(f'the plugin root {root} cannot be read: {error}') from error
     meta = meta if isinstance(meta, dict) else {}
     name, version = meta.get('name'), meta.get('version')
     if not isinstance(name, str) or not name or not isinstance(version, str):
         raise ReadError(f'the plugin root {root} has no name and version in .claude-plugin/plugin.json')
+    if hooks is None:
+        return Plugin(name, version, root, [], None)
     events = hooks.get('hooks') if isinstance(hooks, dict) else None
     if not isinstance(events, dict):
         raise ReadError(f'the hooks file of {root} holds no hooks object')

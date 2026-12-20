@@ -1,174 +1,70 @@
 // The typed bridge's opencode plugin (promise form, `{id, setup}`). It types each tool call by the bridge's type
 // table and hands the calls of watched types, the completed calls and the root session's prompts to the bridge's
 // runner, which runs the listed Claude Code hook entries as their plugins publish them. README.md beside this file
-// states the install shape, the options and the losses. In short:
+// states the install shape, the options and the losses. This file keeps setup, the options, the plan and one
+// registration of every opencode point the adapter uses, each dispatching to a module: `events/` holds the
+// handlers, `lib/` the runner calls, the root lookup and the launch check, and `content.js` content delivery.
 //
-// - options (`ctx.options`): `plugin_roots`, `data_folder`, `python` (an absolute interpreter path), `allowed_list`,
-//   and, in test homes only, `test_default_timeout_s` and `test_control`. At setup the plugin writes them to
-//   `<data_folder>/bridge-options.json`, once, and runs the runner's `plan`; if setup or `plan` fails, every tool
-//   call throws, and the prompt hook does nothing (a throw there is opencode 2.2.5's HTTP 500, below);
+// - options (`ctx.options`): `plugin_roots`, `data_folder`, `python` (an absolute interpreter path), `allowed_list`;
+//   the launcher's `launch_token`, `real_guard`, `forbidden_roots`, `allowed_roots`, `protected_paths`,
+//   `model_clients`, `config_shell` and `env_shell`; and, in test homes only, `test_default_timeout_s`,
+//   `test_control` and `test_no_launcher`. At setup the plugin first asks `lib/launch.js` whether the launch is
+//   sound, then writes the options to `<data_folder>/bridge-options.json`, once, and runs the runner's `plan`; if
+//   the launch check, setup or `plan` fails, every tool call throws, and the prompt hook does nothing (a throw there
+//   is opencode 2.2.5's HTTP 500);
 // - the files the plan is built from (the options file, the list, the type table and each plugin root's
 //   `.claude-plugin/plugin.json`) are kept by their SHA-256 at setup; the runner reads them again on every call, so
 //   before each runner call, and again after it answers, the plugin reads them again too, and a file that changed
-//   after setup is a runner failure: the call is refused until the file is restored;
+//   after setup is a runner failure: the call is refused until the file is restored (`lib/runner_call.js`);
 // - typing: a tool is known exactly when the plan lists it in `known_tools`; a known tool's profile is the one the
 //   type table's row for the plan's opencode version gives it. That row must list every tool the plan lists, or
 //   every call throws;
-// - the runner is `<bridge folder>/runner.py`, the bridge folder being the parent of this file's folder. It is
-//   started as `<python> -I runner.py <command> --options <options file>`, from an argument array, never through a
-//   shell, with the bridge folder as its working folder; each call starts its own. The runner sets the folder its
-//   entries run in. The plugin waits for it as long as the largest timeout of the plan's entries for the call's
-//   event and type, plus 5 s (5 s with no such entry); past that it kills the runner's process tree and throws;
-// - `execute.before`: a tool of a watched type starts `pre`, and a deny throws with the runner's reasons; a known
-//   tool with no watched type passes with no runner; an unknown tool passes and is logged, unless the plan says no
-//   known tool fills a watched type, and then it throws. A runner that does not start, exits non-zero, answers
-//   anything but one JSON object of the expected shape, or runs past the plugin's timeout throws with
-//   `[toolframe bridge]`;
-// - `execute.after`: for a watched type with a listed PostToolUse entry, starts `post` and waits for it; opencode
-//   offers no way to refuse there, so a failure is a written loss, not a throw;
-// - the session's `prompt` hook: a root session's prompt starts `prompt` and waits for it; when the answer does not
-//   report a clean run (`clean` exactly true), whatever the cause, a file changed after setup included, the plugin
-//   writes the session's prompt mark and returns. The hook throws only when it cannot write that mark: opencode
-//   2.2.5 answers a prompt hook that throws with an HTTP 500 before any model request, so the turn makes no tool
-//   call and the refusal's reason reaches no one. A child session's prompt is not sent; nor is a prompt whose root
-//   lookup failed, which marks its session. The plugin writes marks but never clears one: only the runner's clean
-//   `prompt` run does. The plugin also keeps, in memory, the root session ids whose last prompt was not recorded,
-//   whether or not the mark could be written, and refuses their watched calls itself until a prompt's answer is
-//   clean: the call's listed entries still run, and their reasons are shown beside the refusal. Under the test-only
-//   option `test_control` it refuses nothing, as the runner's mark refusal is off then too. The prompts of one
-//   session are judged one after another, in the order opencode delivered them;
-// - the root session: `parentID` is walked through `ctx.session.get` for at most 4 levels within 1 s; the answer is
-//   kept per session for tool calls, every prompt walks it again, and a failed lookup is marked in the envelope,
-//   logged and tried again on the next call.
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+// - the runner is `<bridge folder>/runner.py`, started as `<python> -I -B runner.py <command> --options <options
+//   file>`, never through a shell, with the bridge folder as its working folder. The plugin waits for it as long as
+//   the largest timeout of the plan's entries for the call's event and type, plus 5 s (5 s with no such entry);
+//   past that it kills the runner's process tree and throws;
+// - `execute.before` (`events/pre.js`), `execute.after` (`events/post.js`) and the session's `prompt` hook
+//   (`events/prompt.js`) carry the hook entries; with the guard option `real_guard` true, every call of a typed tool
+//   goes to the runner's `pre` whatever the list watches;
+// - the session's `context` hook (`events/context.js`, then `content.onContext`), `experimental.idle`
+//   (`events/idle.js`), the bus subscription (`events/session.js`), `shell.create.before` (`lib/launch.js`'s
+//   `onShellCreate`, then `content.onShellCreate`) and the skill, command, agent and MCP transforms
+//   (`content.register`) are registered where the context offers them; their handlers run nothing yet;
+// - the copied shell rule's inputs are opencode's config key, which a plugin cannot read, and `SHELL` in the plugin
+//   process; when the options hold the launcher's `config_shell` and `env_shell` and `lib/launch.js` accepts the
+//   launch token, those two values are the inputs instead;
+// - the root session: `parentID` is walked through `ctx.session.get` (`lib/roots.js`).
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import * as content from "./content.js";
+import { onContext } from "./events/context.js";
+import { onIdle } from "./events/idle.js";
+import { onExecuteAfter } from "./events/post.js";
+import { onExecuteBefore } from "./events/pre.js";
+import { onPrompt } from "./events/prompt.js";
+import { onBusEvent } from "./events/session.js";
+import * as launch from "./lib/launch.js";
+import { createRoots } from "./lib/roots.js";
+import {
+  BRIDGE, MARGIN_S, TABLE, TAG, createRunner, fingerprint, isObject, readTable, text,
+} from "./lib/runner_call.js";
 
-const TAG = "[toolframe bridge]";
-const BRIDGE = dirname(dirname(fileURLToPath(import.meta.url)));
-const RUNNER = join(BRIDGE, "runner.py");
-const TABLE = join(BRIDGE, "tables", "opencode.toml");
-const OPTION_KEYS = ["plugin_roots", "data_folder", "python", "allowed_list", "test_default_timeout_s", "test_control"];
-const MARGIN_S = 5;
-const LOOKUP_LEVELS = 4;
-const LOOKUP_MS = 1000;
-const KILL_WAIT_MS = 5000;
+const OPTION_KEYS = ["plugin_roots", "data_folder", "python", "allowed_list", "test_default_timeout_s", "test_control",
+  "test_no_launcher", "launch_token", "real_guard", "forbidden_roots", "allowed_roots", "protected_paths",
+  "model_clients", "config_shell", "env_shell"];
 const SHELL_SOURCE = "config_shell: not readable by a plugin, whose context has no config domain; "
   + "env_shell: process.env.SHELL in the plugin process, the empty string when unset";
-// The type table is TOML; it is read by the same interpreter as the runner, with the standard library's reader.
-const TABLE_READER = "import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], 'rb'))))";
+const LAUNCH_SHELL_SOURCE = "config_shell and env_shell: the launcher's options of the same names, with the launch "
+  + "token accepted";
+const TRANSFORMS = ["skill", "command", "agent", "mcp"];
 
-const text = (error) => String(error?.message ?? error);
-const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const tail = (value) => String(value ?? "").trim().slice(-400);
+// The context of the last plugin set up, for `sendPrompt`.
+let promptContext = null;
 
-// Kill a started process and everything it started: its process tree on Windows, its process group elsewhere.
-const killTree = (child) => new Promise((done) => {
-  const fallback = () => {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // The process has ended already.
-    }
-  };
-  if (!child.pid) {
-    done();
-    return;
-  }
-  if (process.platform !== "win32") {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      fallback();
-    }
-    done();
-    return;
-  }
-  const system = process.env.SystemRoot || process.env.windir || "C:\\Windows";
-  let killer;
-  try {
-    killer = spawn(join(system, "System32", "taskkill.exe"), ["/F", "/T", "/PID", String(child.pid)],
-      { stdio: "ignore", windowsHide: true, shell: false });
-  } catch {
-    fallback();
-    done();
-    return;
-  }
-  const cap = setTimeout(() => {
-    fallback();
-    done();
-  }, KILL_WAIT_MS);
-  killer.on("error", () => {
-    clearTimeout(cap);
-    fallback();
-    done();
-  });
-  killer.on("close", () => {
-    clearTimeout(cap);
-    done();
-  });
-});
-
-// Run the interpreter with `args` from the bridge folder, `input` on stdin; resolves {code, signal, stdout, stderr},
-// or rejects with a `[toolframe bridge]` error when it does not start or runs past `timeoutMs`.
-const runProcess = (python, args, input, timeoutMs, label) => new Promise((resolve, reject) => {
-  let child;
-  try {
-    child = spawn(python, args, {
-      cwd: BRIDGE, env: process.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false,
-      detached: process.platform !== "win32",
-    });
-  } catch (error) {
-    reject(new Error(`${TAG} ${label} did not start: ${text(error)}`));
-    return;
-  }
-  let stdout = "";
-  let stderr = "";
-  let settled = false;
-  let timedOut = false;
-  const settle = (fn, value) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    fn(value);
-  };
-  const timer = setTimeout(() => {
-    timedOut = true;
-    killTree(child).then(() => {
-      for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy();
-      settle(reject, new Error(`${TAG} ${label} did not answer within ${timeoutMs} ms (the plugin's timeout), `
-        + "so it was stopped and the call is refused"));
-    });
-  }, timeoutMs);
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => (stdout += chunk));
-  child.stderr.on("data", (chunk) => (stderr += chunk));
-  child.on("error", (error) => {
-    if (!timedOut) settle(reject, new Error(`${TAG} ${label} did not start: ${text(error)}`));
-  });
-  child.on("close", (code, signal) => {
-    if (!timedOut) settle(resolve, { code, signal, stdout, stderr });
-  });
-  child.stdin.on("error", () => {});
-  child.stdin.end(input);
-});
-
-// One JSON object from a process that exited 0, or a `[toolframe bridge]` error.
-const readObject = (result, label) => {
-  if (result.code !== 0) {
-    throw new Error(`${TAG} ${label} exited ${result.code ?? result.signal}, which is a failure: ${tail(result.stderr)}`);
-  }
-  let answer;
-  try {
-    answer = JSON.parse(result.stdout);
-  } catch {
-    throw new Error(`${TAG} ${label} did not answer one JSON object: ${tail(result.stdout) || "(no output)"}`);
-  }
-  if (!isObject(answer)) throw new Error(`${TAG} ${label} answered JSON that is not an object`);
-  return answer;
+// Send a prompt to a session as the adapter's own. The third argument (`origin`, `commandLine`) is not read yet.
+export const sendPrompt = async (sessionID, promptText, extra = {}) => {
+  if (!promptContext) throw new Error(`${TAG} no plugin has set up, so no prompt can be sent`);
+  return promptContext.session.prompt({ sessionID, text: promptText });
 };
 
 const planProblem = (plan) => {
@@ -185,46 +81,64 @@ const planProblem = (plan) => {
   return null;
 };
 
-// A file's SHA-256, or what kept it from being read: an absent file is kept as absent.
-const fingerprint = (path) => {
+// The launch check's answer as a problem's text, or null when the launch is sound; a throw is a problem.
+const launchProblem = (options) => {
+  let answer;
   try {
-    return createHash("sha256").update(readFileSync(path)).digest("hex");
+    answer = launch.checkLaunch(options);
   } catch (error) {
-    return error?.code === "ENOENT" ? "absent" : `unreadable: ${error?.code ?? text(error)}`;
+    return `the launch check failed: ${text(error)}`;
   }
+  if (isObject(answer) && answer.ok === true) return null;
+  const reason = isObject(answer) && typeof answer.reason === "string" ? answer.reason : "it did not answer ok";
+  return `the launch check refused the session: ${reason}`;
 };
 
-// The prompt mark's file name for a root session id, or null when the id names no mark.
-const markName = (id) => {
-  if (typeof id !== "string") return null;
-  const name = id.replace(/[^A-Za-z0-9_.-]/gu, "_");
-  return /^\.*$/.test(name) ? null : name;
+// The copied shell rule's inputs: the launcher's options when it gave both and its token is accepted, else what the
+// plugin reads itself.
+const shellInputsOf = (options) => {
+  const given = (typeof options.config_shell === "string" || options.config_shell === null)
+    && typeof options.env_shell === "string";
+  let accepted = false;
+  if (given) {
+    try {
+      accepted = launch.acceptsLaunchToken(options) === true;
+    } catch {
+      accepted = false;
+    }
+  }
+  if (given && accepted) {
+    return { config_shell: options.config_shell, env_shell: options.env_shell, source: LAUNCH_SHELL_SOURCE };
+  }
+  return {
+    config_shell: null,
+    env_shell: typeof process.env.SHELL === "string" ? process.env.SHELL : "",
+    source: SHELL_SOURCE,
+  };
 };
 
 export default {
   id: "toolframe-bridge",
   async setup(ctx) {
+    promptContext = ctx;
     const options = isObject(ctx?.options) ? ctx.options : {};
     const directory = typeof ctx?.location?.directory === "string" ? ctx.location.directory : null;
     const version = typeof ctx?.app?.version === "string" && ctx.app.version ? ctx.app.version : null;
     const versionSource = version !== null ? "ctx.app.version"
       : "ctx.app.version, which the plugin context did not give as a string";
-    const shellInputs = {
-      config_shell: null,
-      env_shell: typeof process.env.SHELL === "string" ? process.env.SHELL : "",
-      source: SHELL_SOURCE,
-    };
-    const python = options.python;
+    const shellInputs = shellInputsOf(options);
     const data = options.data_folder;
-    const optionsFile = typeof data === "string" ? join(data, "bridge-options.json") : null;
-    const state = { failure: null, plan: null, typed: {}, guarded: [] };
-    const roots = new Map();
-    // Root session ids whose last prompt was not recorded, kept whether or not their mark could be written.
-    const unrecorded = new Set();
-    // Per session, the end of its last prompt run, which the next prompt of that session waits for.
-    const promptRuns = new Map();
-
-    const envelope = (event, root) => ({
+    const bridge = {
+      ctx, options, directory, version, python: options.python, data, sendPrompt,
+      optionsFile: typeof data === "string" ? join(data, "bridge-options.json") : null,
+      state: { failure: null, plan: null, typed: {}, guarded: [] },
+      roots: new Map(),
+      // Root session ids whose last prompt was not recorded, kept whether or not their mark could be written.
+      unrecorded: new Set(),
+      // Per session, the end of its last prompt run, which the next prompt of that session waits for.
+      promptRuns: new Map(),
+    };
+    bridge.envelope = (event, root) => ({
       event,
       agent_folder: directory,
       harness_version: version,
@@ -233,33 +147,13 @@ export default {
       root_session_id: root ? root.id : null,
       root_lookup: root ? root.lookup : "not-needed",
     });
-
-    // A file the plan was built from that no longer has its setup SHA-256 is a runner failure: checked before the
-    // runner starts and again after it answers, since the runner reads the files while it runs.
-    const checkGuarded = (label, consequence) => {
-      const changed = state.guarded.find(([path, digest]) => fingerprint(path) !== digest);
-      if (!changed) return;
-      throw new Error(`${TAG} ${changed[0]} changed after the plugin set up; the plan the plugin keeps was `
-        + `built from it, so ${consequence} and the call is refused until the file is restored`);
-    };
-
-    const runRunner = async (command, body, timeoutMs) => {
-      const label = `the runner's ${command}`;
-      if (command !== "plan") checkGuarded(label, `${label} is not started`);
-      const result = await runProcess(python, ["-I", RUNNER, command, "--options", optionsFile],
-        JSON.stringify(body), timeoutMs, label);
-      const answer = readObject(result, label);
-      if (command !== "plan") checkGuarded(label, `the answer of ${label} is not accepted`);
-      return answer;
-    };
-
-    const log = (command, event, root, callId, tool) => {
+    bridge.log = (command, event, root, callId, tool) => {
       const line = {
         time: new Date().toISOString(), source: "plugin", command,
         native_session_id: isObject(event) ? event.sessionID ?? null : null,
         root_session_id: root ? root.id : null, root_lookup: root ? root.lookup : null,
         call_id: callId ?? null, tool: tool ?? null, type: null, entries: [], decision: null,
-        losses: state.plan?.losses ?? [], refusals: [], test_options: state.plan?.test_options ?? {},
+        losses: bridge.state.plan?.losses ?? [], refusals: [], test_options: bridge.state.plan?.test_options ?? {},
       };
       try {
         appendFileSync(join(data, "bridge-log.jsonl"), JSON.stringify(line) + "\n");
@@ -267,23 +161,29 @@ export default {
         // The log is evidence beside the decision; losing a line changes no decision.
       }
     };
-
-    const writeMark = (id, cause) => {
-      const name = markName(id);
-      if (name === null) {
-        throw new Error(`${TAG} the root session id names no prompt mark (it is empty, only dots, or not a string), `
-          + "so the session's prompt cannot be recorded and the prompt is refused");
+    Object.assign(bridge, createRunner(bridge), createRoots(bridge));
+    bridge.fail = () => {
+      throw new Error(`${TAG} ${bridge.state.failure}; every call is refused`);
+    };
+    bridge.profileOf = (tool) => {
+      const typed = bridge.state.typed;
+      const spec = Object.hasOwn(typed, tool) ? typed[tool] : null;
+      return isObject(spec) && typeof spec.profile === "string" ? spec.profile : null;
+    };
+    bridge.budgetMs = (eventName, profile) => {
+      let largest = 0;
+      for (const entry of bridge.state.plan.entries) {
+        if (entry.event !== eventName) continue;
+        if (eventName !== "UserPromptSubmit" && !entry.types.includes(profile)) continue;
+        largest = Math.max(largest, entry.timeout_s);
       }
-      try {
-        mkdirSync(join(data, "prompt-marks"), { recursive: true });
-        writeFileSync(join(data, "prompt-marks", name), JSON.stringify({ time: new Date().toISOString(), cause }));
-      } catch (error) {
-        throw new Error(`${TAG} the prompt mark of session ${id} could not be written: ${text(error)}`);
-      }
+      return Math.round((largest + MARGIN_S) * 1000);
     };
 
     const prepare = async () => {
-      if (typeof python !== "string" || !isAbsolute(python)) {
+      const refused = launchProblem(options);
+      if (refused) return refused;
+      if (typeof bridge.python !== "string" || !isAbsolute(bridge.python)) {
         return "the option python is not an absolute interpreter path";
       }
       if (typeof data !== "string" || !isAbsolute(data)) return "the option data_folder is not an absolute folder";
@@ -291,24 +191,22 @@ export default {
         mkdirSync(data, { recursive: true });
         const kept = {};
         for (const key of OPTION_KEYS) if (key in options) kept[key] = options[key];
-        writeFileSync(optionsFile, JSON.stringify(kept));
+        writeFileSync(bridge.optionsFile, JSON.stringify(kept));
       } catch (error) {
-        return `the options file ${optionsFile} could not be written: ${text(error)}`;
+        return `the options file ${bridge.optionsFile} could not be written: ${text(error)}`;
       }
       // The files the plan is built from, as the runner reads them (a relative path from the bridge folder, its
       // working folder). Every later runner call first checks that none of them changed.
-      const guarded = [optionsFile, TABLE];
+      const guarded = [bridge.optionsFile, TABLE];
       if (typeof options.allowed_list === "string") guarded.push(resolve(BRIDGE, options.allowed_list));
       for (const root of Array.isArray(options.plugin_roots) ? options.plugin_roots : []) {
         if (typeof root === "string") guarded.push(resolve(BRIDGE, root, ".claude-plugin", "plugin.json"));
       }
-      state.guarded = guarded.map((path) => [path, fingerprint(path)]);
-      const plan = await runRunner("plan", envelope(null, null), MARGIN_S * 1000);
+      bridge.state.guarded = guarded.map((path) => [path, fingerprint(path)]);
+      const plan = await bridge.runRunner("plan", bridge.envelope(null, null), MARGIN_S * 1000);
       const problem = planProblem(plan);
       if (problem) return problem;
-      const label = "the type table reader";
-      const table = readObject(await runProcess(python, ["-I", "-c", TABLE_READER, TABLE], "", MARGIN_S * 1000,
-        label), label);
+      const table = await readTable(bridge.python);
       // A tool is known exactly when the plan lists it; its profile is the one the table's row for the plan's
       // version gives. The row may list more tools than the plan, never fewer. With no row for that version no tool
       // is typed, and a plan that still lists a known tool is refused as one the row does not list.
@@ -321,194 +219,49 @@ export default {
         return `the plan lists known tools that the type table's row for opencode ${planVersion ?? "(no version)"} `
           + `does not list: ${missing.join(", ")}`;
       }
-      state.plan = plan;
-      state.typed = row && isObject(row.typed) ? row.typed : {};
+      bridge.state.plan = plan;
+      bridge.state.typed = row && isObject(row.typed) ? row.typed : {};
       return null;
     };
 
-    const ready = prepare().then((failure) => {
-      state.failure = failure;
+    bridge.ready = prepare().then((failure) => {
+      bridge.state.failure = failure;
     }, (error) => {
       const message = text(error);
-      state.failure = message.startsWith(TAG) ? message.slice(TAG.length + 1) : message;
+      bridge.state.failure = message.startsWith(TAG) ? message.slice(TAG.length + 1) : message;
     });
 
-    const fail = () => {
-      throw new Error(`${TAG} ${state.failure}; every call is refused`);
-    };
-
-    const profileOf = (tool) => {
-      const spec = Object.hasOwn(state.typed, tool) ? state.typed[tool] : null;
-      return isObject(spec) && typeof spec.profile === "string" ? spec.profile : null;
-    };
-
-    const budgetMs = (eventName, profile) => {
-      let largest = 0;
-      for (const entry of state.plan.entries) {
-        if (entry.event !== eventName) continue;
-        if (eventName !== "UserPromptSubmit" && !entry.types.includes(profile)) continue;
-        largest = Math.max(largest, entry.timeout_s);
-      }
-      return Math.round((largest + MARGIN_S) * 1000);
-    };
-
-    const walk = async (sessionID) => {
-      // A failed lookup judges the call under the event's own session id, or null when that id is not a string.
-      const failed = (why) => ({ id: typeof sessionID === "string" ? sessionID : null, lookup: "failed", why });
-      if (typeof sessionID !== "string" || !sessionID) return failed("the event names no session");
-      let timer;
-      const late = new Promise((done) => {
-        timer = setTimeout(() => done(failed(`the lookup took more than ${LOOKUP_MS} ms`)), LOOKUP_MS);
+    await ctx.tool.hook("execute.before", (event) => onExecuteBefore(bridge, event));
+    await ctx.tool.hook("execute.after", (event) => onExecuteAfter(bridge, event));
+    await ctx.session.hook("prompt", (event) => onPrompt(bridge, event));
+    await ctx.session.hook("context", async (event) => {
+      await onContext(bridge, event);
+      await content.onContext(event, bridge);
+    });
+    await ctx.session.hook("experimental.idle", (event) => onIdle(bridge, event));
+    if (typeof ctx.shell?.hook === "function") {
+      await ctx.shell.hook("create.before", async (event) => {
+        await launch.onShellCreate(event, bridge);
+        await content.onShellCreate(event, bridge);
       });
-      const climb = (async () => {
-        let id = sessionID;
-        for (let level = 0; level <= LOOKUP_LEVELS; level += 1) {
-          const info = await ctx.session.get({ sessionID: id });
-          if (!isObject(info)) return failed(`ctx.session.get gave no session for ${id}`);
-          const parent = info.parentID;
-          if (typeof parent !== "string" || parent === "") return { id, lookup: level === 0 ? "not-needed" : "ok" };
-          id = parent;
+    }
+    if (typeof ctx.event?.subscribe === "function") {
+      (async () => {
+        try {
+          for await (const event of ctx.event.subscribe({ signal: new AbortController().signal })) {
+            await onBusEvent(bridge, event);
+          }
+        } catch {
+          // A subscription that ends or fails carries no event the adapter runs yet.
         }
-        return failed(`the session has more than ${LOOKUP_LEVELS} levels of parents`);
-      })().catch((error) => failed(text(error)));
-      try {
-        return await Promise.race([climb, late]);
-      } finally {
-        clearTimeout(timer);
+      })();
+    }
+    for (const domain of TRANSFORMS) {
+      if (typeof ctx[domain]?.transform === "function") {
+        await ctx[domain].transform((editor) => content.register(domain, editor, bridge));
       }
-    };
+    }
 
-    // The root session of an event's session: kept per session for tool calls; `fresh` walks it again (a prompt
-    // does, since a session first seen as a root may later have a parent) and keeps the new answer.
-    const rootOf = async (event, callId, tool, fresh = false) => {
-      const sessionID = event.sessionID;
-      let found = typeof sessionID === "string" && !fresh ? roots.get(sessionID) : undefined;
-      if (!found) {
-        found = walk(sessionID);
-        if (typeof sessionID === "string") roots.set(sessionID, found);
-      }
-      const root = await found;
-      if (root.lookup === "failed") {
-        if (typeof sessionID === "string" && roots.get(sessionID) === found) roots.delete(sessionID);
-        log("lookup-failed", event, root, callId, tool);
-      }
-      return root;
-    };
-
-    await ctx.tool.hook("execute.before", async (event) => {
-      await ready;
-      if (state.failure) fail();
-      if (!isObject(event) || typeof event.tool !== "string" || !event.tool) {
-        throw new Error(`${TAG} the call's event names no tool, so it cannot be typed and is refused`);
-      }
-      const plan = state.plan;
-      const tool = event.tool;
-      if (!plan.known_tools.includes(tool)) {
-        if (plan.unfilled_watched_types.length) {
-          throw new Error(`${TAG} opencode ${version ?? "(version not read)"}: no known tool fills the watched types `
-            + `${plan.unfilled_watched_types.join(", ")}, so the unknown tool ${tool} is refused`);
-        }
-        log("unknown-tool", event, null, event.id, tool);
-        return;
-      }
-      const profile = profileOf(tool);
-      if (profile === null || !plan.watched_types.includes(profile)) return;
-      const root = await rootOf(event, event.id, tool);
-      // A session whose last prompt was not recorded: its listed entries still run, and the call is refused with
-      // their reasons beside this one. Under the test-only control option this refusal is off, as the runner's is.
-      const unrecordedRefusal = unrecorded.has(root.id) && state.plan.test_options?.test_control !== true
-        ? `${TAG} prompt not recorded: the last prompt of session ${root.id} was not recorded by every listed `
-          + "UserPromptSubmit entry, so calls of watched types are refused until a later prompt is recorded"
-        : null;
-      let answer;
-      try {
-        answer = await runRunner("pre", envelope(event, root), budgetMs("PreToolUse", profile));
-      } catch (error) {
-        if (unrecordedRefusal === null) throw error;
-        throw new Error(`${text(error)}\n${unrecordedRefusal}`);
-      }
-      const reasons = Array.isArray(answer.reasons) ? answer.reasons.filter((r) => typeof r === "string" && r) : null;
-      if (unrecordedRefusal !== null) {
-        // The runner's own mark refusal says it already; it is not repeated.
-        const said = (reasons ?? []).some((r) => r.includes("prompt not recorded"));
-        const shown = said ? [...reasons] : [unrecordedRefusal, ...(reasons ?? [])];
-        if (reasons === null) shown.push(`${TAG} the runner's pre answered no decision the plugin reads`);
-        throw new Error(shown.join("\n"));
-      }
-      if (answer.decision === "none" && reasons !== null) return;
-      if (answer.decision === "deny" && reasons !== null) {
-        throw new Error(reasons.length ? reasons.join("\n") : `${TAG} the runner denied the call with no reason`);
-      }
-      throw new Error(`${TAG} the runner's pre answered no decision the plugin reads, so the call is refused`);
-    });
-
-    await ctx.tool.hook("execute.after", async (event) => {
-      await ready;
-      // After the call opencode offers no way to refuse: a failure here leaves its state unwritten, a written loss.
-      if (state.failure || !isObject(event) || typeof event.tool !== "string") return;
-      const plan = state.plan;
-      if (!plan.known_tools.includes(event.tool)) return;
-      const profile = profileOf(event.tool);
-      if (profile === null || !plan.watched_types.includes(profile)) return;
-      if (!plan.entries.some((e) => e.event === "PostToolUse" && e.types.includes(profile))) return;
-      const root = await rootOf(event, event.id, event.tool);
-      try {
-        await runRunner("post", envelope(event, root), budgetMs("PostToolUse", profile));
-      } catch {
-        // See above: nothing can be refused after the call.
-      }
-    });
-
-    // The prompt hook throws only when it cannot write the session's mark: opencode 2.2.5 answers a prompt hook that
-    // throws with an HTTP 500 before any model request, so no tool call is made and the refusal's reason reaches no
-    // one. After a failed setup it does nothing, since every tool call throws then.
-    const judgePrompt = async (event) => {
-      await ready;
-      if (state.failure) return;
-      const prompt = isObject(event) ? event : {};
-      const root = await rootOf(prompt, prompt.messageID, null, true);
-      if (root.lookup === "ok") {
-        // A child session's prompt, which opencode writes: not sent.
-        log("prompt-not-sent", prompt, root, prompt.messageID, null);
-        return;
-      }
-      if (root.lookup === "failed") {
-        log("prompt-not-sent", prompt, root, prompt.messageID, null);
-        unrecorded.add(root.id);
-        writeMark(root.id, `the prompt was not sent, since the root session lookup failed: ${root.why}`);
-        return;
-      }
-      let cause = null;
-      try {
-        const answer = await runRunner("prompt", envelope(event, root), budgetMs("UserPromptSubmit", null));
-        if (answer.clean !== true) cause = "the runner's prompt answer did not report a clean run";
-      } catch (error) {
-        // A file changed after setup is one such failure: the mark is written, and the next watched call is refused
-        // naming the file.
-        cause = text(error);
-      }
-      if (cause === null) {
-        unrecorded.delete(root.id);
-        return;
-      }
-      unrecorded.add(root.id);
-      writeMark(root.id, cause);
-    };
-
-    // The prompts of one session run one after another, in the order opencode delivered them, so the last delivered
-    // prompt's outcome is the last mark written and the last change to the unrecorded set. They are keyed by the
-    // event's session id, which is the root id of every prompt that is sent or marks its session.
-    await ctx.session.hook("prompt", (event) => {
-      const key = isObject(event) ? event.sessionID : undefined;
-      const run = (promptRuns.get(key) ?? Promise.resolve()).then(() => judgePrompt(event));
-      const done = run.then(() => {}, () => {});
-      promptRuns.set(key, done);
-      done.then(() => {
-        if (promptRuns.get(key) === done) promptRuns.delete(key);
-      });
-      return run;
-    });
-
-    await ready;
+    await bridge.ready;
   },
 };
