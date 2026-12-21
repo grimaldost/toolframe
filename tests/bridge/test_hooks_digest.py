@@ -255,16 +255,23 @@ def test_an_import_through_a_link_to_outside_the_root_is_not_covered(tmp_path):
     assert entries.hooks_files(root) == ['bin/run.py', 'hooks/hooks.json']
 
 
-def test_a_sibling_file_linked_to_outside_the_root_is_not_covered(tmp_path):
+def test_a_sibling_file_linked_to_outside_the_root_is_not_covered(tmp_path, monkeypatch):
+    # A file link needs a privilege Windows accounts often lack, so the link is simulated where it matters: the
+    # sibling resolves to a file outside the root, as a symbolic link to that file would.
     outside = tmp_path / 'outside.txt'
     outside.write_text('secret\n', encoding='utf-8')
     root = fixture_plugin(tmp_path / 'p')
-    try:
-        os.symlink(outside, root / 'skills' / 'tool' / 'scripts' / 'linked.txt')
-    except OSError as error:
-        pytest.skip(f'file links cannot be made here: {error}')
-    assert 'skills/tool/scripts/linked.txt' not in entries.hooks_files(root)
+    link = root / 'skills' / 'tool' / 'scripts' / 'linked.txt'
+    link.write_text('a stand-in for the link\n', encoding='utf-8')
+    real_resolve = Path.resolve
 
+    def resolve(self, strict=False):
+        resolved = real_resolve(self, strict)
+        return real_resolve(outside, strict) if resolved == real_resolve(link) else resolved
+
+    monkeypatch.setattr(Path, 'resolve', resolve)
+    assert 'skills/tool/scripts/linked.txt' not in entries.hooks_files(root)
+    assert entries.hooks_files(root) == FIXTURE_FILES
 
 # ---- the four plugins of the craft-collection tree under test
 
