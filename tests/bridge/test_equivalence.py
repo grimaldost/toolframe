@@ -4,8 +4,8 @@ The first phase's bridge folder is read from this repository's own history at it
 it. Both runners run from copies of their bridge folders in a temporary folder, each with its own data folder, over
 the same plugin roots and the same envelopes: the recorded opencode `execute.before` payloads and a generated set of
 `plan`, `pre`, `post` and `prompt` envelopes (every ending kind, the prompt mark, the canary, a digest refusal, an
-unknown version, test control and malformed envelopes). Their answers and their log lines must be equal apart from
-times, milliseconds and hooks digest values.
+unknown version, test control and malformed envelopes). Their answers, their log lines and the payloads the entries
+received must be equal apart from times, milliseconds and hooks digest values.
 """
 
 from __future__ import annotations
@@ -88,6 +88,14 @@ class Side:
         assert done.returncode == 0, (command, done.stdout, done.stderr)
         return json.loads(done.stdout)
 
+    def received(self) -> dict:
+        """The payloads each recording entry received, per entry, in order."""
+        found = {}
+        for path in sorted((self.data / 'plugins').glob('*/*.jsonl')):
+            lines = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+            found[path.relative_to(self.data).as_posix()] = [line['payload'] for line in lines]
+        return found
+
     def log(self) -> list[dict]:
         path = self.data / 'bridge-log.jsonl'
         return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()] \
@@ -114,11 +122,13 @@ def replay(tmp_path: Path, roots: list[Path], rows: list[dict], steps: list, **o
     logs = [normalise(side.log(), homes) for side in sides]
     assert len(logs[0]) == len(steps)
     assert logs[0] == logs[1]
+    received = [normalise(side.received(), homes) for side in sides]
+    assert received[0] == received[1]
 
 
 def gate_root(folder: Path, name: str = 'demo') -> Path:
     """A plugin root whose entries end each way an entry can end, chosen by the variable each entry is named after."""
-    standin = helpers.standin
+    standin = helpers.recording
 
     def chooser(script: str, **kwargs) -> dict:
         return standin(script, '--exit-from-env', 'EQ_' + script.upper(), **kwargs)
@@ -230,7 +240,7 @@ def test_a_digest_refusal_and_an_unlisted_plugin_get_the_same_answers(tmp_path):
 
 
 def test_a_timed_out_and_an_unstartable_entry_get_the_same_answers(tmp_path):
-    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.standin('slow', '--sleep', '5'),
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('slow', '--sleep', '5'),
                                                           {'type': 'command', 'command': 'no-such-program-here',
                                                            'args': []},
                                                           {'type': 'command', 'command': 'no-args'}]}]}
