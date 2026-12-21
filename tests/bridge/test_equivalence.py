@@ -240,7 +240,9 @@ def test_a_digest_refusal_and_an_unlisted_plugin_get_the_same_answers(tmp_path):
 
 
 def test_a_timed_out_and_an_unstartable_entry_get_the_same_answers(tmp_path):
-    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('slow', '--sleep', '5'),
+    # The slow entry records nothing: an entry stopped at its timeout may be stopped before or after it records,
+    # by how fast its interpreter starts, so what it received is no evidence either way.
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.standin('slow', '--sleep', '5'),
                                                           {'type': 'command', 'command': 'no-such-program-here',
                                                            'args': []},
                                                           {'type': 'command', 'command': 'no-args'}]}]}
