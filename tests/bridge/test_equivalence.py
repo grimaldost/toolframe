@@ -30,11 +30,13 @@ NONCE = '0123456789abcdef0123'
 
 
 def first_phase_bridge(dest: Path) -> Path:
-    """The bridge folder at the first phase's commit, written from git's objects; skipped without that history."""
+    """The bridge folder at the first phase's commit, written from git's objects; a failure without that history."""
     listed = subprocess.run(['git', '-C', str(REPO), 'ls-tree', '-r', '--name-only', FIRST_PHASE, 'toolframe/bridge'],
                             capture_output=True, text=True, check=False)
     if listed.returncode != 0 or not listed.stdout.strip():
-        pytest.skip(f'the repository history does not hold {FIRST_PHASE}, the first phase\'s bridge')
+        pytest.fail(f'the repository history does not hold {FIRST_PHASE}, the first phase\'s bridge, so the split '
+                    'runner cannot be compared with it: fetch the full history (a shallow clone lacks it)',
+                    pytrace=False)
     for rel in listed.stdout.splitlines():
         shown = subprocess.run(['git', '-C', str(REPO), 'show', f'{FIRST_PHASE}:{rel}'], capture_output=True,
                                check=True)
@@ -237,6 +239,29 @@ def test_a_digest_refusal_and_an_unlisted_plugin_get_the_same_answers(tmp_path):
     other = gate_root(tmp_path / 'roots', 'other')
     rows = [dict(row, hooks_digest='0' * 64) for row in helpers.rows_for(root)]
     replay(tmp_path, [root, other], rows, generated_steps())
+
+
+
+JSON_ANSWERS = {
+    'ask': {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'ask',
+                                   'permissionDecisionReason': 'json ask'}},
+    'block': {'decision': 'block', 'reason': 'json block'},
+    'allow': {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow',
+                                     'permissionDecisionReason': 'json allow'}},
+}
+
+
+@pytest.mark.parametrize('kind', sorted(JSON_ANSWERS))
+def test_an_ask_a_block_and_a_json_allow_get_the_same_answers(tmp_path, kind):
+    answer = json.dumps(JSON_ANSWERS[kind])
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording(f'pre_{kind}', '--stdout', answer)]}],
+             'PostToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording(f'post_{kind}', '--stdout', answer)]}]}
+    root = helpers.make_plugin(tmp_path / 'roots', kind, hooks)
+    steps = [('plan', lambda work: envelope(None, work), None),
+             ('pre', pre(shell_event(f'echo {kind}', call='j1')), None),
+             ('pre', pre(shell_event(f'echo {kind} 2', call='j2', workdir='sub')), None),
+             ('post', post(f'echo {kind}', call='j1'), None)]
+    replay(tmp_path, [root], helpers.rows_for(root), steps)
 
 
 def test_a_timed_out_and_an_unstartable_entry_get_the_same_answers(tmp_path):

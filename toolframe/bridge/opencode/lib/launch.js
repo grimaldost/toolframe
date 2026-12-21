@@ -1,5 +1,6 @@
-// The launch check: whether the launcher started this session. The plugin's setup calls `checkLaunch(options)`; an
-// answer `{ok: false, reason}`, or a throw, fails setup, so every call is refused. Until the launcher fills it, the
+// The launch check: whether the launcher started this session. The plugin awaits `checkLaunch(options)` before its
+// plan; an answer `{ok: false, reason}`, a throw or a rejected promise fails setup, so every call is refused. Both
+// checks may answer directly or through a promise. Until the launcher fills it, the
 // check answers ok, every launch token is accepted, and the shell hook changes nothing.
 
 // `{ok: true}` when the launch is sound, `{ok: false, reason: <string>}` on a problem.

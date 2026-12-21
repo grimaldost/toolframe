@@ -81,11 +81,12 @@ const planProblem = (plan) => {
   return null;
 };
 
-// The launch check's answer as a problem's text, or null when the launch is sound; a throw is a problem.
-const launchProblem = (options) => {
+// The launch check's answer (awaited) as a problem's text, or null when the launch is sound; a throw or a rejected
+// promise is a problem.
+const launchProblem = async (options) => {
   let answer;
   try {
-    answer = launch.checkLaunch(options);
+    answer = await launch.checkLaunch(options);
   } catch (error) {
     return `the launch check failed: ${text(error)}`;
   }
@@ -95,14 +96,14 @@ const launchProblem = (options) => {
 };
 
 // The copied shell rule's inputs: the launcher's options when it gave both and its token is accepted, else what the
-// plugin reads itself.
-const shellInputsOf = (options) => {
+// plugin reads itself. The token answer is awaited; a throw or a rejected promise is a refusal.
+const shellInputsOf = async (options) => {
   const given = (typeof options.config_shell === "string" || options.config_shell === null)
     && typeof options.env_shell === "string";
   let accepted = false;
   if (given) {
     try {
-      accepted = launch.acceptsLaunchToken(options) === true;
+      accepted = (await launch.acceptsLaunchToken(options)) === true;
     } catch {
       accepted = false;
     }
@@ -126,7 +127,7 @@ export default {
     const version = typeof ctx?.app?.version === "string" && ctx.app.version ? ctx.app.version : null;
     const versionSource = version !== null ? "ctx.app.version"
       : "ctx.app.version, which the plugin context did not give as a string";
-    const shellInputs = shellInputsOf(options);
+    const shellInputs = await shellInputsOf(options);
     const data = options.data_folder;
     const bridge = {
       ctx, options, directory, version, python: options.python, data, sendPrompt,
@@ -181,7 +182,7 @@ export default {
     };
 
     const prepare = async () => {
-      const refused = launchProblem(options);
+      const refused = await launchProblem(options);
       if (refused) return refused;
       if (typeof bridge.python !== "string" || !isAbsolute(bridge.python)) {
         return "the option python is not an absolute interpreter path";

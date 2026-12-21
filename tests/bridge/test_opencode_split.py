@@ -8,6 +8,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from tests.bridge import helpers
 from tests.bridge.test_opencode_plugin import (
     BRIDGE, FakeHome, Home, TAG, before, copy_real_bridge, prompt, read_lines, shell_call, shell_plugin,
@@ -114,6 +116,20 @@ def test_a_launch_check_that_reports_a_problem_refuses_every_call(tmp_path):
         assert home.log() == []
 
 
+
+def test_a_launch_check_answering_through_a_promise_is_awaited(tmp_path):
+    root, rows = shell_plugin(tmp_path)
+    for check, refused in (("Promise.resolve({ ok: false, reason: 'the token expired' })", True),
+                           ("Promise.reject(new Error('no token file'))", True),
+                           ("Promise.resolve({ ok: true })", False)):
+        home = Home(tmp_path / f'home-{len(check)}', [root], rows)
+        plugin = with_modules(home, launch=RECORDING_LAUNCH % {'check': check, 'accepts': 'true'})
+        (result,) = home.run([before(shell_call())], plugin=plugin)['results']
+        assert result['thrown'] is refused, (check, result)
+        if refused:
+            assert 'the launch check' in result['message'], result['message']
+
+
 def test_the_committed_launch_check_answers_ok(tmp_path):
     root, rows = shell_plugin(tmp_path)
     home = Home(tmp_path / 'home', [root], rows, launch_token='a-token')
@@ -162,6 +178,19 @@ def test_a_launch_token_the_check_does_not_accept_keeps_the_shell_inputs_as_befo
     fake.run([before(shell_call())], shell='C:/other/sh.exe', plugin=plugin)
     (envelope,) = fake.envelopes('pre')
     assert (envelope['shell_inputs']['config_shell'], envelope['shell_inputs']['env_shell']) == (None, 'C:/other/sh.exe')
+
+
+
+@pytest.mark.parametrize('accepts, launcher', [('Promise.resolve(true)', True), ('Promise.resolve(false)', False)])
+def test_a_token_answer_given_through_a_promise_is_awaited(tmp_path, accepts, launcher):
+    root, rows = shell_plugin(tmp_path)
+    fake = FakeHome(tmp_path / 'home', [root], rows, config_shell='', env_shell=GIT_BASH, launch_token='t')
+    plugin = with_modules(fake, launch=RECORDING_LAUNCH % {'check': '({ ok: true })', 'accepts': accepts})
+    fake.run([before(shell_call())], shell='C:/other/sh.exe', plugin=plugin)
+    (envelope,) = fake.envelopes('pre')
+    inputs = envelope['shell_inputs']
+    expected = ('', GIT_BASH) if launcher else (None, 'C:/other/sh.exe')
+    assert (inputs['config_shell'], inputs['env_shell']) == expected
 
 
 def test_the_shell_inputs_reach_the_copied_rule_through_the_committed_runner(tmp_path):

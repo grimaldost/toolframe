@@ -75,9 +75,10 @@ def base_from_branch(repo: Path) -> str | None:
 
 def changed_paths(repo: Path, base: str) -> list[str]:
     merge_base = git(repo, 'merge-base', base, 'HEAD').stdout.strip()
-    tracked = git(repo, 'diff', '--name-only', '--no-renames', merge_base).stdout.splitlines()
-    untracked = git(repo, 'ls-files', '--others', '--exclude-standard').stdout.splitlines()
-    return sorted({path.strip() for path in tracked + untracked if path.strip()})
+    # NUL-separated output: paths come verbatim, never quoted or escaped (a non-ASCII name included).
+    tracked = git(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base).stdout.split('\0')
+    untracked = git(repo, 'ls-files', '--others', '--exclude-standard', '-z').stdout.split('\0')
+    return sorted({path for path in tracked + untracked if path})
 
 
 def main(argv: list[str]) -> int:
@@ -87,6 +88,7 @@ def main(argv: list[str]) -> int:
                        help='the integration branch the current branch was cut from')
     group.add_argument('--base', help='a ref to read the branch against')
     args = parser.parse_args(argv)
+    sys.stdout.reconfigure(encoding='utf-8')  # Paths are printed as git gives them, in UTF-8.
     repo = repository()
     base = args.base or base_from_branch(repo)
     if not base:
