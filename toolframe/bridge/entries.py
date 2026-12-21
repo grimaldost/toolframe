@@ -7,9 +7,10 @@
   (UserPromptSubmit), or the event's name in kebab case for any other event.
 - A digest is the lowercase hex SHA-256 of, for each file in order of its path relative to the digest's root (as a
   POSIX string, sorted as Python sorts strings): that path, one NUL byte, the file's bytes with every CRLF read as LF,
-  and one NUL byte. A plugin's hooks digest is taken over the hooks file, every script a command entry launches, the
-  other files of that script's folder except tests, and the modules those files import from their own folder or
-  `hooks/` (`hooks_files`). A plugin root with no hooks file has no entries and no digest.
+  and one NUL byte. A plugin's hooks digest is taken over the hooks file, every file inside the root a command entry
+  launches, the other files of each such file's folder except tests, and the modules the Python files among them
+  import from their own folder or `hooks/` (`hooks_files`). A plugin root with no hooks file has no entries and no
+  digest.
 - An entry runs as its hooks file writes it: its `command` and `args`, with `${CLAUDE_PLUGIN_ROOT}` and
   `${CLAUDE_PLUGIN_DATA}` expanded and nothing else, in the runner's environment plus those two variables, the
   payload on stdin. The listed entries of one call run at once. The command is found as an absolute file, or in an
@@ -67,8 +68,8 @@ def digest(root: Path, rels: list[str]) -> str:
 
 
 def _launched(root: Path, hooks: dict) -> list[Path]:
-    """The scripts the hooks file's command entries launch: each entry's last `.py` argument (or its command, when
-    that is a `.py` file), with `${CLAUDE_PLUGIN_ROOT}` read as the root; only existing files inside the root."""
+    """The files the hooks file's command entries launch: every command or argument that, with
+    `${CLAUDE_PLUGIN_ROOT}` read as the root, names an existing file inside the root, whatever its kind."""
     found = []
     events = hooks.get('hooks') if isinstance(hooks, dict) else None
     for groups in (events or {}).values() if isinstance(events, dict) else []:
@@ -78,18 +79,18 @@ def _launched(root: Path, hooks: dict) -> list[Path]:
                 if not isinstance(item, dict):
                     continue
                 args = item.get('args') if isinstance(item.get('args'), list) else []
-                scripts = [str(a) for a in [item.get('command', ''), *args] if str(a).lower().endswith('.py')]
-                if not scripts:
-                    continue
-                path = Path(scripts[-1].replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
-                if not path.is_absolute():
-                    continue
-                try:
-                    path.resolve().relative_to(root.resolve())
-                except ValueError:
-                    continue
-                if path.is_file() and path not in found:
-                    found.append(path)
+                for named in [item.get('command', ''), *args]:
+                    if not isinstance(named, str) or not named:
+                        continue
+                    path = Path(named.replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
+                    if not path.is_absolute():
+                        continue
+                    try:
+                        path.resolve().relative_to(root.resolve())
+                    except (ValueError, OSError):
+                        continue
+                    if path.is_file() and path not in found:
+                        found.append(path)
     return found
 
 
@@ -129,8 +130,9 @@ def _imports(path: Path, root: Path) -> list[Path]:
 def hooks_files(root: Path) -> list[str]:
     """The files the hooks digest covers, as sorted POSIX paths relative to the root; none without a hooks file.
 
-    They are `hooks/hooks.json`, every script a command entry launches, every other file in that script's folder
-    except `test_*.py`, `conftest.py` and folders such as `__pycache__`, and every module those files import by a
+    They are `hooks/hooks.json`, every file inside the root a command entry names as its command or an argument
+    (`${CLAUDE_PLUGIN_ROOT}` read as the root; a shell script as much as a Python one), every other file in its folder
+    except `test_*.py`, `conftest.py` and folders such as `__pycache__`, and every module the `.py` files import by a
     plain `import` or `from ... import`, wherever it stands in the module, that resolves to a `.py` file in the
     importing file's folder or the plugin's `hooks/` folder, followed transitively."""
     root = Path(root)
@@ -196,7 +198,7 @@ class Plugin:
     version: str
     root: Path
     entries: list[Entry]
-    digest: str
+    digest: str | None
 
 
 def read_plugin(root: Path) -> Plugin:

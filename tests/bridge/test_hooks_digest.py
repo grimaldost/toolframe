@@ -130,6 +130,83 @@ def test_a_plan_beside_a_root_with_no_hooks_file_judges_the_listed_root_as_befor
     assert answer['decision'] == 'deny' and answer['reasons'] == ['gate says no']
 
 
+
+def test_a_listed_root_whose_hooks_file_is_gone_refuses_the_types_its_rows_watch(tmp_path):
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.standin('gate_pre')]}]}
+    root = helpers.make_plugin(tmp_path / 'roots', 'gates', hooks)
+    rows = helpers.rows_for(root)
+    (root / 'hooks' / 'hooks.json').unlink()
+    bridge = Bridge(tmp_path / 'b', [root], rows)
+    plan = bridge.plan()
+    assert plan['ok'] is True, plan
+    assert plan['entries'] == []
+    (refusal,) = plan['refusals']
+    assert (refusal['plugin'], refusal['digest'], refusal['types']) == ('gates', 'no hooks file', ['shell'])
+    assert refusal['listed_digest'] == rows[0]['hooks_digest']
+    assert 'shell' in plan['watched_types']
+    answer = bridge.pre('echo hi')
+    assert answer['decision'] == 'deny', answer
+    assert answer['refusals'] == ['digest']
+    assert 'no hooks file' in answer['reasons'][0]
+
+
+def test_a_root_with_no_hooks_file_and_rows_for_another_version_only_is_skipped(tmp_path):
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.standin('gate_pre')]}]}
+    root = helpers.make_plugin(tmp_path / 'roots', 'gates', hooks)
+    rows = [dict(row, plugin_version='0.9.0') for row in helpers.rows_for(root)]
+    (root / 'hooks' / 'hooks.json').unlink()
+    bridge = Bridge(tmp_path / 'b', [root], rows)
+    plan = bridge.plan()
+    assert plan['ok'] is True, plan
+    assert (plan['entries'], plan['refusals'], plan['losses']) == ([], [], [])
+    assert bridge.pre('echo hi')['decision'] == 'none'
+
+
+def launcher_plugin(folder: Path) -> Path:
+    """A plugin whose entry launches a shell script in `bin/`; the shell script calls `x.py` beside it, and `x.py`
+    imports a `hooks/` module. The shell script's text would parse as a Python import, which is not followed."""
+    root = Path(folder) / 'launcher'
+    (root / '.claude-plugin').mkdir(parents=True)
+    (root / 'hooks').mkdir()
+    (root / 'bin').mkdir()
+    (root / '.claude-plugin' / 'plugin.json').write_text(json.dumps({'name': 'launcher', 'version': '1.0.0'}),
+                                                         encoding='utf-8')
+    hooks = {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [{
+        'type': 'command', 'command': 'bash', 'args': ['${CLAUDE_PLUGIN_ROOT}/bin/run.sh']}]}]}}
+    (root / 'hooks' / 'hooks.json').write_text(json.dumps(hooks), encoding='utf-8')
+    (root / 'bin' / 'run.sh').write_text('import ghost\n', encoding='utf-8')
+    (root / 'bin' / 'x.py').write_text('import common\n', encoding='utf-8')
+    (root / 'hooks' / 'common.py').write_text('VALUE = 1\n', encoding='utf-8')
+    (root / 'hooks' / 'ghost.py').write_text('VALUE = 2\n', encoding='utf-8')
+    return root
+
+
+def test_a_launched_script_that_is_not_python_covers_its_folder_and_its_python_imports(tmp_path):
+    root = launcher_plugin(tmp_path)
+    expected = ['bin/run.sh', 'bin/x.py', 'hooks/common.py', 'hooks/hooks.json']
+    assert entries.hooks_files(root) == expected
+    assert helpers.hooks_files(root) == expected
+    before = entries.hooks_digest(root)
+    with open(root / 'bin' / 'x.py', 'a', encoding='utf-8') as handle:
+        handle.write('# changed\n')
+    assert entries.hooks_digest(root) != before
+
+
+def test_every_file_inside_the_root_an_entry_names_is_launched(tmp_path):
+    root = fixture_plugin(tmp_path)
+    (root / 'tools').mkdir()
+    (root / 'tools' / 'first.py').write_text('', encoding='utf-8')
+    (root / 'tools' / 'settings.cfg').write_text('', encoding='utf-8')
+    hooks = {'hooks': {'UserPromptSubmit': [{'hooks': [{
+        'type': 'command', 'command': '${CLAUDE_PLUGIN_ROOT}/tools/first.py',
+        'args': ['--config', '${CLAUDE_PLUGIN_ROOT}/tools/settings.cfg', '--missing',
+                 '${CLAUDE_PLUGIN_ROOT}/tools/absent.py', '${CLAUDE_PLUGIN_ROOT}/skills/tool/scripts/run.py']}]}]}}
+    (root / 'hooks' / 'hooks.json').write_text(json.dumps(hooks), encoding='utf-8')
+    files = entries.hooks_files(root)
+    assert {'tools/first.py', 'tools/settings.cfg', 'skills/tool/scripts/run.py'} <= set(files)
+    assert files == helpers.hooks_files(root)
+
+
 # ---- the four plugins of the craft-collection tree under test
 
 
@@ -140,10 +217,19 @@ def craft() -> Path:
     return Path(value)
 
 
+
+# Files the record of the digest's files names, outside `hooks/`, that the rule must reach.
+NAMED = {
+    'engineering-discipline': ['hooks/hooks.json'],
+    'session-workflow': ['skills/compaction-survival/scripts/anchor_inject.py',
+                         'skills/tool-feedback/scripts/plugin_version.py'],
+    'humblepowers': ['skills/choosing-tools/scripts/router.py', 'skills/choosing-tools/scripts/router_rules.json'],
+}
 @pytest.mark.parametrize('plugin', ['engineering-discipline', 'session-workflow', 'humblepowers'])
 def test_each_craft_plugin_s_digest_covers_exactly_the_files_the_rule_names(plugin):
     root = craft() / 'plugins' / plugin
     assert entries.hooks_files(root) == helpers.hooks_files(root)
+    assert set(NAMED[plugin]) <= set(entries.hooks_files(root)), NAMED[plugin]
     assert entries.hooks_digest(root) == helpers.c1_digest(root, helpers.hooks_files(root))
 
 

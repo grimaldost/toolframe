@@ -43,16 +43,17 @@ def c1_digest(root: Path, rels: list[str]) -> str:
 
 
 def launched(root: Path) -> list[Path]:
-    """The scripts the hooks file's entries launch: each entry's last `.py` argument, the plugin root expanded."""
+    """The files the hooks file's entries launch: each command or argument naming a file inside the root, the plugin
+    root expanded."""
     hooks = json.loads((Path(root) / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
     found = []
     for groups in hooks.values():
         for group in groups:
             for item in group['hooks']:
-                scripts = [str(a) for a in [item.get('command', ''), *item.get('args', [])] if str(a).endswith('.py')]
-                if scripts:
-                    path = Path(scripts[-1].replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
-                    if path.is_file() and Path(root).resolve() in path.resolve().parents:
+                for named in [item.get('command', ''), *item.get('args', [])]:
+                    path = Path(str(named).replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
+                    if path.is_absolute() and path.is_file() and Path(root).resolve() in path.resolve().parents \
+                            and path not in found:
                         found.append(path)
     return found
 
@@ -78,8 +79,9 @@ def imported(path: Path, root: Path) -> set[Path]:
 
 
 def hooks_files(root: Path) -> list[str]:
-    """The files the hooks digest covers: the hooks file, each launched script and the other files of its folder
-    but `test_*.py` and `conftest.py`, and the modules those import from their folder or `hooks/`, transitively."""
+    """The files the hooks digest covers: the hooks file, each launched file and the other files of its folder
+    but `test_*.py` and `conftest.py`, and the modules the `.py` files import from their folder or `hooks/`,
+    transitively."""
     root = Path(root)
     files = {root / 'hooks' / 'hooks.json'}
     for script in launched(root):

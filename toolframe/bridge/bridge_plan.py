@@ -8,7 +8,8 @@ table.
   entries that will run per event and type, the watched types, the known tools of the running opencode version, the
   losses (every entry of a plugin with no row, of a version with no row, or not on the list, and a listed entry of
   an event the adapter does not carry yet) and the refusals (the types watched by a listed plugin whose digest
-  differs). A plugin root with no hooks file has no entries: the plan runs nothing for it and writes no loss.
+  differs). A plugin root with no hooks file has no entries: with no row for its name and version the plan writes
+  nothing for it; with rows, its digest reads `no hooks file` and the types those rows watch are refused.
 
 Standard library only; imported by the runner's modules as a sibling module.
 """
@@ -136,6 +137,21 @@ def entry_timeout(entry: entries.Entry, tests: dict) -> float:
     return tests.get('test_default_timeout_s', entries.DEFAULT_TIMEOUT_S)
 
 
+NO_HOOKS_FILE = 'no hooks file'
+
+
+def refuse(plan: Plan, plugin: entries.Plugin, listed: list[dict], listed_digest: str, digest: str,
+           control: bool) -> None:
+    """A digest refusal for the types a listed plugin's rows watch; outside test control their entries go unrun."""
+    types: list = []
+    for row in listed:
+        types += [name for name in row['types'] if name not in types]
+    plan.refusals.append({'plugin': plugin.name, 'version': plugin.version, 'digest': digest,
+                          'listed_digest': listed_digest, 'types': types})
+    if not control:
+        plan.unrun += [(row['event'], list(row['types'])) for row in listed]
+
+
 def build_plan(options: dict, version: object, version_source: object) -> Plan:
     tests = test_options(options)
     plan = Plan(version=version, version_source=version_source, tests=tests)
@@ -148,10 +164,14 @@ def build_plan(options: dict, version: object, version_source: object) -> Plan:
         plan.ok, plan.error = False, str(error)
         return plan
     for plugin in plugins:
-        if plugin.digest is None:
-            continue  # No hooks file: no entries, and no digest to check.
         named = [row for row in rows if row['plugin'] == plugin.name]
         listed = [row for row in named if row['plugin_version'] == plugin.version]
+        if plugin.digest is None:
+            # No hooks file. With no row for this name and version there is nothing to judge; with rows, the files
+            # they were admitted for are gone, so the types they watch are refused like any other digest change.
+            if listed:
+                refuse(plan, plugin, listed, listed[0]['hooks_digest'], NO_HOOKS_FILE, control)
+            continue
 
         def lose(entry: entries.Entry, why: str) -> None:
             plan.losses.append({'plugin': plugin.name, 'version': plugin.version, 'entry': entry.id, 'why': why})
@@ -167,13 +187,7 @@ def build_plan(options: dict, version: object, version_source: object) -> Plan:
             continue
         differs = [row for row in listed if row['hooks_digest'] != plugin.digest]
         if differs:
-            types = []
-            for row in listed:
-                types += [name for name in row['types'] if name not in types]
-            plan.refusals.append({'plugin': plugin.name, 'version': plugin.version, 'digest': plugin.digest,
-                                  'listed_digest': differs[0]['hooks_digest'], 'types': types})
-            if not control:
-                plan.unrun += [(row['event'], list(row['types'])) for row in listed]
+            refuse(plan, plugin, listed, differs[0]['hooks_digest'], plugin.digest, control)
         for entry in plugin.entries:
             row = next((row for row in listed if entries.row_matches(row, entry)), None)
             if row is None:
