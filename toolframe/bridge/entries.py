@@ -67,9 +67,24 @@ def digest(root: Path, rels: list[str]) -> str:
     return total.hexdigest()
 
 
+ROOT_VARIABLE = '${CLAUDE_PLUGIN_ROOT}'
+
+
+def _inside(path: Path, root: Path) -> Path | None:
+    """`path` resolved (links followed, `..` removed) when it is an existing file inside the resolved root."""
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(root)
+    except (ValueError, OSError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
 def _launched(root: Path, hooks: dict) -> list[Path]:
     """The files the hooks file's command entries launch: every command or argument that, with
-    `${CLAUDE_PLUGIN_ROOT}` read as the root, names an existing file inside the root, whatever its kind."""
+    `${CLAUDE_PLUGIN_ROOT}` read as the (resolved) root, names an existing file inside the root, whatever its kind; an
+    argument that carries the variable after other text (`--script=${CLAUDE_PLUGIN_ROOT}/s.py`) names the path from
+    the variable on."""
     found = []
     events = hooks.get('hooks') if isinstance(hooks, dict) else None
     for groups in (events or {}).values() if isinstance(events, dict) else []:
@@ -82,15 +97,16 @@ def _launched(root: Path, hooks: dict) -> list[Path]:
                 for named in [item.get('command', ''), *args]:
                     if not isinstance(named, str) or not named:
                         continue
-                    path = Path(named.replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
-                    if not path.is_absolute():
-                        continue
-                    try:
-                        path.resolve().relative_to(root.resolve())
-                    except (ValueError, OSError):
-                        continue
-                    if path.is_file() and path not in found:
-                        found.append(path)
+                    texts = [named]
+                    if ROOT_VARIABLE in named and not named.startswith(ROOT_VARIABLE):
+                        texts.append(named[named.index(ROOT_VARIABLE):])
+                    for text in texts:
+                        path = Path(text.replace(ROOT_VARIABLE, str(root)))
+                        if not path.is_absolute():
+                            continue
+                        inside = _inside(path, root)
+                        if inside is not None and inside not in found:
+                            found.append(inside)
     return found
 
 
@@ -102,7 +118,8 @@ def _covered(path: Path) -> bool:
 
 def _imports(path: Path, root: Path) -> list[Path]:
     """The modules `path` imports, anywhere in its tree, that resolve to a `.py` file in its own folder or in the
-    plugin's `hooks/` folder. A file that does not parse imports nothing."""
+    plugin's `hooks/` folder, and that lies inside the root once links are followed. A file that does not parse
+    imports nothing."""
     try:
         tree = ast.parse(path.read_text(encoding='utf-8'))
     except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
@@ -121,8 +138,9 @@ def _imports(path: Path, root: Path) -> list[Path]:
         for folder in (path.parent, root / 'hooks'):
             candidate = folder / f'{name}.py'
             if candidate.is_file():
-                if candidate not in found:
-                    found.append(candidate)
+                inside = _inside(candidate, root)
+                if inside is not None and inside not in found:
+                    found.append(inside)
                 break
     return found
 
@@ -134,8 +152,9 @@ def hooks_files(root: Path) -> list[str]:
     (`${CLAUDE_PLUGIN_ROOT}` read as the root; a shell script as much as a Python one), every other file in its folder
     except `test_*.py`, `conftest.py` and folders such as `__pycache__`, and every module the `.py` files import by a
     plain `import` or `from ... import`, wherever it stands in the module, that resolves to a `.py` file in the
-    importing file's folder or the plugin's `hooks/` folder, followed transitively."""
-    root = Path(root)
+    importing file's folder or the plugin's `hooks/` folder, followed transitively. The root is resolved first, and
+    every file but the hooks file counts only when it lies inside the root once links are followed."""
+    root = Path(root).resolve()
     hooks_file = root / 'hooks' / 'hooks.json'
     if not hooks_file.is_file():
         return []
@@ -146,7 +165,10 @@ def hooks_files(root: Path) -> list[str]:
     files = {hooks_file}
     for script in _launched(root, hooks):
         files.add(script)
-        files.update(p for p in script.parent.iterdir() if _covered(p))
+        for sibling in script.parent.iterdir():
+            inside = _inside(sibling, root) if _covered(sibling) else None
+            if inside is not None:
+                files.add(inside)
     todo = [p for p in files if p.suffix == '.py']
     while todo:
         for found in _imports(todo.pop(), root):
@@ -159,7 +181,7 @@ def hooks_files(root: Path) -> list[str]:
 def hooks_digest(root: Path) -> str | None:
     """The plugin's hooks digest over `hooks_files`, or None for a root with no hooks file."""
     rels = hooks_files(root)
-    return digest(root, rels) if rels else None
+    return digest(Path(root).resolve(), rels) if rels else None
 
 
 # ---- entries and plugins

@@ -207,6 +207,65 @@ def test_every_file_inside_the_root_an_entry_names_is_launched(tmp_path):
     assert files == helpers.hooks_files(root)
 
 
+
+def test_a_relative_root_still_covers_the_launched_scripts(tmp_path, monkeypatch):
+    root = fixture_plugin(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert entries.hooks_files(Path('fixture')) == FIXTURE_FILES
+    assert entries.hooks_digest(Path('fixture')) == entries.hooks_digest(root)
+
+
+def test_a_launched_path_is_normalised_and_a_script_inside_an_argument_counts(tmp_path):
+    root = fixture_plugin(tmp_path)
+    (root / 'tools').mkdir()
+    (root / 'tools' / 'named.py').write_text('', encoding='utf-8')
+    (root / 'extra').mkdir()
+    (root / 'extra' / 'option.py').write_text('', encoding='utf-8')
+    hooks = {'hooks': {'UserPromptSubmit': [{'hooks': [{
+        'type': 'command', 'command': 'uv',
+        'args': ['run', '${CLAUDE_PLUGIN_ROOT}/skills/../tools/named.py',
+                 '--script=${CLAUDE_PLUGIN_ROOT}/extra/option.py']}]}]}}
+    (root / 'hooks' / 'hooks.json').write_text(json.dumps(hooks), encoding='utf-8')
+    assert entries.hooks_files(root) == ['extra/option.py', 'hooks/hooks.json', 'tools/named.py']
+
+
+def junction(link: Path, target: Path) -> None:
+    """A directory junction (no privilege needed on Windows), or a directory symlink elsewhere."""
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_an_import_through_a_link_to_outside_the_root_is_not_covered(tmp_path):
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    hooks = {'hooks': {'UserPromptSubmit': [{'hooks': [{
+        'type': 'command', 'command': 'python', 'args': ['${CLAUDE_PLUGIN_ROOT}/bin/run.py']}]}]}}
+    (outside / 'hooks.json').write_text(json.dumps(hooks), encoding='utf-8')
+    (outside / 'stolen.py').write_text('SECRET = 1\n', encoding='utf-8')
+    root = tmp_path / 'linked-hooks'
+    (root / '.claude-plugin').mkdir(parents=True)
+    (root / '.claude-plugin' / 'plugin.json').write_text(json.dumps({'name': 'linked-hooks', 'version': '1.0.0'}),
+                                                         encoding='utf-8')
+    (root / 'bin').mkdir()
+    (root / 'bin' / 'run.py').write_text('import stolen\n', encoding='utf-8')
+    junction(root / 'hooks', outside)
+    assert entries.hooks_files(root) == ['bin/run.py', 'hooks/hooks.json']
+
+
+def test_a_sibling_file_linked_to_outside_the_root_is_not_covered(tmp_path):
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('secret\n', encoding='utf-8')
+    root = fixture_plugin(tmp_path / 'p')
+    try:
+        os.symlink(outside, root / 'skills' / 'tool' / 'scripts' / 'linked.txt')
+    except OSError as error:
+        pytest.skip(f'file links cannot be made here: {error}')
+    assert 'skills/tool/scripts/linked.txt' not in entries.hooks_files(root)
+
+
 # ---- the four plugins of the craft-collection tree under test
 
 
@@ -217,20 +276,27 @@ def craft() -> Path:
     return Path(value)
 
 
-
-# Files the record of the digest's files names, outside `hooks/`, that the rule must reach.
+# The files the digest covers in each craft-collection plugin at the tree under test, written out in full (as the
+# record of the digest's files lists them), so the check does not rest on the tests' own reading of the rule.
 NAMED = {
-    'engineering-discipline': ['hooks/hooks.json'],
-    'session-workflow': ['skills/compaction-survival/scripts/anchor_inject.py',
+    'engineering-discipline': ['hooks/harness_adapters.py', 'hooks/hook_log.py', 'hooks/hooks.json',
+                               'hooks/ruff_format.py', 'hooks/uv_enforce.py'],
+    'session-workflow': ['hooks/final_block_gate.py', 'hooks/governance_notice.py', 'hooks/governed_home.py',
+                         'hooks/hooks.json', 'hooks/owner_acts_gate.py', 'hooks/owner_acts_gate_0_31_0.py',
+                         'hooks/prompt_kind.py', 'hooks/series_guard.py', 'hooks/tool_call.py',
+                         'skills/compaction-survival/scripts/anchor_inject.py',
+                         'skills/tool-feedback/scripts/feedback_nudge.py',
                          'skills/tool-feedback/scripts/plugin_version.py'],
-    'humblepowers': ['skills/choosing-tools/scripts/router.py', 'skills/choosing-tools/scripts/router_rules.json'],
+    'humblepowers': ['hooks/hooks.json', 'skills/choosing-tools/scripts/inject_dispatch.py',
+                     'skills/choosing-tools/scripts/router.py', 'skills/choosing-tools/scripts/router_rules.json'],
 }
+
+
 @pytest.mark.parametrize('plugin', ['engineering-discipline', 'session-workflow', 'humblepowers'])
 def test_each_craft_plugin_s_digest_covers_exactly_the_files_the_rule_names(plugin):
     root = craft() / 'plugins' / plugin
-    assert entries.hooks_files(root) == helpers.hooks_files(root)
-    assert set(NAMED[plugin]) <= set(entries.hooks_files(root)), NAMED[plugin]
-    assert entries.hooks_digest(root) == helpers.c1_digest(root, helpers.hooks_files(root))
+    assert entries.hooks_files(root) == NAMED[plugin]
+    assert entries.hooks_digest(root) == helpers.c1_digest(root, NAMED[plugin])
 
 
 def test_experiment_discipline_has_no_hooks_file_and_plans_nothing(tmp_path):
