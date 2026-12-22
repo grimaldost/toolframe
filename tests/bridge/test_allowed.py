@@ -13,8 +13,13 @@ import pytest
 
 from tests.bridge.helpers import BRIDGE, REPO, c1_digest, python, write_list
 
-ADAPTER = ['runner.py', 'payload.py', 'entries.py', 'shell_rule.py', 'canary.py', 'tables/opencode.toml',
-           'opencode/index.js']
+ADAPTER = ['runner.py', 'bridge_plan.py', 'datafolder.py', 'entries.py', 'payload.py', 'shell_rule.py', 'canary.py',
+           'status.py', 'events/__init__.py', 'events/shared.py', 'events/pre.py', 'events/post.py', 'events/prompt.py',
+           'events/session_start.py', 'events/stop.py', 'events/batch.py', 'tables/opencode.toml',
+           'opencode/index.js', 'opencode/content.js', 'opencode/lib/runner_call.js', 'opencode/lib/roots.js',
+           'opencode/lib/launch.js', 'opencode/events/pre.js', 'opencode/events/post.js', 'opencode/events/prompt.js',
+           'opencode/events/session.js', 'opencode/events/idle.js', 'opencode/events/context.js',
+           'opencode/events/batch.js']
 CRAFT = 'a' * 40
 
 
@@ -72,6 +77,7 @@ class Fixture:
         return self
 
 
+@pytest.mark.committed_list
 def test_the_committed_list_checks_0():
     done = subprocess.run([python(), '-B', '-m', 'toolframe.bridge.allowed', '--check'], cwd=REPO,
                           capture_output=True, text=True, encoding='utf-8', timeout=60)

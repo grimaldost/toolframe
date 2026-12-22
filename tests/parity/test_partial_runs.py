@@ -8,7 +8,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tests.parity.conftest import BRIDGE, run_parity, run_parity_patched
+
+pytestmark = pytest.mark.committed_list
 
 PLUGINS = ('engineering-discipline', 'session-workflow')
 

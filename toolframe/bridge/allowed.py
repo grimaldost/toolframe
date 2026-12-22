@@ -21,20 +21,36 @@ With no row it prints that the list is empty and exits 0.
 
 The adapter digest is taken by the hooks digest's rule (each file's path relative to this folder, a NUL byte, its
 bytes with CRLF read as LF, a NUL byte, in path order) over every file that shapes a payload or a decision:
-`ADAPTER_FILES`.
+`ADAPTER_FILES`, listed by hand. They are every Python module the runner loads (its imports, absolute and relative,
+followed through this folder), the tables it reads (`DATA_FILES`), and every JavaScript module the plugin's
+`opencode/index.js` loads (its relative ES module imports, followed through `opencode/`). `loaded_files` reads that
+set from the code and `module_graph_problems` names a loaded file the list lacks and a listed file nothing loads.
 """
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ADAPTER_FILES = ('runner.py', 'payload.py', 'entries.py', 'shell_rule.py', 'canary.py', 'tables/opencode.toml',
-                 'opencode/index.js')
+ADAPTER_FILES = (
+    'runner.py', 'bridge_plan.py', 'datafolder.py', 'entries.py', 'payload.py', 'shell_rule.py', 'canary.py',
+    'status.py', 'events/__init__.py', 'events/shared.py', 'events/pre.py', 'events/post.py', 'events/prompt.py',
+    'events/session_start.py', 'events/stop.py', 'events/batch.py', 'tables/opencode.toml',
+    'opencode/index.js', 'opencode/content.js', 'opencode/lib/runner_call.js', 'opencode/lib/roots.js',
+    'opencode/lib/launch.js', 'opencode/events/pre.js', 'opencode/events/post.js', 'opencode/events/prompt.js',
+    'opencode/events/session.js', 'opencode/events/idle.js', 'opencode/events/context.js',
+    'opencode/events/batch.js',
+)
+# Files the runner reads that no import names.
+DATA_FILES = ('tables/opencode.toml',)
+JS_IMPORT = re.compile(r'''(?:^|[\s;])(?:import|export)\s(?:[^'";]*?\sfrom\s)?\s*['"]([^'"]+)['"]'''
+                       r'''|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)''', re.MULTILINE)
 LIST = Path('allowed') / 'opencode.toml'
 TABLE = Path('tables') / 'opencode.toml'
 PARITY = Path('allowed') / 'parity'
@@ -61,6 +77,86 @@ def adapter_digest(folder: Path = HERE) -> str | None:
     if any(not (folder / name).is_file() for name in ADAPTER_FILES):
         return None
     return _entries(folder).digest(folder, list(ADAPTER_FILES))
+
+
+def _resolve(base: Path, parts: list[str]) -> tuple[list[Path], Path | None]:
+    """The files that importing the dotted `parts` from the folder `base` loads (each package's `__init__.py` on the
+    way, and the module), and the package folder the last part names, or None when it names a module or nothing."""
+    found, here = [], base
+    for part in parts:
+        package, module = here / part / '__init__.py', here / f'{part}.py'
+        if package.is_file():
+            found.append(package)
+            here = here / part
+        else:
+            if module.is_file():
+                found.append(module)
+            return found, None
+    return found, here
+
+
+def _python_imports(folder: Path, path: Path) -> list[Path]:
+    """The bridge folder's files that `path` imports, anywhere in its tree: absolute imports resolve against the
+    bridge folder, which the runner puts first on its path, and relative ones against the importing package."""
+    found: list[Path] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found += _resolve(folder, alias.name.split('.'))[0]
+        elif isinstance(node, ast.ImportFrom):
+            base = folder
+            if node.level:
+                base = path.parent
+                for _ in range(node.level - 1):
+                    base = base.parent
+            parts = node.module.split('.') if node.module else []
+            files, package = _resolve(base, parts) if parts else ([], base)
+            found += files
+            if package is not None:
+                for alias in node.names:
+                    found += _resolve(package, [alias.name])[0]
+    return [p.resolve() for p in found if folder in p.resolve().parents]
+
+
+def _js_imports(folder: Path, path: Path) -> list[Path]:
+    found = []
+    for match in JS_IMPORT.finditer(path.read_text(encoding='utf-8')):
+        spec = match.group(1) or match.group(2)
+        if spec.startswith(('./', '../')):
+            target = (path.parent / spec).resolve()
+            if (folder / 'opencode') in target.parents and target.is_file():
+                found.append(target)
+    return found
+
+
+def loaded_files(folder: Path = HERE) -> list[str]:
+    """The files the runner and the plugin load, read from the code: `runner.py` and the Python modules it imports
+    from the bridge folder, transitively; `DATA_FILES`; `opencode/index.js` and the JavaScript modules it imports
+    from `opencode/`, transitively. Sorted POSIX paths relative to the bridge folder."""
+    folder = Path(folder).resolve()
+    seen: set[Path] = set()
+    for start, reader in ((folder / 'runner.py', _python_imports), (folder / 'opencode' / 'index.js', _js_imports)):
+        if not start.is_file():
+            continue
+        todo = [start]
+        while todo:
+            path = todo.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            todo += reader(folder, path)
+    seen |= {folder / name for name in DATA_FILES if (folder / name).is_file()}
+    return sorted(path.relative_to(folder).as_posix() for path in seen)
+
+
+def module_graph_problems(folder: Path = HERE, listed: tuple = ADAPTER_FILES) -> list[str]:
+    """A file the runner or the plugin loads that `ADAPTER_FILES` does not list, and a listed file nothing loads."""
+    loaded = set(loaded_files(folder))
+    problems = [f'{name} is loaded by the runner or the plugin and is not in ADAPTER_FILES'
+                for name in sorted(loaded - set(listed))]
+    problems += [f'{name} is in ADAPTER_FILES and nothing the runner or the plugin loads imports it'
+                 for name in sorted(set(listed) - loaded)]
+    return problems
 
 
 def _table_problems(where: str, name: str, row: dict, record: dict, table_rows: dict) -> list[str]:
