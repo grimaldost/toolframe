@@ -230,9 +230,10 @@ fed to a shell, `trap`, and the like) and reads their bodies in their own dialec
 `--%` hands the rest of the line to the native program as cmd-style arguments. Variables are read by value, from
 the session's environment or a literal assignment earlier in the same command; a value it cannot read is refused
 where it names a write target, a reading program's operand or a refspec. `cd` moves the working folder it judges
-against (cmd takes the rest of the line as one folder); after a `cd` it cannot read, with more than one operand, or
-into a folder that is not there and that the call does not create, every later command but a plain `echo` is
-refused. A git fact a rule needs (the branch, the push configuration, what a push changes, the hooks folder, the
+against (cmd takes the rest of the line as one folder, and stays put when it is not there); after a `cd` it cannot
+read or with more than one operand, every later command but a plain `echo` is refused; after a `cd` into a folder
+that is not there and that the call does not create, what follows `&&` is judged in that folder (it never runs)
+and what follows the chain is refused the same way. A git fact a rule needs (the branch, the push configuration, what a push changes, the hooks folder, the
 staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
 `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
 other `/X` is under Git's install folder; PowerShell and cmd resolve `/c/...` against the drive root, `C:\c\...`.

@@ -248,6 +248,7 @@ class Repos:
         self.environ.pop('LC_ALL', None)
         self.environ.update(LC_MESSAGES='C', LANGUAGE='C')
         self.cache: dict = {}
+        self.refusals: set = set()  # reads git answered with an error exit, not a timeout
 
     def git(self, folder: str, *args: str, configs: tuple = (), absent: tuple = ()) -> str | None:
         key = (folder, configs, args)
@@ -267,6 +268,7 @@ class Repos:
                 answer = None
             else:
                 answer = UNREAD
+                self.refusals.add(key)
         except (OSError, subprocess.SubprocessError):
             answer = UNREAD
         self.cache[key] = answer
@@ -298,6 +300,13 @@ class Repos:
             key, _, value = item.partition('\n')
             found.setdefault(key.lower(), []).append(value)
         return found
+
+    def config_breaks_git(self, folder, configs: tuple) -> bool:
+        """Whether git refuses the call's own `-c` options (a relative `include.path`, say), so the call never runs:
+        the configuration read with them failed with an error exit, and without them it reads."""
+        if not configs or (folder, configs, ('config', '--list', '-z')) not in self.refusals:
+            return False
+        return not unread(self.config(folder, ()))
 
     def get(self, folder, key: str, configs: tuple = ()) -> str | None:
         found = self.config(folder, configs)

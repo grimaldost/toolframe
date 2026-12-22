@@ -174,12 +174,13 @@ class State:
         self.stack: list[str | None] = []
         self.drives: dict[str, str] = {}
         self.fresh = 0
+        self.failing = False  # a `cd` into a folder that is not there: only what follows `&&` stays in it
 
     def copy(self) -> State:
         other = State(self.ctx, self.reading, self.cwd)
         other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
-        other.drives, other.fresh = dict(self.drives), self.fresh
+        other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
         return other
 
     def environ(self, name: str) -> tuple[bool, str | None]:
@@ -224,9 +225,10 @@ class State:
         if dialect == 'bash':
             self.shell[name] = value
 
-    def move(self, folder: str | None) -> None:
+    def move(self, folder: str | None, failing: bool = False) -> None:
         self.oldcwd = self.cwd
         self.cwd = folder
+        self.failing = failing
 
 
 class Reader:
@@ -411,6 +413,9 @@ class Reader:
         pipelines: dict = {}
         scopes: list[State] = []
         for simple in script.commands:
+            if st.failing and simple.after != '&&' and simple.stage == 0:
+                # the failed `cd`'s `&&` chain has ended: what follows runs where the call was, which is not known
+                st.move(None)
             if simple.scope > 0:
                 for _ in range(simple.scope):
                     scopes.append(st)
@@ -995,7 +1000,10 @@ class Reader:
                     ntpath.normcase(ntpath.normpath(folder)) not in self.created:
                 if dialect == 'cmd':
                     return  # cmd's `cd` into a folder that is not there fails and stays put (measured)
-                folder = None  # a folder that is not there: the `cd` fails, and where the call is, is not known
+                # a folder that is not there: the `cd` fails; what follows `&&` never runs, so it is judged in that
+                # folder, and after the chain where the call is, is not known
+                st.move(folder, failing=True)
+                return
             st.move(folder)
             return
         if name in ('popd', 'pop-location'):

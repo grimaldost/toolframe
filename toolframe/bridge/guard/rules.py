@@ -554,6 +554,8 @@ class Judge:
                 refspecs[k + 1] = f'refs/tags/{refspecs[k + 1]}' if refspecs[k + 1] else None
         refspecs = [r for r in refspecs if r != 'tag']
         if unread(repos.config(folder, configs)):
+            if repos.config_breaks_git(folder, configs):
+                return  # git refuses the call's own `-c` options, so the push never runs
             # the push configuration cannot be read, so where the push lands cannot be told
             self.refuse('owner-merge')
             return

@@ -989,6 +989,22 @@ def test_a_cd_that_cannot_land_leaves_the_working_folder_unknown(layout, command
     assert 'protected-folders' in dict(layout.judge(layout.fill(command), launched=shell is None, shell=shell))
 
 
+@pytest.mark.parametrize('command', ['cd sub-missing && git status', 'cd sub-missing && git status && ls'])
+def test_what_follows_a_failed_cd_by_and_never_runs_and_passes(layout, command):
+    assert layout.judge(command) == []
+    assert layout.judge(command, launched=True) == []
+
+
+def test_a_cd_that_fails_leaves_what_follows_its_chain_unknown(layout):
+    assert 'protected-folders' in dict(layout.judge('cd sub-missing && git status; rm -rf y', launched=True))
+    assert 'protected-folders' in dict(layout.judge('cd sub-missing || rm -rf y', launched=True))
+
+
+def test_a_push_whose_own_config_option_breaks_git_names_only_its_rule(layout):
+    for command in ('git -c include.path=extra.cfg push origin feature', 'git -c include.path=extra.cfg push'):
+        assert dict(layout.judge(command)).keys() == {'owner-credential'}, command
+
+
 def test_a_cd_into_a_folder_the_call_creates_passes(layout):
     assert layout.judge('mkdir -p out-new && cd out-new && touch x', launched=True) == []
 

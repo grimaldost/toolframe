@@ -73,6 +73,7 @@ class Simple:
     nonliteral: list[str] = field(default_factory=list)  # names this statement assigns by a non-literal form
     scope: int = 0  # +1 opens a subshell before it, -1 closes one after it
     arith: str | None = None
+    after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
 
 
 @dataclass
@@ -519,6 +520,7 @@ def parse_bash(text: str) -> Script:
                 if value == ';;':
                     pass
                 finish(True)
+                current.after = value if value == '&&' else ''
                 skip_to_separator = False
             continue
         if skip_to_separator:
@@ -812,6 +814,7 @@ def parse_powershell(text: str) -> Script:
             continue
         if t.startswith(('&&', '||'), lexer.i):
             finish(True)
+            current.after = t[lexer.i:lexer.i + 2] if t.startswith('&&', lexer.i) else ''
             lexer.i += 2
             continue
         if c in '\n;':
@@ -1015,6 +1018,7 @@ def parse_cmd(text: str) -> Script:
             continue
         if text.startswith(('&&', '||'), i):
             finish(True)
+            current.after = '&&' if text.startswith('&&', i) else ''
             i += 2
             continue
         if c in '\n&()':
