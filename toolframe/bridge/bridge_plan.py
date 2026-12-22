@@ -7,9 +7,16 @@ table.
 - `build_plan` reads the roots, their versions and hooks digests, the list and the type table, and answers with the
   entries that will run per event and type, the watched types, the known tools of the running opencode version, the
   losses (every entry of a plugin with no row, of a version with no row, or not on the list, and a listed entry of
-  an event the adapter does not carry yet) and the refusals (the types watched by a listed plugin whose digest
+  an event the adapter does not carry) and the refusals (the types watched by a listed plugin whose digest
   differs). A plugin root with no hooks file has no entries: with no row for its name and version the plan writes
   nothing for it; with rows, its digest reads `no hooks file` and the types those rows watch are refused.
+
+- Which planned entries a call runs (`chosen`): PreToolUse and PostToolUse entries by the call's type;
+  UserPromptSubmit, Stop and PostToolBatch entries by their event alone, since their rows write `types = []`;
+  SessionStart entries by their event and the session start's source, an entry running when the source is one of
+  its matcher's alternatives (`compact|resume|clear|startup`) or its matcher is empty or `*`.
+- A UserPromptSubmit row's `marks_session` (true or absent) says whether the entry's failure leaves the session's
+  prompt mark: only such an entry's state is read by a listed PreToolUse entry.
 
 Standard library only; imported by the runner's modules as a sibling module.
 """
@@ -17,6 +24,7 @@ Standard library only; imported by the runner's modules as a sibling module.
 from __future__ import annotations
 
 import json
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +34,9 @@ import entries
 HERE = Path(__file__).resolve().parent
 TABLE = HERE / 'tables' / 'opencode.toml'
 # The events whose entries the adapter runs; a listed entry of any other event is written as a loss.
-CARRIED = ('PreToolUse', 'PostToolUse', 'UserPromptSubmit')
+CARRIED = ('PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'Stop', 'PostToolBatch')
+# The events whose entries a call picks by event alone (and SessionStart's by source), never by type.
+BY_EVENT = ('UserPromptSubmit', 'SessionStart', 'Stop', 'PostToolBatch')
 
 
 def load_options(path: str) -> dict:
@@ -73,6 +83,26 @@ class Runnable:
     plugin: entries.Plugin
     types: list
     timeout_s: float
+    marks_session: bool = False
+
+
+def source_matches(matcher: object, source: object) -> bool:
+    """Whether a SessionStart entry's matcher takes the session start's source."""
+    if not isinstance(matcher, str) or matcher.strip() in ('', '*'):
+        return True
+    return isinstance(source, str) and source in [part.strip() for part in matcher.split('|')]
+
+
+def picks(event: str, matcher: object, types: list, event_name: str, kind: str | None,
+          source: str | None = None) -> bool:
+    """Whether an entry of `event`, with its matcher and its row's types, runs for a call of `event_name`."""
+    if event != event_name:
+        return False
+    if event_name == 'SessionStart':
+        return source_matches(matcher, source)
+    if event_name in BY_EVENT:
+        return True
+    return kind is not None and kind in types
 
 
 @dataclass
@@ -86,6 +116,7 @@ class Plan:
     losses: list = field(default_factory=list)
     refusals: list = field(default_factory=list)
     unrun: list = field(default_factory=list)  # (event, types) of listed rows that do not run: digest differs
+    unrun_rows: list = field(default_factory=list)  # the same rows whole
     tests: dict = field(default_factory=dict)
 
     @property
@@ -114,6 +145,15 @@ class Plan:
         spec = self.typed.get(tool) if isinstance(tool, str) else None
         return spec.get('profile') if spec else None
 
+    def chosen(self, event_name: str, kind: str | None, source: str | None = None) -> list:
+        """The planned entries a call of `event_name` runs (see the module's docstring)."""
+        return [r for r in self.runnable if picks(r.entry.event, r.entry.matcher, r.types, event_name, kind, source)]
+
+    def unrun_for(self, event_name: str, kind: str | None, source: str | None = None) -> list:
+        """The listed rows of `event_name` that would have run for this call but do not (their digest differs)."""
+        return [row for row in self.unrun_rows
+                if picks(row['event'], row.get('matcher', ''), row['types'], event_name, kind, source)]
+
     def answer(self) -> dict:
         return {
             'ok': self.ok,
@@ -129,6 +169,17 @@ class Plan:
             'test_options': self.tests,
             **({'error': self.error} if not self.ok else {}),
         }
+
+
+def jobs_of(chosen: list, data: Path, body: dict, cwd: object) -> list[dict]:
+    """The runner's jobs (the keyword arguments of `entries.run_entry`) for the chosen entries of one call: the
+    payload on stdin, the runner's environment, the agent folder as the working folder when it exists, and each
+    plugin's data folder under `<data_folder>/plugins/`."""
+    text = json.dumps(body).encode('utf-8')
+    env = dict(os.environ)
+    process_cwd = cwd if isinstance(cwd, str) and Path(cwd).is_dir() else None
+    return [{'entry': r.entry, 'root': r.plugin.root, 'data': Path(data) / 'plugins' / r.plugin.name, 'payload': text,
+             'env': env, 'cwd': process_cwd, 'timeout_s': r.timeout_s} for r in chosen]
 
 
 def entry_timeout(entry: entries.Entry, tests: dict) -> float:
@@ -150,6 +201,7 @@ def refuse(plan: Plan, plugin: entries.Plugin, listed: list[dict], listed_digest
                           'listed_digest': listed_digest, 'types': types})
     if not control:
         plan.unrun += [(row['event'], list(row['types'])) for row in listed]
+        plan.unrun_rows += [dict(row) for row in listed]
 
 
 def build_plan(options: dict, version: object, version_source: object) -> Plan:
@@ -195,5 +247,6 @@ def build_plan(options: dict, version: object, version_source: object) -> Plan:
             elif entry.event not in CARRIED:
                 lose(entry, f'the adapter does not run {entry.event} entries yet')
             elif not differs or control:
-                plan.runnable.append(Runnable(entry, plugin, list(row['types']), entry_timeout(entry, tests)))
+                plan.runnable.append(Runnable(entry, plugin, list(row['types']), entry_timeout(entry, tests),
+                                              row.get('marks_session') is True))
     return plan

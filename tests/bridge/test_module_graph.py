@@ -58,9 +58,11 @@ def test_a_listed_module_nothing_loads_is_named(tmp_path):
     folder = copy(tmp_path)
     plugin = folder / 'opencode' / 'index.js'
     text = plugin.read_text(encoding='utf-8')
-    plugin.write_text(text.replace('import { onIdle } from "./events/idle.js";\n', ''), encoding='utf-8')
+    # The context hook's module is the one only the plugin's entry file imports (the prompt module imports the idle
+    # module).
+    plugin.write_text(text.replace('import { onContext } from "./events/context.js";\n', ''), encoding='utf-8')
     assert allowed.module_graph_problems(folder) == [
-        'opencode/events/idle.js is in ADAPTER_FILES and nothing the runner or the plugin loads imports it']
+        'opencode/events/context.js is in ADAPTER_FILES and nothing the runner or the plugin loads imports it']
 
 
 def test_a_standard_library_import_is_not_a_bridge_file(tmp_path):

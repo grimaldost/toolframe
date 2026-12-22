@@ -13,7 +13,12 @@
 // number under its key until its `execute.after` takes it (`events/post.js`), in order for repeated pairs, and a
 // refused call, which gets no `execute.after`, gives it back at once. The runner's envelope carries the number as
 // `call_seq`, which the runner's log lines name, so a `post` line pairs with its `pre` line.
+//
+// Every call's `execute.before`, with its number, is handed to `events/batch.js` for its step's PostToolBatch, and a
+// call refused here is handed on with the refusal text the model receives, since a refused call gets no
+// `execute.after` and still joins its step's batch.
 import { TAG, isObject, text } from "../lib/runner_call.js";
+import { noteBefore, noteRefused } from "./batch.js";
 
 // The key of a call's state: its id and its tool name.
 export const callKey = (event) => JSON.stringify([event?.id ?? null, event?.tool ?? null]);
@@ -40,10 +45,13 @@ const giveBack = (bridge, event, seq) => {
 
 export const onExecuteBefore = async (bridge, event) => {
   const seq = (callState(bridge).counter += 1);
+  await bridge.ready;
+  noteBefore(bridge, event, seq);
   try {
     await judge(bridge, event, seq);
   } catch (error) {
     giveBack(bridge, event, seq);
+    noteRefused(bridge, event, seq, text(error));
     throw error;
   }
 };

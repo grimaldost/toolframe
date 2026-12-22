@@ -937,7 +937,9 @@ def test_the_prompt_envelope_carries_the_event_as_given(fake):
     event = helpers.prompt_event('"quoted"', session='ses_root')
     fake.run([prompt(event)])
     (envelope,) = fake.envelopes('prompt')
-    assert envelope == expected_envelope(event, fake, root='ses_root', lookup='not-needed')
+    # A prompt the plugin did not send itself is the harness's.
+    assert envelope == {**expected_envelope(event, fake, root='ses_root', lookup='not-needed'),
+                        'prompt_origin': 'harness'}
 
 
 def test_a_child_session_s_prompt_is_not_sent(home):
@@ -1315,7 +1317,7 @@ def test_the_readme_marks_every_loss_of_harness_kit_s_contract_once():
 
 
 @pytest.mark.parametrize('phrase', [
-    '`!`', 'execute.before', "session-workflow's other hooks", 'file arm', 'governed home', 'PostToolBatch', 'Stop',
+    '`!`', 'execute.before', 'PreCompact, SubagentStop', 'file arm', 'governed home', 'PostToolBatch', 'Stop',
     'cmd', 'Code Mode', 'series record', 'not on the list', 'is_owner_typed',
     "subagent's own session id", 'plugin version', 'type table',
 ])

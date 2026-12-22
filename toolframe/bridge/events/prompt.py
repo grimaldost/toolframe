@@ -1,5 +1,12 @@
-"""`prompt`: run the listed UserPromptSubmit entries and report their endings. The session's mark is written before
-the entries run and cleared only when every listed UserPromptSubmit entry ended 0; a malformed envelope leaves it.
+"""`prompt`: run the listed UserPromptSubmit entries and report their endings, with the context each hands on, which
+the plugin appends to the prompt's text. The session's mark is written before the entries run and cleared only when
+every listed entry whose row carries `marks_session` ended 0 (an entry whose recorded state a listed PreToolUse entry
+reads); any other entry's failure is logged and refuses nothing. A malformed envelope leaves the mark.
+
+The envelope may name the prompt's origin (`prompt_origin`: `harness`, `command` or `adapter`, as the plugin read it
+from the prompts it sent) and, for a command's expansion, the command line the person wrote (`command_line`), which
+the payload's `prompt` carries in place of the expanded text. The log line keeps each context by its length and
+SHA-256.
 """
 
 from __future__ import annotations
@@ -34,16 +41,18 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
     cause = f'the plan failed: {plan.error}'
     if plan.ok:
         body = payload.user_prompt_submit(envelope, adapter=datafolder.read_adapter(data))
-        endings = entries.run_all(shared.jobs_for(plan, 'UserPromptSubmit', None, data, body,
-                                                  envelope.get('agent_folder')))
-        unrun = shared.unrun_listed(plan, 'UserPromptSubmit', None)
-        clean = all(e['exit_code'] == 0 for e in endings) and not unrun
-        failed = [f'{e["entry"]} {e["reason"] or e["ending"]}' for e in endings if e['exit_code'] != 0]
+        chosen = plan.chosen('UserPromptSubmit', None)
+        endings = entries.run_all(bridge_plan.jobs_of(chosen, data, body, envelope.get('agent_folder')))
+        marking = {r.entry.id for r in chosen if r.marks_session}
+        unrun = [row for row in plan.unrun_for('UserPromptSubmit', None) if row.get('marks_session') is True]
+        failed = [f'{e["entry"]} {e["reason"] or e["ending"]}' for e in endings
+                  if e['exit_code'] != 0 and e['entry'] in marking]
+        clean = not failed and not unrun
         cause = '; '.join(failed + (['a listed plugin whose digest differs did not run'] if unrun else []))
     if clean:
         datafolder.mark_path(data, root_id).unlink(missing_ok=True)  # an id that names no mark returned above
     else:
         datafolder.write_mark(data, root_id, cause)
     datafolder.append_log(data, shared.log_line(plan, 'prompt', envelope, call_id=event.get('messageID'),
-                                                endings=endings))
+                                                endings=entries.logged(endings)))
     return {'entries': endings, 'clean': clean}
