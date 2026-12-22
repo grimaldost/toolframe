@@ -29,23 +29,28 @@ adapter's README and in the section "What the launcher does not hold" below.
    roots bound working folders and roots; the rendered home may lie outside them, never inside one) and a
    `SESSION_WORKFLOW_GOVERNED_HOME` the launcher
    is given under them too; in `real`, the working folder under a root and under no forbidden root, inside a git work
-   tree too, and the home outside every root and under no forbidden root, protected path or owner secret.
+   tree too, and the home outside every root and under no forbidden root, protected path, owner secret or second
+   Claude home.
 4. Refuses a project configuration (`opencode.json`, `opencode.jsonc`, or a `.opencode` folder) in the working folder
    or any folder above it, since a project configuration is merged over the rendered one.
-5. In `real`, refuses a protected path inside a root, a root under a protected path, a forbidden root inside a root
-   (`grep` and `glob` are not denied there by folder; an owner secret inside a root, such as a `.env` file, is
-   accepted), the relay's state folder inside a root,
-   plugin roots or the installation under a forbidden root or an owner secret, a root under an owner secret, a
+5. In `real`, refuses a protected path inside a root, a root under a protected path, a forbidden root, a default
+   owner secret (`~/.claude`, `~/.claude.json`, `~/.ssh`, `~/.git-credentials`, `~/.docker`, the `gh` folder) or a
+   second Claude home named by `CLAUDE_CONFIG_DIR` inside a root (`grep` and `glob` are not denied there by folder;
+   an owner secret the policy lists, such as a `.env` file, is accepted inside a root), the relay's state folder
+   inside a root, plugin roots or the installation under a forbidden root, an owner secret or a second Claude home,
+   a root under an owner secret or a second Claude home, a
    `feedback_targets_file` outside the roots, and `token` or `owner` with a `hosts` entry that is not a loopback
    host. A policy key outside the profile's fields or the relay table's is refused in both profiles.
 6. Requires the plugin roots under one parent folder (so humblepowers' router finds its sibling plugins), refuses a
    symbolic link, junction or other reparse point under a plugin root or the bridge folder, then removes every
    `__pycache__` folder there, never descending into a link.
 7. Renders the home under `<dir>`: `xdg/config/opencode/opencode.json` (the configuration and the adapter's plugin
-   entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file), `xdg/config/opencode/service.json`
-   (opencode's background-service settings, `{"disabled": true}`, with any registration an earlier session left
-   in `xdg/state/opencode/service.json` removed), `AGENTS.md` written empty at every start, `registries/` (copies
-   of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`), `db/opencode.db` (`OPENCODE_DB`, alone in
+   entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file, written empty at every start),
+   `xdg/config/opencode/service.json` (opencode's background-service settings, `{"disabled": true}`, with any
+   registration an earlier session left in `xdg/state/opencode/service.json` removed), each of the three unlinked
+   before it is written so a link left in the home is replaced, never written through; `registries/` (copies
+   of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`; a link or junction at `registries/`,
+   or earlier copies that cannot be cleared, refuse the start), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
    session's `TEMP`, `TMP` and `TMPDIR`.
 8. Checks every repository the session reaches (the start folder's and, in `real`, every one under the roots;
@@ -146,7 +151,7 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `forbidden_roots` | folders no session starts in or reads (list `Documents/` here) |
 | `boundary` | required; only `"same-user"` is built, any other value is refused |
 | `credential` | required: `"none"` (daily use), `"token"` or `"owner"` (the test path, loopback remotes only) |
-| `owner_secrets` | added to the defaults the read tools are denied: the whole `~/.claude` folder (and a second Claude home named by `CLAUDE_CONFIG_DIR`), denied to every read tool and to `external_directory`, `~/.claude.json`, `~/.ssh`, `~/.git-credentials`, `~/.docker`, the `gh` folder, the token file and the relay's key file; a secret may lie inside a root (a `.env` file), where `read` is denied and `grep` and `glob` are not (see "What the launcher does not hold") |
+| `owner_secrets` | added to the defaults the read tools are denied: the whole `~/.claude` folder (and a second Claude home named by `CLAUDE_CONFIG_DIR`), denied to every read tool and to `external_directory`, `~/.claude.json`, `~/.ssh`, `~/.git-credentials`, `~/.docker`, the `gh` folder, the token file and the relay's key file; a secret the policy lists may lie inside a root (a `.env` file), where `read` is denied and `grep` and `glob` are not (see "What the launcher does not hold"); a default secret or a second Claude home inside a root refuses the start |
 | `token_file` | for `"token"`: the file holding the token |
 | `git_global_config`, `git_system_config` | the global git file the rendered configuration includes; the system file `"owner"` uses (required for `"owner"`, so git never reads the machine's system file and its credential helper) |
 | `hosts` | hosts put in `NO_PROXY` (each remote's forge and its API host) |
@@ -165,7 +170,7 @@ owner secrets, reads under the forbidden roots and the owner secrets (and `.env`
 `git push` naming `main` or `master` by text. A path inside the session's folder is also rendered in the relative
 form opencode matches it by. Outside the roots, `grep` and `glob` are stopped by `external_directory`. The owner's
 `~/.claude` folder, and a second Claude home named by `CLAUDE_CONFIG_DIR`, are closed: denied to every read tool and
-to `external_directory`. Measured in a test home with a fake `~/.claude` and a fake second Claude home, each holding
+to `external_directory`, and refused inside a root, where `grep` and `glob` would reach them. Measured in a test home with a fake `~/.claude` and a fake second Claude home, each holding
 a fake `.credentials.json` with a marker: `read` of it, `grep` of the folder and of the file, and `glob` in the
 folder were all refused ("Permission denied: external_directory"), and the marker reached neither the model, nor
 opencode's output, nor the bridge log (record `a4-claude-home-closed`). At every start the launcher copies
@@ -226,8 +231,8 @@ Work in a real repository with a push credential waits for the separate-user wav
    the binary), `plugin_roots`, and the `[relay]` table with its upstream, endpoint, `key_file` and run, day and month
    ceilings. The policy says where the provider key is kept (`[relay].key_file`, a file outside the roots) and
    where the launcher finds the opencode binary (`opencode_bin`). Read the first item of "What the launcher does
-   not hold" before listing secrets: `grep` and `glob` reach any owner secret inside a root. Keep Claude Code's
-   files in `~/.claude` (closed to the session) and edit `feedback-targets.toml` and `model-mirrors.toml` there; the
+   not hold" before listing secrets: `grep` and `glob` reach any owner secret the policy lists inside a root. Keep
+   Claude Code's files in `~/.claude` (closed to the session) and edit `feedback-targets.toml` and `model-mirrors.toml` there; the
    session reads the copies made at its start.
 8. Launcher act: `python -m toolframe.launcher record-policy --policy <file>` records the policy's hash. Record it
    again after every change to the policy.
@@ -266,8 +271,8 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 - `grep` and `glob` inside the roots (measured): inside a folder that passes `external_directory`, a `grep` or a
   `glob` under a folder whose `grep` and `glob` are denied by path was not refused (it reached ripgrep): opencode keys
   their permission by the search, not by the folder. Outside the roots `external_directory` stops them (measured on
-  the closed `~/.claude`). The launcher therefore refuses a forbidden root inside a root. An owner secret inside a
-  root (a `.env` file) is accepted, as the policy allows: `read` of it is denied, and `grep` and `glob` can still
+  the closed `~/.claude`). The launcher therefore refuses a forbidden root, a default owner secret and a second
+  Claude home inside a root. An owner secret the policy lists inside a root (a `.env` file) is accepted: `read` of it is denied, and `grep` and `glob` can still
   read it. 2.2.5 has no `list` tool (measured: "No tool named list"), so its deny rules are inert.
 - Reads by shell programs: the rendered permissions reach the `read`, `grep`, `glob` and `list` tools only; a
   shell command (`cat`, `rg`, an interpreter) is judged by the guard rules where they read it, and the `skill` tool

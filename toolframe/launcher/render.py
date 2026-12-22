@@ -196,8 +196,17 @@ REGISTRY_VARIABLES = {'feedback-targets.toml': 'FEEDBACK_TARGETS_FILE', 'model-m
 
 def copy_registries(home: Home, facts: Facts) -> dict[str, Path]:
     """Copy the Claude Code registries the plugins read from the session's Claude home (else `~/.claude`) into the
-    home, fresh at every start; the variable each copy is named in. A registry the owner lacks is not copied."""
-    shutil.rmtree(home.registries, ignore_errors=True)
+    home, fresh at every start; the variable each copy is named in. A registry the owner lacks is not copied.
+
+    RegistriesError when `registries/` is a link or a junction, so the copies never land in the folder it names, and
+    when the earlier copies cannot be cleared."""
+    if home.registries.is_symlink() or home.registries.is_junction():
+        raise RegistriesError(f'{home.registries} is a link or a junction')
+    if home.registries.exists():
+        try:
+            shutil.rmtree(home.registries)
+        except OSError as exc:
+            raise RegistriesError(f'{home.registries} could not be cleared: {exc}') from exc
     home.registries.mkdir(parents=True, exist_ok=True)
     found: dict[str, Path] = {}
     for name, variable in REGISTRY_VARIABLES.items():
@@ -208,6 +217,10 @@ def copy_registries(home: Home, facts: Facts) -> dict[str, Path]:
             shutil.copyfile(source, copy)
             found[variable] = copy
     return found
+
+
+class RegistriesError(Exception):
+    """The home's `registries/` folder cannot be made fresh."""
 
 
 def claude_homes(facts: Facts) -> list[Path]:
@@ -222,11 +235,22 @@ def tree_norm(path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
+def default_owner_secrets(facts: Facts) -> list[Path]:
+    """The owner secrets every real policy carries, `~/` read from the owner's profile."""
+    home = facts.owner_profile
+    return [home / '.claude', home / '.claude.json', home / '.ssh', home / '.git-credentials', home / '.docker',
+            facts.gh_folder]
+
+
+def closed_owner_paths(facts: Facts) -> list[Path]:
+    """The default owner secrets and a second Claude home: paths no root may contain or lie under, since inside a
+    root grep and glob are keyed by the search, not by the folder."""
+    return [*default_owner_secrets(facts), *claude_homes(facts)[1:]]
+
+
 def owner_secrets(policy: Policy, facts: Facts) -> list[Path]:
     """The paths the read tools are denied: the policy's and the defaults, `~/` read from the owner's profile."""
-    home = facts.owner_profile
-    found = [home / '.claude', home / '.claude.json', home / '.ssh', home / '.git-credentials', home / '.docker',
-             facts.gh_folder, *policy.owner_secrets]
+    found = [*default_owner_secrets(facts), *policy.owner_secrets]
     if policy.token_file:
         found.append(policy.token_file)
     if policy.relay.key_file:
@@ -383,14 +407,22 @@ SERVICE_SETTINGS = '{\n  "disabled": true\n}\n'
 def write_service_settings(home: Home) -> Path:
     """opencode's service settings with the background service off, and no registration left in the state folder
     by an earlier session in the same home."""
-    home.service.write_text(SERVICE_SETTINGS, encoding='utf-8', newline='\n')
+    write_fresh(home.service, SERVICE_SETTINGS)
     home.service_registration.unlink(missing_ok=True)
     return home.service
 
 
-def write_config(path: Path, config: dict) -> None:
+def write_fresh(path: Path, text: str) -> None:
+    """Write `text` to a new file at `path`: whatever was there is unlinked first, so a hard link or a link left in
+    the home by an earlier session is replaced, never written through."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+    path.unlink(missing_ok=True)
+    with open(path, 'x', encoding='utf-8', newline='\n') as handle:
+        handle.write(text)
+
+
+def write_config(path: Path, config: dict) -> None:
+    write_fresh(path, json.dumps(config, indent=2) + '\n')
 
 
 # ---- git

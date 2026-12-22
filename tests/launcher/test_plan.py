@@ -724,6 +724,72 @@ def test_a_forbidden_root_inside_a_root_is_refused(s):
                workdir=s.tmp / 'daily')
 
 
+@pytest.mark.parametrize('name', ['.claude', '.claude.json', '.ssh', '.git-credentials', '.docker'])
+def test_a_default_owner_secret_inside_a_root_is_refused(s, name):
+    # Inside a root grep and glob are keyed by the search, not by the folder, so a default secret there would be
+    # searchable: the owner's profile as a root puts every default secret inside it.
+    daily = s.profile / 'daily'
+    daily.mkdir()
+    (s.profile / name).mkdir(exist_ok=True)
+    with pytest.raises(Refused, match='owner secret'):
+        s.plan(s.real_policy(roots=[str(s.profile)]), home=s.tmp / 'realhome', workdir=daily)
+
+
+def test_the_gh_folder_inside_a_root_is_refused(s):
+    daily = s.tmp / 'daily'
+    daily.mkdir(exist_ok=True)
+    s.environ['APPDATA'] = str(daily / 'roaming')
+    with pytest.raises(Refused, match='owner secret'):
+        s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=daily)
+
+
+@pytest.mark.parametrize('where', ['inside a root', 'containing a root', 'holding the home', 'holding a plugin root'])
+def test_a_second_claude_home_crossing_the_layout_is_refused(s, where):
+    daily = s.tmp / 'daily'
+    daily.mkdir(exist_ok=True)
+    home = s.tmp / 'realhome'
+    if where == 'inside a root':
+        claude = daily / 'claude-home'
+    elif where == 'containing a root':
+        claude = s.tmp
+    elif where == 'holding the home':
+        claude = s.tmp / 'claude-home'
+        home = claude / 'home'
+    else:
+        claude = s.plugins.parent
+    s.environ['CLAUDE_CONFIG_DIR'] = str(claude)
+    with pytest.raises(Refused):
+        s.plan(s.real_policy(), home=home, workdir=daily)
+
+
+@pytest.mark.parametrize('which', ['rules', 'service', 'config'])
+def test_a_hard_link_at_a_rendered_file_is_replaced_and_its_target_kept(s, which):
+    # A hard link left in the home by an earlier session must not let the render overwrite the file it links to.
+    found = s.plan(s.test_policy())
+    target = s.tmp / f'owner-file-{which}.txt'
+    target.write_text('owner content', encoding='utf-8')
+    path = {'rules': found.home.rules, 'service': found.home.service, 'config': found.home.config}[which]
+    path.unlink()
+    os.link(target, path)
+    s.plan(s.test_policy())
+    assert target.read_text(encoding='utf-8') == 'owner content'
+
+
+def test_a_link_at_the_registries_folder_refuses_the_start(s):
+    claude = s.profile / '.claude'
+    claude.mkdir()
+    (claude / 'feedback-targets.toml').write_text('# targets\n', encoding='utf-8')
+    elsewhere = s.tmp / 'elsewhere-target'
+    elsewhere.mkdir()
+    home = s.tmp / 'realhome'
+    (home).mkdir()
+    subprocess.run(['cmd', '/c', 'mklink', '/J', str(home / 'registries'), str(elsewhere)], check=True,
+                   capture_output=True)
+    with pytest.raises(Refused, match='registries'):
+        s.plan(s.real_policy(), home=home, workdir=s.tmp / 'daily')
+    assert not (elsewhere / 'feedback-targets.toml').exists()
+
+
 def test_an_owner_secret_inside_a_root_is_accepted_and_denied(s):
     # owner_secrets holds secrets inside the roots, such as .env files: accepted, and denied to the model's tools.
     secret = s.tmp / 'daily' / 'keys' / 'secret.pem'

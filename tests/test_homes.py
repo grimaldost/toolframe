@@ -138,6 +138,29 @@ def test_path_can_carry_node_s_folder_and_refuses_one_holding_a_harness(tmp_path
         homes.harness_path(shim, powershell=False, node=True, environ=environ)
 
 
+@pytest.mark.parametrize('tool,variable', [('git', 'LOCALAPPDATA'), ('git', 'USERPROFILE'), ('pwsh', 'LOCALAPPDATA'),
+                                           ('pwsh', 'USERPROFILE')])
+def test_path_refuses_a_git_or_pwsh_folder_under_the_user_s_profile_folders(tmp_path, tool, variable):
+    environ = fake_environ(tmp_path)
+    environ[variable] = str(tmp_path / 'tools')
+    with pytest.raises(homes.SetupError, match=variable):
+        homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ)
+
+
+def test_path_refuses_a_folder_it_cannot_list(tmp_path, monkeypatch):
+    environ = fake_environ(tmp_path)
+    real_iterdir = Path.iterdir
+
+    def broken(self):
+        if self.name == 'git':
+            raise PermissionError('scratch: cannot list')
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, 'iterdir', broken)
+    with pytest.raises(homes.SetupError, match='cannot be listed'):
+        homes.harness_path(tmp_path / 'shim', powershell=False, environ=environ)
+
+
 @pytest.mark.parametrize('variable', ['USERPROFILE', 'APPDATA', 'LOCALAPPDATA'])
 def test_path_refuses_a_node_folder_under_the_user_s_profile_folders(tmp_path, variable):
     environ = fake_environ(tmp_path)

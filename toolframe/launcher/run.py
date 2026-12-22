@@ -101,7 +101,7 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
         if tree.within(home_dir, root):
             raise Refused(f'the home {home_dir} lies inside the root {root}, where the session could change it')
     protected = render.protected_paths(pol)
-    guarded = [*pol.forbidden_roots, *protected, *_secrets(pol, facts)]
+    guarded = [*pol.forbidden_roots, *protected, *_secrets(pol, facts), *render.claude_homes(facts)[1:]]
     for path in guarded:
         if tree.within(home_dir, path):
             raise Refused(f'the home {home_dir} lies under {path}, a forbidden root, protected path or owner secret')
@@ -115,21 +115,27 @@ def check_real_layout(pol: Policy, facts: render.Facts) -> None:
                 raise Refused(f'the protected path {path} lies inside the root {root}')
             if tree.within(root, path):
                 raise Refused(f'the root {root} lies under the protected path {path}')
+    closed = render.closed_owner_paths(facts)
     for root in pol.roots:
-        # An owner secret may lie inside a root (a .env file); a forbidden root may not.
+        # A policy-listed owner secret may lie inside a root (a .env file); a forbidden root, a default owner secret
+        # and a second Claude home may not: inside a root grep and glob are not denied by folder.
+        for path in closed:
+            if tree.within(path, root):
+                raise Refused(f'the owner secret {path} lies inside the root {root}, where grep and glob are not '
+                              'denied by folder')
         for path in pol.forbidden_roots:
             if tree.within(path, root):
                 raise Refused(f'the forbidden root {path} lies inside the root {root}, where grep and glob are not '
                               'denied by folder')
         if pol.state_dir is not None and tree.within(pol.state_dir, root):
             raise Refused(f'the relay state folder {pol.state_dir} lies inside the root {root}')
-    guarded = [*pol.forbidden_roots, *render.owner_secrets(pol, facts)]
+    guarded = [*pol.forbidden_roots, *render.owner_secrets(pol, facts), *closed]
     for folder in [*pol.plugin_roots, INSTALLATION]:
         for path in guarded:
             if tree.within(folder, path):
                 raise Refused(f'{folder} lies under {path}, a forbidden root or an owner secret')
     for root in pol.roots:
-        for path in render.owner_secrets(pol, facts):
+        for path in [*render.owner_secrets(pol, facts), *closed]:
             if tree.within(root, path):
                 raise Refused(f'the root {root} lies under the owner secret {path}')
     if pol.feedback_targets_file is not None and not any(tree.within(pol.feedback_targets_file, r) for r in pol.roots):
@@ -195,8 +201,11 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         url = pol.relay.endpoint
         key = (render.STUB_KEY_ENV, render.FAKE_KEY)
     try:
-        env, exempt = render.session_env(pol, home, facts, environ, proxy=url, provider_key=key,
-                                         git_global=git_global)
+        try:
+            env, exempt = render.session_env(pol, home, facts, environ, proxy=url, provider_key=key,
+                                             git_global=git_global)
+        except render.RegistriesError as exc:
+            raise Refused(f'the registries folder cannot be made fresh: {exc}') from exc
         repositories = gitcheck.check(pol, workdir, env)
         render.check_secret_names(env, exempt)
         value = token.new()
@@ -209,7 +218,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         render.write_config(home.config, config)
         render.write_service_settings(home)
         # Rendered fresh at every start, so the watch's baseline is the rendered state.
-        home.rules.write_text('', encoding='utf-8')
+        render.write_fresh(home.rules, '')
     except BaseException:
         if relay is not None:
             relay.stop()

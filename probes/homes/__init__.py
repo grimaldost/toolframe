@@ -183,11 +183,14 @@ def has_pip(folder: Path) -> bool:
 
 
 def forbidden_on_path(folder: Path) -> str | None:
-    """What makes `folder` unfit for a session PATH: a pip, a harness binary or a Python launcher; None if nothing."""
+    """What makes `folder` unfit for a session PATH: a pip, a harness binary, a Python launcher or contents that cannot
+    be listed; None if nothing."""
     try:
         names = [entry.name for entry in Path(folder).iterdir() if entry.is_file()]
-    except OSError:
-        return None
+    except FileNotFoundError:
+        return None  # an absent folder holds nothing a session could start
+    except OSError as exc:
+        return f'contents that cannot be listed ({exc.__class__.__name__})'
     for what, pattern in (('a pip', PIP_NAMES), ('a harness binary', HARNESS_NAMES), ('a Python launcher', PYTHON_NAMES)):
         hits = sorted(name for name in names if pattern.match(name))
         if hits:
@@ -271,13 +274,9 @@ def harness_path(
         where = _which('node', environ)
         found['node'] = where.parent if where else None
         names.append('node')
-        if where is not None:
-            source = os.environ if environ is None else environ
-            for variable in ('USERPROFILE', 'APPDATA', 'LOCALAPPDATA'):
-                value = source.get(variable)
-                if value and where.parent.resolve().is_relative_to(Path(value).resolve()):
-                    raise SetupError(f'the node folder {where.parent} lies under {variable}, an owner path, and '
-                                     'cannot be on a session PATH')
+    source = environ or os.environ
+    owner = [(variable, Path(value).resolve()) for variable in ('USERPROFILE', 'APPDATA', 'LOCALAPPDATA')
+             if (value := source.get(variable))]
     folders = [Path(shim)]
     for name in names:
         folder = found.get(name)
@@ -285,6 +284,12 @@ def harness_path(
             if name in ('git', 'system32'):
                 raise SetupError(f'no {name} folder found for the session PATH')
             continue
+        # Every folder but the shim and the uv copy: a folder under the owner's profile folders is the owner's own.
+        if name != 'uv':
+            for variable, value in owner:
+                if Path(folder).resolve().is_relative_to(value):
+                    raise SetupError(f'the {name} folder {folder} lies under {variable}, an owner path, and cannot '
+                                     'be on a session PATH')
         what = forbidden_on_path(folder)
         if what:
             raise SetupError(f'{folder} holds {what} and cannot be on a session PATH')
