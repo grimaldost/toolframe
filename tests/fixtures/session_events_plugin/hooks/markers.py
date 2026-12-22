@@ -63,8 +63,13 @@ def main() -> int:
             stderr, code = marker, 2
     data = Path(os.environ['CLAUDE_PLUGIN_DATA'])
     data.mkdir(parents=True, exist_ok=True)
-    with (data / 'markers.jsonl').open('a', encoding='utf-8') as log:
-        log.write(json.dumps({'kind': kind, 'marker': marker, 'exit': code, 'payload': payload}) + '\n')
+    # One write call per line, in append mode, so entries that run at once never interleave their lines.
+    line = (json.dumps({'kind': kind, 'marker': marker, 'exit': code, 'payload': payload}) + '\n').encode('utf-8')
+    handle = os.open(data / 'markers.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_BINARY', 0))
+    try:
+        os.write(handle, line)
+    finally:
+        os.close(handle)
     sys.stdout.write(stdout)
     sys.stderr.write(stderr)
     return code
