@@ -205,7 +205,9 @@ own text:
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
   `-h`.
-- `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a
+- `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
+  by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
+  working folder or a path argument under a `forbidden_roots` folder, under a
   `protected_paths` path, a plugin root, the adapter's data folder or the toolframe installation, or, when
   `allowed_roots` is set, outside every allowed root. Under the plugin roots and the installation a path passes only
   as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand of a reading program (`cat`,

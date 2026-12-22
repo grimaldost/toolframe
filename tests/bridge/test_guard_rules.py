@@ -627,6 +627,8 @@ MORE_NEAR_MISSES = [
     ('gh pr checks 7', 'clone', False),
     ('gh run view 1 --log', 'clone', False),
     ('New-PSDrive -Name TR -PSProvider FileSystem -Root <SIDE>; Get-Content TR:\\f.txt', 'clone', 'pwsh'),
+    ('bash -c "ls build/opencode.db"', 'clone', False),
+    ('cmd /c "type claude.md"', 'clone', False),
 ]
 PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
 

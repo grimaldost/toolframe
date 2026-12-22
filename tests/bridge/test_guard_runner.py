@@ -16,6 +16,7 @@ pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows
 
 GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe'
 MERGE = "[toolframe bridge] merging and pushing to the default branch stay the owner's"
+PROTECTED = "[toolframe bridge] the adapter's own folders are not writable by the model"
 
 
 def repository(folder: Path) -> Path:
@@ -69,8 +70,17 @@ def test_the_file_arm_refuses_a_write_outside_the_allowed_roots_through_the_runn
              'input': {'path': str(tmp_path / 'elsewhere.txt'), 'content': 'x'}}
     answer = pre(bridge, event, allowed)
     assert answer['decision'] == 'deny' and answer['refusals'] == ['protected-folders']
+    assert answer['reasons'] == [PROTECTED]
     inside = dict(event, input={'path': str(allowed / 'f.txt'), 'content': 'x'})
     assert pre(bridge, inside, allowed)['decision'] == 'none'
+
+
+def test_the_shell_arm_refuses_with_the_protected_folders_text(tmp_path):
+    allowed = tmp_path / 'allowed'
+    allowed.mkdir()
+    bridge = guarded(tmp_path, real_guard=True, test_no_launcher=True, allowed_roots=[str(allowed)])
+    answer = pre(bridge, shell_event(f'echo x > "{tmp_path / "elsewhere.txt"}"'), allowed)
+    assert answer['refusals'] == ['protected-folders'] and answer['reasons'] == [PROTECTED]
 
 
 def test_a_real_session_whose_dialect_is_unknown_is_refused(tmp_path):

@@ -37,12 +37,11 @@ REASONS = {
     'owner-repo': f"{TAG} this repository act is the owner's",
     'owner-credential': f"{TAG} the session's credential and configuration are the owner's",
     'model-clients': f"{TAG} another model client needs the owner's yes",
-    'protected-folders': f'{TAG} the command names a folder the session may not use (a forbidden root, a protected '
-                         'path or a place outside the allowed roots), or a path it cannot read',
+    # the text of the runner's built-in rule of the same name, which both arms extend
+    'protected-folders': f"{TAG} the adapter's own folders are not writable by the model",
     'shell-reader': f'{TAG} the command cannot be read, so it cannot be judged',
 }
-TEMP_REASON = (f'{TAG} the command names a folder the session may not use (a forbidden root, a protected path or a '
-               'place outside the allowed roots), or a path it cannot read; Git Bash maps /tmp to the owner\'s '
+TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
                'temporary folder, outside the roots: use $TMPDIR')
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
@@ -160,7 +159,7 @@ class Judge:
     def client_token(self, text: str) -> bool:
         names = '|'.join(re.escape(n) for n in sorted(CLIENTS | self.ctx.clients))
         pattern = rf'(?<![\w.-])(?:{names}|claude-[\w.]+|opencode-[\w.]+|@anthropic-ai/claude-code|@opencode/cli' \
-                  rf'|mantis-research)(?![\w-])'
+                  rf'|mantis-research)(?![\w-])(?!\.(?!(?:exe|cmd|bat|ps1|com)\b))'
         return re.search(pattern, text, re.IGNORECASE) is not None
 
     def wrapped_tokens(self, inv: Inv) -> None:
