@@ -5,7 +5,9 @@ class counted on its own: a payload that is not a JSON object (`skip_unreadable`
 (`skip_no_session`); a call to `Write`, `Edit` or `MultiEdit` while the adapter's type table does not type the opencode
 tool it becomes (`skip_file_tool`); a call to `NotebookEdit`, which opencode has no counterpart for (`skip_notebook`);
 a result carrying `backgroundTaskId` (`skip_background`); a call naming a tool other than Claude Code's shell and file
-tools (`skip_foreign_tool`); a SessionStart of the `clear` source, which opencode has no counterpart for
+tools, or a typed file call sent to an entry whose matcher does not cover its tool (`skip_foreign_tool`: Claude Code
+would never send it to that entry, and the plan lists the entry for no such type; the engine applies the second
+form, since it needs the entry, `matcher_covers`); a SessionStart of the `clear` source, which opencode has no counterpart for
 (`skip_clear`); and a typed file call whose path is not a string, the class `unreadable-path`
 (`skip_unreadable_path`): Claude Code's hooks read such a call as they read any malformed input, while the runner refuses
 it before any entry runs, since no path can be judged.
@@ -38,6 +40,7 @@ from __future__ import annotations
 import json
 import ntpath
 import posixpath
+import re
 from dataclasses import dataclass, field
 
 SHELL_TOOLS = ('Bash', 'PowerShell')
@@ -94,6 +97,14 @@ def classify(data: bytes, typed: object = ()) -> str:
 
 
 # ---- tool inputs and results
+
+
+def matcher_covers(matcher: object, tool: object) -> bool:
+    """Whether a hook entry's `matcher` covers `tool` as Claude Code matches a tool event: no matcher covers every
+    tool, else the matcher must match the whole tool name."""
+    if not matcher:
+        return True
+    return re.fullmatch(str(matcher), str(tool)) is not None
 
 
 def opencode_tool(tool: object) -> str:
