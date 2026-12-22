@@ -88,11 +88,22 @@ def test_the_type_table_types_the_three_file_tools_and_knows_patch_and_execute()
     assert {'patch', 'execute', 'write', 'edit', 'shell'} <= set(row['known'])
     assert row['typed'] == {
         'shell': {'profile': 'shell', 'command_field': 'command'},
-        'write': {'profile': 'file.modify', 'field': 'path'},
-        'edit': {'profile': 'file.modify', 'field': 'path'},
-        'patch': {'profile': 'file.modify', 'field': 'patchText'},
+        'write': {'profile': 'file.modify', 'command_field': 'path'},
+        'edit': {'profile': 'file.modify', 'command_field': 'path'},
+        'patch': {'profile': 'file.modify', 'command_field': 'patchText'},
     }
     assert 'execute' not in row['typed']
+
+
+def test_the_file_operations_read_the_input_field_the_row_s_command_field_names():
+    from toolframe.bridge import payload as payload_module
+
+    event = {'tool': 'patch', 'input': {'text': '*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch'}}
+    found = payload_module.file_operations(event, {'profile': 'file.modify', 'command_field': 'text'}, 'C:\\work')
+    assert found == [{'kind': 'write', 'path': 'C:\\work\\a.txt'}]
+    event = {'tool': 'write', 'input': {'where': 'b.txt'}}
+    found = payload_module.file_operations(event, {'profile': 'file.modify', 'command_field': 'where'}, 'C:\\work')
+    assert found == [{'kind': 'write', 'path': 'C:\\work\\b.txt'}]
 
 
 # ---- the PreToolUse payload
