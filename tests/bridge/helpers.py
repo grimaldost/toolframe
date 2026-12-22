@@ -275,13 +275,15 @@ class Bridge:
         return [python(), '-I', str(self.runner), command, '--options', str(self.options_file)]
 
     def run(self, command: str, env_extra: dict | None = None, envelope_data: dict | None = None,
-            timeout: float = 120, *, cwd: Path | None = None, env_drop: tuple = ()
+            timeout: float = 120, *, cwd: Path | None = None, env_drop: tuple = (), as_plugin: bool = False
             ) -> tuple[dict | str, subprocess.CompletedProcess, float]:
+        """Run the runner's `command`; with `as_plugin`, the envelope goes in as the plugin writes it (UTF-8 text,
+        no ASCII escapes)."""
         env = dict(os.environ, **(env_extra or {}))
         dropped = {name.upper() for name in env_drop}
         env = {key: value for key, value in env.items() if key.upper() not in dropped}
         started = time.monotonic()
-        text = '' if command == 'status' else json.dumps(envelope_data)
+        text = '' if command == 'status' else json.dumps(envelope_data, ensure_ascii=not as_plugin)
         done = subprocess.run(self.argv(command), input=text, capture_output=True, text=True, encoding='utf-8',
                               env=env, timeout=timeout, cwd=cwd)
         elapsed = time.monotonic() - started
