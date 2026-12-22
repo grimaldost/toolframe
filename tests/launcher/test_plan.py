@@ -159,22 +159,20 @@ def test_the_canary_copy_routes_every_typed_call_to_the_runner(s, profile):
     assert found.config['plugins'][0]['options'].get('real_guard', False) is (profile == 'real')
 
 
-def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monkeypatch, capsys):
+def test_a_change_during_the_canary_stops_the_canary_and_the_start(s, monkeypatch, capsys):
     # The watch's baseline is the state before the canary: a write while the canary runs (a slow plugin set can keep
     # it running for tens of seconds) stops the start, and the session's opencode never starts.
-    import threading
-    import time
-
     found = s.plan(s.test_policy())
+
+    seen = {}
 
     def slow_canary(**kw):
         found.home.rules.write_text('a new rule', encoding='utf-8')
         abort = kw.get('abort')
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            if abort is not None and abort.is_set():
-                return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary'}
-            time.sleep(0.05)
+        # The canary runs until the watch aborts it; 60 s is only a hang guard.
+        seen['aborted'] = abort is not None and abort.wait(60)
+        if seen['aborted']:
+            return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary'}
         return {'ok': True}
 
     def no_session(*a, **kw):
@@ -182,10 +180,9 @@ def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monke
 
     monkeypatch.setattr(run.canary, 'run', slow_canary)
     monkeypatch.setattr(run.subprocess, 'Popen', no_session)
-    started = time.time()
     code = run.start(found)
     assert code == run.EXIT_STOPPED
-    assert time.time() - started < 4
+    assert seen['aborted'] is True
     assert 'launcher: stopped:' in capsys.readouterr().err
 
 
@@ -195,16 +192,28 @@ def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
 
     from toolframe.launcher import canary
 
+    # The stand-in opencode marks that it started, waits about 6 s, then writes a marker; killed with its tree on the
+    # abort, it never writes the marker.
+    started_mark, ended_mark = tmp_path / 'started.txt', tmp_path / 'ended.txt'
     binary = tmp_path / 'slow.cmd'
-    binary.write_text('@ping -n 30 127.0.0.1 >nul\r\n', encoding='utf-8')
+    binary.write_text(f'@echo started> "{started_mark}"\r\n@ping -n 7 127.0.0.1 >nul\r\n'
+                      f'@echo ended> "{ended_mark}"\r\n', encoding='utf-8')
     config = {'providers': {'stub': {'settings': {}}}}
     abort = threading.Event()
-    threading.Timer(0.5, abort.set).start()
-    started = time.time()
+
+    def abort_once_started():
+        guard = time.monotonic() + 60
+        while not started_mark.exists() and time.monotonic() < guard:
+            time.sleep(0.05)
+        abort.set()
+
+    threading.Thread(target=abort_once_started, daemon=True).start()
     result = canary.run(binary=binary, config=config, folder=tmp_path / 'canary', env=dict(os.environ),
                         model='stub-model', write_config=lambda path, c: path.write_text(json.dumps(c)), abort=abort)
-    assert time.time() - started < 5
     assert result['ok'] is False and result.get('stopped') is True
+    assert started_mark.exists()
+    time.sleep(10)
+    assert not ended_mark.exists(), 'the stand-in opencode outlived the abort'
 
 
 def test_the_test_session_finds_node_as_the_launcher_does(s):
@@ -417,7 +426,7 @@ def test_none_sets_the_markers_and_closes_every_credential_channel(s):
     # split `C:/Program Files/...` and ran nothing).
     assert env['GIT_SSH_COMMAND'] == f'"{render.posix(Path(env["GIT_ASKPASS"]))}"'
     done = subprocess.run(['sh', '-c', env['GIT_SSH_COMMAND'] + ' git@example.invalid'], capture_output=True, text=True,
-                          env=env, timeout=30)
+                          env=env, timeout=60)
     assert done.returncode != 0 and 'No such file' not in done.stderr
     assert Path(env['GH_CONFIG_DIR']).is_relative_to(s.tmp / 'realhome')
 
@@ -646,7 +655,7 @@ def test_the_policy_s_feedback_targets_file_wins_over_the_copy(s):
 
 def helpers_of(env: dict, cwd: Path) -> list[str]:
     done = subprocess.run(['git', 'config', '--get-all', 'credential.helper'], cwd=str(cwd), env=env,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=60)
     return [line for line in done.stdout.splitlines()]
 
 
@@ -698,7 +707,7 @@ def test_git_never_prompts_for_a_credential_in_any_mode(s, mode):
         found = s.plan(s.real_policy(**fields), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
         cwd = s.tmp / 'daily'
     done = subprocess.run(['git', 'config', '--get', 'credential.interactive'], cwd=str(cwd), env=found.env,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=60)
     assert done.stdout.strip() == 'false', (mode, done.stdout, done.stderr)
 
 

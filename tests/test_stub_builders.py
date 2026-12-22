@@ -39,11 +39,11 @@ def served(tmp_path: Path, script: list[dict] | None = None):
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=10)
+        thread.join(timeout=60)
 
 
 def call(port: int, method: str, path: str, body: dict | None = None, headers: dict | None = None):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
     try:
         conn.request(method, path, body=None if body is None else json.dumps(body), headers=headers or {})
         response = conn.getresponse()
@@ -104,7 +104,7 @@ def test_a_proxied_request_and_a_connect_are_refused_and_logged_with_a_refused_k
         assert status == 403
         status, _ = call(server.port, 'POST', 'http://example.invalid/v1/messages', {'model': 'm'})
         assert status == 403
-        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=30)
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=60)
         try:
             conn.request('CONNECT', 'example.invalid:443')
             assert conn.getresponse().status == 403
@@ -131,7 +131,7 @@ def test_every_request_appends_one_line_and_a_stub_that_receives_nothing_leaves_
 
 def test_a_malformed_request_is_logged_and_the_server_keeps_serving(tmp_path):
     with served(tmp_path) as server:
-        with socket.create_connection(('127.0.0.1', server.port), timeout=10) as raw:
+        with socket.create_connection(('127.0.0.1', server.port), timeout=60) as raw:
             raw.sendall(b'NOT A REQUEST\r\n\r\n')
             raw.recv(4096)
         status, _ = call(server.port, 'GET', '/v1/models')
@@ -161,7 +161,7 @@ def test_the_stub_imports_nothing_from_a_craft_collection_path_and_answers_with_
         'request = urllib.request.Request(server.url + "/v1/chat/completions", data=json.dumps({"model": "m", '
         '"tools": [{"name": "x"}], "messages": [{"role": "user", "content": "[toolframe-conv:main] go"}]}).encode())\n'
         'opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n'
-        'answer = json.loads(opener.open(request, timeout=10).read())\n'
+        'answer = json.loads(opener.open(request, timeout=60).read())\n'
         'server.stop()\n'
         'loaded = [m.__file__ for m in list(sys.modules.values()) if getattr(m, "__file__", None)]\n'
         'print(json.dumps({"text": answer["choices"][0]["message"]["content"], "loaded": loaded}))\n'

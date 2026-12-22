@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def payload_of(text: str) -> object:
@@ -35,11 +36,27 @@ def main() -> int:
     parser.add_argument('--hold-stdout', type=float, default=0.0,
                         help='leave a child that keeps stdout open this many seconds, then writes --hold-marker')
     parser.add_argument('--hold-marker', default=None)
+    parser.add_argument('--meet', default=None,
+                        help='a folder: mark this entry started in it, then wait (at most 60 s, a hang guard) until '
+                             '--meet-count entries have, and record whether they all met')
+    parser.add_argument('--meet-count', type=int, default=2)
     parser.add_argument('--deny-path', default=None,
                         help='exit 2 when a path of the payload\'s file operations ends with this text')
     args = parser.parse_args()
     started = time.time()
     text = '' if args.no_stdin else sys.stdin.read()
+    met = None
+    if args.meet:
+        folder = Path(args.meet)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f'{os.getpid()}.started').write_text('started', encoding='utf-8')
+        guard = time.monotonic() + 60
+        met = False
+        while time.monotonic() < guard:
+            if len(list(folder.glob('*.started'))) >= args.meet_count:
+                met = True
+                break
+            time.sleep(0.05)
     if args.record:
         try:
             payload = json.loads(text)
@@ -50,6 +67,7 @@ def main() -> int:
             'argv': sys.argv[1:],
             'cwd': os.getcwd(),
             'started': started,
+            'met': met,
             'env': {name: os.environ.get(name) for name in ('CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA',
                                                             'NoDefaultCurrentDirectoryInExePath')},
         }

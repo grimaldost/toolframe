@@ -133,7 +133,7 @@ options = json.loads(Path(args[2]).read_text(encoding='utf-8'))
 data = Path(options['data_folder'])
 control_file = data / 'fake-runner.json'
 control = json.loads(control_file.read_text(encoding='utf-8')) if control_file.is_file() else {}
-text = '' if command == 'status' else sys.stdin.read()
+text = '' if command == 'status' else sys.stdin.buffer.read().decode('utf-8')
 
 
 def note(**fields):
@@ -148,7 +148,7 @@ note(event='start', orig_argv=sys.orig_argv, executable=sys.executable, isolated
      cwd=os.getcwd(), envelope=text, options_file=args[2])
 mode = control.get(command)
 if mode is None:
-    sys.stdin = io.StringIO(text)
+    sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode('utf-8')), encoding='utf-8')
     sys.argv = [str(HERE / 'real_runner.py'), *args]
     runpy.run_path(str(HERE / 'real_runner.py'), run_name='__main__')
 else:
@@ -157,6 +157,23 @@ else:
                 % (mode['child_sleep'], mode['child_marker']))
         subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
+    if mode.get('meet'):
+        # Wait, at most 60 s (a hang guard), until `meet` runners of this command have started.
+        guard = time.monotonic() + 60
+        met = False
+        while time.monotonic() < guard:
+            notes = []
+            for path in (data / 'fake-runner').glob('*.jsonl'):
+                try:
+                    notes.append(json.loads(path.read_text(encoding='utf-8').splitlines()[0]))
+                except (OSError, ValueError, IndexError):
+                    pass  # a note still being written
+            started = [n for n in notes if n.get('event') == 'start' and n.get('command') == command]
+            if len(started) >= mode['meet']:
+                met = True
+                break
+            time.sleep(0.05)
+        note(event='met', met=met)
     time.sleep(mode.get('sleep', 0))
     note(event='woke')
     if 'answer' in mode:
@@ -348,11 +365,13 @@ def shell_plugin(folder: Path, *, pre: dict | None = None, post: dict | None = N
     return root, helpers.rows_for(root)
 
 
-def gate_plugin(folder: Path) -> tuple[Path, list[dict]]:
-    """A plugin root holding the stand-in gate as its PreToolUse and UserPromptSubmit entries, and its rows."""
+def gate_plugin(folder: Path, timeout: float | None = 2) -> tuple[Path, list[dict]]:
+    """A plugin root holding the stand-in gate as its PreToolUse and UserPromptSubmit entries, and its rows; with
+    `timeout` None the entry names none, and the option `test_default_timeout_s` sets it."""
     # A 2 s timeout, so the plugin waits 7 s for the runner's prompt.
-    entry = {'type': 'command', 'command': helpers.python(), 'args': ['-I', '${CLAUDE_PLUGIN_ROOT}/hooks/gate.py'],
-             'timeout': 2}
+    entry = {'type': 'command', 'command': helpers.python(), 'args': ['-I', '${CLAUDE_PLUGIN_ROOT}/hooks/gate.py']}
+    if timeout is not None:
+        entry['timeout'] = timeout
     hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [entry]}], 'UserPromptSubmit': [{'hooks': [entry]}]}
     root = helpers.make_plugin(folder / 'roots', 'gate', hooks)
     (root / 'hooks' / 'gate.py').write_text(GATE, encoding='utf-8')
@@ -479,17 +498,15 @@ def test_a_relative_interpreter_option_makes_every_call_throw(fake):
 
 
 def test_parallel_calls_each_start_their_own_runner(fake):
-    fake.control(pre={'sleep': 1.5, 'answer': NONE_ANSWER})
-    started = time.monotonic()
+    # Each runner waits until all three have started: one at a time, the first would wait out its hang guard alone.
+    fake.control(pre={'meet': 3, 'answer': NONE_ANSWER})
     out = fake.run([{'parallel': [before(shell_call(call='c1')), before(shell_call(call='c2')),
                                   before(shell_call(call='c3'))]}])
-    elapsed = time.monotonic() - started
     assert [r['thrown'] for r in out['results'][0]] == [False, False, False]
     pres = fake.starts('pre')
     assert len(pres) == 3
     assert len({line['pid'] for line in pres}) == 3
-    assert max(line['time'] for line in pres) - min(line['time'] for line in pres) < 1.2
-    assert elapsed < 15
+    assert [line['met'] for line in fake.notes() if line['event'] == 'met'] == [True, True, True]
     assert len(fake.starts('plan')) == 1
 
 
@@ -988,8 +1005,10 @@ PROMPT_B_FAILURES = {
 
 @pytest.mark.parametrize('failure', list(PROMPT_B_FAILURES))
 def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp_path, failure):
-    root, rows = gate_plugin(tmp_path)
-    home = FakeHome(tmp_path / 'home', [root], rows)
+    # The entry's deadline is injected wide (60 s), so a loaded machine does not fire it in the runs that must pass;
+    # the runner-past-timeout case narrows it to 2 s (the plugin waits 7 s) for prompt B alone.
+    root, rows = gate_plugin(tmp_path, timeout=None)
+    home = FakeHome(tmp_path / 'home', [root], rows, test_default_timeout_s=60)
     session = 'ses_main'
     act = shell_call('act deploy', session=session, call='c_act')
     # Prompt A names the act, and the act runs.
@@ -1002,8 +1021,11 @@ def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp
         sessions = {session: 'throw'}
     else:
         home.control(prompt=PROMPT_B_FAILURES[failure])
+    if failure == 'runner-past-timeout':
+        home.options['test_default_timeout_s'] = 2
     second = home.run([prompt(helpers.prompt_event('something else', session=session, message='m_b'))],
                       sessions=sessions)
+    home.options['test_default_timeout_s'] = 60
     assert second['results'][0]['thrown'] is False
     assert home.mark(session).exists()
     # The act, in another fresh process, is refused, though the gate's record still holds prompt A.

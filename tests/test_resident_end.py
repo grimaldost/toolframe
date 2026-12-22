@@ -34,7 +34,7 @@ class StandInResident:
     def close(self) -> None:
         if not self.proc.stdin.closed:
             self.proc.stdin.close()
-        self.proc.wait(timeout=30)
+        self.proc.wait(timeout=60)
 
 
 def session_home(tmp_path: Path, trace_pids: list[int], start_lines: list[dict] = ()) -> Path:
@@ -61,7 +61,7 @@ def test_a_resident_that_ignores_its_stop_file_is_ended_by_its_recorded_process_
         home = session_home(tmp_path, [stand_in.pid])
         settled = paths.settle_resident(home, facts_for(stand_in), allowance_s=0.3, stop_wait_s=0.3)
         assert settled['outlived'] == 1 and settled['ended'] == 'terminated'
-        assert stand_in.proc.wait(timeout=10) is not None
+        assert stand_in.proc.wait(timeout=60) is not None
         assert not paths.alive(stand_in.pid)
         assert not (home / 'resident' / paths.RESIDENT_STOP).exists()
     finally:
@@ -177,7 +177,7 @@ def test_a_resident_created_in_the_session_the_runner_measured_is_ended_when_the
         settled = paths.settle_resident(home, dict(BARE_FACTS), allowance_s=0.3, stop_wait_s=0.3,
                                         span=(began, time.time()))
         assert settled['ended'] == 'terminated'
-        assert stand_in.proc.wait(timeout=10) is not None
+        assert stand_in.proc.wait(timeout=60) is not None
     finally:
         stand_in.close()
 
@@ -226,7 +226,7 @@ def test_an_arm_that_names_its_interpreter_and_no_span_is_ended_through_the_span
         facts = dict(BARE_FACTS, resident_python=sys.executable)
         settled = paths.settle_resident(home, facts, allowance_s=0.3, stop_wait_s=0.3, span=(began, time.time()))
         assert settled['ended'] == 'terminated'
-        assert stand_in.proc.wait(timeout=10) is not None
+        assert stand_in.proc.wait(timeout=60) is not None
     finally:
         stand_in.close()
 
@@ -268,7 +268,7 @@ def test_a_resident_probe_plugin_s_launch_reports_the_span_that_ends_its_outlivi
             assert facts['resident_python'] and facts['launched_at'] <= facts['ended_at']
             settled = paths.settle_resident(session.test_home, facts, allowance_s=0.3, stop_wait_s=0.3)
             assert settled['ended'] == 'terminated', name
-            assert stand_ins[-1].proc.wait(timeout=10) is not None
+            assert stand_ins[-1].proc.wait(timeout=60) is not None
         finally:
             for stand_in in stand_ins:
                 stand_in.close()
@@ -294,7 +294,7 @@ def test_a_resident_that_exits_in_its_allowance_is_not_outlived_and_its_signed_e
     proc = subprocess.Popen([sys.executable, '-c', 'import os; print(os.getpid(), flush=True)'],
                             stdout=subprocess.PIPE, text=True)
     pid = int(proc.stdout.readline())
-    proc.wait(timeout=30)
+    proc.wait(timeout=60)
     exit_at = datetime.now(timezone.utc)
     time.sleep(0.3)
     ended_at = time.time()

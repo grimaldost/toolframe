@@ -17,7 +17,7 @@ def post(url: str, path: str, body: dict) -> dict:
         url + path, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=10) as response:
+    with opener.open(request, timeout=60) as response:
         return json.loads(response.read())
 
 
@@ -110,11 +110,11 @@ def test_the_chat_wire_hands_the_workdir_to_the_shell_call(tmp_path):
 def test_every_request_is_logged_and_proxied_ones_refused(stub):
     post(stub.url, '/v1/messages', anthropic(stub_model.token('main')))
     host, port = stub.url.removeprefix('http://').split(':')
-    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn = http.client.HTTPConnection(host, int(port), timeout=60)
     conn.request('GET', 'http://example.invalid/x')
     assert conn.getresponse().status == 403
     conn.close()
-    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn = http.client.HTTPConnection(host, int(port), timeout=60)
     conn.request('CONNECT', 'example.invalid:443')
     assert conn.getresponse().status == 403
     conn.close()

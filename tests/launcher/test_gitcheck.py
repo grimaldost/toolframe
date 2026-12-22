@@ -237,7 +237,7 @@ def test_the_test_git_environment_closes_credential_helpers(tmp_path, env):
     assert env['GCM_INTERACTIVE'] == 'never'
     work = repo(tmp_path / 'daily' / 'r', env)
     done = subprocess.run(['git', 'config', '--get-all', 'credential.helper'], cwd=str(work), env=env,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=60)
     assert done.stdout.splitlines() == ['']
 
 

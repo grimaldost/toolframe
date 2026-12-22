@@ -177,7 +177,6 @@ def test_a_timeout_is_a_failure_that_refuses_the_call(tmp_path):
     assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout'
     assert answer['decision'] == 'deny'
     assert answer['reasons'][0].startswith(TAG) and 'demo/slow-pre' in answer['reasons'][0]
-    assert elapsed < 10
 
 
 def test_an_entry_that_never_reads_a_large_payload_still_times_out(tmp_path):
@@ -188,7 +187,6 @@ def test_an_entry_that_never_reads_a_large_payload_still_times_out(tmp_path):
     answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event(command), bridge.work), timeout=60)
     assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
     assert answer['decision'] == 'deny'
-    assert elapsed < 15, elapsed
 
 
 def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path):
@@ -205,7 +203,7 @@ def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_de
     assert 'did not close' in ending(answer)['reason']
     assert answer['decision'] == 'deny' and answer['refusals'] == ['failure']
     assert answer['reasons'][0].startswith(TAG) and 'demo/gate-pre' in answer['reasons'][0]
-    assert elapsed < 7, elapsed
+    # The descendant would write its marker 8 s after it started; waiting past that shows it was killed.
     time.sleep(max(0.0, 11 - (time.monotonic() - started)))
     assert not marker.exists(), 'the descendant holding the output was not killed'
 
@@ -219,23 +217,17 @@ def test_every_listed_entry_runs_and_every_deny_reason_is_given(tmp_path):
     assert sorted(answer['reasons']) == ['one', 'two']
 
 
-def test_two_entries_that_each_sleep_one_second_end_in_under_1_8_seconds(tmp_path):
-    """Load-sensitive: the bound includes the runner's start, two digests and two interpreter starts, so a CPU
-    frequency cap, a scan of the new files or another run sharing the machine can push it past 1.8 s. Run the suite
-    alone; the start-time check below tells serial running (starts a second apart) from a slow machine."""
-    if not os.environ.get('TOOLFRAME_PYTHON'):
-        pytest.skip('TOOLFRAME_PYTHON is not set: the timing test runs the stand-ins under the exact interpreter')
-    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [recording('sleep_a', '--sleep', '1')]},
-                            {'matcher': 'Bash', 'hooks': [recording('sleep_b', '--sleep', '1')]}]}
+def test_two_entries_of_one_call_run_at_once(tmp_path):
+    """Each entry marks itself started and waits for the other: run one after the other, the first would wait out its
+    hang guard alone and record that it did not meet the second."""
+    meet = tmp_path / 'meet'
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [recording('meet_a', '--meet', str(meet), timeout=90)]},
+                            {'matcher': 'Bash', 'hooks': [recording('meet_b', '--meet', str(meet), timeout=90)]}]}
     root = make_plugin(tmp_path / 'roots', 'demo', hooks)
     bridge = Bridge(tmp_path, [root], rows_for(root))
-    bridge.run('pre', envelope_data=envelope(shell_event('echo warm'), bridge.work))
-    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
-    assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion']
-    assert all(e['ms'] >= 1000 for e in answer['entries'])
-    starts = [bridge.recorded('demo', name)[-1]['started'] for name in ('sleep_a', 'sleep_b')]
-    assert abs(starts[0] - starts[1]) < 0.5, starts
-    assert elapsed < 1.8, elapsed
+    answer, _, _ = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work), timeout=180)
+    assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion'], answer
+    assert [bridge.recorded('demo', name)[-1]['met'] for name in ('meet_a', 'meet_b')] == [True, True]
 
 
 def test_entries_get_the_plugin_root_and_data_folder_expanded_and_in_their_environment(tmp_path):

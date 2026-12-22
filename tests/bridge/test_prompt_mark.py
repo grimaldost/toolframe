@@ -119,12 +119,12 @@ def test_a_runner_killed_during_prompt_leaves_the_mark(tmp_path):
                                stderr=subprocess.PIPE, text=True, encoding='utf-8')
     process.stdin.write(json.dumps(envelope(prompt_event('"words"'), bridge.work)))
     process.stdin.close()
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
     while not bridge.recorded('gates', 'words') and time.monotonic() < deadline:
         time.sleep(0.05)
     assert bridge.recorded('gates', 'words'), 'the prompt entry never started'
     process.kill()
-    process.wait(timeout=30)
+    process.wait(timeout=60)
     process.stdout.close()
     process.stderr.close()
     assert bridge.mark('ses_root').is_file()
