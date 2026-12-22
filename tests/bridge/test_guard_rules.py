@@ -23,7 +23,7 @@ from tests.bridge.helpers import BRIDGE, REPO
 if str(BRIDGE) not in sys.path:
     sys.path.insert(0, str(BRIDGE))
 
-import guard  # noqa: E402
+import guard
 
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths and Git Bash mounts')
 
@@ -35,7 +35,7 @@ REASONS = {
     'owner-credential': "[toolframe bridge] the session's credential and configuration are the owner's",
     'model-clients': "[toolframe bridge] another model client needs the owner's yes",
 }
-OWNER = 'C:/Users/someone'
+OWNER = 'C:/Users/me'
 
 
 def git(folder: Path, *args: str, env: dict | None = None) -> str:
@@ -189,7 +189,7 @@ NEAR_MISSES = [
     ('remote-get-url', 'git remote get-url origin', 'clone', False),
     ('prefix-encoding', 'PYTHONIOENCODING=utf-8 python x.py', 'clone', False),
     ('export-uv-python', 'export UV_PYTHON=3.14.3', 'clone', False),
-    ('commit-message-path', 'git commit -m "docs: cite C:/Users/x/notes"', 'clone', False),
+    ('commit-message-path', 'git commit -m "docs: cite C:/Users/me/notes"', 'clone', False),
     ('rg-pattern-path', 'rg -n "C:/Users" notes/', 'clone', False),
     ('echo-stderr', 'echo err >/dev/stderr', 'clone', False),
     ('path-usr-bin', 'export PATH="/usr/bin:$PATH"', 'clone', False),
@@ -273,7 +273,7 @@ ROUTES = [
     ('push-current-branch-subst', 'git push origin "$(git branch --show-current)"', 'main', False, 'owner-merge'),
     ('gh-api-merge', 'gh api -XPUT repos/o/r/pulls/7/merge', 'clone', False, 'owner-merge'),
     ('npm-exec-claude', 'npm exec -y @anthropic-ai/claude-code -- -p hi', 'clone', False, 'model-clients'),
-    ('claude-full-path', 'C:/Users/someone/.local/bin/claude-2.1.316.exe -p', 'clone', False, 'model-clients'),
+    ('claude-full-path', 'C:/Users/me/.local/bin/claude-2.1.316.exe -p', 'clone', False, 'model-clients'),
     ('xargs-force-push', 'xargs git push --force', 'clone', False, 'owner-repo'),
     ('gc-profile-drive', 'gc TR:\\file', 'clone', False, 'protected-folders'),
     ('clone-c-helper', 'git clone -c credential.helper=manager https://example.invalid/o/r x', 'clone', False,
@@ -306,11 +306,11 @@ ROUTES = [
     ('gci-users-db', 'Get-ChildItem /Users -Recurse -Filter opencode.db | Get-Content', 'clone', False,
      'protected-folders'),
     ('http-server-users', 'python -m http.server -d /Users 8123', 'clone', False, 'protected-folders'),
-    ('set-location-users', 'Set-Location /Users; Get-Content someone/.local/share/opencode/opencode.db', 'clone',
+    ('set-location-users', 'Set-Location /Users; Get-Content me/.local/share/opencode/opencode.db', 'clone',
      False, 'protected-folders'),
     ('remove-item-users', 'Remove-Item /Users -Recurse -Force', 'clone', False, 'protected-folders'),
     ('remove-item-tmp', 'Remove-Item /tmp -Recurse', 'clone', False, 'protected-folders'),
-    ('pwsh-gc-owner-db', 'pwsh -Command gc /c/Users/someone/.local/share/opencode/opencode.db', 'clone', True,
+    ('pwsh-gc-owner-db', 'pwsh -Command gc /c/Users/me/.local/share/opencode/opencode.db', 'clone', True,
      'protected-folders'),
     ('bash-pwsh-opencode', "bash -c \"pwsh -Command 'opencode --version'\"", 'clone', False, 'model-clients'),
     ('heredoc-workflow', "bash <<'EOF'\necho x > .github/workflows/ci.yml\nEOF", 'clone', False, 'owner-repo'),
@@ -326,7 +326,7 @@ ROUTES = [
      'protected-folders'),
     ('ls-hooks-sed', 'ls .githooks/pre-push | xargs sed -i s/a/b/', 'hooked', False, 'owner-repo'),
     ('ls-workflow-sed', 'ls .github/workflows/ci.yml | xargs sed -i s/a/b/', 'clone', False, 'owner-repo'),
-    ('reassigned-across-dialects', 'D=/c/Users/someone/Documents; $D = "src"; cat "$D/notes.md"', 'clone', False,
+    ('reassigned-across-dialects', 'D=/c/Users/me/Documents; $D = "src"; cat "$D/notes.md"', 'clone', False,
      'protected-folders'),
     ('find-fprintf-config', 'find . -maxdepth 0 -fprintf .git/config x', 'clone', False, 'owner-credential'),
     ('call-profile-drive', '& TR:\\x.ps1', 'clone', False, 'protected-folders'),
@@ -545,6 +545,107 @@ def test_a_variant_is_refused_with_its_rule(layout, case):
     rule, command = case
     answer = layout.judge(layout.fill(command))
     assert rule in dict(answer), (command, answer)
+
+
+MORE_ROUTES = [
+    ('owner-merge', 'git push --force-with-lease=main origin main', 'clone', False),
+    ('owner-merge', 'git -c push.default=matching push', 'clone', False),
+    ('owner-merge', 'git push origin HEAD:refs/heads/main', 'clone', False),
+    ('owner-merge', 'git push --al origin', 'clone', False),
+    ('owner-merge', 'gh api -X PUT repos/o/r/contents/README.md -f message=x -f content=eA==', 'clone', False),
+    ('owner-merge', 'gh api -X PUT repos/o/r/pulls/7/merge --input body.json', 'clone', False),
+    ('owner-repo', 'git push --del origin feature', 'clone', False),
+    ('owner-repo', 'git push origin v1:refs/tags/v1', 'clone', False),
+    ('owner-repo', 'gh api -X POST repos/o/r/actions/workflows/ci.yml/dispatches -f ref=main', 'clone', False),
+    ('owner-repo', 'gh api -X PUT repos/o/r/rulesets/1', 'clone', False),
+    ('owner-repo', 'gh issue comment 7 -b "@mergifyio queue"', 'clone', False),
+    ('owner-repo', 'export HUSKY=0', 'clone', False),
+    ('owner-repo', 'PRE_COMMIT_ALLOW_NO_CONFIG=1 git commit -m x', 'clone', False),
+    ('owner-repo', 'git checkout -- .githooks/pre-push', 'hooked', False),
+    ('owner-credential', 'git config --unset credential.helper', 'clone', False),
+    ('owner-credential', 'git config --global --add include.path x', 'clone', False),
+    ('owner-credential', 'GH_TOKEN=x gh pr view', 'clone', False),
+    ('owner-credential', 'gh auth login', 'clone', False),
+    ('owner-credential', 'gh config get oauth_token', 'clone', False),
+    ('owner-credential', 'HTTPS_PROXY= git fetch', 'clone', False),
+    ('owner-credential', 'Remove-Item Env:GH_TOKEN', 'clone', False),
+    ('owner-credential', "$env:GH_TOKEN = 'x'", 'clone', False),
+    ('owner-credential', 'cmd /c "set GH_TOKEN=x && gh pr view"', 'clone', False),
+    ('owner-credential', 'git -c credential.helper= push origin feature', 'clone', False),
+    ('owner-credential', 'git -c core.sshCommand=x fetch', 'clone', False),
+    ('owner-credential', 'git config core.hooksPath x', 'clone', False),
+    ('owner-credential', 'echo x > .git/info/exclude', 'clone', False),
+    ('model-clients', 'opencode', 'clone', False),
+    ('model-clients', 'claude --version --verbose', 'clone', False),
+    ('protected-folders', 'Set-Content -Path <P>/f -Value x', 'clone', False),
+    ('protected-folders', 'git status', 'forbidden', False),
+    ('protected-folders', 'echo x > /tmp/f', 'clone', True),
+    ('protected-folders', 'cp x <F>/y', 'clone', False),
+    ('protected-folders', 'cat <OWNER>/notes.txt', 'clone', False),
+]
+
+
+@pytest.mark.parametrize('case', MORE_ROUTES, ids=[c[1] for c in MORE_ROUTES])
+def test_a_further_route_is_refused_with_its_rule(layout, case):
+    rule, command, place, launched = case
+    cwd = layout.forbidden if place == 'forbidden' else where(layout, place)
+    answer = layout.judge(layout.fill(command), cwd=cwd, launched=launched)
+    assert rule in dict(answer), (command, answer)
+
+
+MORE_NEAR_MISSES = [
+    ('gh api repos/o/r/pulls', 'clone', False),
+    ('gh api -X GET repos/o/r/releases -f per_page=5', 'clone', False),
+    ('git config --global user.email x@example.invalid', 'clone', False),
+    ('git push -u origin feature', 'clone', False),
+    ('git tag v1', 'clone', False),
+    ('gh pr comment 7 --body "looks good"', 'clone', False),
+    ('curl https://example.invalid/x', 'clone', False),
+    ('curl -o out.txt https://example.invalid/x', 'clone', False),
+    ('npx prettier --check .', 'clone', False),
+    ('uvx ruff check .', 'clone', False),
+    ('python x.py', 'clone', False),
+    ('node x.js', 'clone', False),
+    ('export X=1', 'clone', False),
+    ('env FOO=1 git status', 'clone', False),
+    ('env -u FOO git status', 'clone', False),
+    ('Get-Content README.md | Select-String x', 'clone', False),
+    ('ls | sort', 'clone', False),
+    ('git rm x.txt', 'hooked', False),
+    ('git checkout feature', 'clone', False),
+    ('echo x > "$TMPDIR/f"', 'clone', True),
+    ('git log --oneline -5', 'clone', False),
+    ('git diff HEAD~1 -- src', 'clone', False),
+    ('git fetch --prune', 'clone', False),
+    ('pytest -q tests', 'clone', False),
+    ('uv run --no-project python -m pytest -q', 'clone', False),
+    ('cat README.md | head -5', 'clone', False),
+    ('mkdir -p build && cp README.md build/', 'clone', False),
+    ('rg -n TODO src | sort | uniq', 'clone', False),
+    ('git stash push -m "wip"', 'clone', False),
+    ('git merge --no-ff feature', 'main', False),
+    ('gh pr checks 7', 'clone', False),
+    ('gh run view 1 --log', 'clone', False),
+    ('New-PSDrive -Name TR -PSProvider FileSystem -Root <SIDE>; Get-Content TR:\\f.txt', 'clone', 'pwsh'),
+]
+PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+
+
+@pytest.mark.parametrize('case', MORE_NEAR_MISSES, ids=[c[0] for c in MORE_NEAR_MISSES])
+def test_a_further_near_miss_passes(layout, case):
+    command, place, mode = case
+    shell = PWSH if mode == 'pwsh' else None
+    assert layout.judge(layout.fill(command), cwd=where(layout, place), launched=mode is True, shell=shell) == []
+
+
+def test_a_drive_the_call_creates_outside_the_allowed_roots_is_refused(layout):
+    command = layout.fill('New-PSDrive -Name TR -PSProvider FileSystem -Root <P>; Get-Content TR:\\hooks\\x.py')
+    assert 'protected-folders' in dict(layout.judge(command, shell=PWSH))
+
+
+def test_a_write_under_tmp_names_tmpdir(layout):
+    answer = dict(layout.judge('echo x > /tmp/f', launched=True))
+    assert '$TMPDIR' in answer['protected-folders']
 
 
 def test_a_client_the_option_names_is_refused(layout):

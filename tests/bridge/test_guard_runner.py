@@ -85,6 +85,11 @@ def test_a_launched_session_reads_the_fixed_dialect(tmp_path):
     assert answer['decision'] == 'none'
 
 
+def test_a_launched_session_reads_the_launchers_shell_inputs_from_its_options(tmp_path):
+    bridge = guarded(tmp_path, real_guard=True, launch_token='0' * 64, config_shell='', env_shell=GIT_BASH)
+    assert pre(bridge, shell_event('echo hi'), bridge.work)['decision'] == 'none'
+
+
 def test_the_readme_describes_the_rules_as_catching_mistakes_with_each_rule_and_its_text():
     readme = (Path(__file__).resolve().parents[2] / 'toolframe' / 'bridge' / 'opencode' / 'README.md').read_text(
         encoding='utf-8')

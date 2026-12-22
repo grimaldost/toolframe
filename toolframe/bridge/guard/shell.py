@@ -114,8 +114,8 @@ class Inv:
     env: dict = field(default_factory=dict)
     stage: int = 0
     pipeline: object = None
-    feeders: list['Inv'] = field(default_factory=list)
-    xargs: 'Inv | None' = None
+    feeders: list[Inv] = field(default_factory=list)
+    xargs: Inv | None = None
     xargs_unreadable: bool = False
     paren: bool = False
     assigned: bool = False
@@ -127,7 +127,7 @@ class Inv:
     via: list[str] = field(default_factory=list)  # the wrappers it sits inside
     git_alias: bool = False
     drives: dict = field(default_factory=dict)
-    later: list['Inv'] = field(default_factory=list)  # later stages of its pipeline
+    later: list[Inv] = field(default_factory=list)  # later stages of its pipeline
     unknown_cwd: bool = False
 
 
@@ -145,7 +145,7 @@ class State:
         self.drives: dict[str, str] = {}
         self.fresh = 0
 
-    def copy(self) -> 'State':
+    def copy(self) -> State:
         other = State(self.ctx, self.reading, self.cwd)
         other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
@@ -165,8 +165,6 @@ class State:
         """(set, value): value None when unreadable; an unset name reads as the empty string."""
         upper = name.upper()
         if upper in ('PWD', 'OLDPWD') and dialect != 'powershell':
-            if name in self.shell and upper == 'PWD' and False:
-                return True, self.shell[name]
             return True, (self.cwd if upper == 'PWD' else self.oldcwd)
         if dialect == 'bash' and name in self.shell:
             return True, self.shell[name]
@@ -209,6 +207,7 @@ class Reader:
         self.invs: list[Inv] = []
         self.problems: list[str] = []
         self.counter = 0
+        self.nonliteral_names: list[str] = []
 
     # ---- expansion
 
@@ -256,8 +255,6 @@ class Reader:
             return self.variable(part, st, dialect)
         return None
 
-    nonliteral_names: list[str] = []
-
     def variable(self, part: Part, st: State, dialect: str) -> str | None:
         name = part.text
         if dialect == 'powershell':
@@ -293,7 +290,6 @@ class Reader:
         if name in ('@', '*') or name.isdigit():
             return None
         found, value = st.lookup(name, 'bash')
-        assigned_nonliteral = name in st.shell and st.shell[name] is None
         op = part.op
         if op is None:
             return value
@@ -303,9 +299,9 @@ class Reader:
             return None
         colon = op.startswith(':')
         base = op.lstrip(':')
-        empty = value == '' or (not found)
-        unset = not found or (found and value == '' and not colon and False)
-        trigger = (value == '' or not found) if colon else (not found)
+        empty = value == '' or not found
+        # `:-`, `:=`, `:+` act on an unset or empty name; `-`, `=`, `+` on an unset one only
+        trigger = empty if colon else not found
         if base in ('-', '='):
             if value is None:
                 return None
@@ -324,7 +320,6 @@ class Reader:
             return alt.value
         if base == '?':
             return value
-        del unset, assigned_nonliteral
         return None
 
     def substitution(self, body: str, dialect: str, st: State) -> str | None:
@@ -353,8 +348,6 @@ class Reader:
         pipelines: dict = {}
         scopes: list[State] = []
         for simple in script.commands:
-            for _ in range(max(0, simple.scope)):
-                pass
             if simple.scope > 0:
                 for _ in range(simple.scope):
                     scopes.append(st)
@@ -464,8 +457,7 @@ class Reader:
         for earlier in line:
             if earlier.stage < inv.stage:
                 earlier.later.append(inv)
-        if inv.depth == 0 or True:
-            line.append(inv)
+        line.append(inv)
         self.invs.append(inv)
 
     # ---- one command
@@ -494,7 +486,6 @@ class Reader:
                 self.problems.append(f'the program {program.raw} cannot be read')
             return
         args = argv[1:]
-        values = [a.value for a in args]
         # state the command changes
         self.state_effects(inv, name, args, dialect, outer)
         nested_via = via + [name]
@@ -599,7 +590,6 @@ class Reader:
         if name == 'git':
             self.git_alias(inv, args, dialect, st, depth, nested_via, wrapped, line, key, simple, outer)
             return
-        del values
 
     def native(self, arg: Arg, dialect: str) -> str:
         """An argument as Git Bash hands it to a native program, when read in the bash dialect."""
@@ -829,11 +819,7 @@ class Reader:
             start, is_uv_run = 1, True
         elif name == 'uv' and sub == 'tool' and len(values) > 1 and values[1] == 'run':
             start = 2
-        elif name == 'pipx' and sub == 'run':
-            start = 1
-        elif name == 'npm' and sub in ('exec', 'x'):
-            start = 1
-        elif name in ('pnpm', 'yarn') and sub == 'dlx':
+        elif name == 'pipx' and sub == 'run' or name == 'npm' and sub in ('exec', 'x') or name in ('pnpm', 'yarn') and sub == 'dlx':
             start = 1
         elif name == 'deno' and sub == 'run':
             for k, v in enumerate(values[1:], 1):
@@ -842,7 +828,7 @@ class Reader:
             return None
         if start is None:
             return None
-        value_opts = {'-p', '--package', '--with', '--python', '-p', '--directory', '--project', '--from',
+        value_opts = {'-p', '--package', '--with', '--python', '--directory', '--project', '--from',
                       '--env-file', '--index', '--extra-index-url', '--index-url', '-w', '--workspace', '-c',
                       '--call', '--spec', '--with-requirements', '--group', '--extra', '--script'}
         k = start
@@ -1065,8 +1051,7 @@ def expression(simple, argv: list[Arg], via: list[str]) -> bool:
 def package_bin(spec: str) -> str:
     """The program a package spec runs: its last segment, its version removed."""
     name = spec
-    if name.startswith('npm:'):
-        name = name[4:]
+    name = name.removeprefix('npm:')
     scoped = name.startswith('@')
     if scoped:
         name = name[1:]

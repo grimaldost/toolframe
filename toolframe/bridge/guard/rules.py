@@ -20,7 +20,16 @@ import re
 import paths
 
 from . import gitread
-from .shell import NON_PATHS, PS_SHELLS, Arg, Inv, is_cmdlet, program_name, slash_token, msys_convert
+from .shell import (
+    NON_PATHS,
+    PS_SHELLS,
+    Arg,
+    Inv,
+    is_cmdlet,
+    msys_convert,
+    program_name,
+    slash_token,
+)
 
 TAG = '[toolframe bridge]'
 REASONS = {
@@ -223,7 +232,7 @@ class Judge:
                 self.refuse('owner-credential')
                 continue
             if form == 'unset':
-                if not plain or arg.value is None and not plain or listed(plain):
+                if not plain or listed(plain):
                     self.refuse('owner-credential')
                 continue
             if listed(plain):
@@ -596,7 +605,7 @@ class Judge:
                                            '-H', '--header', '--input', '-q', '--jq', '-t', '--template', '--cache',
                                            '-p', '--preview', '--hostname', '-b', '--body', '-B', '--base', '-T',
                                            '--title', '--body-file', '-a', '--assignee', '-l', '--label',
-                                           '--visibility', '-m', '--milestone', '-r', '--reviewer', '-H', '--head',
+                                           '--visibility', '-m', '--milestone', '-r', '--reviewer', '--head',
                                            '--json', '--sha', '--subject', '--match-head-commit', '-w'})
         if not positional:
             return
@@ -607,7 +616,7 @@ class Judge:
             return
         top = positional[0]
         sub = positional[1] if len(positional) > 1 else None
-        get = lambda *keys: [v for k, v in flags if k in keys]  # noqa: E731
+        get = lambda *keys: [v for k, v in flags if k in keys]
         if top == 'pr' and sub == 'merge':
             self.refuse('owner-merge')
         if top in ('pr', 'issue') and sub == 'comment':
@@ -1045,8 +1054,7 @@ def pflag(values: list, value_flags: set) -> tuple[list[tuple[str, str | None]],
             name = '-' + letters[j]
             if name in value_flags:
                 rest = letters[j + 1:]
-                if rest.startswith('='):
-                    rest = rest[1:]
+                rest = rest.removeprefix('=')
                 if rest:
                     flags.append((name, rest))
                 else:
@@ -1191,8 +1199,6 @@ def lister_kind(inv: Inv) -> str | None:
             return None
         return 'lister'
     if name in ('ls', 'dir', 'gci', 'get-childitem'):
-        if any(v.lower() in ('-l',) and name == 'ls' and inv.dialect == 'bash' and False for v in values):
-            return None
         if any(v.lower().startswith('-followsymlink') or (v == '-L' and inv.dialect == 'bash') for v in values):
             return None
         return 'lister'
@@ -1444,9 +1450,6 @@ def assignment_paths(name: str, arg: Arg, inv: Inv) -> list[tuple[Arg, str, bool
 def split_list(text: str, sep: str, dialect: str) -> list[str]:
     if sep == ';':
         return text.split(';')
-    parts = []
-    for piece in re.split(r':(?![\\/])|(?<=[^A-Za-z]):|^:', text):
-        parts.append(piece)
     out: list[str] = []
     k = 0
     pieces = text.split(':')
@@ -1764,4 +1767,4 @@ def judge(ctx, text: str, readers) -> list[tuple[str, str]]:
     return j.answer()
 
 
-__all__ = ['judge', 'REASONS', 'Judge', 'program_name', 'msys_convert']
+__all__ = ['REASONS', 'Judge', 'judge', 'msys_convert', 'program_name']

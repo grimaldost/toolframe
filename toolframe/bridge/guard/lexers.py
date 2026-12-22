@@ -27,7 +27,7 @@ class Part:
     text: str = ''
     quoted: bool = False
     op: str | None = None  # a parameter expansion's operator (`:-`, `=`, `#`, ...), or 'other'
-    arg: 'Word | None' = None
+    arg: Word | None = None
     dialect: str = 'bash'
 
 

@@ -103,8 +103,6 @@ def expand_long(option: str, known: list[str]) -> list[str]:
     name = option.split('=', 1)[0]
     if name in known:
         return [name]
-    if name.startswith('--no-') and '--' + name[5:] in known and False:
-        return [name]
     return [k for k in known if k.startswith(name)] if len(name) > 2 else []
 
 
@@ -302,14 +300,10 @@ class Repos:
         for name in names:
             out = self.git(folder, 'symbolic-ref', '--quiet', f'refs/remotes/{name}/HEAD') if self.exists(folder) \
                 else None
-            if out and out.strip():
-                found.add(out.strip().rsplit('/', 1)[-1] if out.strip().startswith(f'refs/remotes/{name}/')
-                          else out.strip())
-                target = out.strip()
-                prefix = f'refs/remotes/{name}/'
-                if target.startswith(prefix):
-                    found.discard(target.rsplit('/', 1)[-1])
-                    found.add(target[len(prefix):])
+            target = out.strip() if out else ''
+            prefix = f'refs/remotes/{name}/'
+            if target.startswith(prefix):
+                found.add(target[len(prefix):])
             else:
                 found |= {'main', 'master'}
         return found or {'main', 'master'}
