@@ -165,7 +165,9 @@ Credential modes:
   no `GH_TOKEN`. The rendered file resets `credential.helper` before including the owner's global file, so a helper
   of the system file is never called. A test path too.
 
-In every profile the session's global git file resets `credential.helper` and `GCM_INTERACTIVE=never` is set.
+In every profile the session's global git file resets `credential.helper` and ends with `credential.interactive =
+false`, so git asks for no credential itself and never runs `GIT_ASKPASS` (measured: a push in `none` with stdin
+closed fails at once with "unable to get password from user"); `GCM_INTERACTIVE=never` is set.
 
 In every mode the included global file's `~/` paths (a signing key, a hooks folder) are rendered under the owner's
 profile, since git reads `~` from the `HOME` the home moves.
