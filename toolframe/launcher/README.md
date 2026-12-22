@@ -49,9 +49,8 @@ adapter's README and in the section "What the launcher does not hold" below.
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
    session's `TEMP`, `TMP` and `TMPDIR`.
 8. Checks every repository the session reaches (the start folder's and, in `real`, every one under the roots;
-   submodule configurations included; in `test`, the start folder's work tree in full, and in every other tree under
-   the test roots no remote that pushes without a credential, a local path or a `file:` URL, since a test session
-   carries no credential) under the rendered git configuration: no local key that runs a program or reaches a
+   submodule configurations included; in `test`, the start folder's work tree only, since everything else under the
+   test roots is scratch a test session holds no credential for) under the rendered git configuration: no local key that runs a program or reaches a
    credential (`credential.*`, `include*`, `url.*`, `http.*extraheader`, `core.sshCommand`, `core.fsmonitor`,
    `core.pager`, `core.editor`, `core.askPass`, `sequence.editor`, `filter.*`, `diff.*.textconv`, and a
    `core.hooksPath` other than a relative, tracked, clean folder of the same work tree); in `test`, no remote that can

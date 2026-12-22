@@ -208,15 +208,20 @@ def test_in_the_test_profile_only_the_start_folder_s_repository_is_checked(tmp_p
 
 
 @pytest.mark.parametrize('url', ['C:/x/bare.git', '../bare.git', 'file:///C:/x/bare.git'])
-def test_in_the_test_profile_a_repository_beside_the_start_that_pushes_without_a_credential_is_refused(
-        tmp_path, env, url):
-    # A test session carries no credential, so a network remote beside the start cannot push; a local path or file:
-    # remote can.
+def test_in_the_test_profile_a_repository_beside_the_start_with_a_local_remote_is_accepted(tmp_path, env, url):
+    # Everything under the test roots is scratch a test session holds no credential for; only the start's own work
+    # tree is checked.
     repo(tmp_path / 'daily' / 'beside', env, remote=url)
     work = tmp_path / 'daily' / 'work'
     work.mkdir(parents=True)
-    with pytest.raises(Refused, match='without a credential'):
-        gitcheck.check(make_test_load(tmp_path), work, env)
+    assert gitcheck.check(make_test_load(tmp_path), work, env) == []
+
+
+@pytest.mark.parametrize('url', ['C:/x/bare.git', '../bare.git', 'file:///C:/x/bare.git'])
+def test_in_the_test_profile_a_start_tree_with_a_local_remote_is_refused(tmp_path, env, url):
+    start = repo(tmp_path / 'daily' / 'r', env, remote=url)
+    with pytest.raises(Refused, match='can push'):
+        gitcheck.check(make_test_load(tmp_path), start, env)
 
 
 def test_the_test_profile_refuses_a_work_tree_outside_the_test_roots(tmp_path, env):

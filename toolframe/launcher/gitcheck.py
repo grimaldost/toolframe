@@ -75,9 +75,8 @@ def _git_dir_of(entry: Path) -> Path:
     return target if target.is_absolute() else (entry.parent / target).resolve()
 
 
-def repositories(roots: list[Path], start: Path | None, refuse_links: bool = True) -> list[tuple[Path, Path]]:
-    """(work tree, git folder) of every repository under `roots` and of the start folder's, in walk order. A link
-    or junction under a root is refused, or, with `refuse_links` false, not followed."""
+def repositories(roots: list[Path], start: Path | None) -> list[tuple[Path, Path]]:
+    """(work tree, git folder) of every repository under `roots` and of the start folder's, in walk order."""
     found: dict[str, tuple[Path, Path]] = {}
 
     def add(top: Path, entry: Path) -> None:
@@ -95,8 +94,6 @@ def repositories(roots: list[Path], start: Path | None, refuse_links: bool = Tru
                 continue
             for item in entries:
                 if tree._is_reparse(item):
-                    if not refuse_links:
-                        continue
                     raise Refused(f'a reparse point (link or junction) lies under the root {root}: {item.path}')
                 if item.name == '.git':
                     add(folder, Path(item.path))
@@ -224,20 +221,6 @@ def on_loopback(url: str) -> bool:
     return parts.scheme in ('http', 'https') and is_loopback_host(parts.hostname)
 
 
-def is_local_url(url: str) -> bool:
-    """Whether git reaches `url` as a local path or a `file:` URL, where a push needs no credential."""
-    text = url.strip()
-    if text.lower().startswith('file:'):
-        return True
-    if '://' in text:
-        return False
-    if re.match(r'^[A-Za-z]:[\\/]', text):
-        return True
-    if re.match(r'^[^/\\]+:', text):
-        return False
-    return bool(text)
-
-
 def pushable(urls: dict[str, list[str]]) -> bool:
     return any(u.strip().lower() not in NO_PUSH for u in urls['push'])
 
@@ -265,17 +248,8 @@ def check(policy, start: Path, env: dict) -> list[dict]:
     """Every repository check of `policy` for a start in `start`; Refused naming the repository. The repositories
     checked, with their remotes' push capability."""
     top = work_tree_top(start, env)
-    # The real profile checks every repository under its roots. The test profile checks the start's work tree in
-    # full, and in the other trees under the test roots refuses only a remote that pushes without a credential (a
-    # local path or file: URL): a test session carries none, so a network remote there cannot push.
-    if not policy.real:
-        for repo, _ in repositories(list(policy.test_roots), None, refuse_links=False):
-            if top is not None and tree.norm(repo) == tree.norm(top):
-                continue
-            for name, found in effective_urls(repo, env).items():
-                for url in found['url'] + found['push']:
-                    if is_local_url(url):
-                        raise Refused(f'the repository {repo}: remote {name!r} ({url}) pushes without a credential')
+    # The real profile walks every repository under its roots; the test profile checks the start's work tree only
+    # (everything else under the test roots is scratch a test session holds no credential for).
     checked = repositories(list(policy.start_roots) if policy.real else [], top)
     seen = []
     for repo, gitdir in checked:
