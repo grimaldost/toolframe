@@ -67,6 +67,7 @@ const call = async (step) => {
   if (step.sessions) sessions = { ...sessions, ...step.sessions };
   if (step.sleep_ms) { await sleep(step.sleep_ms); return { thrown: false }; }
   if (step.bus) {
+    if (step.delay_ms) await sleep(step.delay_ms);
     queue.push(step.bus);
     if (wake) { const w = wake; wake = null; w(); }
     await sleep(step.wait_ms ?? 50);
@@ -207,6 +208,30 @@ def test_a_compaction_runs_session_start_as_compact_awaited_by_the_next_context_
     # The compaction's put landed before the context hook returned.
     assert out['order'].count('put') == 2
     assert out['order'].index('session.context') > [i for i, o in enumerate(out['order']) if o == 'put'][-1]
+
+
+def test_a_context_hook_that_comes_before_the_compaction_s_end_event_waits_for_its_session_start(start_home):
+    # Measured on opencode 2.2.5: after a compaction the next request's `context` hook fires before the bus delivers
+    # `session.compaction.ended`, while `session.compaction.started` arrives before it.
+    started = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'auto'}}
+    ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'auto'}}
+    out = start_home.run([prompt_step('one'), {'bus': started, 'wait_ms': 5},
+                          {'parallel': [{'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}},
+                                        {'bus': ended, 'delay_ms': 300, 'wait_ms': 5}]}])
+    assert [s['payload']['source'] for s in start_home.recorded('starter')] == ['startup', 'compact']
+    puts = [i for i, o in enumerate(out['order']) if o == 'put']
+    assert len(puts) == 2 and out['order'].index('session.context') > puts[-1]
+
+
+def test_a_failed_compaction_does_not_hold_the_next_context_hook(start_home):
+    started = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
+    failed = {'type': 'session.compaction.failed', 'data': {'sessionID': 'ses_root', 'error': 'no summary'}}
+    begun = time.monotonic()
+    start_home.run([prompt_step('one'), {'bus': started, 'wait_ms': 5}, {'bus': failed, 'wait_ms': 5},
+                    {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
+    assert [s['payload']['source'] for s in start_home.recorded('starter')] == ['startup']
+    # The plan's SessionStart timeout is the default 600 s; a held hook would run the driver into its own timeout.
+    assert time.monotonic() - begun < 120
 
 
 # ---- the prompt route and the prompt's origin
