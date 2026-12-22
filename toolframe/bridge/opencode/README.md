@@ -178,6 +178,54 @@ turns the listed entries into losses, so their calls pass, until a later phase g
 processes that share a data folder with different options refuse each other's runner calls, since each finds the
 options file changed. The runner checks the plugins' hooks digests on every call.
 
+## Content delivery and its losses
+
+`content.js` delivers what each plugin root holds besides its hooks, at load time, through opencode's plugin API, and
+writes nothing to opencode's configuration folders. The runner's `content` command (`../content.py`) reads the roots,
+a root with no `hooks/hooks.json` included, and the plugin registers what it answers:
+
+- skills, each with the id `<plugin>:<skill>`, the path of its `SKILL.md` in the plugin folder, and its body;
+- commands, each as `<plugin>:<command>`, and under its bare name when no other loaded plugin has a command of that
+  name, its `argument-hint` folded into the description. Running one expands its arguments by Claude Code's rules
+  (`$ARGUMENTS` as typed, quotes kept; `$0`, `$1` and `$ARGUMENTS[0]`, `$ARGUMENTS[1]` the words counted from 0,
+  double quotes grouping words; a placeholder with no word stays as written; a template with no placeholder gets a
+  final line `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
+  command line as the person wrote it. That is the only way content reaches a hook entry;
+- agents, each as a subagent named by its `name`, its body as the system prompt, and its tool list as permissions:
+  everything denied, then each mapped tool allowed (Read `read`, Grep `grep`, Glob `glob`, Bash `shell`, Edit `edit`,
+  Write `write`, WebFetch `webfetch`, WebSearch `websearch`, Task `subagent`). A model alias takes its model from the
+  option `agent_models` (`{"<alias>": "<provider>/<model>"}`), and a `temperature` is set on the agent's own requests
+  from the `context` hook. An agent name that two loaded plugins share fails setup, naming both;
+- MCP servers from `.mcp.json` and from the `mcpServers` field of `.claude-plugin/plugin.json`, with Code Mode off for
+  them, so each tool is offered to the model directly;
+- each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
+  agent and of subagents;
+- `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the
+  plugin's root and data folder, and set in the model's shell commands when exactly one plugin root is loaded.
+
+Losses of content delivery:
+
+- A skill marked `disable-model-invocation` is left out of the model's skill list, but the model can still load it
+  by naming its id.
+- `opencode run "/name"` is not a command route: the text reaches the model as written. A command runs through the
+  server API's command call; how the TUI runs one is not measured.
+- Claude Code puts a block naming the command and its arguments before the expanded template; the adapter sends the
+  expanded template alone.
+- In this phase `sendPrompt` sends a plain prompt, so a command's expanded text reaches the prompt entries as if the
+  person had typed it, with the expanded text as the prompt, and `owner_acts_gate`'s prompt entry records it as the
+  owner's words when its own filter accepts it.
+- With more than one plugin root loaded, neither plugin variable is set in the model's shell commands: the shell
+  event names no call to choose a root by. A script that reads them from its environment, rather than from the
+  expanded text of its skill, then finds them unset.
+- An agent's `effort`, a model alias with no entry in `agent_models`, and frontmatter keys outside opencode's agent
+  fields are not delivered; a tool with no opencode counterpart is left out of its permissions; opencode still offers
+  its `skill` tool under the deny. Each is logged.
+- An output style with `keep-coding-instructions` false or absent would replace opencode's own instructions, which
+  the adapter does not do: it is not delivered, and the log says so.
+- opencode names an MCP tool `<server>_<tool>`, not Claude Code's name for it, so a hook matcher that names an MCP
+  tool by Claude Code's name does not match. A server that starts slowly misses the first model request. Variables in
+  an MCP server's settings other than the two plugin variables are not expanded.
+
 ## Losses against harness-kit's opencode contract
 
 One line per `[[loss]]` id of harness-kit's opencode contract (`harness-kit/src/harness_kit/contracts/opencode.toml`
