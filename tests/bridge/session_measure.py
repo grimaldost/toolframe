@@ -7,8 +7,9 @@ environment set (`TOOLFRAME_CRAFT_COLLECTION`, `TOOLFRAME_PROBE_ROOT`, `TOOLFRAM
 `sessions/`. With no name, all four run:
 
 - `post-route`: two homes, one per candidate route of a post-call context: an instruction entry put in the first
-  `execute.after`, and a synthetic message admitted there. A route is taken when its marker reaches the same
-  execution's next model request and no further request starts a new turn.
+  `execute.after`, and a synthetic message admitted there. A route works when its marker reaches the same
+  execution's next model request and no further request starts a new turn; the synthetic message is taken when it
+  works, since it is one-shot as Claude Code's PostToolUse context is, else the instruction entry.
 - `empty-instruction`: an instruction entry put with a text at a session's first prompt, then put empty at the next
   prompt (a second process, `--continue`), then left alone at a third: whether the block leaves the system prompt.
 - `auto-compaction`: a home whose configuration sets `compaction` (`auto`, a `buffer`) and whose model has a small
@@ -193,18 +194,19 @@ def measure_post_route() -> Path:
     homes_seen = {route: post_route_home(route) for route in ('instruction', 'synthetic')}
     works = {route: seen[1]['reached_next_request'] and not seen[1]['started_a_new_turn']
              for route, seen in homes_seen.items()}
-    route = 'instruction-entry' if works['instruction'] else 'synthetic' if works['synthetic'] else 'none'
-    home = homes_seen['instruction'][0]
+    route = 'synthetic' if works['synthetic'] else 'instruction-entry' if works['instruction'] else 'none'
+    home = homes_seen['synthetic' if route == 'synthetic' else 'instruction'][0]
     describe = {
-        'instruction-entry': 'an instruction entry put in execute.after reached the same execution\'s next model '
-                             'request without starting a new turn',
-        'synthetic': 'an instruction entry put in execute.after did not reach the next model request cleanly, and a '
-                     'synthetic message admitted there did, without starting a new turn',
+        'instruction-entry': 'a synthetic message admitted in execute.after did not reach the next model request '
+                             'cleanly, and an instruction entry put there did, without starting a new turn',
+        'synthetic': 'a synthetic message admitted in execute.after reached the same execution\'s next model request '
+                     'without starting a new turn' + (', and so did an instruction entry put there'
+                                                       if works['instruction'] else ''),
         'none': 'neither an instruction entry put in execute.after nor a synthetic message admitted there reached the '
                 'same execution\'s next model request without starting a new turn',
     }[route]
     observed = {candidate: seen[1] for candidate, seen in homes_seen.items()}
-    observed['synthetic_home_evidence'] = evidence(homes_seen['synthetic'][0])
+    observed['other_home_evidence'] = evidence(homes_seen['instruction' if route == 'synthetic' else 'synthetic'][0])
     return record('post-route', home, outcome='measured', finding=describe + '.',
                   expected='the candidate whose marker reaches the request after the tool result with no further turn',
                   observed=observed, command='opencode run with the measuring plugin\'s post_route option', route=route,
