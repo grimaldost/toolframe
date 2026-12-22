@@ -464,7 +464,12 @@ class Judge:
             else:
                 text = inv.stdin_text.replace('\\t', '\t').replace('\\n', '\n')
                 operands += [line.rsplit('\t', 1)[-1].strip() for line in text.splitlines() if '\t' in line]
-        for v in operands + [o.value for o in opts if o.value]:
+        values = [o.value for o in opts if o.value]
+        if sub == 'update-index':
+            # `--cacheinfo <mode>,<object>,<path>`: the path is the last field
+            values = [v.rsplit(',', 1)[-1] if v.count(',') >= 2 else v for v in values]
+            operands = [v.rsplit(',', 1)[-1] if v and v.count(',') >= 2 else v for v in operands]
+        for v in operands + values:
             if v is None:
                 self.refuse('owner-repo')
                 continue
@@ -890,7 +895,9 @@ class Judge:
         writes = role in ('write', 'redirect', 'link')
         if arg.raw.lower() in ('$null', '${null}'):
             return
-        if arg.unset_led and (writes or role in ('read', 'redirect-read')):
+        cmdlet_elsewhere = inv.dialect != 'powershell' and inv.name is not None and is_cmdlet(inv.name) and \
+            '-' in inv.name
+        if arg.unset_led and (writes or role in ('read', 'redirect-read')) and not cmdlet_elsewhere:
             # led by a variable nothing sets, the path cannot be read
             self.refuse('protected-folders')
             return
@@ -1026,7 +1033,10 @@ class Judge:
             canon_hooks = ctx.canon(hooks, producer.cwd)['path']
             name = ntpath.basename(hooks).lower()
             dot_skipped = excludes.get('__dot__') and name.startswith('.')
-            if canon_hooks and inside(canon_hooks, canon_op) and not excludes.get(name) and not dot_skipped:
+            # git's listers list tracked files only: an untracked hooks folder is never among them
+            untracked = producer.name == 'git' and not ctx.repos.tracks(top, hooks)
+            if canon_hooks and inside(canon_hooks, canon_op) and not excludes.get(name) and not dot_skipped \
+                    and not untracked:
                 self.path(inv, Arg(canon_hooks + '\\x', canon_hooks + '\\x'), 'write', False)
 
 
@@ -1441,6 +1451,8 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
         return found
     if inv.git_alias:
         return found
+    if inv.dialect == 'cmd' and inv.program.raw.startswith('$'):
+        return found  # cmd finds no program by a PowerShell variable's name, so nothing receives the arguments
     cmdlet = ps and is_cmdlet(name)
     values = [a.value for a in args]
     roles = operand_roles(inv, name, values)
@@ -1460,7 +1472,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
                 if value:
                     found.append((Arg(value, value), roles.get(k, 'arg'), cmdlet))
             continue
-        if not ps and v.startswith('-') and len(v) > 1:
+        if (not ps or not cmdlet and v.startswith('--')) and v.startswith('-') and len(v) > 1:
             if v.startswith('--') and '=' in v:
                 value = v.split('=', 1)[1]
                 if value:
@@ -1560,6 +1572,10 @@ def find_paths(inv: Inv, ps: bool) -> list[tuple[Arg, str, bool]]:
 def exempt_indexes(inv: Inv, name: str, values: list) -> set[int]:
     """Argument indexes that are no path arguments: messages, patterns, refspecs, `find`'s tests, URLs."""
     skip: set[int] = set()
+    if name in ('cd', 'pushd', 'set-location', 'sl', 'chdir', 'push-location'):
+        # the folder is the first operand; cmd, which does not end a command at `;`, leaves more words after it
+        positional = [k for k, v in enumerate(values) if v is None or not v.startswith('-')]
+        return set(positional[1:])
     if name in ('.', 'source') and inv.dialect != 'powershell':
         # bash sources the first operand and hands the rest to it as positional parameters; cmd runs nothing
         return set(range(len(values))) if inv.dialect == 'cmd' else set(range(1, len(values)))
@@ -1757,7 +1773,7 @@ def operand_roles(inv: Inv, name: str, values: list) -> dict[int, str]:
             roles[k] = 'read'
         return roles
     if name in ('cd', 'pushd', 'set-location', 'sl', 'chdir', 'push-location'):
-        for k in positional:
+        for k in positional[:1]:
             roles[k] = 'cd'
         return roles
     if name in ('mklink', 'ln', 'subst') or (name == 'fsutil' and 'hardlink' in [v for v in values if v]):

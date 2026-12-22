@@ -267,6 +267,8 @@ class Reader:
             return st.lookup('HOME', 'bash')[1]
         if part.kind == 'sub':
             subs.append((part.text, part.dialect))
+            if part.op and part.op.startswith('raw:'):
+                subs.append((part.op[4:], part.dialect))
             return self.substitution(part.text, part.dialect, st)
         if part.kind == 'block':
             subs.append((part.text, 'powershell'))
@@ -375,6 +377,8 @@ class Reader:
             self.problems.append('the command nests wrappers too deeply to be read')
             return
         script = lexers.parse(text, dialect)
+        if never_parses(script, dialect):
+            return
         pipelines: dict = {}
         scopes: list[State] = []
         for simple in script.commands:
@@ -591,8 +595,9 @@ class Reader:
             rest = args[k:]
             if rest:
                 inv.wrapper = 'wsl'
-                # each argument keeps its word, an empty one included, when the line reaches the shell
-                text = ' '.join(quote_for(a.value) if a.value is not None else a.raw for a in rest)
+                # each argument keeps its word, an empty one included; a word holding a variable keeps its text, so
+                # the shell the line reaches expands it
+                text = ' '.join(quote_for(a.value) if a.value is not None and a.literal else a.raw for a in rest)
                 self.body(inv, text, 'bash', st, depth, nested_via, wrapped, rest)
             return
         if name == 'find':
@@ -1042,6 +1047,17 @@ def unescape(text: str) -> str:
     return re.sub(r'\\(.)', lambda m: ESCAPES.get(m.group(1), '\\' + m.group(1)), text)
 
 
+def never_parses(script, dialect: str) -> bool:
+    """Whether the shell refuses the whole text before running any of it: PowerShell reserves the `<` operator, and
+    cmd refuses the `<<` of a bash heredoc."""
+    redirs = [r for simple in script.commands for r in simple.redirs if r.op in ('<', '<<', '<<<')]
+    if dialect == 'powershell':
+        return bool(redirs)
+    if dialect == 'cmd':
+        return any(r.op != '<' or r.target is None or not r.target.raw for r in redirs)
+    return False
+
+
 def stdin_never_runs(inv) -> bool:
     """Whether an input redirection keeps the line from running at all in this dialect: PowerShell reserves `<`, and
     cmd refuses the `<<` of a bash heredoc, so neither runs the command they would feed."""
@@ -1163,6 +1179,8 @@ def msys_convert(text: str, ctx) -> str:
     and the value of an `--opt=` converted the same way."""
     if text.startswith('//'):
         return text[1:]
+    if re.fullmatch(r'/[A-Za-z]', text) and not os.path.isdir(text[1] + ':\\'):
+        return text  # a switch such as `/H`: no drive of that letter to convert it to
     if text.startswith('/') and len(text) > 1:
         mapped = bash_mount(text, ctx)
         return mapped if mapped is not None else text
@@ -1192,6 +1210,10 @@ def slash_token(token: str, reading: str, cwd: str | None, ctx, *, after_cmdlet:
             return mapped
         return None
     mapped = drive_root(cwd) + token[1:].replace('/', '\\')
+    msys = re.match(r'^/([A-Za-z])/(.*)$', token)
+    if msys and not os.path.exists(mapped) and os.path.isdir(msys.group(1) + ':\\'):
+        # an MSYS drive form (`/c/x`) that names nothing at the drive's root reads as the drive path it spells
+        mapped = msys.group(1).upper() + ':\\' + msys.group(2).replace('/', '\\')
     if further or os.path.exists(mapped):
         return mapped
     if reading == 'powershell' and after_cmdlet:

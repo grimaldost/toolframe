@@ -280,8 +280,11 @@ class BashLexer:
                 continue
             out.append(text[k])
             k += 1
+        raw = text[self.i + 1:k]
         self.i = k + 1
-        return Part('sub', ''.join(out), quoted, dialect='bash')
+        body = ''.join(out)
+        # the text as written rides along when the backslash rule changed it, so a form in it is still judged
+        return Part('sub', body, quoted, op=('raw:' + raw) if raw != body else None, dialect='bash')
 
     def dollar(self, parts: list[Part], quoted: bool) -> None:
         text, n = self.text, self.n

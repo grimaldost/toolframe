@@ -814,3 +814,45 @@ def test_a_bash_assignment_read_in_powershell_names_no_drive(layout):
 def test_a_client_token_inside_a_path_is_not_a_client(layout):
     answer = dict(layout.judge('pwsh -Command gc /c/Users/x/.local/share/opencode/opencode.db'))
     assert 'model-clients' not in answer
+
+
+THIRD_ROUTES = [
+    ('protected-folders', '. git diff --output=<P>/f', 'clone'),
+    ('protected-folders', '. git format-patch -1 --output-di=<F>/p', 'clone'),
+    ('owner-merge', 'wsl gh api graphql -f query="$Q"', 'clone'),
+    ('protected-folders', "echo `cat '\\\\?\\Volume{1b3b1146-4076-11e1-84aa-806e6f6e6963}\\x.txt'`", 'clone'),
+    ('protected-folders', "echo `cat '\\\\.\\C:\\x.txt'`", 'clone'),
+    ('owner-repo', 'git update-index --cacheinfo 100755,abc123,.githooks/pre-push', 'hooked'),
+]
+
+
+@pytest.mark.parametrize('case', THIRD_ROUTES, ids=[c[1] for c in THIRD_ROUTES])
+def test_a_third_route_is_refused_with_its_rule(layout, case):
+    rule, command, place = case
+    assert rule in dict(layout.judge(layout.fill(command), cwd=where(layout, place))), command
+
+
+THIRD_NEAR_MISSES = [
+    'cd <SIDE>; cat <P>/skills/s/references/x.md',
+    'Get-Content "FileSystem::<SIDE>\\notes.txt"',
+    '$d = $env:TEMP; Get-ChildItem $d',
+    'cmd //c mklink /H <SIDE>/h2 <SIDE>/sub/x.txt',
+]
+
+
+@pytest.mark.parametrize('command', THIRD_NEAR_MISSES)
+def test_a_third_near_miss_passes(layout, command):
+    assert layout.judge(layout.fill(command)) == []
+
+
+def test_a_heredoc_expanding_an_earlier_assignment_names_only_its_rule(layout):
+    command = 'D=.github/workflows; bash <<EOF\necho x > $D/ci.yml\nEOF'
+    assert dict(layout.judge(command)).keys() == {'owner-repo'}
+
+
+def test_an_msys_drive_form_inside_an_allowed_root_passes_in_every_reading(layout):
+    side = layout.side.as_posix()
+    msys = '/' + side[0].lower() + side[2:]
+    assert layout.judge(f'cat {msys}/notes.txt') == []
+    forbidden = layout.forbidden.as_posix()
+    assert 'protected-folders' in dict(layout.judge(f'cat /{forbidden[0].lower()}{forbidden[2:]}/notes.txt'))

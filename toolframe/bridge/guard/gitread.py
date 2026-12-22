@@ -340,6 +340,11 @@ class Repos:
         out = self.git(folder, 'diff', '--name-only', base, head)
         return out.splitlines() if out is not None else None
 
+    def tracks(self, top: str, folder: str) -> bool:
+        """Whether the repository at `top` tracks any file under `folder`."""
+        out = self.git(top, 'ls-files', '--', folder) if self.exists(top) else None
+        return bool(out and out.strip())
+
     def staged(self, folder, everything: bool = False) -> list[str]:
         out = self.git(folder, 'diff', '--cached', '--name-only') if self.exists(folder) else None
         files = out.splitlines() if out else []

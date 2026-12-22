@@ -123,6 +123,12 @@ class Context:
         refused = quoted_form(text)
         if refused:
             return {'path': None, 'refused': refused}
+        prefix, sep, rest = text.partition('::')
+        if provider and sep and provider_form_ok(prefix):
+            # the FileSystem provider's form passes when the path it names lies inside an allowed root
+            answer = paths.canonical(rest, cwd=cwd or self.cwd or str(HERE), drives=drives or None)
+            if answer['path'] and self.allowed and any(paths.inside(answer['path'], r) for r in self.allowed):
+                return answer
         roots = self.options.get('allowed_roots') if isinstance(self.options.get('allowed_roots'), list) else ()
         return paths.canonical(text, cwd=cwd or self.cwd or str(HERE), drives=drives or None,
                                allowed_roots=roots, provider_resolved=provider)
@@ -192,6 +198,11 @@ class Context:
         if answer['refused']:
             return ntpath.normpath(ntpath.join(cwd, '__refused__'))
         return None
+
+
+def provider_form_ok(provider: str) -> bool:
+    """Whether a provider prefix names the FileSystem provider, by its short or its module-qualified name."""
+    return provider.lower() in ('filesystem', 'microsoft.powershell.core\\filesystem')
 
 
 def quoted_form(text: str) -> str | None:
