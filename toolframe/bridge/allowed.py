@@ -20,7 +20,7 @@ module's own folder, so a copy of the bridge folder checks itself. It exits non-
   live record>}`, or a record carries an acceptance check its row does not name. The live record is named by its file
   name, an acceptance task's guard cell `t1-` or `t2-guard-opencode-<name>[--<rep>].json` (a mutation record does not
   count); when `TOOLFRAME_RECORDS` names a records folder, the folder must hold a file of that name that is not marked
-  `live: false` and whose `observed` equals its `expected`;
+  `live: false` and, when it records both, whose `observed` equals its `expected`;
 - a row's record names a plugin, plugin version or hooks digest other than the row's;
 - the rows' records disagree among themselves on the craft-collection SHA, the opencode version or the adapter digest;
 - the adapter's files no longer hash to the records' adapter digest, or one of them is absent, which leaves the digest
@@ -218,7 +218,8 @@ def _live_problem(name: str, cited: object) -> str | None:
         held.append(data)
     if not held:
         return f'names {cited!r}, which the records folder does not hold'
-    if not any(isinstance(data, dict) and data.get('live') is not False and data.get('expected') == data.get('observed')
+    if not any(isinstance(data, dict) and data.get('live') is not False
+               and not ('expected' in data and 'observed' in data and data['expected'] != data['observed'])
                for data in held):
         return f'names {cited!r}, which the records folder holds marked live: false or with observed unlike expected'
     return None

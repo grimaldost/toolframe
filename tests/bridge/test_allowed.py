@@ -417,6 +417,16 @@ def test_a_cited_live_record_whose_observed_differs_from_its_expected_fails(tmp_
     fails_with(fixture, records, 'beta/final_block_gate-stop', 'acceptance_check')
 
 
+def test_a_cited_live_record_with_an_observed_decision_and_no_expected_one_passes(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path)).write()
+    records = live_records(tmp_path, *CHECKS)
+    path = records / 'fx' / 't2-guard-opencode-final-block-advice--1.json'
+    path.write_text(json.dumps({'probe_id': 't2-guard-opencode-final-block-advice', 'verdict': 'pass',
+                                'observed': 'allow'}), encoding='utf-8')
+    done = check(fixture.folder, records)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
 def test_a_cited_live_record_file_name_is_read_by_its_form_alone_with_no_records_folder(tmp_path):
     fixture = with_session_rows(Fixture(tmp_path)).write()
     done = check(fixture.folder)
