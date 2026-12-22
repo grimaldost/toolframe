@@ -1,0 +1,5 @@
+{
+  "name": "parity-gate",
+  "version": "1.0.0",
+  "description": "A fixture plugin for the parity replay: one hook entry per parity class and event."
+}

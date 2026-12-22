@@ -9,9 +9,18 @@ module's own folder, so a copy of the bridge folder checks itself. It exits non-
   or `..`);
 - a row's parity record is absent, lacks a field the records carry, or did not pass;
 - a row's `types` are not a non-empty list of the profiles the type table names for its record's opencode version
-  (or, for a UserPromptSubmit row, not the empty list), or its record's `table_row` does not name the type table's
-  row for that version, or the table has no row for it; a `table_row` names the row either by its version label (the
-  row's `opencode` key, a string) or as a table equal to the whole row;
+  (or, for a UserPromptSubmit, SessionStart, Stop or PostToolBatch row, which the plan picks by event, not the empty
+  list), or its record's `table_row` does not name the type table's row for that version, or the table has no row for
+  it; a `table_row` names the row either by its version label (the row's `opencode` key, a string) or as a table equal
+  to the whole row;
+- a row's `parity_classes` are not a non-empty list drawn from `decision`, `output` and `state`, each once and in that
+  order, or differ from its record's;
+- a row's `marks_session` is not a boolean, or is true on a row other than a UserPromptSubmit row;
+- a row names an `acceptance_check` and its record's `acceptance_check` is not `{"name": <that name>, "record": <a
+  live record>}`, or a record carries an acceptance check its row does not name. The live record is named by its path
+  relative to the records folder, its file name `<prefix>-guard-opencode-<name>--<rep>.json` (a mutation record does
+  not count); when `TOOLFRAME_RECORDS` names the records folder, the file must be there and not be marked `live:
+  false`;
 - a row's record names a plugin, plugin version or hooks digest other than the row's;
 - the rows' records disagree among themselves on the craft-collection SHA, the opencode version or the adapter digest;
 - the adapter's files no longer hash to the records' adapter digest, or one of them is absent, which leaves the digest
@@ -32,6 +41,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import re
 import sys
 import tomllib
@@ -57,7 +67,10 @@ PARITY = Path('allowed') / 'parity'
 COUNTS = ('calls', 'equal', 'listed', 'skip_file_tool', 'skip_unreadable', 'skip_no_session', 'skip_background',
           'skip_foreign_tool')
 RECORD_FIELDS = ('craft_collection_sha', 'plugin', 'plugin_version', 'hooks_digest', 'opencode_version', 'table_row',
-                 'adapter_digest', 'counts', 'listed_rows', 'elapsed_s', 'verdict')
+                 'adapter_digest', 'counts', 'listed_rows', 'elapsed_s', 'parity_classes', 'verdict')
+CLASS_ORDER = ('decision', 'output', 'state')
+# The events whose rows the plan picks by event, never by type: their rows carry no types.
+UNTYPED_EVENTS = ('UserPromptSubmit', 'SessionStart', 'Stop', 'PostToolBatch')
 SHARED = ('craft_collection_sha', 'opencode_version', 'adapter_digest')
 
 
@@ -177,12 +190,64 @@ def _table_problems(where: str, name: str, row: dict, record: dict, table_rows: 
                         f'opencode {version}')
     profiles = {spec.get('profile') for spec in wanted.get('typed', {}).values() if isinstance(spec, dict)}
     types = row['types']
-    if row['event'] == 'UserPromptSubmit':
+    if row['event'] in UNTYPED_EVENTS:
         if types != []:
-            problems.append(f'{where}: a UserPromptSubmit row has types {types}, where it must have none')
+            problems.append(f'{where}: a {row["event"]} row has types {types}, where it must have none')
     elif not types or not all(isinstance(t, str) and t in profiles for t in types):
         problems.append(f'{where}: its types {types} are not a non-empty list of the profiles the type table '
                         f'names for opencode {version} ({", ".join(sorted(profiles))})')
+    return problems
+
+
+def _live_problem(name: str, cited: object) -> str | None:
+    """Why `cited` names no live record of the acceptance check `name`, or None."""
+    if not isinstance(cited, str) or not cited:
+        return 'names no live record'
+    base = cited.replace('\\', '/').rsplit('/', 1)[-1]
+    if not re.fullmatch(rf'[a-z0-9]+-guard-opencode-{re.escape(name)}--[^/]+\.json', base) or '-mutation' in base:
+        return f'names {cited!r}, which is not a live record of the check {name}'
+    root = os.environ.get('TOOLFRAME_RECORDS')
+    if root:
+        path = Path(root) / cited
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return f'names {cited!r}, which is not a readable record under the records folder'
+        if not isinstance(data, dict) or data.get('live') is False:
+            return f'names {cited!r}, which is not a live record'
+    return None
+
+
+def _class_problems(where: str, name: str, row: dict, record: dict) -> list[str]:
+    """A row's parity classes, session mark and acceptance check, read against its record."""
+    problems = []
+    classes = row.get('parity_classes')
+    if not (isinstance(classes, list) and classes and all(isinstance(c, str) and c in CLASS_ORDER for c in classes)
+            and len(set(classes)) == len(classes) and classes == sorted(classes, key=CLASS_ORDER.index)):
+        problems.append(f'{where}: its parity_classes {classes!r} are not a non-empty list drawn from '
+                        f'{", ".join(CLASS_ORDER)}, each once and in that order')
+    elif record.get('parity_classes') != classes:
+        problems.append(f'{where}: its parity record {name} names parity_classes {record.get("parity_classes")!r}, the '
+                        f'row {classes!r}')
+    marks = row.get('marks_session')
+    if not isinstance(marks, bool):
+        problems.append(f'{where}: its marks_session {marks!r} is not a boolean')
+    elif marks and row['event'] != 'UserPromptSubmit':
+        problems.append(f'{where}: marks_session is true on a {row["event"]} row; only a prompt entry marks the '
+                        'session')
+    wanted = row.get('acceptance_check')
+    cited = record.get('acceptance_check')
+    if wanted is None:
+        if cited is not None:
+            problems.append(f'{where}: its parity record {name} carries an acceptance_check the row does not name')
+    elif not isinstance(wanted, str) or not wanted:
+        problems.append(f'{where}: its acceptance_check {wanted!r} is not a check\'s name')
+    elif not isinstance(cited, dict) or cited.get('name') != wanted:
+        problems.append(f'{where}: its parity record {name} does not cite the acceptance_check {wanted} by name')
+    else:
+        why = _live_problem(wanted, cited.get('record'))
+        if why:
+            problems.append(f'{where}: the acceptance_check {wanted} of its parity record {name} {why}')
     return problems
 
 
@@ -225,6 +290,7 @@ def check(folder: Path = HERE) -> tuple[list[str], int]:
             if record[key] != row[key]:
                 problems.append(f'{where}: its parity record {name} names {key} {record[key]}, the row {row[key]}')
         problems += _table_problems(where, name, row, record, table_rows)
+        problems += _class_problems(where, name, row, record)
         records.append((row, record))
     for key in SHARED:
         values = sorted({str(record[key]) for _, record in records})
