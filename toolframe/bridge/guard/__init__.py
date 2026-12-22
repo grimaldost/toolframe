@@ -30,7 +30,6 @@ import re
 from pathlib import Path
 
 import paths
-import shell_rule
 
 from . import gitread, rules, shell
 
@@ -191,17 +190,11 @@ class Context:
 
 
 def shell_refusals(options: dict, command: object, cwd: str | None, shell_program: str | None,
-                   environ: dict | None = None, version: str | None = None) -> list[tuple[str, str]]:
-    """The rules that refuse this `shell` call, with their texts; empty when none does or `real_guard` is off.
-
-    In a real session the launcher's shell inputs in the options (`config_shell`, `env_shell`) name the dialect when
-    the envelope's do not: the plugin accepted the session's launch token, so they are the ones it would pass."""
+                   environ: dict | None = None) -> list[tuple[str, str]]:
+    """The rules that refuse this `shell` call, with their texts; empty when none does or `real_guard` is off."""
     if not isinstance(options, dict) or options.get('real_guard') is not True:
         return []
     ctx = Context(options, cwd, shell_program, environ)
-    if ctx.real and ctx.unknown and 'config_shell' in options and isinstance(options.get('env_shell'), str):
-        ctx = Context(options, cwd, shell_rule.program(version, options['config_shell'], options['env_shell']),
-                      environ)
     if ctx.broken:
         return [('protected-folders', f'{rules.TAG} {ctx.broken}, so no call can be judged against it')]
     if not isinstance(command, str):

@@ -85,9 +85,10 @@ def test_a_launched_session_reads_the_fixed_dialect(tmp_path):
     assert answer['decision'] == 'none'
 
 
-def test_a_launched_session_reads_the_launchers_shell_inputs_from_its_options(tmp_path):
+def test_a_real_call_with_no_shell_inputs_is_refused_even_when_the_options_carry_the_launch_inputs(tmp_path):
     bridge = guarded(tmp_path, real_guard=True, launch_token='0' * 64, config_shell='', env_shell=GIT_BASH)
-    assert pre(bridge, shell_event('echo hi'), bridge.work)['decision'] == 'none'
+    answer = pre(bridge, shell_event('echo hi'), bridge.work)
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['shell-reader']
 
 
 def test_the_readme_describes_the_rules_as_catching_mistakes_with_each_rule_and_its_text():

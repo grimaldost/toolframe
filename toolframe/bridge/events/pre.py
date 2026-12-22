@@ -161,8 +161,7 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
     if kind == 'shell' and canary.denies(tool_input.get('command'), body.get('cwd')):
         return finish('deny', [canary.REASON], [], ['canary'])
     guarded_refusals = guard.shell_refusals(options, tool_input.get('command'), body.get('cwd'),
-                                            shared.shell_answer(envelope, kind),
-                                            version=envelope.get('harness_version')) if kind == 'shell' else []
+                                            shared.shell_answer(envelope, kind)) if kind == 'shell' else []
     if guarded_refusals:
         return finish('deny', [r for _, r in guarded_refusals], [], [n for n, _ in guarded_refusals])
     if kind is None:
