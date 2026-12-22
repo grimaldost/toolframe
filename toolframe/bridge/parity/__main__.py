@@ -2,6 +2,6 @@
 
 import sys
 
-from toolframe.bridge.parity.engine import main
+from .engine import main
 
 sys.exit(main())
