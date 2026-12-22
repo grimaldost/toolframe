@@ -153,9 +153,10 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
   loopback host such as `\\localhost\c$` included) is refused whenever the rule runs, with or without `real_guard`,
   judged from its text before any filesystem call, so no host is looked up. Each path and each folder is
   canonicalised alike (`../paths.py`): `..` normalised, an MSYS form (`/c/...`) read as its drive path and also as
-  the folder opencode writes at the root of the agent folder's drive, a `\\?\` or `\\.\` prefix before a drive
-  stripped, case folded, and the deepest existing ancestor resolved, a dangling link included, which follows
-  junctions and expands 8.3 names. A path or a protected folder that cannot be canonicalised refuses the call, and so
+  the folder opencode writes at the root of the agent folder's drive, a `\\?\` prefix before a drive stripped (a
+  `\\.\` or `\??\` prefix is refused in every form, a drive after it included), case folded, and the deepest
+  existing ancestor resolved, a dangling link included, which follows junctions and expands 8.3 names. A path or a
+  protected folder that cannot be canonicalised refuses the call, and so
   does a relative path when the agent folder is unknown. A folder beside a protected one whose name only starts the
   same (`data-other` beside `data`) is not protected.
 - Per-call state is keyed on the call's id and tool name together, with an event counter: each `execute.before`

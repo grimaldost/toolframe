@@ -368,10 +368,15 @@ def test_a_unc_or_device_path_is_refused_whenever_the_rule_runs(tmp_path, path, 
     assert bridge.recorded('files', 'pre_seen') == []
 
 
-def test_a_device_prefix_before_a_drive_reads_as_the_drive_path(tmp_path):
-    bridge = watching(tmp_path)
-    answer = pre(bridge, write('\\\\.\\' + str(bridge.data / 'x.txt')))
-    assert answer['reasons'] == [PROTECTED]
+@pytest.mark.parametrize('guard', [False, True], ids=['watched', 'guard'])
+@pytest.mark.parametrize('prefix', ['\\\\.\\', '//./', '\\??\\'])
+def test_a_device_prefix_before_a_drive_is_refused_not_read_as_the_drive_path(tmp_path, prefix, guard):
+    bridge = watching(tmp_path, real_guard=True) if guard else watching(tmp_path)
+    for target in (tmp_path / 'elsewhere' / 'x.txt', bridge.data / 'x.txt'):
+        answer = pre(bridge, write(prefix + str(target)))
+        assert answer['decision'] == 'deny' and answer['refusals'] == ['protected-folders'], (target, answer)
+        assert answer['reasons'] != [PROTECTED]
+    assert bridge.recorded('files', 'pre_seen') == []
 
 
 def test_a_path_that_cannot_be_canonicalised_refuses_the_call(tmp_path):

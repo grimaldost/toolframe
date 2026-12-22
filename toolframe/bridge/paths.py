@@ -66,9 +66,7 @@ def text_form(text: str) -> tuple[str | None, str | None]:
             return None, 'a GLOBALROOT path (\\\\?\\GLOBALROOT)'
         return None, 'a \\\\?\\ path that names no drive'
     if slashed.startswith('\\\\.\\'):
-        rest = slashed[4:]
-        if re.match(r'^[A-Za-z]:(\\|$)', rest):
-            return rest if len(rest) > 2 else rest + '\\', None
+        # Every form, a drive after the prefix included: only `\\?\X:\` is read as its drive path.
         return None, 'a device path (\\\\.\\)'
     if slashed.startswith('\\??\\'):
         return None, 'an NT object path (\\??\\)'

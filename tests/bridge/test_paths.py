@@ -59,7 +59,7 @@ def test_an_msys_path_reads_as_its_drive_path(tmp_path, folder):
     same(tmp_path, msys(folder / 'x.txt'), str(folder / 'x.txt'))
 
 
-@pytest.mark.parametrize('prefix', ['\\\\?\\', '//?/', '\\\\.\\', '//./'])
+@pytest.mark.parametrize('prefix', ['\\\\?\\', '//?/'])
 def test_a_long_path_prefix_before_a_drive_is_stripped(tmp_path, folder, prefix):
     same(tmp_path, prefix + str(folder / 'x.txt'), str(folder / 'x.txt'))
 
@@ -112,6 +112,8 @@ def test_the_canonical_path_is_case_folded_with_backslashes(tmp_path, folder):
     ('\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x', 'Volume'),
     ('\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\x', 'GLOBALROOT'),
     ('\\\\.\\pipe\\x', 'device'),
+    ('\\\\.\\C:\\x.txt', 'device'),
+    ('//./C:/x.txt', 'device'),
     ('\\\\localhost\\c$\\x', 'UNC'),
     ('\\\\127.0.0.1\\c$\\x', 'UNC'),
     ('//./pipe/x', 'device'),
