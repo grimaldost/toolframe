@@ -65,7 +65,8 @@ def run_plan(options: dict, envelope: dict, data: Path) -> dict:
 
 
 HANDLERS = {'plan': run_plan, 'pre': pre.run, 'post': post.run, 'prompt': prompt.run,
-            'session-start': session_start.run, 'stop': stop.run, 'batch': batch.run, 'content': content.run}
+            'session-start': session_start.run, 'stop': stop.run, 'batch': batch.run}
+HANDLERS['content'] = content.run
 
 NO_ENTRIES = {'entries': [], 'clean': False}
 FAILED_ANSWERS = {
