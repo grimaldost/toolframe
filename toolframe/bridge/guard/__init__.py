@@ -110,7 +110,7 @@ class Context:
             return found
         for folder in named:
             if not isinstance(folder, str) or not folder:
-                self.broken = self.broken or f'the folder {folder!r} cannot be read'
+                self.broken = self.broken or f'the folder {folder!r} is not a path, so it cannot be canonicalised'
                 continue
             answer = paths.canonical(folder, cwd=self.cwd or str(HERE))
             if answer['path']:
@@ -120,6 +120,9 @@ class Context:
         return found
 
     def canon(self, text: str, cwd: str | None, provider: bool = False, drives: dict | None = None) -> dict:
+        refused = quoted_form(text)
+        if refused:
+            return {'path': None, 'refused': refused}
         roots = self.options.get('allowed_roots') if isinstance(self.options.get('allowed_roots'), list) else ()
         return paths.canonical(text, cwd=cwd or self.cwd or str(HERE), drives=drives or None,
                                allowed_roots=roots, provider_resolved=provider)
@@ -180,6 +183,8 @@ class Context:
             if not home:
                 return None
             text = home + text[1:]
+        if quoted_form(text):
+            return ntpath.normpath(ntpath.join(cwd, '__refused__'))
         answer = paths.canonical(text, cwd=cwd, drives=drives or None,
                                  provider_resolved=dialect == 'powershell')
         if answer['path']:
@@ -187,6 +192,16 @@ class Context:
         if answer['refused']:
             return ntpath.normpath(ntpath.join(cwd, '__refused__'))
         return None
+
+
+def quoted_form(text: str) -> str | None:
+    """The UNC or device form a token names once the quotes a reading keeps (cmd keeps them) are taken off, judged
+    from the text alone before any filesystem call; None when it names none."""
+    for candidate in {text, text.strip('\'"')}:
+        refused = paths.text_form(candidate)[1]
+        if refused:
+            return refused
+    return None
 
 
 def shell_refusals(options: dict, command: object, cwd: str | None, shell_program: str | None,
@@ -223,7 +238,9 @@ def file_refusals(options: dict, operations: list[dict], cwd: str | None,
                 continue
             answer = ctx.canon(value, ctx.cwd, provider=True)
             if answer['refused'] or not answer['path']:
-                judge.refuse('protected-folders')
+                why = answer['refused'] or 'no local path'
+                judge.refuse('protected-folders', f'{REASONS["protected-folders"]}: the path {value} is {why}, which '
+                                                  'cannot be judged as a local path')
                 continue
             path = answer['path']
             if ctx.under_forbidden(path) or ctx.under_protected(path) or ctx.outside_allowed(path):

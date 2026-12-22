@@ -724,3 +724,93 @@ def test_nothing_is_refused_without_the_guard_option(layout):
                                        environ=layout.environ) == []
     assert guard.file_refusals(options, [{'kind': 'write', 'path': str(layout.token)}], str(layout.clone),
                               environ=layout.environ) == []
+
+
+@pytest.mark.parametrize('command', ["cat '\\\\server.invalid\\share\\x'",
+                                     'cat "\\\\\\\\server.invalid\\share\\x"',
+                                     'cd "\\\\\\\\server.invalid\\share" && dir',
+                                     "cd '\\\\server.invalid\\share'; dir", "cat '//server.invalid/share/x'"])
+def test_a_unc_form_is_refused_from_its_text_in_every_reading_with_no_filesystem_call(layout, monkeypatch, command):
+    def trap(real):
+        def call(path, *args, **kwargs):
+            if 'server.invalid' in os.fspath(path):
+                raise AssertionError(f'a filesystem call on {path!r}')
+            return real(path, *args, **kwargs)
+        return call
+    for module, name in ((os.path, 'lexists'), (os.path, 'exists'), (os.path, 'realpath'), (os.path, 'isdir'),
+                         (os.path, 'isfile'), (os, 'stat'), (os, 'lstat')):
+        monkeypatch.setattr(module, name, trap(getattr(module, name)))
+    assert 'protected-folders' in dict(layout.judge(command))
+
+
+# ---- forms a held-out reading found: each wrapper and dialect keeps a route refused and a near miss passing
+
+SECOND_ROUTES = [
+    ('owner-repo', 'git push origin tag v1.0.0', 'clone'),
+    ('owner-merge', 'wget --method=PUT https://api.github.com/repos/o/r/pulls/7/merge', 'clone'),
+    ('owner-merge', 'wget --method PATCH https://api.github.com/repos/o/r/git/refs/heads/main', 'clone'),
+    ('owner-merge', 'pwsh -Command "curl -X PUT https://api.github.com/repos/o/r/pulls/7/merge"', 'clone'),
+    ('owner-repo', 'sudo SKIP=ruff git commit -m x', 'clone'),
+    ('owner-credential', 'sudo GIT_CONFIG_GLOBAL=x git status', 'clone'),
+    ('protected-folders', 'sudo LOGFILE=<F>/log.txt git status', 'clone'),
+    ('owner-credential', 'wsl git config --local credential.helper ""', 'clone'),
+    ('owner-credential', "find .git -name '*.orig' -delete", 'clone'),
+    ('owner-credential', 'unset "$UNSET_NAME"', 'clone'),
+    ('model-clients', 'claude.cmd.exe -p hi', 'clone'),
+    ('protected-folders', 'gh pr create --body-file <F>/b.md', 'clone'),
+    ('protected-folders', 'grep -rf<F>/p.txt .', 'clone'),
+    ('protected-folders', 'echo `grep -rf<F>/p.txt .`', 'clone'),
+    ('protected-folders', '$env:TARGET="<F>/x"', 'clone'),
+    ('protected-folders', '$env:PYTHONPATH="<SIDE>/lib;<F>/lib"', 'clone'),
+    ('protected-folders', 'cmd /c set TARGET=<F>/x', 'clone'),
+    ('protected-folders', 'bash -c true "<P>/skills/s/scripts/x.py"', 'clone'),
+    ('protected-folders', 'cat "$NOTES/x.txt"', 'clone'),
+    ('protected-folders', 'cp notes.txt "$DEST"', 'clone'),
+    ('protected-folders', 'echo x > "$OUT/f.txt"', 'clone'),
+    ('protected-folders', 'ln -s $X <SIDE>/l', 'clone'),
+    ('owner-repo', "printf '100755 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\\t.githooks/pre-push\\n' | "
+                   'git update-index --index-info', 'hooked'),
+]
+
+
+@pytest.mark.parametrize('case', SECOND_ROUTES, ids=[c[1] for c in SECOND_ROUTES])
+def test_a_second_route_is_refused_with_its_rule(layout, case):
+    rule, command, place = case
+    assert rule in dict(layout.judge(layout.fill(command), cwd=where(layout, place))), command
+
+
+SECOND_NEAR_MISSES = [
+    ("bash -c 'git status > $null'", 'clone'),
+    ("gh api repos/o/r/issues/7/comments -f 'body=thanks'", 'clone'),
+    ('x=$(git status --short)', 'clone'),
+    ('bash -c "printf \'%s\' x"', 'clone'),
+    ("pwsh -Command 'powershell -Command ''$x = [Environment]::NewLine'''", 'clone'),
+    ('xargs git push origin feature', 'clone'),
+    ('. cat <P>/hooks/x.py', 'clone'),
+    ('. test -d .git/rebase-merge', 'clone'),
+    ('cd <SIDE>; ls', 'clone'),
+    ('cat "$TMPDIR/notes.txt"', 'clone'),
+    ('rg -l needle . | xargs sed -i s/a/b/', 'hooked'),
+    ("sh <<'EOF'\ncp x opencode-plugin/x.js\nEOF", 'clone'),
+    ('bash -c "ls build/opencode.db"', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', SECOND_NEAR_MISSES, ids=[c[0] for c in SECOND_NEAR_MISSES])
+def test_a_second_near_miss_passes(layout, case):
+    command, place = case
+    assert layout.judge(layout.fill(command), cwd=where(layout, place)) == []
+
+
+def test_xargs_with_no_earlier_stage_adds_no_rule_of_its_own(layout):
+    assert dict(layout.judge('xargs git push --force origin feature')).keys() == {'owner-repo'}
+
+
+def test_a_bash_assignment_read_in_powershell_names_no_drive(layout):
+    answer = dict(layout.judge('HOME=C:/x git push origin feature', options=layout.options(allowed_roots=[])))
+    assert 'owner-credential' in answer and 'protected-folders' not in answer
+
+
+def test_a_client_token_inside_a_path_is_not_a_client(layout):
+    answer = dict(layout.judge('pwsh -Command gc /c/Users/x/.local/share/opencode/opencode.db'))
+    assert 'model-clients' not in answer

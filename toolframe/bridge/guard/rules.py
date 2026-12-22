@@ -75,6 +75,8 @@ BOT_COMMANDS = ('@dependabot merge', '@dependabot squash and merge', '@mergifyio
 SET_ENV = re.compile(r'\[\s*(?:system\s*\.\s*)?environment\s*\]\s*::\s*setenvironmentvariable', re.IGNORECASE)
 CREDENTIAL_READS = re.compile(r'\b(?:get-storedcredential|get-secret|passwordvault)\b', re.IGNORECASE)
 URL = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]+://')
+# short options that take a value, per program, for reading a bundle such as `-rf<file>`
+SHORT_VALUE_LETTERS = {'grep': set('efmABCdD'), 'rg': set('efgtTmABCrdjME')}
 FIND_TESTS = {'-path', '-ipath', '-wholename', '-iwholename', '-name', '-iname', '-regex', '-iregex', '-lname',
               '-ilname', '-type', '-xtype', '-maxdepth', '-mindepth', '-size', '-perm', '-user', '-group', '-mtime',
               '-mmin', '-atime', '-amin', '-ctime', '-cmin', '-uid', '-gid', '-links', '-inum', '-printf',
@@ -159,7 +161,7 @@ class Judge:
     def client_token(self, text: str) -> bool:
         names = '|'.join(re.escape(n) for n in sorted(CLIENTS | self.ctx.clients))
         pattern = rf'(?<![\w.-])(?:{names}|claude-[\w.]+|opencode-[\w.]+|@anthropic-ai/claude-code|@opencode/cli' \
-                  rf'|mantis-research)(?![\w-])(?!\.(?!(?:exe|cmd|bat|ps1|com)\b))'
+                  rf'|mantis-research)(?=$|[\s\'"`;|&()]|\.(?:exe|cmd|bat|ps1|com)\b)'
         return re.search(pattern, text, re.IGNORECASE) is not None
 
     def wrapped_tokens(self, inv: Inv) -> None:
@@ -217,6 +219,8 @@ class Judge:
         if inv.reading != 'powershell' or inv.dialect != 'powershell':
             return
         value = inv.program.value
+        if value and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', value):
+            return  # a bash assignment, which names no PowerShell drive
         if value and (re.match(r'^[^:\\/]{2,}:(?!//)', value) or '::' in value):
             answer = self.ctx.canon(value, inv.cwd or self.ctx.cwd, provider=True, drives=inv.drives)
             if answer['refused']:
@@ -245,8 +249,8 @@ class Judge:
         if inv.wrapper == 'exec-c':
             self.refuse('owner-credential')
         if name == 'unset' and inv.dialect == 'bash':
-            for v in values:
-                if v is None or (not v.startswith('-') and listed(v)):
+            for arg, v in zip(inv.args, values):
+                if v is None or arg.unset_led or (not v.startswith('-') and listed(v)):
                     self.refuse('owner-credential')
         if name in ('export', 'declare', 'typeset', 'readonly', 'local') and inv.dialect == 'bash':
             for v in values:
@@ -452,6 +456,14 @@ class Judge:
         if not hooks_c:
             return
         top = self.ctx.repos.top(folder)
+        operands = list(operands)
+        if sub == 'update-index' and '--index-info' in names and inv.stdin is not None:
+            # the index lines on stdin each end in a tab and the path they stage
+            if inv.stdin_text is None:
+                operands.append(None)
+            else:
+                text = inv.stdin_text.replace('\\t', '\t').replace('\\n', '\n')
+                operands += [line.rsplit('\t', 1)[-1].strip() for line in text.splitlines() if '\t' in line]
         for v in operands + [o.value for o in opts if o.value]:
             if v is None:
                 self.refuse('owner-repo')
@@ -503,6 +515,12 @@ class Judge:
             return
         repo_arg = operands[0] if operands else None
         refspecs = operands[1:]
+        for k, spec in enumerate(refspecs[:-1]):
+            if spec == 'tag':
+                # `tag <name>` is git's spelling of `refs/tags/<name>:refs/tags/<name>`
+                self.refuse('owner-repo')
+                refspecs[k + 1] = f'refs/tags/{refspecs[k + 1]}' if refspecs[k + 1] else None
+        refspecs = [r for r in refspecs if r != 'tag']
         remotes = repos.remotes(folder)
         current = repos.branch(folder)
         remote = None
@@ -661,6 +679,9 @@ class Judge:
                 unreadable = True
                 continue
             key, value = item.split('=', 1)
+            if inv.dialect == 'cmd' and key.startswith("'") and value.endswith("'"):
+                # cmd keeps single quotes; gh would read the quoted pair's content
+                key, value = key[1:], value[:-1]
             if kind in ('-F', '--field') and value.startswith('@'):
                 from_file = True
             body[key] = value
@@ -724,13 +745,19 @@ class Judge:
                 self.refuse('owner-repo')
 
     def web(self, inv: Inv, name: str, values: list) -> None:
+        if name in ('curl', 'wget') and inv.dialect == 'powershell':
+            # Windows PowerShell aliases them to Invoke-WebRequest, PowerShell 7 runs the native programs
+            self.web_as(inv, name, values, True)
+            self.web_as(inv, name, values, False)
+            return
+        self.web_as(inv, name, values, name in ('invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr'))
+
+    def web_as(self, inv: Inv, name: str, values: list, ps: bool) -> None:
         url = None
         method = None
         data: list[str | None] = []
         from_file = False
         k = 0
-        ps = name in ('invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr') or (
-            inv.dialect == 'powershell' and name in ('curl', 'wget'))
         while k < len(values):
             v = values[k]
             if v is None:
@@ -786,16 +813,19 @@ class Judge:
                     k += 2
                     continue
             if name == 'wget' and not ps:
-                if v.startswith('--method='):
-                    method = v.split('=', 1)[1].upper()
-                elif v.startswith(('--post-data=', '--body-data=')):
-                    data.append(v.split('=', 1)[1])
-                    method = method or 'POST'
-                elif v.startswith(('--post-file=', '--body-file=')):
-                    from_file = True
-                    method = method or 'POST'
-                k += 1
-                continue
+                option, _, attached = v.partition('=')
+                if option in ('--method', '--post-data', '--body-data', '--post-file', '--body-file'):
+                    given = attached if '=' in v else nxt
+                    if option == '--method':
+                        method = given.upper() if given is not None else None
+                    elif option in ('--post-data', '--body-data'):
+                        data.append(given)
+                        method = method or 'POST'
+                    else:
+                        from_file = True
+                        method = method or 'POST'
+                    k += 1 if '=' in v else 2
+                    continue
             if URL.match(v) and url is None:
                 url = v
             k += 1
@@ -858,6 +888,12 @@ class Judge:
     def path(self, inv: Inv, arg: Arg, role: str, provider: bool) -> None:
         ctx = self.ctx
         writes = role in ('write', 'redirect', 'link')
+        if arg.raw.lower() in ('$null', '${null}'):
+            return
+        if arg.unset_led and (writes or role in ('read', 'redirect-read')):
+            # led by a variable nothing sets, the path cannot be read
+            self.refuse('protected-folders')
+            return
         if arg.value is None:
             if writes or (role in ('read', 'redirect-read') and arg.var_led) or role == 'link':
                 self.refuse('protected-folders')
@@ -917,7 +953,8 @@ class Judge:
                 self.refuse('owner-credential')
             if segs and segs[-1] in ('opencode.json', 'opencode.jsonc') or '.opencode' in segs:
                 self.refuse('owner-credential')
-        in_git = '.git' in segs[:-1]
+        # a `find` start point at the `.git` folder itself reaches everything under it
+        in_git = '.git' in segs[:-1] or bool(segs) and segs[-1] == '.git' and inv is not None and inv.name == 'find'
         gitconfig = bool(segs) and (segs[-1] in ('config.worktree', '.gitconfig', 'gitconfig') or
                                     self.ctx.is_global_config(path))
         if in_git or gitconfig:
@@ -988,7 +1025,8 @@ class Judge:
         if hooks:
             canon_hooks = ctx.canon(hooks, producer.cwd)['path']
             name = ntpath.basename(hooks).lower()
-            if canon_hooks and inside(canon_hooks, canon_op) and not excludes.get(name):
+            dot_skipped = excludes.get('__dot__') and name.startswith('.')
+            if canon_hooks and inside(canon_hooks, canon_op) and not excludes.get(name) and not dot_skipped:
                 self.path(inv, Arg(canon_hooks + '\\x', canon_hooks + '\\x'), 'write', False)
 
 
@@ -1368,7 +1406,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
         plain = name[4:] if name.lower().startswith('env:') else name
         if form in ('nonliteral', 'unset', 'env-clear'):
             continue
-        if form == 'standalone':
+        if form == 'standalone' and not standalone_exported(name, inv, ctx):
             continue
         found += assignment_paths(plain, arg, inv)
     name = inv.name
@@ -1390,6 +1428,14 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
                        'invoke-expression', 'exec-c', 'find', 'shell-stdin'):
         if inv.wrapper == 'find':
             return found + find_paths(inv, ps)
+        if inv.wrapper == 'shell-c':
+            # the words after `-c`'s text are its `$0` and positional parameters, never a script operand
+            values = [a.value for a in args]
+            at = next((k for k, v in enumerate(values) if v is not None and re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', v)),
+                      None)
+            if at is not None:
+                found += [(a, 'arg', False) for a in args[at + 2:]]
+            return found
         if inv.wrapper in ('&', '.'):
             return found
         return found
@@ -1420,11 +1466,25 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
                 if value:
                     found.append((Arg(value, value, arg.var_led, arg.quoted), roles.get(k, 'option-value'),
                                   False))
+            elif not v.startswith('--') and name in SHORT_VALUE_LETTERS and len(v) > 2:
+                # a bundle's attached value starts after its first value-taking letter (`-rf<file>`)
+                letters = SHORT_VALUE_LETTERS[name]
+                at = next((i for i in range(1, len(v)) if v[i] in letters), None)
+                if at is not None and at + 1 < len(v) and v[at] in 'f':
+                    found.append((Arg(v[at + 1:], v[at + 1:]), 'read', False))
             elif not v.startswith('--') and len(v) > 2 and re.search(r'[\\/]', v[2:]):
                 found.append((Arg(v[2:], v[2:]), roles.get(k, 'option-value'), False))
             continue
         found.append((arg, roles.get(k, 'arg'), cmdlet))
     return found
+
+
+def standalone_exported(name: str, inv: Inv, ctx) -> bool:
+    """Whether a standalone assignment reaches the environment of later programs: PowerShell's `$env:`, cmd's `set`,
+    or a name the session's environment already holds."""
+    if name.lower().startswith('env:') or inv.dialect == 'cmd':
+        return True
+    return any(key.upper() == name.upper() for key in ctx.environ)
 
 
 def assignment_paths(name: str, arg: Arg, inv: Inv) -> list[tuple[Arg, str, bool]]:
@@ -1500,9 +1560,12 @@ def find_paths(inv: Inv, ps: bool) -> list[tuple[Arg, str, bool]]:
 def exempt_indexes(inv: Inv, name: str, values: list) -> set[int]:
     """Argument indexes that are no path arguments: messages, patterns, refspecs, `find`'s tests, URLs."""
     skip: set[int] = set()
+    if name in ('.', 'source') and inv.dialect != 'powershell':
+        # bash sources the first operand and hands the rest to it as positional parameters; cmd runs nothing
+        return set(range(len(values))) if inv.dialect == 'cmd' else set(range(1, len(values)))
     if name == 'git':
         g = gitread.global_options(values)
-        if g is None:
+        if g is None or g.sub is None:
             return skip
         sub = g.sub
         start = g.index + 1
@@ -1562,14 +1625,17 @@ def exempt_indexes(inv: Inv, name: str, values: list) -> set[int]:
         return skip
     if name == 'gh':
         for k, v in enumerate(values):
-            if v in ('--body', '-b', '--title', '-t', '-f', '-F', '--field', '--raw-field', '-H', '--header',
-                     '-q', '--jq') and k + 1 < len(values):
+            if v in ('--body', '-b', '--title', '-t', '-f', '--field', '--raw-field', '-H', '--header',
+                     '-q', '--jq') and k + 1 < len(values) or v == '-F' and 'api' in values[:2]:
                 skip.add(k + 1)
             if v and (v.startswith(('--body=', '--title=', '--field=', '--raw-field=', '--jq=')) or
                       re.match(r'^-[fFH].', v)):
                 skip.add(k)
+        api = 'api' in values[:2]
+        files = {k + 1 for k, v in enumerate(values) if v in ('--body-file', '--notes-file', '--input')
+                 or v == '-F' and not api}
         for k, v in enumerate(values):
-            if v and not v.startswith('-') and k not in skip:
+            if v and not v.startswith('-') and k not in skip and k not in files:
                 skip.add(k)
         return skip
     if name in ('grep', 'rg', 'select-string', 'sls'):

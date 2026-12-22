@@ -75,9 +75,14 @@ def program_name(value: str | None, environ: dict | None = None) -> str | None:
     pathext = (environ or os.environ).get('PATHEXT') if environ is not None else os.environ.get('PATHEXT')
     if isinstance(pathext, str):
         exts |= {e.strip().lower() for e in pathext.split(';') if e.strip().startswith('.')}
-    for ext in sorted(exts, key=len, reverse=True):
-        if name.endswith(ext) and len(name) > len(ext):
-            return name[:-len(ext)]
+    stripped = True
+    while stripped:  # `claude.cmd.exe` names the same program as `claude`
+        stripped = False
+        for ext in sorted(exts, key=len, reverse=True):
+            if name.endswith(ext) and len(name) > len(ext):
+                name = name[:-len(ext)]
+                stripped = True
+                break
     return name
 
 
@@ -92,9 +97,14 @@ class Arg:
     var_led: bool = False
     quoted: bool = False
     literal: bool = True  # no expansion in the word
+    unset_led: bool = False  # led by a variable neither the session's environment nor the call sets
 
     def text(self) -> str:
         return self.value if self.value is not None else self.raw
+
+
+PS_AUTOMATIC = {'null', 'true', 'false', '_', '$', '^', '?', 'args', 'input', 'matches', 'psscriptroot',
+                'pscommandpath', 'lastexitcode', 'error', 'myinvocation', 'psitem', 'home', 'pwd'}
 
 
 def lit(value: str) -> Arg:
@@ -121,6 +131,7 @@ class Inv:
     assigned: bool = False
     wrapped: list[str] = field(default_factory=list)
     stdin: str | None = None  # 'heredoc', 'herestring', 'literal', 'file', 'pipe'
+    stdin_text: str | None = None
     depth: int = 0
     package: str | None = None  # a package runner's package spec
     wrapper: str | None = None  # the wrapper this invocation is
@@ -227,7 +238,25 @@ class Reader:
             else:
                 out.append(value)
         var_led = first in ('var', 'sub', 'arith', 'expr', 'block', 'tilde')
-        return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal)
+        unset_led = first == 'var' and self.unset(word.parts[0], st, dialect)
+        return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal, unset_led)
+
+    def unset(self, part: Part, st: State, dialect: str) -> bool:
+        """Whether a plain variable reference names a variable that nothing sets: not the session's environment, not
+        an assignment earlier in the call."""
+        name = part.text
+        if dialect == 'bash':
+            if part.op is not None or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) or name in st.shell:
+                return False
+            return not st.lookup(name, 'bash')[0]
+        if dialect == 'powershell':
+            lower = name.lower()
+            if lower.startswith('env:'):
+                return not st.lookup(name[4:], 'powershell')[0]
+            if ':' in lower or lower in st.ps or lower in PS_AUTOMATIC:
+                return False
+            return not st.lookup(name, 'powershell')[0]
+        return False
 
     def part_value(self, part: Part, st: State, dialect: str, subs: list) -> str | None:
         if part.kind == 'lit':
@@ -276,7 +305,8 @@ class Reader:
                 return st.cwd
             if lower in st.ps:
                 return st.ps[lower]
-            return ''
+            # a name the call never assigns reads as the session's variable of that name, as every reading does
+            return st.lookup(name, 'powershell')[1]
         if dialect == 'cmd':
             if part.op == 'other':
                 return None
@@ -480,9 +510,12 @@ class Reader:
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
         kind, text = stdin if stdin else (None, None)
         inv.stdin = kind
+        inv.stdin_text = text
         self.add(inv, line)
         if name is None:
-            if program.value is None:
+            # a bash assignment read in PowerShell or cmd names no program those shells could run as written
+            bash_assignment = dialect != 'bash' and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', program.raw)
+            if program.value is None and not bash_assignment:
                 self.problems.append(f'the program {program.raw} cannot be read')
             return
         args = argv[1:]
@@ -524,7 +557,7 @@ class Reader:
                     return
             if kind in ('heredoc', 'herestring', 'literal') and text is not None:
                 self.read(text, 'cmd', st.copy(), depth + 1, nested_via, wrapped)
-            elif kind in ('file', 'pipe'):
+            elif kind in ('file', 'pipe') and not stdin_never_runs(inv):
                 self.problems.append('a script fed to cmd on stdin cannot be read')
             return
         if name == 'eval':
@@ -558,7 +591,9 @@ class Reader:
             rest = args[k:]
             if rest:
                 inv.wrapper = 'wsl'
-                self.body(inv, ' '.join(a.text() for a in rest), 'bash', st, depth, nested_via, wrapped, rest)
+                # each argument keeps its word, an empty one included, when the line reaches the shell
+                text = ' '.join(quote_for(a.value) if a.value is not None else a.raw for a in rest)
+                self.body(inv, text, 'bash', st, depth, nested_via, wrapped, rest)
             return
         if name == 'find':
             for k, arg in enumerate(args):
@@ -627,10 +662,18 @@ class Reader:
             break
         rest = args[k:]
         inv.wrapper = inv.wrapper or name
+        if name in ('sudo', 'doas') and rest and any(re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', a.value or '')
+                                                      for a in rest[:1]):
+            # `sudo NAME=VALUE command` sets the variable for the command, as `env` does
+            self.env_wrapper(inv, rest, dialect, st, depth, via, wrapped, line, key, simple, outer)
+            inv.wrapper = name
+            return
         if not rest:
             return
-        if name == 'xargs':
-            unreadable = xargs_unreadable or inv.stdin == 'file' or (not inv.feeders and inv.stage == 0)
+        if name == 'xargs' and (xargs_unreadable or inv.stdin == 'file' or inv.feeders or inv.stage > 0):
+            # `-a f` and `< f` feed it from a file the rules cannot read; with no earlier stage and no file, it adds
+            # nothing a rule could read, so its command is judged as written
+            unreadable = xargs_unreadable or inv.stdin == 'file'
             self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
                         stage=inv.stage, xargs=inv, xargs_unreadable=unreadable)
             return
@@ -713,7 +756,7 @@ class Reader:
                 return
             inv.wrapper = 'shell-stdin'
             self.read(text, 'bash', st.copy(), depth + 1, via, wrapped + [text])
-        elif kind in ('file', 'pipe'):
+        elif kind in ('file', 'pipe') and not stdin_never_runs(inv):
             self.problems.append('the script fed to the shell on stdin cannot be read')
 
     def ps_shell(self, inv, args, dialect, st, depth, via, wrapped, text, kind) -> None:
@@ -761,7 +804,7 @@ class Reader:
                 self.problems.append('the script fed to PowerShell cannot be read')
                 return
             self.read(text, 'powershell', st.copy(), depth + 1, via, wrapped + [text])
-        elif kind in ('file', 'pipe'):
+        elif kind in ('file', 'pipe') and not stdin_never_runs(inv):
             self.problems.append('the script fed to PowerShell on stdin cannot be read')
 
     def start_process(self, inv, args, st, depth, via, wrapped) -> None:
@@ -997,6 +1040,15 @@ ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', "'": "'", '"': '"', 'a':
 
 def unescape(text: str) -> str:
     return re.sub(r'\\(.)', lambda m: ESCAPES.get(m.group(1), '\\' + m.group(1)), text)
+
+
+def stdin_never_runs(inv) -> bool:
+    """Whether an input redirection keeps the line from running at all in this dialect: PowerShell reserves `<`, and
+    cmd refuses the `<<` of a bash heredoc, so neither runs the command they would feed."""
+    if inv.stdin != 'file':
+        return False
+    targets = [getattr(target, 'value', target) for op, target in inv.redirs if op == '<']
+    return inv.dialect == 'powershell' and bool(targets) or inv.dialect == 'cmd' and '' in targets
 
 
 def producer_text(line: list, stage: int) -> tuple[str, str | None]:

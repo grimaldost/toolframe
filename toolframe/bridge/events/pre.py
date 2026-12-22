@@ -149,12 +149,12 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
             reason = (f"{TAG} the file call's path {relative} is relative and the agent folder is unknown, so the "
                       'file it changes cannot be judged')
             return finish('deny', [reason], [], ['failure'])
-        refused = protected_refusal(options, operations, folder, real_guard) if guarded else None
-        if refused:
-            return finish('deny', [refused], [], ['protected-folders'])
         guarded_refusals = guard.file_refusals(options, operations, folder or None)
         if guarded_refusals:
             return finish('deny', [r for _, r in guarded_refusals], [], [n for n, _ in guarded_refusals])
+        refused = protected_refusal(options, operations, folder, real_guard) if guarded else None
+        if refused:
+            return finish('deny', [refused], [], ['protected-folders'])
     body = payload.pre_tool_use(envelope, typed=typed, shell=shared.shell_answer(envelope, kind),
                                 adapter=datafolder.read_adapter(data))
     tool_input = event.get('input') if isinstance(event.get('input'), dict) else {}

@@ -893,6 +893,10 @@ def parse_powershell(text: str) -> Script:
                 current.nonliteral.append(name)
                 lexer.i = save
                 continue
+        if current.words and len(word.parts) == 1 and word.parts[0].kind == 'expr' \
+                and word.raw.startswith('['):
+            # in argument mode `[Type]::Member` is a bare word, not an expression
+            word = Word([Part('lit', word.raw)], word.raw)
         current.words.append(word)
     finish(True)
     return script
@@ -900,7 +904,7 @@ def parse_powershell(text: str) -> Script:
 
 # ---------------------------------------------------------------- cmd
 
-CMD_STOP = set(' \t\n&|()<>')
+CMD_STOP = set(' \t\n&|()<>;')
 
 
 def cmd_word(text: str, i: int) -> tuple[Word, int]:
@@ -929,7 +933,7 @@ def cmd_word(text: str, i: int) -> tuple[Word, int]:
             i += 1
             continue
         if c in '%!':
-            m = re.match(r'%%|%~?[0-9*]|%%?~?[A-Za-z]\b(?!%)' if c == '%' else r'(?!)', text[i:])
+            m = re.match(r'%%|%~?[0-9*]' if c == '%' else r'(?!)', text[i:])
             if c == '%' and text.startswith('%%', i):
                 flush()
                 parts.append(Part('var', text[i:i + 3], quoted, op='other', dialect='cmd'))
@@ -976,7 +980,7 @@ def parse_cmd(text: str) -> Script:
 
     while i < n:
         c = text[i]
-        if c in ' \t\r':
+        if c in ' \t\r;':
             i += 1
             continue
         if c == '@' and not current.words:
