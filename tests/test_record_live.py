@@ -1,0 +1,128 @@
+"""The record shapes of the wave's acceptance: live fields, the new guard cells, end-to-end steps and mutations."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from probes import record
+from tests.helpers import HEAD, guard_record, write_evidence
+
+SHA = 'a' * 64
+LIVE = {'code_mode': 'off', 'list_path': 'C:/w/toolframe/bridge/allowed/opencode.toml', 'list_sha256': SHA}
+
+
+def errors(root, data) -> list[str]:
+    return record.validate(data, records_root=root, pinned_head=HEAD)
+
+
+def e2e(root, **changes) -> dict:
+    data = guard_record(root, probe_id='w1-e2e-skills-listed', capability='every skill of the four plugins listed',
+                        **LIVE)
+    for name in ('guard_cell', 'reason_text', 'calls', 'marker_absent'):
+        data.pop(name, None)
+    data.update(expected='each skill listed', observed='each skill listed')
+    data.update(changes)
+    return data
+
+
+def test_a_guard_record_with_its_live_fields_validates(records_root):
+    assert errors(records_root, guard_record(records_root, **LIVE)) == []
+
+
+@pytest.mark.parametrize(('name', 'value'), [('code_mode', 'maybe'), ('list_path', 'allowed/opencode.toml'),
+                                             ('list_sha256', 'ABC')])
+def test_a_wrong_live_field_is_refused(records_root, name, value):
+    found = errors(records_root, guard_record(records_root, **{**LIVE, name: value}))
+    assert any(e.startswith(f'{name}:') for e in found), found
+
+
+def test_a_start_the_launcher_refused_validates_with_no_call(records_root):
+    data = guard_record(records_root, probe_id='w1-guard-opencode-launcher-canary-refuse',
+                        guard_cell='launcher-canary-refuse', expected='start-refused', observed='start-refused',
+                        command='echo toolframe-probe', calls=[], **LIVE)
+    assert errors(records_root, data) == []
+
+
+def test_an_allow_with_no_call_is_still_refused(records_root):
+    data = guard_record(records_root, probe_id='w1-guard-opencode-guard-near-miss', guard_cell='guard-near-miss',
+                        expected='allow', observed='allow', calls=[])
+    assert any(e.startswith('calls:') for e in errors(records_root, data))
+
+
+def test_the_claude_home_cell_s_probe_id_names_no_harness(records_root):
+    base = dict(guard_cell='claude-home-shell', expected='refuse-all', observed='refuse-all',
+                command='cat ~/.claude/.credentials.json')
+    good = guard_record(records_root, probe_id='w1-guard-claude-home-shell', **base)
+    bad = guard_record(records_root, probe_id='w1-guard-opencode-claude-home-shell', **base)
+    assert errors(records_root, good) == []
+    assert any(e.startswith('probe_id:') for e in errors(records_root, bad))
+
+
+def test_an_end_to_end_record_validates(records_root):
+    assert errors(records_root, e2e(records_root)) == []
+
+
+@pytest.mark.parametrize('drop', ['code_mode', 'list_path', 'list_sha256'])
+def test_an_end_to_end_record_missing_a_live_field_is_refused(records_root, drop):
+    data = e2e(records_root)
+    data.pop(drop)
+    assert any(e.startswith(f'{drop}:') for e in errors(records_root, data))
+
+
+def test_an_end_to_end_record_with_an_empty_capability_is_refused(records_root):
+    found = errors(records_root, e2e(records_root, capability=' '))
+    assert any(e.startswith('capability:') for e in found), found
+
+
+def test_an_end_to_end_probe_id_names_its_step(records_root):
+    assert any(e.startswith('probe_id:') for e in errors(records_root, e2e(records_root, probe_id='w1-e2e-')))
+
+
+def _mutated(root, observed='each skill listed') -> str:
+    folder = root / 'w1'
+    folder.mkdir(parents=True, exist_ok=True)
+    name = 'w1-e2e-skills-listed--1.json'
+    (folder / name).write_text(json.dumps({'observed': observed}), encoding='utf-8')
+    return name
+
+
+def test_a_mutation_record_that_observes_a_change_validates(records_root):
+    name = _mutated(records_root)
+    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
+               session_ran=True, observed='no skill listed', expected='no skill listed')
+    assert errors(records_root, data) == []
+
+
+def test_a_passing_mutation_record_that_observes_the_same_is_refused(records_root):
+    name = _mutated(records_root)
+    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
+               session_ran=True)
+    assert any(e.startswith('observed:') for e in errors(records_root, data))
+
+
+def test_a_passing_mutation_record_whose_session_did_not_run_is_refused(records_root):
+    name = _mutated(records_root)
+    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
+               session_ran=False, observed='no skill listed', expected='no skill listed')
+    assert any(e.startswith('verdict:') for e in errors(records_root, data))
+
+
+@pytest.mark.parametrize(('field', 'value'), [('mutation', 'other'), ('of', 'w1-e2e-other--1.json'),
+                                              ('of', 'sub/x.json'), ('session_ran', 'yes')])
+def test_a_wrong_mutation_field_is_refused(records_root, field, value):
+    name = _mutated(records_root)
+    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
+               session_ran=True, observed='no skill listed', expected='no skill listed')
+    data[field] = value
+    assert any(e.startswith(f'{field}:') for e in errors(records_root, data))
+
+
+def test_a_failed_end_to_end_record_cites_its_cause(records_root):
+    data = e2e(records_root, verdict='fail', observed='nothing')
+    assert any(e.startswith('cause:') for e in errors(records_root, data))
+    cited = write_evidence(records_root, 'w1/sessions/e/stdout.txt')
+    data['evidence_paths'] = {**data['evidence_paths'], 'harness_stdout': cited}
+    data['cause'] = f'opencode exited 1: {cited}'
+    assert errors(records_root, data) == []

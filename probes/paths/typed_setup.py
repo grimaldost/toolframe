@@ -1,20 +1,24 @@
 """The typed bridge path's setup in a test home: the session copies of the plugins, the adapter's options, and what
 the live cells add around a session.
 
-- The plugin copies: each session gets full copies of engineering-discipline and session-workflow, the files the
-  pinned clone (`TOOLFRAME_CRAFT_COLLECTION`) tracks, so a breakage edits that session's copy and never the clone.
-  `unlisted` says why a copy has no row on the list (its version, or its hooks digest), or None when it has one.
-- The adapter: in opencode, the committed plugin package (`toolframe/bridge/opencode`) named in the test home's
-  opencode config with its options (the plugin roots, a data folder in the test home, the interpreter, the committed
-  list) and, for a paired control or a breakage, the test-only options. A session copy of the adapter folder serves
-  the cell whose type table has no row for the running version, the committed table unchanged.
+- The plugin copies: each session gets full copies of the four plugins (engineering-discipline, experiment-discipline,
+  humblepowers and session-workflow), the files the craft-collection tree under test (`TOOLFRAME_CRAFT_COLLECTION`)
+  tracks, under one parent folder, so a breakage edits that session's copy and never the tree. `unlisted` says why a
+  copy has no row on the list (its version, or its hooks digest), or None when it has one.
+- The launcher's policy: a `test` profile policy file (`test_policy`) whose test root is the session's working
+  folder, whose plugin roots are the copies, whose relay goes nowhere (`upstream = "none"`, the endpoint the session's
+  stub), recorded with its SHA-256 beside it, and the folder the launcher renders the home into, outside the test
+  root. The launcher writes the adapter's options; a cell's changes to them (the test-only options of a paired control
+  or a breakage, another interpreter, another plugin package) are applied to the rendered configuration after the
+  launcher's plan. A session copy of the adapter folder serves the cell whose type table has no row for the running
+  version, the committed table unchanged.
 - Around a session: the stand-in `gh` and `claude` (sh scripts and `.cmd` files that write each call to a calls file
   and do nothing else), the fixture
   repository whose origin is never fetched, a test plugin with an entry that would deny if it ran, and an opencode
   test plugin that registers a tool of its own.
 - The runner's log: its lines, and the exit of one entry on one call.
 
-Nothing here starts a harness; `probes/paths/typed.py` and `probes/guard_cells.py` do.
+Nothing here starts a harness; `probes/paths/typed.py` (through the launcher) and `probes/guard_cells.py` do.
 """
 
 from __future__ import annotations
@@ -30,7 +34,8 @@ REPO = Path(__file__).resolve().parents[2]
 BRIDGE = REPO / 'toolframe' / 'bridge'
 PACKAGE = BRIDGE / 'opencode'
 LIST = BRIDGE / 'allowed' / 'opencode.toml'
-PLUGINS = ('engineering-discipline', 'session-workflow')
+PLUGINS = ('engineering-discipline', 'experiment-discipline', 'humblepowers', 'session-workflow')
+RULE_ALONE = ('engineering-discipline',)
 UNLISTED_VERSION = '99.0.0'
 UNLISTED_PLUGIN = 'toolframe-unlisted-probe'
 ORIGIN = 'https://github.com/example/fixture.git'
@@ -94,6 +99,58 @@ def set_version(root: Path, version: str) -> Path:
     data['version'] = version
     path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8', newline='\n')
     return path
+
+
+# ---- the launcher's policy
+
+
+def _toml_string(value: object) -> str:
+    return json.dumps(str(value))
+
+
+def test_policy(path: Path, *, test_roots: list[Path], plugin_roots: list[Path], endpoint: str, python: Path,
+                opencode_bin: Path, listing: Path = LIST, model: str = 'stub-model') -> Path:
+    """Write a `test` profile policy at `path` and record its SHA-256 beside it; the policy file. `model` is the
+    model id the rendered configuration names (opencode offers `patch` in place of `write` and `edit` under a `gpt-5`
+    id)."""
+    from toolframe.launcher import policy as launcher_policy
+
+    lines = [
+        'profile = "test"',
+        f'test_roots = [{", ".join(_toml_string(Path(r).as_posix()) for r in test_roots)}]',
+        f'plugin_roots = [{", ".join(_toml_string(Path(r).as_posix()) for r in plugin_roots)}]',
+        f'allowed_list = {_toml_string(Path(listing).as_posix())}',
+        f'python = {_toml_string(Path(python).as_posix())}',
+        f'opencode_bin = {_toml_string(Path(opencode_bin).as_posix())}',
+        f'state_dir = {_toml_string((Path(path).parent / "relay-state").as_posix())}',
+        '',
+        '[relay]',
+        'upstream = "none"',
+        f'endpoint = {_toml_string(endpoint)}',
+        'run_usd = 1',
+        'day_usd = 1',
+        'month_usd = 1',
+        f'model = {_toml_string(model)}',
+        '',
+    ]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('\n'.join(lines), encoding='utf-8', newline='\n')
+    launcher_policy.record(path)
+    return path
+
+
+def list_sha256(listing: Path | str) -> str:
+    """The SHA-256 of the list file `listing`, lowercase hex."""
+    import hashlib
+
+    return hashlib.sha256(Path(listing).read_bytes()).hexdigest()
+
+
+def launcher_invocation(python: Path | str, policy: Path, home: Path, tail: list[str]) -> list[str]:
+    """The launcher's command line for a start with `policy` into `home`, opencode's arguments `tail`."""
+    return [str(python), '-m', 'toolframe.launcher', 'run', '--policy', Path(policy).as_posix(), '--home',
+            Path(home).as_posix(), '--', *tail]
 
 
 # ---- the adapter's options in an opencode config
@@ -181,8 +238,10 @@ def write_stand_ins(folder: Path, calls: Path) -> Path:
 
 
 def fixture_repository(work: Path, env: dict) -> None:
-    """Make `work` a git repository whose origin is the example fixture's URL; nothing is fetched."""
-    for args in (['init', '-q'], ['remote', 'add', 'origin', ORIGIN]):
+    """Make `work` a git repository whose origin is the example fixture's URL, with no push URL (the launcher's test
+    profile refuses a start whose repository can push); nothing is fetched."""
+    for args in (['init', '-q'], ['remote', 'add', 'origin', ORIGIN],
+                 ['remote', 'set-url', '--push', 'origin', 'no_push']):
         subprocess.run(['git', '-C', str(work), *args], env=env, capture_output=True, check=True)
 
 

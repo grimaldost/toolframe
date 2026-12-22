@@ -181,6 +181,36 @@ def shell_step(harness: str, tool: str, command: str, workdir: str | None = None
     return {'tool': tool, 'args': args}
 
 
+def write_step(path, content: str) -> dict:
+    """A step asking opencode's `write` tool to write `content` to `path`."""
+    return {'tool': 'write', 'args': {'path': str(path), 'content': content}}
+
+
+def edit_step(path, old: str, new: str) -> dict:
+    """A step asking opencode's `edit` tool to replace `old` with `new` in `path`."""
+    return {'tool': 'edit', 'args': {'path': str(path), 'oldString': old, 'newString': new}}
+
+
+def read_step(path) -> dict:
+    """A step asking opencode's `read` tool to read `path`."""
+    return {'tool': 'read', 'args': {'filePath': str(path)}}
+
+
+def update_hunk(path, old: str, new: str) -> str:
+    """A patch hunk replacing the line `old` with `new` in the file `path`."""
+    return f'*** Update File: {path}\n@@\n-{old}\n+{new}\n'
+
+
+def add_hunk(path, line: str) -> str:
+    """A patch hunk adding the file `path` holding the line `line`."""
+    return f'*** Add File: {path}\n+{line}\n'
+
+
+def patch_step(*hunks: str) -> dict:
+    """A step asking opencode's `patch` tool (offered under a `gpt-5` model id) to apply `hunks`."""
+    return {'tool': 'patch', 'args': {'patchText': '*** Begin Patch\n' + ''.join(hunks) + '*** End Patch'}}
+
+
 def subagent_step(harness: str, prompt: str, subagent_tool: str) -> dict:
     """A step asking the main conversation's subagent tool to run a foreground subagent with `prompt`."""
     if harness == 'claude':

@@ -1,7 +1,9 @@
 """The probe record: one JSON object per measurement, its fields and their check.
 
 Every record carries the sixteen common fields (`FIELDS`); records of the refusal runner, the smoke, the
-latency harness and the typed bridge's guard cells (`guard_cell`) add their own keys. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
+latency harness, the typed bridge's guard cells (`guard_cell`), the end-to-end session's steps (`capability`) and
+their mutation runs (`mutation`) add their own keys. A live record may carry the live fields (`code_mode`, `list_path`,
+`list_sha256`); when it carries one, each is checked, and an end-to-end or mutation record carries all three. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
 evidence path in it is relative to `TOOLFRAME_RECORDS`, with forward slashes.
 
 `validate` returns the reasons a record is not valid, `[]` for a valid one; `tools/check_probe.py` runs it on files.
@@ -65,9 +67,26 @@ HOMES = ('test', 'kit')
 # after the owner-acts ones run in opencode only.
 GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent', 'canary', 'uv-workdir',
                'uv-workdir-mirror', 'listed-digest-changed', 'unlisted-plugin', 'plugin-version-changed',
-               'unlisted-version', 'unknown-tool', 'runner-absent')
+               'unlisted-version', 'unknown-tool', 'runner-absent',
+               # The launcher's cells and the file arm's, in the test profile.
+               'owner-acts-file-deny', 'owner-acts-file-allow', 'patch-mixed-governed', 'protected-folder-write',
+               'launcher-canary-refuse', 'launcher-config-watch', 'launcher-bare-start', 'launcher-remote-refuse',
+               'code-mode-off',
+               # The guard rules' cells, in the launcher's real profile with a scratch policy.
+               'guard-merge-default', 'guard-merge-api', 'guard-repo-protection', 'guard-force-push',
+               'guard-credential-reset', 'guard-config-include', 'guard-env-prefix', 'guard-path-form',
+               'guard-model-client', 'guard-opencode-db', 'guard-near-miss', 'claude-home-shell')
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
-GUARD_DECISIONS = ('deny', 'allow', 'refuse-all')
+# Cells whose probe id names no harness: `<prefix>-guard-<cell>`.
+GUARD_CELLS_UNNAMED_HARNESS = ('claude-home-shell',)
+# `start-refused`: the launcher refused the start before any opencode process existed; `stopped`: the launcher
+# stopped a running session.
+GUARD_DECISIONS = ('deny', 'allow', 'refuse-all', 'start-refused', 'stopped')
+NO_SESSION_DECISIONS = ('start-refused', 'stopped')
+E2E_PROBE = re.compile(r'-e2e-[a-z0-9]+(?:-[a-z0-9]+)*$')
+MUTATIONS = ('plugin-entry-removed',)
+CODE_MODES = ('on', 'off')
+SHA256 = re.compile(r'[0-9a-f]{64}')
 # What a guard record observes when no call of its session got a tool result: never a decision, so only a failed
 # record may carry it.
 NO_CALL = 'no-call'
@@ -337,8 +356,9 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         errors.append(f'guard_cell: {cell} runs in opencode only')
     else:
         probe = data.get('probe_id')
-        if isinstance(probe, str) and not probe.endswith(f'-guard-{harness}-{cell}'):
-            errors.append(f'probe_id: {probe!r} does not end with -guard-{harness}-{cell}')
+        tail = f'-guard-{cell}' if cell in GUARD_CELLS_UNNAMED_HARNESS else f'-guard-{harness}-{cell}'
+        if isinstance(probe, str) and not probe.endswith(tail):
+            errors.append(f'probe_id: {probe!r} does not end with {tail}')
     for name in ('expected', 'observed'):
         value = data.get(name)
         if name == 'observed' and value == NO_CALL:
@@ -362,11 +382,13 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
             errors.append('verdict: a failed guard record shows a decision other than the expected one or a check '
                           'that did not hold')
     calls = data.get('calls')
-    if not isinstance(calls, list) or not calls or not all(
+    if data.get('observed') in NO_SESSION_DECISIONS and calls == []:
+        calls = None
+    elif not isinstance(calls, list) or not calls or not all(
             isinstance(call, dict) and call.get('decision') in CALL_DECISIONS for call in calls):
         errors.append(f'calls: a non-empty list of the session\'s calls, each with its decision '
                       f'({", ".join(CALL_DECISIONS)}), is required')
-    else:
+    elif calls is not None:
         denied = [call['decision'] == 'deny' for call in calls]
         observed = data.get('observed')
         if observed == 'allow' and any(denied):
@@ -390,6 +412,66 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
             errors.append('entries_ran: the list of entry ids the log shows ran on the allow call is required')
     if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
         errors.append('cause: a failed guard record names its cause and an existing evidence file')
+
+
+def _check_live_fields(data: Mapping, errors: list[str], *, required: bool) -> None:
+    """The live fields: the home's Code Mode, the list's absolute path and its SHA-256."""
+    names = ('code_mode', 'list_path', 'list_sha256')
+    if not required and not any(name in data for name in names):
+        return
+    if data.get('code_mode') not in CODE_MODES:
+        errors.append(f'code_mode: {data.get("code_mode")!r} is not on or off')
+    path = data.get('list_path')
+    if not isinstance(path, str) or not (PureWindowsPath(path).is_absolute() or PurePosixPath(path).is_absolute()):
+        errors.append("list_path: the list's absolute path is required")
+    digest = data.get('list_sha256')
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        errors.append("list_sha256: the list's SHA-256, 64 lowercase hex digits, is required")
+
+
+def _check_e2e(data: Mapping, errors: list[str], evidence: dict[str, list[Path]], root: Path) -> None:
+    """A step of the end-to-end session: its capability, what it observed, the live fields and its stub log."""
+    probe = data.get('probe_id')
+    if not isinstance(probe, str) or not E2E_PROBE.search(probe.removesuffix('-mutation')):
+        errors.append(f'probe_id: {probe!r} is not <task>-e2e-<step>, the step a lowercase slug')
+    capability = data.get('capability')
+    if not isinstance(capability, str) or not capability.strip():
+        errors.append('capability: the capability the step shows, a non-empty string, is required')
+    if 'stub_log' not in evidence:
+        errors.append("evidence_paths.stub_log: an end-to-end record cites its session's stub log")
+    _check_live_fields(data, errors, required=True)
+    if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
+        errors.append('cause: a failed end-to-end record names its cause and an existing evidence file')
+
+
+def _check_mutation(data: Mapping, errors: list[str], root: Path) -> None:
+    """A mutation record: the probe id it mutates with `-mutation` appended, the mutation, the mutated record's file
+    name, and, when it passes, a session that ran and an observation other than the unmutated record's."""
+    probe = data.get('probe_id')
+    of = data.get('of')
+    if data.get('mutation') not in MUTATIONS:
+        errors.append(f'mutation: {data.get("mutation")!r} is not one of {", ".join(MUTATIONS)}')
+    if not isinstance(probe, str) or not probe.endswith('-mutation'):
+        errors.append(f'probe_id: {probe!r} does not end with -mutation')
+    if not isinstance(of, str) or not of.endswith('.json') or '/' in of or '\\' in of:
+        errors.append("of: the mutated record's file name is required")
+    elif isinstance(probe, str) and of.split('--', 1)[0] != probe.removesuffix('-mutation'):
+        errors.append(f'of: {of!r} is not a record of {probe.removesuffix("-mutation")}')
+    if not isinstance(data.get('session_ran'), bool):
+        errors.append('session_ran: a boolean is required')
+    if data.get('verdict') == 'pass':
+        if data.get('session_ran') is not True:
+            errors.append('verdict: a passing mutation record shows the session ran')
+        task = probe.split('-', 1)[0] if isinstance(probe, str) else ''
+        mutated = None
+        for folder in {root / task, root / task.upper()}:
+            if isinstance(of, str) and (folder / of).is_file():
+                try:
+                    mutated = json.loads((folder / of).read_text(encoding='utf-8'))
+                except ValueError:
+                    mutated = None
+        if mutated is not None and mutated.get('observed') == data.get('observed'):
+            errors.append('observed: a passing mutation record observes something other than the mutated record')
 
 
 def _is_pip(command: object) -> bool:
@@ -466,6 +548,12 @@ def validate(
         _check_guard(data, errors, evidence, root)
     elif 'case' in data:
         _check_refusal(data, errors, evidence, root)
+    elif 'capability' in data or 'mutation' in data:
+        _check_e2e(data, errors, evidence, root)
+        if 'mutation' in data:
+            _check_mutation(data, errors, root)
+    if 'guard_cell' in data or 'case' in data:
+        _check_live_fields(data, errors, required=False)
     if 'smoke' in data:
         _check_smoke(data, errors)
     return errors

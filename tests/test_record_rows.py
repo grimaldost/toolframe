@@ -114,12 +114,17 @@ def test_a_guard_cell_record_validates(records_root):
     assert errors(records_root, guard(records_root)) == []
 
 
-def test_the_guard_cells_are_the_thirteen_of_the_section():
+def test_the_guard_cells_are_phase_one_s_the_launcher_s_and_the_guard_rules_cells():
     assert record.GUARD_CELLS == (
         'series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent', 'canary', 'uv-workdir',
         'uv-workdir-mirror', 'listed-digest-changed', 'unlisted-plugin', 'plugin-version-changed',
-        'unlisted-version', 'unknown-tool', 'runner-absent')
-    assert record.GUARD_DECISIONS == ('deny', 'allow', 'refuse-all')
+        'unlisted-version', 'unknown-tool', 'runner-absent', 'owner-acts-file-deny', 'owner-acts-file-allow',
+        'patch-mixed-governed', 'protected-folder-write', 'launcher-canary-refuse', 'launcher-config-watch',
+        'launcher-bare-start', 'launcher-remote-refuse', 'code-mode-off', 'guard-merge-default', 'guard-merge-api',
+        'guard-repo-protection', 'guard-force-push', 'guard-credential-reset', 'guard-config-include',
+        'guard-env-prefix', 'guard-path-form', 'guard-model-client', 'guard-opencode-db', 'guard-near-miss',
+        'claude-home-shell')
+    assert record.GUARD_DECISIONS == ('deny', 'allow', 'refuse-all', 'start-refused', 'stopped')
 
 
 @pytest.mark.parametrize('cell', ['', 'uv-rule', 'Canary', None, 3])

@@ -158,3 +158,32 @@ def test_empty_log_reads_as_empty(tmp_path):
     stub_model.ensure_log(path)
     assert path.read_text(encoding='utf-8') == '[]'
     assert stub_model.read_log(path) == []
+
+
+def test_the_file_tool_steps_carry_opencode_s_input_names():
+    assert stub_model.write_step('C:/w/a.txt', 'x\n') == {'tool': 'write', 'args': {'path': 'C:/w/a.txt',
+                                                                                       'content': 'x\n'}}
+    assert stub_model.edit_step('C:/w/a.txt', 'x', 'y') == {
+        'tool': 'edit', 'args': {'path': 'C:/w/a.txt', 'oldString': 'x', 'newString': 'y'}}
+    assert stub_model.read_step('C:/w/a.txt') == {'tool': 'read', 'args': {'filePath': 'C:/w/a.txt'}}
+
+
+def test_a_patch_step_holds_its_hunks_between_the_envelope_lines():
+    step = stub_model.patch_step(stub_model.update_hunk('C:/w/a.txt', 'alpha', 'beta'),
+                                 stub_model.add_hunk('C:/w/b.txt', 'new'))
+    assert step == {'tool': 'patch', 'args': {'patchText': (
+        '*** Begin Patch\n*** Update File: C:/w/a.txt\n@@\n-alpha\n+beta\n*** Add File: C:/w/b.txt\n+new\n'
+        '*** End Patch')}}
+
+
+def test_the_chat_wire_hands_a_patch_call_its_text(tmp_path):
+    step = stub_model.patch_step(stub_model.update_hunk('a.txt', 'alpha', 'beta'))
+    server = stub_model.StubServer(tmp_path / 'log.jsonl', {'main': [step]}).start()
+    try:
+        body = {'model': 'gpt-5', 'messages': [{'role': 'user', 'content': f'{stub_model.token("main")} go'}],
+                'tools': [{'type': 'function', 'function': {'name': 'patch'}}]}
+        reply = post(server.url, '/v1/chat/completions', body)
+    finally:
+        server.stop()
+    call = reply['choices'][0]['message']['tool_calls'][0]['function']
+    assert call['name'] == 'patch' and json.loads(call['arguments']) == step['args']

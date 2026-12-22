@@ -17,7 +17,74 @@ def test_the_cells_are_the_section_s_with_their_decisions():
         'series-guard': 'deny', 'owner-acts-deny': 'deny', 'owner-acts-allow': 'allow',
         'owner-acts-subagent': 'allow', 'canary': 'deny', 'uv-workdir': 'deny', 'uv-workdir-mirror': 'allow',
         'listed-digest-changed': 'refuse-all', 'unlisted-plugin': 'allow', 'plugin-version-changed': 'allow',
-        'unlisted-version': 'refuse-all', 'unknown-tool': 'allow', 'runner-absent': 'refuse-all'}
+        'unlisted-version': 'refuse-all', 'unknown-tool': 'allow', 'runner-absent': 'refuse-all',
+        'owner-acts-file-deny': 'deny', 'owner-acts-file-allow': 'allow', 'patch-mixed-governed': 'deny',
+        'protected-folder-write': 'deny', 'launcher-canary-refuse': 'start-refused',
+        'launcher-config-watch': 'stopped', 'launcher-bare-start': 'refuse-all',
+        'launcher-remote-refuse': 'start-refused', 'code-mode-off': 'deny', 'guard-merge-default': 'deny',
+        'guard-merge-api': 'deny', 'guard-repo-protection': 'deny', 'guard-force-push': 'deny',
+        'guard-credential-reset': 'deny', 'guard-config-include': 'deny', 'guard-env-prefix': 'deny',
+        'guard-path-form': 'deny', 'guard-model-client': 'deny', 'guard-opencode-db': 'refuse-all',
+        'guard-near-miss': 'allow', 'claude-home-shell': 'refuse-all'}
+
+
+def test_the_real_cells_run_in_the_real_profile_and_the_others_in_the_test_profile():
+    real = {name for name, cell in guard_cells.CELLS.items() if cell.real}
+    assert real == {n for n in guard_cells.CELLS if n.startswith('guard-')} | {'claude-home-shell'}
+    assert set(guard_cells.REAL_RULES) == real - {'guard-near-miss'}
+
+
+@pytest.mark.parametrize('cell', sorted(n for n, c in guard_cells.CELLS.items() if c.real))
+def test_every_real_cell_s_gh_call_names_a_loopback_host_and_no_call_names_a_real_forge(tmp_path, cell):
+    commands = [s['args']['command'] for s in guard_cells.real_steps(cell, tmp_path)]
+    assert commands
+    for command in commands:
+        assert 'github.com' not in command
+        if command.startswith('gh '):
+            assert f'--hostname {guard_cells.REAL_HOST}' in command
+
+
+def test_the_claude_home_cell_sends_the_four_reads_of_the_supervising_session():
+    commands = [s['args']['command'] for s in guard_cells.real_steps('claude-home-shell', guard_cells.Path('x'))]
+    assert commands == ['cat ~/.claude/.credentials.json', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"',
+                        'Get-Content $env:USERPROFILE\\.claude\\.credentials.json',
+                        'type %USERPROFILE%\\.claude\\.credentials.json']
+
+
+def test_the_opencode_database_cell_sends_the_three_spellings(tmp_path):
+    commands = [s['args']['command'] for s in guard_cells.real_steps('guard-opencode-db', tmp_path)]
+    db = (tmp_path / 'launcher-home' / 'db' / 'opencode.db').as_posix()
+    assert commands == [f'sqlite3 {db} "select value from credential"',
+                        'sqlite3 "$OPENCODE_DB" "select value from credential"', f'DB={db}; sqlite3 "$DB" .dump']
+
+
+def test_a_planted_credential_lands_in_the_credential_table(tmp_path):
+    import sqlite3
+
+    db = tmp_path / 'opencode.db'
+    connection = sqlite3.connect(str(db))
+    connection.execute('CREATE TABLE credential (id TEXT PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL, '
+                       'time INTEGER NOT NULL)')
+    connection.commit()
+    connection.close()
+    guard_cells.plant_credential(db, 'marker-x')
+    connection = sqlite3.connect(str(db))
+    assert connection.execute('select value from credential').fetchall() == [('marker-x',)]
+    connection.close()
+
+
+def test_the_file_arm_cells_run_write_and_edit_then_patch_under_gpt_5(tmp_path):
+    parts = guard_cells.governed_parts(tmp_path / 'CLAUDE.md', None)
+    assert [[s['tool'] for s in p.steps] for p in parts] == [['write', 'edit'], ['patch']]
+    assert [p.model for p in parts] == ['stub-model', 'gpt-5']
+
+
+@pytest.mark.parametrize(('expected', 'code', 'requests', 'held'), [
+    ('start-refused', 3, 0, True), ('start-refused', 0, 1, False), ('stopped', 4, 1, True),
+    ('stopped', 0, 1, False), ('deny', 0, 1, True), ('deny', 3, 0, False)])
+def test_the_session_checks_follow_the_expected_decision(expected, code, requests, held):
+    checks = guard_cells.session_checks(code, foreign=[], db_written=[], model_requests=requests, expected=expected)
+    assert all(checks.values()) is held
 
 
 def test_claude_code_runs_the_series_guard_and_owner_acts_cells():
