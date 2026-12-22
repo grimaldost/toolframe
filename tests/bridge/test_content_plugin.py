@@ -31,15 +31,8 @@ const out = { skills: [], commands: [], agents: [], mcp: [], synchronous: {}, pr
 const commands = {};
 const editors = {
   skill: { add: (info) => out.skills.push(info) },
-  command: { add: (info) => {
-    commands[info.name] = info;
-    out.commands.push({ ...info, execute: typeof info.execute });
-  } },
-  agent: { update: (id, fn) => {
-    const agent = { id, permissions: [], request: {} };
-    fn(agent);
-    out.agents.push(agent);
-  } },
+  command: { add: (info) => { commands[info.name] = info; out.commands.push({ ...info, execute: typeof info.execute }); } },
+  agent: { update: (id, fn) => { const agent = { id, permissions: [], request: {} }; fn(agent); out.agents.push(agent); } },
   mcp: { set: (name, config) => out.mcp.push([name, config]) },
 };
 const bridge = {
@@ -97,7 +90,7 @@ def run_content(folder: Path, roots: list[Path], *, module: Path = CONTENT_JS, *
 
 
 def helpers_log(data: Path) -> list[dict]:
-    path = data / 'content-log.jsonl'
+    path = data / 'bridge-log.jsonl'
     return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.is_file() else []
 
 
@@ -291,14 +284,6 @@ def test_a_failed_content_read_registers_nothing_and_is_logged(tmp_path):
     assert any('plugin.json' in loss for loss in content_losses(out)), out['log']
 
 
-def test_the_content_writes_nothing_to_the_bridge_s_log(tmp_path):
-    out = run_content(tmp_path, [FIXTURE, tmp_path / 'no-such-root'], options={'agent_models': {}},
-                      contexts=[{'sessionID': 's', 'system': [], 'options': {}}],
-                      shells=[{'command': 'echo', 'env': {}}])
-    assert content_losses(out)
-    assert not (tmp_path / 'data' / 'bridge-log.jsonl').exists()
-
-
 def test_the_runner_is_asked_for_the_content_once_for_every_domain(tmp_path):
     out = run_content(tmp_path, [FIXTURE])
     assert len([line for line in out['log'] if line['source'] == 'runner' and line['command'] == 'content']) == 1
@@ -316,7 +301,7 @@ def test_content_js_and_content_py_start_no_runner_command_but_content():
                 for alias in node.names}
     imported |= {(node.module or '').split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
     # The standard library's readers and the data folder's log, nothing that starts a process or runs an entry.
-    assert imported == {'__future__', 'json', 're', 'pathlib', 'datetime'}
+    assert imported == {'__future__', 'json', 're', 'pathlib', 'datafolder'}
 
 
 def test_in_the_plugin_the_transforms_and_hooks_start_only_the_plan_and_the_content_command(tmp_path):

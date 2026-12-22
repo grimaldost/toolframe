@@ -182,9 +182,7 @@ options file changed. The runner checks the plugins' hooks digests on every call
 
 `content.js` delivers what each plugin root holds besides its hooks, at load time, through opencode's plugin API, and
 writes nothing to opencode's configuration folders. The runner's `content` command (`../content.py`) reads the roots,
-a root with no `hooks/hooks.json` included, and the plugin registers what it answers. The read, its counts and every
-content loss are logged in `content-log.jsonl` in the data folder, so `bridge-log.jsonl` holds the hook calls alone and
-delivering content changes none of its lines:
+a root with no `hooks/hooks.json` included, and the plugin registers what it answers:
 
 - skills, each with the id `<plugin>:<skill>`, the path of its `SKILL.md` in the plugin folder, and its body;
 - commands, each as `<plugin>:<command>`, and under its bare name when no other loaded plugin has a command of that

@@ -25,8 +25,6 @@ scalars, flow and block lists, nested mappings, comments), on the standard libra
 problem of its plugin, named in `problems`, and the rest of the plugin is still read; a root whose manifest cannot be
 read fails the whole answer.
 
-Every `content` answer appends one line to `<data_folder>/content-log.jsonl`, the content's own log.
-
 Standard library only; imported by the runner as a sibling module.
 """
 
@@ -34,14 +32,12 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
 from pathlib import Path
 
 SKILL_FILE = 'SKILL.md'
 MANIFEST = Path('.claude-plugin') / 'plugin.json'
 MANIFEST_TEXT = '.claude-plugin/plugin.json'
 MCP_FILE = '.mcp.json'
-CONTENT_LOG = 'content-log.jsonl'
 KINDS = ('skills', 'commands', 'agents', 'mcp_servers', 'output_styles')
 
 
@@ -434,8 +430,7 @@ def _skills(root: Path, manifest: dict, problems: list[str]) -> list[dict]:
                 problems.append(str(error))
                 continue
             seen.add(skill_dir.name)
-            skills.append({'skill': skill_dir.name, 'path': str(path),
-                           'name': _text(data.get('name')) or skill_dir.name,
+            skills.append({'skill': skill_dir.name, 'path': str(path), 'name': _text(data.get('name')) or skill_dir.name,
                            'description': _text(data.get('description')) or '',
                            'disable_model_invocation': data.get('disable-model-invocation') is True,
                            'frontmatter': data, 'body': body})
@@ -595,21 +590,11 @@ def read_plugin(root: Path) -> dict:
 # ---- the runner's command
 
 
-def append_log(data: Path, line: dict) -> None:
-    """One line appended to `<data_folder>/content-log.jsonl`, the content's own log: the bridge's log
-    (`bridge-log.jsonl`) holds the hook calls alone, so delivering content changes none of its lines."""
-    try:
-        Path(data).mkdir(parents=True, exist_ok=True)
-        with open(Path(data) / CONTENT_LOG, 'a', encoding='utf-8', newline='\n') as handle:
-            handle.write(json.dumps(line) + '\n')
-    except OSError:
-        pass  # The log is evidence beside the answer; losing a line changes nothing delivered.
-
-
 def run(options: dict, envelope: dict, data: Path) -> dict:
     """The runner's `content`: every plugin root of the options read, each with its data folder
-    (`<data_folder>/plugins/<name>`, as its hook entries get it); one line with each plugin's counts in the
-    content's log."""
+    (`<data_folder>/plugins/<name>`, as its hook entries get it); one log line with each plugin's counts."""
+    import datafolder
+
     try:
         plugins = []
         for root in options['plugin_roots']:
@@ -621,6 +606,6 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
         answer = {'ok': False, 'error': str(error), 'plugins': []}
     counts = [{'plugin': p['name'], **{kind: len(p[kind]) for kind in KINDS}, 'problems': len(p['problems'])}
               for p in answer['plugins']]
-    append_log(Path(data), {'time': datetime.now(UTC).isoformat(), 'source': 'runner', 'command': 'content',
-                            'content': counts, 'error': answer.get('error')})
+    datafolder.append_log(Path(data), {'time': datafolder.now(), 'source': 'runner', 'command': 'content',
+                                       'content': counts, 'error': answer.get('error')})
     return answer
