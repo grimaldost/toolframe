@@ -231,7 +231,7 @@ def measure_empty_instruction() -> Path:
     first, second, third = (by_step.get(i) for i in (0, 1, 2))
     ok = first is not None and second is not None and third is not None and system_holds(first, marker)
     stays = ok and (system_holds(second, marker) or system_holds(third, marker))
-    updates = [place for body in (second, third) if body for place in where(body, 'a2/probe')
+    updates = [place for body in (second, third) if body for place in where(body, 'a2.probe')
                if place['role'] != 'system']
     if not ok:
         outcome, finding = 'lost', 'the run did not give the three requests the measurement reads, so it is unmeasured.'
