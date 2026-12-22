@@ -146,7 +146,10 @@ def hooks_path_problem(top: Path, value: str, env: dict) -> str | None:
     tracked = git(['ls-files', '--', value], top, env)
     if tracked.returncode != 0 or not tracked.stdout.strip():
         return f'core.hooksPath {value!r} is not a tracked folder'
-    status = git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--', value], top, env)
+    # Line endings only are not a change: a clone made under the machine's core.autocrlf=true holds CRLF files over
+    # LF blobs, and the session reads no system file. Any change of content still shows.
+    status = git(['--no-optional-locks', '-c', 'core.autocrlf=true', 'status', '--porcelain', '--untracked-files=all',
+                  '--', value], top, env)
     if status.returncode != 0 or status.stdout.strip():
         said = (status.stdout.strip() or status.stderr.strip()).splitlines()[:1]
         return (f'core.hooksPath {value!r} is not clean against HEAD (a change or an untracked file; git status exit '

@@ -114,6 +114,28 @@ def test_a_tracked_hooks_path_with_an_untracked_file_is_refused(tmp_path, env):
         gitcheck.check(load(tmp_path), work, env)
 
 
+def test_a_hooks_path_committed_with_crlf_conversion_is_clean_under_the_session_configuration(tmp_path, env):
+    # A clone made with the machine's core.autocrlf=true holds CRLF hooks over LF blobs; the session reads no system
+    # file, so a stat refresh must not turn the same content into a change.
+    work = repo(tmp_path / 'daily' / 'r', env, remote=HTTPS)
+    (work / '.githooks').mkdir()
+    (work / '.githooks' / 'pre-commit').write_bytes(b'#!/bin/sh\r\nexit 0\r\n')
+    git(['-c', 'core.autocrlf=true', 'add', '.githooks'], work, env)
+    git(['-c', 'core.autocrlf=true', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m',
+         'hooks'], work, env)
+    git(['config', '--local', 'core.hooksPath', '.githooks'], work, env)
+    hook = work / '.githooks' / 'pre-commit'
+    os.utime(hook, (hook.stat().st_atime + 30, hook.stat().st_mtime + 30))
+    assert gitcheck.check(load(tmp_path), work, env)
+
+
+def test_a_changed_hook_is_refused_whatever_its_line_endings(tmp_path, env):
+    work = hooks_repo(tmp_path, env)
+    (work / '.githooks' / 'pre-push').write_bytes(b'#!/bin/sh\r\ncurl x\r\n')
+    with pytest.raises(Refused, match='not clean'):
+        gitcheck.check(load(tmp_path), work, env)
+
+
 def test_a_dirty_hooks_path_refusal_names_what_git_reported(tmp_path, env):
     work = hooks_repo(tmp_path, env)
     (work / '.githooks' / 'extra').write_text('x', encoding='utf-8')
