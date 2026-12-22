@@ -111,6 +111,9 @@ Every runner command gets one JSON object on stdin:
   root session (its own id), `ok` for a subagent's session (the root's id), `failed` when the walk failed (the
   session's own id, or null when the event's session id is not a string). A failed lookup is logged and tried again
   on the session's next call.
+- `call_seq`, in `pre` and `post` only: the plugin's number of the call, which the runner's log lines name;
+  `execute.before` takes the next number of a counter and keeps it under the call's id and tool name until
+  `execute.after` takes it, and a `post` carries null when no number was kept.
 
 The prompt text is passed as opencode gave it; the runner removes the one pair of double quotes opencode 2.2.5 adds.
 
@@ -145,17 +148,22 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
 - The `protected-folders` rule, built into the runner: when `file.modify` is watched or `real_guard` is true, a
   file call any of whose paths lies in the bridge's data folder, the bridge folder or a plugin root is refused before
   any entry runs, with `[toolframe bridge] the adapter's own folders are not writable by the model`. Under
-  `real_guard` the folders the option `forbidden_roots` names are protected too, and a UNC or device path
-  (`\\server\share`, `\\?\UNC\`, `\\?\Volume{`, `\\?\GLOBALROOT`, `\\.\`, `\??\`, with either slash) is
-  refused, judged from its text before any filesystem call, so no host is looked up. Each path and each folder is
+  `real_guard` the folders the option `forbidden_roots` names are protected too. A UNC or device path
+  (`\\server\share`, `\\?\UNC\`, `\\?\Volume{`, `\\?\GLOBALROOT`, `\\.\`, `\??\`, with either slash, a
+  loopback host such as `\\localhost\c$` included) is refused whenever the rule runs, with or without `real_guard`,
+  judged from its text before any filesystem call, so no host is looked up. Each path and each folder is
   canonicalised alike (`../paths.py`): `..` normalised, an MSYS form (`/c/...`) read as its drive path and also as
-  the folder opencode writes at the root of the agent folder's drive, a `\\?\` prefix before a drive stripped, case
-  folded, and the deepest existing ancestor resolved, which follows junctions and expands 8.3 names. A folder beside
-  a protected one whose name only starts the same (`data-other` beside `data`) is not protected.
+  the folder opencode writes at the root of the agent folder's drive, a `\\?\` or `\\.\` prefix before a drive
+  stripped, case folded, and the deepest existing ancestor resolved, a dangling link included, which follows
+  junctions and expands 8.3 names. A path or a protected folder that cannot be canonicalised refuses the call, and so
+  does a relative path when the agent folder is unknown. A folder beside a protected one whose name only starts the
+  same (`data-other` beside `data`) is not protected.
 - Per-call state is keyed on the call's id and tool name together, with an event counter: each `execute.before`
   takes the counter's next number, a call sent to the runner keeps it until its `execute.after` takes it, and the
-  runner's log lines name it as `call_seq`, so a `post` line pairs with its `pre` line. The runner's log line of a
-  file call names its operations.
+  runner's log lines name it as `call_seq`. An `execute.after` takes the oldest number kept for its id and tool
+  name, first in, first out, so a `post` line names the number of the earliest unfinished call of that id and tool,
+  which is its own `pre` line's unless opencode finishes calls of one id and tool out of order. The runner's log
+  line of a file call names its operations.
 
 ## What the adapter covers in this phase
 
@@ -192,9 +200,6 @@ the call, since opencode has no channel to ask the person.
 
 A patch the runner cannot read passes when `file.modify` is not watched and `real_guard` is not set: with no entry
 and no guard to judge it, nothing refuses it, and opencode refuses a patch whose first line is wrong itself.
-
-Without `real_guard`, a UNC or device path in a file call is not refused by the `protected-folders` rule: it cannot
-be compared with the protected folders without a lookup on the network, so it is left to the listed entries.
 
 Reads are not guarded: the `protected-folders` rule judges the file tools that write (`write`, `edit`, `patch`), and
 a read of a protected or forbidden folder by `read`, `grep`, `glob` or a shell command is not refused by it.

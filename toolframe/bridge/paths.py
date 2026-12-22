@@ -66,6 +66,9 @@ def text_form(text: str) -> tuple[str | None, str | None]:
             return None, 'a GLOBALROOT path (\\\\?\\GLOBALROOT)'
         return None, 'a \\\\?\\ path that names no drive'
     if slashed.startswith('\\\\.\\'):
+        rest = slashed[4:]
+        if re.match(r'^[A-Za-z]:(\\|$)', rest):
+            return rest if len(rest) > 2 else rest + '\\', None
         return None, 'a device path (\\\\.\\)'
     if slashed.startswith('\\??\\'):
         return None, 'an NT object path (\\??\\)'
@@ -105,7 +108,8 @@ def _local(text: str, cwd: str) -> str:
     folded."""
     full = _join(cwd, text)
     head, tail = full, []
-    while not os.path.exists(head):
+    # `lexists`, not `exists`: a dangling link is the deepest existing ancestor, and `realpath` follows it.
+    while not os.path.lexists(head):
         parent, name = ntpath.split(head)
         if parent == head or not name:
             break

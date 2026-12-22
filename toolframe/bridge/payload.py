@@ -165,11 +165,14 @@ def operation_path(folder: str | None, value: str) -> str:
 def file_operations(event: dict, typed: dict | None, agent_folder: object) -> list[dict] | None:
     """The `file.modify` operations of a file call, with absolute paths; None when they cannot be read. The row's
     `command_field` names the input field read: the patch text for `patch`, the one file named for `write` and
-    `edit`."""
+    `edit`; a row without it makes the call unreadable."""
     tool_input = event.get('input')
     if not typed or typed.get('profile') != 'file.modify' or not isinstance(tool_input, dict):
         return None
-    value = tool_input.get(typed.get('command_field', 'path'))
+    field = typed.get('command_field')
+    if not isinstance(field, str):
+        return None
+    value = tool_input.get(field)
     if event.get('tool') == PATCH_TOOL:
         found = patch_text.operations(value)
     else:

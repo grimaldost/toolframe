@@ -106,6 +106,13 @@ def test_the_file_operations_read_the_input_field_the_row_s_command_field_names(
     assert found == [{'kind': 'write', 'path': 'C:\\work\\b.txt'}]
 
 
+def test_a_file_row_without_command_field_makes_the_call_unreadable():
+    from toolframe.bridge import payload as payload_module
+
+    event = {'tool': 'write', 'input': {'path': 'b.txt'}}
+    assert payload_module.file_operations(event, {'profile': 'file.modify'}, 'C:\\work') is None
+
+
 # ---- the PreToolUse payload
 
 
@@ -345,15 +352,68 @@ def test_the_rule_does_not_run_when_file_modify_is_not_watched_and_no_guard(tmp_
     assert pre(bridge, write(str(bridge.data / 'x.txt')))['decision'] == 'none'
 
 
-@pytest.mark.parametrize('path', ['\\\\server.invalid\\share\\f.txt', '//server.invalid/share/f.txt',
-                                  '\\\\?\\UNC\\server.invalid\\share\\f.txt', '\\\\.\\pipe\\x', '\\??\\C:\\x',
-                                  '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x',
-                                  '\\\\?\\GLOBALROOT\\Device\\x'])
-def test_a_unc_or_device_path_is_refused_under_the_guard_option(tmp_path, path):
-    bridge = watching(tmp_path, real_guard=True)
+UNC_AND_DEVICE = ['\\\\server.invalid\\share\\f.txt', '//server.invalid/share/f.txt',
+                  '\\\\?\\UNC\\server.invalid\\share\\f.txt', '\\\\.\\pipe\\x', '\\??\\C:\\x',
+                  '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x', '\\\\?\\GLOBALROOT\\Device\\x',
+                  '\\\\localhost\\c$\\f.txt', '\\\\127.0.0.1\\c$\\f.txt']
+
+
+@pytest.mark.parametrize('guard', [False, True], ids=['watched', 'guard'])
+@pytest.mark.parametrize('path', UNC_AND_DEVICE)
+def test_a_unc_or_device_path_is_refused_whenever_the_rule_runs(tmp_path, path, guard):
+    bridge = watching(tmp_path, real_guard=True) if guard else watching(tmp_path)
     answer = pre(bridge, write(path))
-    assert answer['decision'] == 'deny' and answer['refusals'] == ['protected-folders']
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['protected-folders'], answer
     assert answer['reasons'][0].startswith('[toolframe bridge]')
+    assert bridge.recorded('files', 'pre_seen') == []
+
+
+def test_a_device_prefix_before_a_drive_reads_as_the_drive_path(tmp_path):
+    bridge = watching(tmp_path)
+    answer = pre(bridge, write('\\\\.\\' + str(bridge.data / 'x.txt')))
+    assert answer['reasons'] == [PROTECTED]
+
+
+def test_a_path_that_cannot_be_canonicalised_refuses_the_call(tmp_path):
+    bridge = watching(tmp_path)
+    answer = pre(bridge, write('a\x00b.txt'))
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['protected-folders'], answer
+
+
+@pytest.mark.parametrize('root', ['\\\\server.invalid\\share\\root', 5], ids=['unc', 'not-a-string'])
+def test_a_protected_folder_that_cannot_be_canonicalised_refuses_the_call(tmp_path, root):
+    bridge = watching(tmp_path, real_guard=True, forbidden_roots=[root])
+    answer = pre(bridge, write('fine.txt'))
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['protected-folders'], answer
+    assert 'cannot be canonicalised' in answer['reasons'][0]
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='a junction is a Windows link')
+@pytest.mark.parametrize('which', ['data folder', 'bridge folder', 'plugin root'])
+def test_a_dangling_junction_into_a_protected_folder_is_refused(tmp_path, which):
+    import _winapi
+
+    bridge = watching(tmp_path)
+    target = protected_folders(bridge)[which] / f'gone-{os.getpid()}'
+    target.mkdir()
+    link = tmp_path / 'dangling'
+    try:
+        _winapi.CreateJunction(str(target), str(link))
+    finally:
+        target.rmdir()
+    answer = pre(bridge, write(str(link / 'f.txt')))
+    assert answer['reasons'] == [PROTECTED], (which, answer)
+
+
+def test_a_relative_path_with_no_agent_folder_refuses_the_call(tmp_path):
+    bridge = watching(tmp_path)
+    data = envelope(write('rel.txt'), bridge.work)
+    data['agent_folder'] = None
+    [answer, *_] = bridge.run('pre', envelope_data=data)
+    assert answer['decision'] == 'deny' and answer['refusals'] == ['failure'], answer
+    assert 'agent folder' in answer['reasons'][0]
+    data['event'] = write(str(bridge.work / 'abs.txt'))
+    assert bridge.run('pre', envelope_data=data)[0]['decision'] == 'none'
 
 
 # ---- the real owner-acts gate

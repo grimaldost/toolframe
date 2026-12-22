@@ -9,12 +9,14 @@ only under the guard option `real_guard`.
 The `file.modify` rules apply when `file.modify` is a watched type or `real_guard` is true, before any entry runs:
 
 - a call whose operations cannot be read (a patch text the patch reader cannot read, a `write` or `edit` with no
-  path) is refused, since the files it changes cannot be judged; otherwise such a call passes;
+  path), or with a relative path while the agent folder is unknown, is refused, since the files it changes cannot
+  be judged; otherwise such a call passes;
 - `protected-folders`: a call any of whose paths lies in the adapter's data folder, the bridge folder or a plugin
   root is refused with `[toolframe bridge] the adapter's own folders are not writable by the model`; under
-  `real_guard` the folders the option `forbidden_roots` names are protected too, and a UNC or device path is refused.
-  Each path and each folder is canonicalised alike (`paths.py`), and a path in the MSYS form is judged both as the
-  drive path it names and as the folder opencode reads at the root of the agent folder's drive.
+  `real_guard` the folders the option `forbidden_roots` names are protected too. Each path and each folder is
+  canonicalised alike (`paths.py`), and a path in the MSYS form is judged both as the drive path it names and as the
+  folder opencode reads at the root of the agent folder's drive. A path or a protected folder that cannot be
+  canonicalised refuses the call, a UNC or device form among them, judged from its text.
 
 The log line of a `file.modify` call names the operations it was judged by, and every log line names the plugin's
 number of the call, `call_seq`, when the envelope carries one.
@@ -23,6 +25,7 @@ number of the call, `call_seq`, when the envelope carries one.
 from __future__ import annotations
 
 import json
+import ntpath
 from pathlib import Path
 
 import bridge_plan
@@ -47,22 +50,29 @@ def shared_call_seq(line: dict, envelope: dict) -> None:
         line['call_seq'] = seq
 
 
-def protected_folders(options: dict, cwd: str, real_guard: bool) -> list[str]:
-    """The canonical folders the `protected-folders` rule protects."""
+def protected_folders(options: dict, cwd: str, real_guard: bool) -> tuple[list[str], str | None]:
+    """The canonical folders the `protected-folders` rule protects, and the reason to refuse the call when one of
+    them cannot be canonicalised (None when all can)."""
     named = [options.get('data_folder'), str(bridge_plan.HERE), *options.get('plugin_roots', [])]
     if real_guard and isinstance(options.get('forbidden_roots'), list):
         named += options['forbidden_roots']
     found = []
     for folder in named:
-        answer = paths.canonical(folder, cwd=cwd) if isinstance(folder, str) and folder else {'path': None}
-        if answer['path']:
-            found.append(answer['path'])
-    return found
+        answer = paths.canonical(folder, cwd=cwd)
+        if not answer['path']:
+            why = answer['refused'] or 'no local path'
+            return [], (f'{TAG} the protected folder {folder!r} cannot be canonicalised ({why}), so no file call '
+                        'can be judged against it and the call is refused')
+        found.append(answer['path'])
+    return found, None
 
 
 def protected_refusal(options: dict, operations: list[dict], cwd: str, real_guard: bool) -> str | None:
-    """The `protected-folders` rule's reason for refusing a call with these operations, or None."""
-    folders = protected_folders(options, cwd, real_guard)
+    """The `protected-folders` rule's reason for refusing a call with these operations, or None. A path or a
+    protected folder that cannot be canonicalised, a UNC or device form among them, refuses the call."""
+    folders, failed = protected_folders(options, cwd, real_guard)
+    if failed:
+        return failed
     for operation in operations:
         for key in payload.OPERATION_PATHS:
             value = operation.get(key)
@@ -70,13 +80,24 @@ def protected_refusal(options: dict, operations: list[dict], cwd: str, real_guar
                 continue
             for reading in paths.file_tool_readings(value):
                 answer = paths.canonical(reading, cwd=cwd)
-                if answer['refused']:
-                    if real_guard:
-                        return (f'{TAG} the path {value} is {answer["refused"]}, which cannot be judged as a local '
-                                'path, so the call is refused')
-                    continue
-                if answer['path'] and any(paths.inside(answer['path'], folder) for folder in folders):
+                if answer['refused'] or not answer['path']:
+                    why = answer['refused'] or 'no local path'
+                    return (f'{TAG} the path {value} is {why}, which cannot be judged as a local path, so the call '
+                            'is refused')
+                if any(paths.inside(answer['path'], folder) for folder in folders):
                     return PROTECTED
+    return None
+
+
+def relative_without_folder(operations: list[dict]) -> str | None:
+    """The first path of these operations that is relative while the agent folder is unknown, or None."""
+    for operation in operations:
+        for key in payload.OPERATION_PATHS:
+            value = operation.get(key)
+            if not isinstance(value, str) or paths.text_form(value)[1]:
+                continue
+            if not (ntpath.isabs(value) or paths.MSYS.match(value)):
+                return value
     return None
 
 
@@ -121,6 +142,11 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
             if not guarded:
                 return finish('none', [], [], [])
             reason = patch_text.UNREADABLE if tool == payload.PATCH_TOOL else NO_PATH
+            return finish('deny', [reason], [], ['failure'])
+        relative = relative_without_folder(operations) if guarded and not folder else None
+        if relative is not None:
+            reason = (f"{TAG} the file call's path {relative} is relative and the agent folder is unknown, so the "
+                      'file it changes cannot be judged')
             return finish('deny', [reason], [], ['failure'])
         refused = protected_refusal(options, operations, folder, real_guard) if guarded else None
         if refused:

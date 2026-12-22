@@ -20,9 +20,10 @@ const takeSeq = (bridge, event) => {
 export const onExecuteAfter = async (bridge, event) => {
   const { state, runRunner, envelope, budgetMs } = bridge;
   await bridge.ready;
+  // Taken first, so no return below leaves the number for a later call of the same id and tool.
+  const seq = takeSeq(bridge, event);
   // After the call opencode offers no way to refuse: a failure here leaves its state unwritten, a written loss.
   if (state.failure || !isObject(event) || typeof event.tool !== "string") return;
-  const seq = takeSeq(bridge, event);
   const plan = state.plan;
   if (!plan.known_tools.includes(event.tool)) return;
   const profile = bridge.profileOf(event.tool);

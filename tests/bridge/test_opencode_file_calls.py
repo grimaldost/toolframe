@@ -9,7 +9,7 @@ import re
 import pytest
 
 from tests.bridge import helpers
-from tests.bridge.test_opencode_plugin import Home, after, before
+from tests.bridge.test_opencode_plugin import Home, after, before, node, node_env
 
 TYPES = {'PreToolUse': ['shell', 'file.modify'], 'PostToolUse': ['shell', 'file.modify'], 'UserPromptSubmit': []}
 
@@ -97,6 +97,27 @@ def test_a_refused_call_leaves_no_state_for_a_later_call_of_the_same_id_and_tool
     assert seqs(home, 'post') == [('write', 2)]
 
 
+def test_an_execute_after_takes_the_call_s_number_before_any_early_return():
+    """The kept number is taken first, so no path through `execute.after` leaves it for a later call of the same id
+    and tool, a failed setup's included."""
+    import subprocess
+
+    events = (helpers.BRIDGE / 'opencode' / 'events').as_uri()
+    script = (
+        f"import {{ callKey, callState }} from '{events}/pre.js';\n"
+        f"import {{ onExecuteAfter }} from '{events}/post.js';\n"
+        "const bridge = { state: { failure: 'setup failed' }, ready: Promise.resolve() };\n"
+        "const event = { id: 'call_x', tool: 'write' };\n"
+        "callState(bridge).pending.set(callKey(event), [7]);\n"
+        "await onExecuteAfter(bridge, event);\n"
+        "console.log(JSON.stringify([...callState(bridge).pending.entries()]));\n"
+    )
+    done = subprocess.run([node(), '--input-type=module', '-e', script], capture_output=True, text=True,
+                          env=node_env(), timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == '[]'
+
+
 # ---- the README
 
 
@@ -110,7 +131,7 @@ def readme_section(title: str) -> str:
 
 @pytest.mark.parametrize('phrase', [
     'judged as a shell call', "file arm does not see it", 'Code Mode', '`updatedInput`', 'an `ask` refuses',
-    'A patch the runner cannot read passes', 'UNC or device path', 'Reads are not guarded',
+    'A patch the runner cannot read passes', 'Reads are not guarded',
 ])
 def test_the_readme_writes_the_file_tools_losses_in_words(phrase):
     assert phrase in readme_section('## Written losses of the adapter')
@@ -119,10 +140,19 @@ def test_the_readme_writes_the_file_tools_losses_in_words(phrase):
 @pytest.mark.parametrize('phrase', [
     '`file.modify`', '`patch`', 'agent\'s folder', 'cannot be read, so the files it changes cannot be judged',
     "the adapter's own folders are not writable by the model", '`forbidden_roots`', 'junctions', '8.3 names',
-    'refuses the whole call', 'id and tool name',
+    'refuses the whole call', 'id and tool name', 'first in, first out',
 ])
 def test_the_readme_describes_the_file_tools(phrase):
     assert phrase in readme_section('## The file tools')
+
+
+def test_the_readme_s_envelope_section_names_call_seq():
+    assert '`call_seq`' in readme_section('## The envelope')
+
+
+def test_the_readme_writes_no_loss_for_unc_paths_and_says_they_are_refused_whenever_the_rule_runs():
+    assert 'UNC' not in readme_section('## Written losses of the adapter')
+    assert 'with or without `real_guard`' in readme_section('## The file tools')
 
 
 def test_the_readme_names_no_spec_id():

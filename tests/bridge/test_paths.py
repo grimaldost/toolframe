@@ -59,7 +59,7 @@ def test_an_msys_path_reads_as_its_drive_path(tmp_path, folder):
     same(tmp_path, msys(folder / 'x.txt'), str(folder / 'x.txt'))
 
 
-@pytest.mark.parametrize('prefix', ['\\\\?\\', '//?/'])
+@pytest.mark.parametrize('prefix', ['\\\\?\\', '//?/', '\\\\.\\', '//./'])
 def test_a_long_path_prefix_before_a_drive_is_stripped(tmp_path, folder, prefix):
     same(tmp_path, prefix + str(folder / 'x.txt'), str(folder / 'x.txt'))
 
@@ -87,6 +87,18 @@ def test_a_path_through_a_junction_reads_as_the_folder_it_points_into(tmp_path, 
     same(tmp_path, 'link/x.txt', str(folder / 'x.txt'))
 
 
+def test_a_dangling_junction_reads_as_the_folder_it_points_into(tmp_path, folder):
+    import _winapi
+
+    target = folder / 'gone'
+    target.mkdir()
+    link = tmp_path / 'dangling'
+    _winapi.CreateJunction(str(target), str(link))
+    target.rmdir()
+    assert not os.path.exists(link) and os.path.lexists(link)
+    same(tmp_path, str(link / 'x.txt'), str(target / 'x.txt'))
+
+
 def test_the_canonical_path_is_case_folded_with_backslashes(tmp_path, folder):
     answer = canon((folder / 'X.txt').as_posix(), tmp_path)
     assert answer['path'] == ntpath.normcase(os.path.realpath(folder)) + '\\x.txt'
@@ -99,7 +111,9 @@ def test_the_canonical_path_is_case_folded_with_backslashes(tmp_path, folder):
     ('//?/UNC/server.invalid/share/x', 'UNC'),
     ('\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x', 'Volume'),
     ('\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\x', 'GLOBALROOT'),
-    ('\\\\.\\C:\\x', 'device'),
+    ('\\\\.\\pipe\\x', 'device'),
+    ('\\\\localhost\\c$\\x', 'UNC'),
+    ('\\\\127.0.0.1\\c$\\x', 'UNC'),
     ('//./pipe/x', 'device'),
     ('\\??\\C:\\x', 'NT object'),
     ('/??/C:/x', 'NT object'),
