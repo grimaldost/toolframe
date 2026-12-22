@@ -113,6 +113,10 @@ class Home:
         return self.config_dir / 'AGENTS.md'
 
     @property
+    def service(self) -> Path:
+        return self.config_dir / 'service.json'
+
+    @property
     def db(self) -> Path:
         return self.dir / 'db' / 'opencode.db'
 
@@ -228,8 +232,9 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     for folder in [*roots, *policy.plugin_roots, home.tmp]:
         rules += [statement('external_directory', p, 'allow') for p in under(folder)]
     if policy.real:
-        # The two registries the plugins read, and nothing else of the owner's Claude Code home.
-        rules += [statement('external_directory', posix(f), 'allow') for f in claude_files]
+        # opencode asks external_directory for a file's folder (measured), so the Claude Code home passes it; the
+        # read rules below reach only the two registries the plugins read, and grep, glob and list stay denied there.
+        rules += [statement('external_directory', p, 'allow') for p in under(facts.claude_home)]
     for folder in policy.plugin_roots:
         rules += [statement('read', p, 'allow') for p in under(folder)]
     denied_writes = [home.dir, home.data, BRIDGE, *policy.plugin_roots]
@@ -324,6 +329,17 @@ def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options:
         'permissions': rules,
         'experimental': {'image_generate': False},
     }
+
+
+# opencode 2.2.5's background-service settings. Without them `run` starts a background `serve --service` that
+# outlives the session on a fixed port and writes a fresh password into this file mid-session (measured); with the
+# service off it runs in the session's own process and writes nothing there, so the config watch stays total.
+SERVICE_SETTINGS = '{\n  "disabled": true\n}\n'
+
+
+def write_service_settings(home: Home) -> Path:
+    home.service.write_text(SERVICE_SETTINGS, encoding='utf-8', newline='\n')
+    return home.service
 
 
 def write_config(path: Path, config: dict) -> None:

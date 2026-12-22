@@ -59,3 +59,19 @@ def test_the_readme_carries_no_internal_label():
     assert not re.search(r'\b(?:K|D|R|M|I)\d+\b', text)
     assert not any(re.search(r'\b' + re.escape(prefix) + r'\w', text) for prefix in prefixes)
     assert ('harness ' + 'portability') not in text.lower()
+
+
+def owner_guide() -> str:
+    text = README.read_text(encoding='utf-8')
+    return text[text.index('## Owner setup for the `real` profile'):].split('\n## ', 1)[0]
+
+
+@pytest.mark.parametrize('phrase', [
+    'where the provider key is kept',
+    'where the launcher finds the opencode binary',
+    'update the launcher and plugin copies',
+    'reads none of the repositories or notes kept there',
+    'every `gh` call fails, reads of public repositories included',
+])
+def test_the_owner_guide_says_what_the_spec_lists(phrase):
+    assert phrase in ' '.join(owner_guide().split())

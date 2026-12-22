@@ -5,6 +5,7 @@ profile is a scratch folder named in the environment given to the plan."""
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 from pathlib import Path
 
@@ -92,7 +93,7 @@ def test_the_session_environment_carries_the_fixed_shell_and_the_layer_switches(
 
 def test_an_inherited_bytecode_prefix_and_config_variables_never_reach_opencode(s):
     s.environ.update(PYTHONPYCACHEPREFIX=str(s.tmp / 'prefix'), OPENCODE_CONFIG_CONTENT='{}',
-                     SESSION_WORKFLOW_GOVERNED_HOME=str(s.tmp), PYTHONDONTWRITEBYTECODE='')
+                     SESSION_WORKFLOW_GOVERNED_HOME=str(s.probes / 'claude'), PYTHONDONTWRITEBYTECODE='')
     for found in (s.plan(s.test_policy()), Scratch.plan(s, s.real_policy(), home=s.tmp / 'realhome',
                                                        workdir=s.tmp / 'daily')):
         assert 'PYTHONPYCACHEPREFIX' not in found.env
@@ -141,9 +142,27 @@ def test_a_work_tree_outside_the_test_roots_with_no_push_capable_remote_is_refus
         s.plan(s.test_policy(), workdir=outside)
 
 
-def test_a_home_outside_the_test_roots_is_refused(s):
-    with pytest.raises(Refused, match='outside the test roots'):
-        s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
+def test_a_home_outside_the_test_roots_is_accepted(s):
+    # The test roots bound working folders and roots, not the launcher's rendered home.
+    found = s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
+    assert found.home.dir == s.tmp / 'elsewhere-home'
+
+
+def test_a_governed_home_outside_the_test_roots_is_refused(s):
+    s.environ['SESSION_WORKFLOW_GOVERNED_HOME'] = str(s.tmp / 'elsewhere-claude')
+    with pytest.raises(Refused, match='SESSION_WORKFLOW_GOVERNED_HOME'):
+        s.plan(s.test_policy())
+
+
+def test_the_home_pre_renders_opencode_s_service_settings_with_the_background_service_off(s):
+    # Measured on 2.2.5: without it, `run` starts a background `serve --service` that outlives the session, on a
+    # fixed port, and writes a random password into this file mid-session.
+    found = s.plan(s.test_policy())
+    path = found.home.config_dir / 'service.json'
+    assert json.loads(path.read_text(encoding='utf-8')) == {'disabled': True}
+    path.write_text('{"password": "x"}', encoding='utf-8')
+    again = s.plan(s.test_policy())
+    assert json.loads((again.home.config_dir / 'service.json').read_text(encoding='utf-8')) == {'disabled': True}
 
 
 def test_a_work_tree_with_a_push_capable_remote_is_refused(s):
@@ -458,24 +477,26 @@ def test_a_path_inside_the_session_folder_is_rendered_in_its_relative_form(s):
     assert render.relative_forms(s.tmp / 'elsewhere', [work]) == []
 
 
-def test_the_claude_home_is_reachable_only_for_the_two_registries(rules, s):
+def test_the_claude_home_folder_passes_external_directory_and_read_reaches_only_the_two_registries(rules, s):
+    # opencode asks external_directory for the folder (measured), so the folder passes it; the read rules keep the
+    # rest of the folder away from the read tool.
     _, permissions = rules
     claude = s.profile / '.claude'
+    for path in (claude, claude / '*', claude / 'settings.json', claude / 'projects' / 'x'):
+        assert effect(permissions, 'external_directory', path) == 'allow', path
     for name in render.CLAUDE_FILES:
-        assert effect(permissions, 'external_directory', claude / name) == 'allow'
-    assert effect(permissions, 'external_directory', claude / 'settings.json') == 'deny'
-    assert effect(permissions, 'external_directory', claude / '*') == 'deny'
-    assert effect(permissions, 'external_directory', claude / 'projects' / 'x') == 'deny'
+        assert effect(permissions, 'read', claude / name) == 'allow'
+    for path in (claude / 'settings.json', claude / 'projects' / 'x', claude / 'feedback-targets.toml.bak'):
+        assert effect(permissions, 'read', path) == 'deny', path
     assert effect(permissions, 'edit', claude / 'settings.json') == 'deny'
-    assert effect(permissions, 'edit', s.profile / '.claude' / 'feedback-targets.toml') == 'deny'
-    assert effect(permissions, 'read', s.profile / '.claude' / 'settings.json') == 'deny'
+    assert effect(permissions, 'edit', claude / 'feedback-targets.toml') == 'deny'
 
 
 @pytest.mark.parametrize('tool', ['grep', 'glob', 'list'])
 def test_grep_glob_and_list_under_the_claude_home_are_denied(rules, s, tool):
     _, permissions = rules
-    assert effect(permissions, tool, s.profile / '.claude' / 'x') == 'deny'
-    assert effect(permissions, 'external_directory', s.profile / '.claude' / 'x') == 'deny'
+    for path in (s.profile / '.claude', s.profile / '.claude' / 'x', s.profile / '.claude' / 'feedback-targets.toml'):
+        assert effect(permissions, tool, path) == 'deny', path
 
 
 # ---- review round: credentials, profile folders, layout

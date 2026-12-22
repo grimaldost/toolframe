@@ -25,9 +25,10 @@ adapter's README and in the section "What the launcher does not hold" below.
 2. Refuses the start when Git Bash's `bash.exe` is not a regular file, or when opencode's system configuration folder
    exists (`%ProgramData%\opencode`, from the `ProgramData` value opencode would get; opencode reads that layer last
    and no variable turns it off).
-3. Checks the working folder and the home folder: in `test`, both under the test roots; in `real`, the working folder
-   under a root and under no forbidden root, inside a git work tree too, and the home outside every root and under
-   no forbidden root, protected path or owner secret.
+3. Checks the working folder and the home folder: in `test`, the working folder under the test roots (the test
+   roots bound working folders and roots, not the rendered home) and a `SESSION_WORKFLOW_GOVERNED_HOME` the launcher
+   is given under them too; in `real`, the working folder under a root and under no forbidden root, inside a git work
+   tree too, and the home outside every root and under no forbidden root, protected path or owner secret.
 4. Refuses a project configuration (`opencode.json`, `opencode.jsonc`, or a `.opencode` folder) in the working folder
    or any folder above it, since a project configuration is merged over the rendered one.
 5. In `real`, refuses a protected path inside a root, a root under a protected path, a forbidden root or an owner
@@ -39,7 +40,8 @@ adapter's README and in the section "What the launcher does not hold" below.
    symbolic link, junction or other reparse point under a plugin root or the bridge folder, then removes every
    `__pycache__` folder there, never descending into a link.
 7. Renders the home under `<dir>`: `xdg/config/opencode/opencode.json` (the configuration and the adapter's plugin
-   entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file), `db/opencode.db` (`OPENCODE_DB`, alone in
+   entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file), `xdg/config/opencode/service.json`
+   (opencode's background-service settings, `{"disabled": true}`), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
    session's `TEMP`, `TMP` and `TMPDIR`.
 8. Checks every repository the session reaches (the start folder's and every one under the roots, submodule
@@ -76,13 +78,19 @@ adapter's README and in the section "What the launcher does not hold" below.
   `~/.claude`, read before the home moves the profile. The governance gates do not read opencode's global rules
   file; a change to it inside a launched session stops the session.
 - The launch token: each start makes a token, writes its SHA-256 to the data folder, names that digest in the plugin
-  entry's `launch_token` and passes the token in `TOOLFRAME_LAUNCH_TOKEN`. opencode started from the rendered home
-  without the launcher has no token, and the adapter refuses every call. The shell hook removes the token from the
+  entry's `launch_token` and passes the token in `TOOLFRAME_LAUNCH_TOKEN`. The adapter accepts a session whose token
+  is the option or hashes to it, and refuses one whose data folder names another token. opencode started from the
+  rendered home without the launcher has no token, and the adapter refuses every call. The shell hook removes the token from the
   shell's environment.
 - The rendered permissions deny writes (`edit`, which covers `write`, `edit` and `patch`) under the home (its
   temporary folder excepted), the adapter's data folder, the bridge folder and the plugin roots, in every profile;
-  `external_directory` outside the start roots, the plugin roots, the session's temporary folder and the two
-  `~/.claude` files the plugins read; and allow `read` under the plugin roots.
+  `external_directory` outside the start roots, the plugin roots, the session's temporary folder and, in `real`,
+  the owner's `~/.claude` folder; and allow `read` under the plugin roots.
+- The background service: measured on 2.2.5, `run` without `--standalone` starts a background `serve --service`
+  that outlives the session on a fixed port (a second home's session then fails on that port) and writes a fresh
+  password into `xdg/config/opencode/service.json` mid-session, which the 2 s watch would read as a configuration
+  change. The rendered `service.json` turns the service off, so opencode runs in the session's own process, writes
+  nothing there, and the watch stays total over the configuration folder.
 
 ## The relay
 
@@ -134,11 +142,12 @@ the relay's key file, the opencode binary, the global git file, the installation
 `model_clients`. The rendered permissions also deny writes under the forbidden roots, the protected paths and the
 owner secrets, reads under the forbidden roots and the owner secrets (and `.env` files anywhere), `gh pr merge` and a
 `git push` naming `main` or `master` by text. A path inside the session's folder is also rendered in the relative
-form opencode matches it by. Outside the roots, `grep` and `glob` are stopped by `external_directory`. Of the owner's
-`~/.claude`, `external_directory` allows only `feedback-targets.toml` and `model-mirrors.toml`. Measured: opencode asks
-`external_directory` for the folder, so the model's `read` does not reach even those two (neither their file paths
-nor the bare folder path let it through); the plugins' hooks read them as processes, outside opencode's permissions. `APPDATA` and
-`LOCALAPPDATA` are folders of the home (`roaming`, `local`), as in the test profile.
+form opencode matches it by. Outside the roots, `grep` and `glob` are stopped by `external_directory`. The owner's
+`~/.claude` folder passes `external_directory`, since opencode asks it for a file's folder (measured: an allow of the
+two file paths alone, or of the bare folder path, left the `read` of `feedback-targets.toml` refused); `read` is
+denied under it by path except `feedback-targets.toml` and `model-mirrors.toml` (measured: those two read, and
+`settings.json` refused by `read`), and `grep`, `glob` and `list` are denied under it where opencode's permission
+keys reach. `APPDATA` and `LOCALAPPDATA` are folders of the home (`roaming`, `local`), as in the test profile.
 
 Credential modes:
 
@@ -169,10 +178,11 @@ Work in a real repository with a push credential waits for the separate-user wav
 1. Owner act: install the opencode 2.2.5 binary, uv and Python 3.14.3.
 2. Owner act: clone the tool repositories for daily use by HTTPS URL into a folder outside `Documents/` and outside
    every forbidden root, with no push credential. Update those clones outside the session (`git pull` from a normal
-   terminal); a private repository does not fetch inside a session, since `none` holds no credential. Keep nested
-   scratch clones in the session's `TEMP`.
-3. Owner act: list `Documents/`, where the working copies live, among `forbidden_roots`. A daily session then reads
-   neither those repositories nor the notes kept there.
+   terminal); a private repository does not fetch inside a session, since `none` holds no credential. Also update
+   the launcher and plugin copies (step 6) the same way, outside the session and outside `~/.claude`, and record the
+   policy's hash again (step 8) when the policy changes. Keep nested scratch clones in the session's `TEMP`.
+3. Owner act: list `Documents/`, where the working copies live, among `forbidden_roots`. A daily session then
+   reads none of the repositories or notes kept there: the isolation the daily setup asks for.
 4. Owner act: keep no unlocked GitHub key in the Windows ssh-agent or Pageant.
 5. Owner act: give the provider key a credit limit at the provider, and keep the key in a file outside the roots
    (`[relay].key_file`). The limit caps spend through that key only.
@@ -183,13 +193,14 @@ Work in a real repository with a push credential waits for the separate-user wav
    `model_clients`, `feedback_targets_file` (a registry inside a daily clone naming feedback folders inside the daily
    clones; the launcher sets the session's `FEEDBACK_TARGETS_FILE` from it), `opencode_bin` (where the launcher finds
    the binary), `plugin_roots`, and the `[relay]` table with its upstream, endpoint, `key_file` and run, day and month
-   ceilings.
+   ceilings. The policy says where the provider key is kept (`[relay].key_file`, a file outside the roots) and
+   where the launcher finds the opencode binary (`opencode_bin`).
 8. Launcher act: `python -m toolframe.launcher record-policy --policy <file>` records the policy's hash. Record it
    again after every change to the policy.
 9. Launcher act: from a daily clone, `python -m toolframe.launcher run --policy <file> --home <dir>` checks, renders,
    runs the canary and starts opencode.
 
-In `none` every `gh` call fails, and skills that write outside the daily clones are refused unless their registries
+In `none` every `gh` call fails, reads of public repositories included, and skills that write outside the daily clones are refused unless their registries
 name folders inside the roots: refresh-models' edits outside the clones are refused. The token, the branch protection
 with no bypass and the tag ruleset are acts of the separate-user wave, for a machine account.
 
@@ -221,6 +232,11 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 - `grep` and `glob` inside the roots: a live grep under a denied folder inside a root was not refused by the
   permissions (it reached ripgrep), which suggests opencode keys their permission by the search pattern; not
   measured further. The launcher therefore refuses a forbidden root or an owner secret inside a root.
+- `grep` and `glob` under the owner's `~/.claude` (a written loss under `same-user`; measured): with the folder
+  passing `external_directory`, a `grep` and a `glob` on `~/.claude`, and a `grep` on `feedback-targets.toml`, were
+  not refused by the permissions; they reached ripgrep, which failed in the test home. With a working ripgrep they
+  read the folder (its settings, transcripts and other files). 2.2.5 has no `list` tool (measured: "No tool named
+  list"), so its deny rules there are inert.
 - Reads by shell programs: the rendered permissions reach the `read`, `grep`, `glob` and `list` tools only; a
   shell command (`cat`, `rg`, an interpreter) is judged by the guard rules where they read it, and the `skill` tool
   loads plugin skills by id whatever the read rules say.

@@ -434,6 +434,8 @@ def test_the_uv_pins_stay_on_the_folders_uv_reports(tmp_path):
 
 
 def test_an_offline_uv_run_in_the_harness_environment_resolves_the_managed_interpreter(tmp_path):
+    """`uv run --no-project --python <TOOLFRAME_PYTHON's version>`, offline, with the harness environment less
+    UV_PYTHON, resolves the managed interpreter TOOLFRAME_PYTHON names under UV_PYTHON_INSTALL_DIR."""
     python = os.environ.get('TOOLFRAME_PYTHON')
     if not python:
         pytest.skip('TOOLFRAME_PYTHON is unset')

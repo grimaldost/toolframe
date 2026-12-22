@@ -73,14 +73,21 @@ def check_project_layer(workdir: Path) -> None:
             raise Refused(f'a project configuration is present: {path}')
 
 
+def check_test_environment(pol: Policy, environ: dict) -> None:
+    """In the test profile an environment path the launcher is given outside the test roots refuses the start."""
+    for name in ('SESSION_WORKFLOW_GOVERNED_HOME',):
+        value = environ.get(name)
+        if value and not any(tree.within(Path(value), r) for r in pol.test_roots):
+            raise Refused(f'{name} names {value}, outside the test roots')
+
+
 def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Facts) -> None:
     if not workdir.is_dir():
         raise Refused(f'the working folder {workdir} is not a folder')
     if not pol.real:
         if not any(tree.within(workdir, r) for r in pol.test_roots):
             raise Refused(f'the working folder {workdir} is outside the test roots')
-        if not any(tree.within(home_dir, r) for r in pol.test_roots):
-            raise Refused(f'the home {home_dir} (the session environment\'s paths) is outside the test roots')
+        # The test roots bound working folders and roots, not the launcher's rendered home.
         return
     for root in pol.forbidden_roots:
         if tree.within(workdir, root):
@@ -161,6 +168,8 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     home_dir = Path(os.path.abspath(home_dir))
     workdir = Path(os.path.realpath(workdir))
     check_folders(pol, home_dir, workdir, facts)
+    if not pol.real:
+        check_test_environment(pol, environ)
     check_project_layer(workdir)
     if pol.real:
         check_real_layout(pol, facts)
@@ -194,6 +203,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         folders = [Path(workdir)] + ([top] if top is not None and not tree.within(top, workdir) else [])
         config = render.opencode_config(pol, home, facts, url, options, folders)
         render.write_config(home.config, config)
+        render.write_service_settings(home)
         if not home.rules.exists():
             home.rules.write_text('', encoding='utf-8')
     except BaseException:

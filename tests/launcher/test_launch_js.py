@@ -77,12 +77,23 @@ def test_a_session_without_the_launcher_s_token_is_refused(tmp_path, env_token, 
     assert out['accepts'] is False
 
 
-def test_a_token_the_data_folder_does_not_hold_is_refused(tmp_path):
+def test_a_data_folder_naming_another_token_is_refused(tmp_path):
     options, value = launched(tmp_path)
-    (tmp_path / 'data' / launch_token.FILE).unlink()
+    launch_token.write(tmp_path / 'data', launch_token.new())
     out = call(tmp_path, options, value)
     assert out['check']['ok'] is False and 'data folder' in out['check']['reason']
     assert out['accepts'] is False
+
+
+def test_the_option_may_name_the_token_itself_and_a_data_folder_without_the_file_passes(tmp_path):
+    # The spec names the nonce in the option and refuses an absent or different token in the environment; the
+    # launcher itself names the digest, so the rendered configuration never holds the token.
+    value = launch_token.new()
+    out = call(tmp_path, {'data_folder': str(tmp_path / 'empty-data'), 'launch_token': value}, value)
+    assert out['check'] == {'ok': True}
+    assert out['accepts'] is True
+    out = call(tmp_path, {'data_folder': str(tmp_path / 'empty-data'), 'launch_token': value}, launch_token.new())
+    assert out['check']['ok'] is False and 'differs' in out['check']['reason']
 
 
 def test_a_malformed_token_option_is_refused(tmp_path):
