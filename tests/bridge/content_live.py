@@ -463,8 +463,9 @@ def four_plugins() -> list[Path]:
         observed=loads, verdict='pass' if ok else 'fail', evidence={**stub, **logs}, mode=mode))
 
     # No unexpanded plugin variable in a loaded skill body or the command's expansion.
+    # The agent's request (it offers tools); opencode's title request quotes the same text and offers none.
     anchor = [entry['body'] for entry in stub_model.model_requests(log)
-              if 'ARGUMENTS: close --stale' in user_text(entry['body'])]
+              if entry['body'].get('tools') and 'ARGUMENTS: close --stale' in user_text(entry['body'])]
     anchor_text = user_text(anchor[0]) if anchor else ''
     ok = all(e['loaded'] and not e['unexpanded'] for e in expanded) and anchor_text and \
         '${CLAUDE_PLUGIN' not in anchor_text
@@ -486,7 +487,7 @@ def four_plugins() -> list[Path]:
                 'received_equals_expansion': anchor_text.replace('\r\n', '\n').strip() == want.replace('\r\n', '\n'),
                 'received_tail': anchor_text[-200:], 'prompt_entry_ran': any(
                     any(e.get('entry') == PROMPT_ENTRY for e in line.get('entries') or []) for line in prompt_lines)}
-    ok = observed['command_status'] == 200 and observed['received_equals_expansion']
+    ok = observed['command_status'] in (200, 204) and observed['received_equals_expansion']
     written.append(write_record(
         'live-command-anchor', home, command='POST /api/session/<id>/command {"name": "anchor", "text": "close --stale"}',
         invocation=serve_argv, expected={'received': want}, observed=observed, verdict='pass' if ok else 'fail',
