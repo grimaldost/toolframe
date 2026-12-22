@@ -6,11 +6,13 @@
 // options: `out` (the log folder); `post_route`: "instruction" or "synthetic", put or admitted in the first
 // `execute.after` of the session; `prompt_entries`: a list of values, the n-th prompt of the process putting the n-th
 // value under the key `probe.entry` (an empty string included); `compact_after_calls`: compact the session after that
-// many `execute.after` events.
+// many `execute.after` events; `compact_at_idle`: compact the session at its first idle in the process, as a manual
+// compaction at the end of a run.
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 let seq = 0;
+let compactedAtIdle = false;
 let out = null;
 
 const compact = (value, depth = 0) => {
@@ -96,7 +98,13 @@ export default {
     await ctx.session.hook("compaction", (event) => {
       log("hook.compaction", { sessionID: event.sessionID, message_count: (event.messages ?? []).length });
     });
-    await ctx.session.hook("experimental.idle", (event) => log("hook.idle", event));
+    await ctx.session.hook("experimental.idle", async (event) => {
+      log("hook.idle", event);
+      if (options.compact_at_idle && !compactedAtIdle) {
+        compactedAtIdle = true;
+        await settle("compact.idle", () => ctx.session.compact({ sessionID: event.sessionID }));
+      }
+    });
     await ctx.tool.hook("execute.before", (event) => {
       log("hook.execute.before", { tool: event.tool, id: event.id, messageID: event.messageID, sessionID: event.sessionID,
         input: event.input });

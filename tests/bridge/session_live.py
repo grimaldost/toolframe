@@ -18,6 +18,9 @@ printed) and a scratch list naming every entry of that root. Each check writes o
 - `stop-context`: a Stop entry handing on `additionalContext` once: the turn continues as a block does, and the next
   idle says `stop_hook_active`.
 - `stop-bound`: a Stop entry asking to continue at every idle: at most 3 continuations.
+- `run-compact`: three `opencode run` processes of one session, the second ending with a manual compaction (the
+  measuring plugin `tests/fixtures/session_probe` compacts at its idle): the compaction marker in a request after
+  the compaction.
 - `auto-compact`: one `opencode run` whose configuration compacts automatically by threshold (a small model context
   limit): the compaction marker in the first request after the compaction, though opencode fires that request's
   `context` hook before the bus delivers `session.compaction.ended`.
@@ -414,8 +417,43 @@ def auto_compact_home(written: list[Path]) -> None:
                     'starts': [e['payload'].get('source') for e in of_kind(markers(home), 'start')]})
 
 
+def run_compact_home(written: list[Path]) -> None:
+    script = {'main': [{'text': 'first-done'}, {'text': 'second-done'}, {'text': 'spare-1'}],
+              'after': [{'text': 'third-done'}, {'text': 'spare-2'}, {'text': 'spare-3'}]}
+    home = open_home('run-compact', script, '', after='after')
+    first = measure.run(home, 'run-1', f'{MAIN} first prompt')
+    probe_copy = home.folder / 'session-probe'
+    shutil.copytree(measure.PROBE, probe_copy)
+    probe = typed_setup.plugin_entry(probe_copy, {'out': (home.evidence / 'probe').as_posix(), 'compact_at_idle': True})
+    home.config['plugins'].append(probe)
+    measure.write_config(home)
+    second = measure.run(home, 'run-2-compact', 'second prompt', '--continue')
+    home.config['plugins'].pop()
+    measure.write_config(home)
+    third = measure.run(home, 'run-3', 'third prompt', '--continue')
+    log = live.finish(home)
+    keep_markers(home)
+    starts = of_kind(markers(home), 'start')
+    compact = [e for e in starts if e['payload'].get('source') == 'compact']
+    marker = compact[0]['marker'] if compact else None
+    places = anywhere(log, marker or '-')
+    seen = measure.events(home)
+    ok = bool(marker) and bool(places)
+    check(written, 'live-session-start-run-compact', home, log, ok=ok, invocation=second['argv'],
+          command='three opencode runs of one session, the second compacting at its idle',
+          expected={'compact_session_start': True, 'marker_in_a_later_request': True},
+          observed={'marker': marker, 'places': places, 'starts': [e['payload'].get('source') for e in starts],
+                    'runs': [first, second, third],
+                    'probe': [{'seq': e['seq'], 'kind': e['kind'],
+                               'type': (e.get('data') or {}).get('type') if e['kind'] == 'event' else None}
+                              for e in seen if e['kind'].startswith(('hook.idle', 'call.compact'))
+                              or 'compaction' in str((e.get('data') or {}).get('type'))],
+                    'steps': [(e.get('conversation'), e.get('step_index'), e.get('decision'))
+                              for e in measure.model_requests(log)] if hasattr(measure, 'model_requests') else None})
+
+
 CHECKS = {'session': session_home, 'stop-context': stop_context_home, 'stop-bound': stop_bound_home,
-          'auto-compact': auto_compact_home}
+          'run-compact': run_compact_home, 'auto-compact': auto_compact_home}
 
 
 def main(argv: list[str]) -> int:
