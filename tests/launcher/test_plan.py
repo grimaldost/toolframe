@@ -142,6 +142,22 @@ def test_a_work_tree_outside_the_test_roots_with_no_push_capable_remote_is_refus
         s.plan(s.test_policy(), workdir=outside)
 
 
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_the_canary_copy_routes_every_typed_call_to_the_runner(s, profile):
+    # The canary rule lives in the runner; with no listed entry watching `shell`, only the guarded routing sends the
+    # canary's calls there. The session's own entry is left as rendered.
+    if profile == 'test':
+        found = s.plan(s.test_policy())
+    else:
+        (s.profile / '.claude').mkdir(exist_ok=True)
+        found = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    options = run.canary_config(found)['plugins'][0]['options']
+    assert options['real_guard'] is True
+    for folder in ('work', 'tmp'):
+        assert render.posix(found.home.canary / folder) in options['allowed_roots']
+    assert found.config['plugins'][0]['options'].get('real_guard', False) is (profile == 'real')
+
+
 def test_a_home_outside_the_test_roots_is_accepted(s):
     # The test roots bound working folders and roots, not the launcher's rendered home.
     found = s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
@@ -550,6 +566,30 @@ def test_the_test_profile_closes_credential_helpers_in_its_global_file(s):
     assert '[credential]' in found.home.git.joinpath('config').read_text(encoding='utf-8')
     assert not any(k.startswith('GIT_CONFIG_COUNT') for k in found.env)
     assert helpers_of(found.env, s.work) == ['']
+
+
+@pytest.mark.parametrize('mode', ['test', 'none', 'token', 'owner'])
+def test_git_never_prompts_for_a_credential_in_any_mode(s, mode):
+    # GIT_ASKPASS names a failing program, and credential.interactive=false keeps git from calling it at all.
+    (s.tmp / 'token.txt').write_text('scratch', encoding='utf-8')
+    (s.tmp / 'system').write_text('', encoding='utf-8')
+    (s.tmp / 'owner-global').write_text('[credential]\n\tinteractive = true\n', encoding='utf-8')
+    if mode == 'test':
+        found = s.plan(s.test_policy())
+        cwd = s.work
+    else:
+        fields = {'credential': mode}
+        if mode != 'none':
+            fields['hosts'] = ['127.0.0.1']
+        if mode == 'token':
+            fields['token_file'] = str(s.tmp / 'token.txt')
+        if mode == 'owner':
+            fields.update(git_global_config=str(s.tmp / 'owner-global'), git_system_config=str(s.tmp / 'system'))
+        found = s.plan(s.real_policy(**fields), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+        cwd = s.tmp / 'daily'
+    done = subprocess.run(['git', 'config', '--get', 'credential.interactive'], cwd=str(cwd), env=found.env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.stdout.strip() == 'false', (mode, done.stdout, done.stderr)
 
 
 def test_the_real_profile_moves_appdata_and_localappdata_into_the_home(s):

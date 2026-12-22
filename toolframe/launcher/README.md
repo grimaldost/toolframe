@@ -182,8 +182,9 @@ Work in a real repository with a push credential waits for the separate-user wav
    Then update the launcher and plugin copies (step 6) the same way, outside the session and outside `~/.claude`,
    and record the policy's hash again (step 8) when the policy changes. Keep nested scratch clones in the session's
    `TEMP`.
-3. Owner act: list `Documents/`, where the working copies live, among `forbidden_roots`.
-   A daily session then reads none of the repositories or notes kept there: the isolation the daily setup asks for.
+3. Owner act: list `Documents/` among `forbidden_roots`; a daily session then reads none of the repositories or notes kept there.
+   `Documents/` is where the working copies live, so a daily session reads neither those repositories nor the notes
+   kept there: the isolation the daily setup asks for.
 4. Owner act: keep no unlocked GitHub key in the Windows ssh-agent or Pageant.
 5. Owner act: give the provider key a credit limit at the provider, and keep the key in a file outside the roots
    (`[relay].key_file`). The limit caps spend through that key only.

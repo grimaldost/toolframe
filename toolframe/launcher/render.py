@@ -395,6 +395,8 @@ def write_git(policy: Policy, home: Home, facts: Facts) -> Path:
             lines.append(f'\thelper = {_config_value(token_helper(home, policy.token_file))}')
         if policy.credential == 'none':
             lines += ['[core]', f'\tsshCommand = {_quote(facts.false_program)}']
+    # Last, so no included file turns it back on: git asks for no credential itself (GIT_ASKPASS is never called).
+    lines += ['[credential]', '\tinteractive = false']
     path = home.git / 'config'
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return path

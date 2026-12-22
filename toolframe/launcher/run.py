@@ -221,8 +221,11 @@ def canary_config(found: Plan) -> dict:
     data = found.home.canary / 'data'
     token.write(data, found.env[token.ENV])
     options['data_folder'] = render.posix(data)
-    if 'allowed_roots' in options:
-        options['allowed_roots'] += [render.posix(found.home.canary / 'work'), render.posix(found.home.canary / 'tmp')]
+    # The canary rule lives in the runner; the guarded routing sends the canary's calls there even when no listed
+    # entry watches `shell` (a test start whose plugins have no rows on the list).
+    options['real_guard'] = True
+    options['allowed_roots'] = [*options.get('allowed_roots', []), render.posix(found.home.canary / 'work'),
+                                render.posix(found.home.canary / 'tmp')]
     return config
 
 
