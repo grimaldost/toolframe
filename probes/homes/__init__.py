@@ -91,6 +91,8 @@ REAL_OPENCODE_DB_WRITES = ('opencode.db', 'opencode.db-wal')
 # first, opencode fetches its model list from the network; without the second, it reads the real user's
 # `.claude/skills` whatever HOME, USERPROFILE and OPENCODE_TEST_HOME say (measured on 2.2.5).
 OPENCODE_SWITCHES = {'OPENCODE_DISABLE_MODELS_FETCH': '1', 'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS': '1'}
+# The launcher's per-start nonce, which proves the launcher started a session; it grants nothing.
+LAUNCH_TOKEN = 'TOOLFRAME_LAUNCH_TOKEN'
 SECRET_NAME = re.compile(r'(_KEY$|_TOKEN$|_SECRET$|_PASSWORD$|^GH_|^GITHUB_)', re.IGNORECASE)
 
 
@@ -460,10 +462,13 @@ def harness_env(
 
 def environment_problems(env: Mapping[str, str]) -> list[str]:
     """What in a harness environment breaks the isolation rules: a secret-shaped name other than the fake
-    token, a `GIT_` variable other than the three, CLAUDE_ALLOW_PIP."""
+    token and the launcher's per-start launch token (a nonce, not a credential), a `GIT_` variable other than the
+    three, CLAUDE_ALLOW_PIP."""
     problems = []
     for name, value in env.items():
         upper = name.upper()
+        if upper == LAUNCH_TOKEN:
+            continue
         if upper == 'CLAUDE_ALLOW_PIP':
             problems.append(name)
         elif upper.startswith('GIT_') and upper not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT'):

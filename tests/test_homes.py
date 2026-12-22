@@ -103,6 +103,11 @@ def test_a_session_environment_without_the_interpreter_is_a_setup_error(tmp_path
         homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path='x', environ=environ)
 
 
+def test_the_launch_token_is_not_an_isolation_problem():
+    assert homes.environment_problems({'TOOLFRAME_LAUNCH_TOKEN': 'ab' * 32}) == []
+    assert homes.environment_problems({'OTHER_LAUNCH_TOKEN': 'x'}) == ['OTHER_LAUNCH_TOKEN']
+
+
 def test_environment_problems_names_what_breaks_isolation():
     env = {'ANTHROPIC_API_KEY': 'sk', 'GIT_ASKPASS': 'x', 'CLAUDE_ALLOW_PIP': '1', 'STUB_API_KEY': homes.FAKE_TOKEN}
     assert sorted(homes.environment_problems(env)) == ['ANTHROPIC_API_KEY', 'CLAUDE_ALLOW_PIP', 'GIT_ASKPASS']
@@ -446,3 +451,78 @@ def test_an_offline_uv_run_in_the_harness_environment_resolves_the_managed_inter
     found = Path(proc.stdout.strip().splitlines()[-1])
     assert os.path.samefile(found, python)
     assert found.resolve().is_relative_to(Path(env['UV_PYTHON_INSTALL_DIR']).resolve())
+
+
+# ---- a stand-in child through each opencode start path
+
+
+STAND_IN = 'import json, os; print(json.dumps(dict(os.environ)))'
+CLAUDE_NAMES = {'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_USE_POWERSHELL_TOOL'}
+
+
+def stand_in_child(env: dict, cwd: Path) -> dict:
+    """The environment a stand-in child (the toolframe Python printing it, never opencode) receives."""
+    python = os.environ.get('TOOLFRAME_PYTHON') or os.sys.executable
+    done = subprocess.run([python, '-I', '-c', STAND_IN], env=env, cwd=str(cwd), capture_output=True, text=True,
+                          timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    import json
+
+    return json.loads(done.stdout)
+
+
+def owner_paths(received: dict, allowed: list[Path]) -> list[str]:
+    """Names whose value names a path under the owner's real profile folders outside the allowed folders; values are
+    compared, never printed."""
+    owner = [Path(os.environ[n]) for n in ('USERPROFILE', 'APPDATA', 'LOCALAPPDATA') if os.environ.get(n)]
+    found = []
+    for name, value in received.items():
+        if name.startswith('UV_'):
+            continue
+        for part in re.split(r'[;,]', value):
+            if not part or not re.match(r'^[A-Za-z]:[\\/]', part):
+                continue
+            path = Path(part)
+            if any(path.is_relative_to(o) for o in owner) and not any(path.is_relative_to(a) for a in allowed):
+                found.append(name)
+    return found
+
+
+def test_a_stand_in_child_of_the_session_runner_gets_exactly_the_allow_list(tmp_path):
+    if not os.environ.get('TOOLFRAME_PYTHON'):
+        pytest.skip('TOOLFRAME_PYTHON is unset')
+    home = homes.TestHome(tmp_path / 'home').create()
+    path = homes.harness_path(tmp_path / 'shim', powershell=False, uv=homes.copy_uv(tmp_path / 'uv-bin'))
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path=path)
+    received = stand_in_child(env, tmp_path)
+    assert set(received) - {'SYSTEMROOT'} <= set(env) | {'SYSTEMROOT'}
+    assert {k for k in received if k.upper().startswith('CLAUDE_')} <= CLAUDE_NAMES
+    assert homes.environment_problems(received) == []
+    assert owner_paths(received, [tmp_path, Path(os.environ.get('TOOLFRAME_RECORDS', tmp_path))]) == []
+
+
+def test_a_stand_in_child_of_the_launcher_s_test_profile_gets_the_allow_list_and_the_launcher_s_names(tmp_path):
+    if not os.environ.get('TOOLFRAME_PYTHON'):
+        pytest.skip('TOOLFRAME_PYTHON is unset')
+    from tests.launcher.helpers import plugin_root, write_policy
+    from toolframe.launcher import render, run, token
+
+    if not run.GIT_BASH.is_file():
+        pytest.skip('Git Bash is not installed where the launcher fixes it')
+    probes = tmp_path / 'probes'
+    (probes / 'work').mkdir(parents=True)
+    policy = write_policy(tmp_path / 'policy.toml', {
+        'profile': 'test', 'test_roots': [str(probes)], 'opencode_bin': 'C:/x/opencode.exe',
+        'plugin_roots': [str(plugin_root(tmp_path / 'plugins', 'demo'))]})
+    found = run.plan(policy, probes / 'home', probes / 'work', [], dict(os.environ))
+    received = stand_in_child(found.env, probes / 'work')
+    stand_in = homes.TestHome(probes / 'home' / 'test-home')
+    allow = set(homes.harness_env(stand_in, harness='opencode', stub_url='http://127.0.0.1:9', path='x'))
+    launcher = {token.ENV, 'SHELL', 'TMPDIR', 'PYTHONDONTWRITEBYTECODE', *render.LAYERS_OFF, *render.WATCHER_OFF,
+                *render.OPENCODE_SWITCHES}
+    assert set(received) - {'SYSTEMROOT'} == (allow | launcher) - {'OPENCODE_CONFIG_DIR'} - {'SYSTEMROOT'}
+    assert {k for k in received if k.upper().startswith('CLAUDE_')} <= CLAUDE_NAMES
+    assert homes.environment_problems(received) == []
+    assert owner_paths(received, [tmp_path, Path(os.environ.get('TOOLFRAME_RECORDS', tmp_path))]) == []
+    for name in ('APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOME', 'TEMP'):
+        assert Path(received[name]).is_relative_to(probes / 'home'), name
