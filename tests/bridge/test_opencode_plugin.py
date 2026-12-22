@@ -494,11 +494,20 @@ def test_parallel_calls_each_start_their_own_runner(fake):
 # ---- the envelope
 
 
-def expected_envelope(event: dict, home: Home, *, root: str, lookup: str, env_shell: str = '') -> dict:
-    return {'event': event, 'agent_folder': str(home.work), 'harness_version': '2.2.5',
-            'harness_version_source': 'ctx.app.version',
-            'shell_inputs': {'config_shell': None, 'env_shell': env_shell,
-                             'source': ENVELOPE_SHELL_SOURCE}, 'root_session_id': root, 'root_lookup': lookup}
+NO_CALL = object()
+
+
+def expected_envelope(event: dict, home: Home, *, root: str, lookup: str, env_shell: str = '',
+                      call_seq: object = NO_CALL) -> dict:
+    """The runner's envelope: a tool call's also carries `call_seq`, the plugin's number of the call, kept by its
+    `execute.before` and taken by its `execute.after`, null when none was kept; a prompt's carries none."""
+    found = {'event': event, 'agent_folder': str(home.work), 'harness_version': '2.2.5',
+             'harness_version_source': 'ctx.app.version',
+             'shell_inputs': {'config_shell': None, 'env_shell': env_shell,
+                              'source': ENVELOPE_SHELL_SOURCE}, 'root_session_id': root, 'root_lookup': lookup}
+    if call_seq is not NO_CALL:
+        found['call_seq'] = call_seq
+    return found
 
 
 ENVELOPE_SHELL_SOURCE = ('config_shell: not readable by a plugin, whose context has no config domain; '
@@ -514,10 +523,10 @@ def test_every_recorded_execute_before_payload_reaches_the_runner_in_the_envelop
     assert [r['thrown'] for r in out['results']] == [False] * len(events)
     envelopes = fake.envelopes('pre')
     assert len(envelopes) == len(events)
-    for (name, event), envelope in zip(events, envelopes):
+    for number, ((name, event), envelope) in enumerate(zip(events, envelopes), start=1):
         child = event['sessionID'] == '<subagent-session-id>'
         expected = expected_envelope(event, fake, root='<session-id>' if child else event['sessionID'],
-                                     lookup='ok' if child else 'not-needed')
+                                     lookup='ok' if child else 'not-needed', call_seq=number)
         assert envelope == expected, name
 
 
@@ -879,7 +888,8 @@ def test_execute_after_of_a_watched_type_with_a_listed_post_entry_spawns_post_an
     assert result['thrown'] is False
     assert result['ms'] >= 1400
     (envelope,) = fake.envelopes('post')
-    assert envelope == expected_envelope(event, fake, root='ses_root', lookup='not-needed')
+    # No execute.before kept a number for this call, so the post envelope carries null.
+    assert envelope == expected_envelope(event, fake, root='ses_root', lookup='not-needed', call_seq=None)
 
 
 def test_execute_after_reaches_the_post_entry_through_the_committed_runner(home):

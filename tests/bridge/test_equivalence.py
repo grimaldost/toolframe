@@ -5,7 +5,8 @@ it. Both runners run from copies of their bridge folders in a temporary folder, 
 the same plugin roots and the same envelopes: the recorded opencode `execute.before` payloads and a generated set of
 `plan`, `pre`, `post` and `prompt` envelopes (every ending kind, the prompt mark, the canary, a digest refusal, an
 unknown version, test control and malformed envelopes). Their answers, their log lines and the payloads the entries
-received must be equal apart from times, milliseconds and hooks digest values.
+received must be equal apart from times, milliseconds and hooks digest values, and apart from the tools this phase's
+type table adds to the known set (`ADDED_TOOLS`), which the plan answer lists.
 """
 
 from __future__ import annotations
@@ -26,6 +27,9 @@ FIRST_PHASE = '75ae38a'
 ROUND_PAYLOADS = REPO / 'probes' / 'payloads' / 'opencode-2.2.5'
 FACT_PAYLOADS = REPO / 'probes' / 'payloads' / 'opencode-2.2.5-facts'
 SHA = re.compile(r'\b[0-9a-f]{64}\b')
+# Known since the file tools were typed: `patch`, offered in place of write and edit for gpt-like model ids, and
+# `execute`, Code Mode's outer tool. Shell envelopes get the same answers either way.
+ADDED_TOOLS = ('execute', 'patch')
 NONCE = '0123456789abcdef0123'
 
 
@@ -54,6 +58,8 @@ def normalise(value, homes: list[str]):
                 out[key] = None
             elif key in ('digest', 'listed_digest', 'hooks_digest'):
                 out[key] = '<digest>'
+            elif key == 'known_tools' and isinstance(item, list):
+                out[key] = [name for name in item if name not in ADDED_TOOLS]
             else:
                 out[key] = normalise(item, homes)
         return out
