@@ -1317,7 +1317,7 @@ def test_the_readme_marks_every_loss_of_harness_kit_s_contract_once():
 
 
 @pytest.mark.parametrize('phrase', [
-    '`!`', 'execute.before', "session-workflow's other hooks", 'file arm', 'governed home', 'PostToolBatch', 'Stop',
+    '`!`', 'execute.before', 'PreCompact, SubagentStop', 'file arm', 'governed home', 'PostToolBatch', 'Stop',
     'cmd', 'Code Mode', 'series record', 'not on the list', 'is_owner_typed',
     "subagent's own session id", 'plugin version', 'type table',
 ])
