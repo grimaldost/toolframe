@@ -48,7 +48,7 @@ def record(row: dict, adapter_digest: str, **changes) -> dict:
             'elapsed_s': 1.5, 'parity_classes': list(row['parity_classes']), 'verdict': 'pass'}
     if row.get('acceptance_check'):
         data['acceptance_check'] = {'name': row['acceptance_check'],
-                                    'record': f'fx/fx-guard-opencode-{row["acceptance_check"]}--1.json'}
+                                    'record': f't2-guard-opencode-{row["acceptance_check"]}--1.json'}
     data.update(changes)
     return data
 
@@ -310,7 +310,7 @@ def event_row(plugin: str, entry: str, digest: str, event: str, suffix: str, cla
 def live_records(tmp_path: Path, *names: str) -> Path:
     records = tmp_path / 'records'
     for name in names:
-        path = records / 'fx' / f'fx-guard-opencode-{name}--1.json'
+        path = records / 'fx' / f't2-guard-opencode-{name}--1.json'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'live': True, 'expected': 'allow', 'observed': 'allow'}), encoding='utf-8')
     return records
@@ -385,16 +385,33 @@ def test_a_row_whose_acceptance_check_s_record_names_no_live_record_fails(tmp_pa
     fails_with(fixture, live_records(tmp_path, *CHECKS), 'beta/final_block_gate-stop', 'acceptance_check')
 
 
-def test_a_row_whose_acceptance_check_s_live_record_is_absent_fails(tmp_path):
+def test_a_row_whose_acceptance_check_s_record_is_marked_not_live_fails(tmp_path):
     fixture = with_session_rows(Fixture(tmp_path))
-    fails_with(fixture, live_records(tmp_path, 'anchor-reinjection', 'ruff-after-write'),
-               'beta/final_block_gate-stop', 'acceptance_check')
+    records = live_records(tmp_path, *CHECKS)
+    path = records / 'fx' / 't2-guard-opencode-final-block-advice--1.json'
+    path.write_text(json.dumps({'live': False}), encoding='utf-8')
+    fails_with(fixture, records, 'beta/final_block_gate-stop', 'acceptance_check')
+
+
+@pytest.mark.parametrize('cited', ['t2-guard-opencode-final-block-advice--1-mutation.json',
+                                   't2-guard-opencode-final-block-advice.txt',
+                                   'fx/t2-guard-opencode-final-block-advice--1.json'])
+def test_a_row_whose_acceptance_check_s_record_is_not_a_live_record_file_name_fails(tmp_path, cited):
+    fixture = with_session_rows(Fixture(tmp_path))
+    fixture.records['beta--final_block_gate-stop.json']['acceptance_check']['record'] = cited
+    fails_with(fixture, live_records(tmp_path, *CHECKS), 'beta/final_block_gate-stop', 'acceptance_check')
+
+
+def test_a_cited_live_record_file_name_passes_when_the_records_folder_does_not_hold_it(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path)).write()
+    done = check(fixture.folder, tmp_path / 'empty-records')
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_a_record_whose_acceptance_check_names_another_check_fails(tmp_path):
     fixture = with_session_rows(Fixture(tmp_path))
     fixture.records['beta--final_block_gate-stop.json']['acceptance_check'] = {
-        'name': 'dispatch-hint', 'record': 'fx/fx-guard-opencode-dispatch-hint--1.json'}
+        'name': 'dispatch-hint', 'record': 't2-guard-opencode-dispatch-hint--1.json'}
     fails_with(fixture, live_records(tmp_path, *CHECKS, 'dispatch-hint'), 'beta/final_block_gate-stop',
                'acceptance_check')
 
@@ -402,7 +419,7 @@ def test_a_record_whose_acceptance_check_names_another_check_fails(tmp_path):
 def test_a_record_with_an_acceptance_check_its_row_does_not_name_fails(tmp_path):
     fixture = Fixture(tmp_path)
     fixture.records['alpha--uv_enforce-pre.json']['acceptance_check'] = {
-        'name': 'x', 'record': 'fx/fx-guard-opencode-x--1.json'}
+        'name': 'x', 'record': 't2-guard-opencode-x--1.json'}
     fails_with(fixture, live_records(tmp_path, 'x'), 'alpha/uv_enforce-pre', 'acceptance_check')
 
 

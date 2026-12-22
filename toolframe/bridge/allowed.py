@@ -17,10 +17,10 @@ module's own folder, so a copy of the bridge folder checks itself. It exits non-
   order, or differ from its record's;
 - a row's `marks_session` is not a boolean, or is true on a row other than a UserPromptSubmit row;
 - a row names an `acceptance_check` and its record's `acceptance_check` is not `{"name": <that name>, "record": <a
-  live record>}`, or a record carries an acceptance check its row does not name. The live record is named by its path
-  relative to the records folder, its file name `<prefix>-guard-opencode-<name>--<rep>.json` (a mutation record does
-  not count); when `TOOLFRAME_RECORDS` names the records folder, the file must be there and not be marked `live:
-  false`;
+  live record>}`, or a record carries an acceptance check its row does not name. The live record is named by its file
+  name, `<prefix>-guard-opencode-<name>.json` or `<prefix>-guard-opencode-<name>--<rep>.json` (a mutation record does
+  not count); when `TOOLFRAME_RECORDS` names a records folder that holds a file of that name marked `live: false`, the
+  row is refused;
 - a row's record names a plugin, plugin version or hooks digest other than the row's;
 - the rows' records disagree among themselves on the craft-collection SHA, the opencode version or the adapter digest;
 - the adapter's files no longer hash to the records' adapter digest, or one of them is absent, which leaves the digest
@@ -203,18 +203,18 @@ def _live_problem(name: str, cited: object) -> str | None:
     """Why `cited` names no live record of the acceptance check `name`, or None."""
     if not isinstance(cited, str) or not cited:
         return 'names no live record'
-    base = cited.replace('\\', '/').rsplit('/', 1)[-1]
-    if not re.fullmatch(rf'[a-z0-9]+-guard-opencode-{re.escape(name)}--[^/]+\.json', base) or '-mutation' in base:
-        return f'names {cited!r}, which is not a live record of the check {name}'
+    form = rf'[a-z0-9]+-guard-opencode-{re.escape(name)}(--[^/\\]+)?\.json'
+    if not re.fullmatch(form, cited) or '-mutation' in cited:
+        return f'names {cited!r}, which is not the file name of a live record of the check {name}'
     root = os.environ.get('TOOLFRAME_RECORDS')
-    if root:
-        path = Path(root) / cited
-        try:
-            data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            return f'names {cited!r}, which is not a readable record under the records folder'
-        if not isinstance(data, dict) or data.get('live') is False:
-            return f'names {cited!r}, which is not a live record'
+    if root and Path(root).is_dir():
+        for path in Path(root).rglob(cited):
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get('live') is False:
+                return f'names {cited!r}, which the records folder holds marked live: false'
     return None
 
 

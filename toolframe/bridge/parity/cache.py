@@ -2,9 +2,10 @@
 
 The key of an entry is the SHA-256 of a JSON list holding: the entry's id; the adapter digest; for every plugin the
 replay loads, its name, version and hooks digest; the opencode version; the digest of every craft-collection test module
-(and recorded payload file) the replay drives for that entry; the digest of every file of this package; and the entries
-the replay selected, whose rows make the list it runs under. A digest of files is taken by the hooks digest's rule (each
-file's path, a NUL byte, its bytes with CRLF read as LF, a NUL byte).
+(and recorded payload file) the replay drives for that entry; and the digest of every file of this package. The other
+entries a run selects are not in the key, so a run of one entry reuses the record a run of several stored for it. A
+digest of files is taken by the hooks digest's rule (each file's path, a NUL byte, its bytes with CRLF read as LF, a NUL
+byte).
 
 The cache lives in `<TOOLFRAME_RECORDS>/parity-cache/`, outside the repository, one file per key. A hit writes a fresh
 record, not the reused one: its fields come from the current run (`craft_collection_sha` and `run_id` among them), and
@@ -37,11 +38,10 @@ def package_digest(folder: Path = HERE) -> str:
 
 
 def key(*, entry: str, adapter_digest: str, plugins: list[tuple[str, str, str]], opencode_version: str,
-        corpus_files: list[Path], package_digest: str, selection: list[str]) -> str:
+        corpus_files: list[Path], package_digest: str) -> str:
     corpus = sorted(hashlib.sha256(Path(p).read_bytes().replace(b'\r\n', b'\n')).hexdigest() + ' ' + Path(p).name
                     for p in corpus_files)
-    parts = [entry, adapter_digest, sorted([list(p) for p in plugins]), opencode_version, corpus, package_digest,
-             sorted(selection)]
+    parts = [entry, adapter_digest, sorted([list(p) for p in plugins]), opencode_version, corpus, package_digest]
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode('utf-8')).hexdigest()
 
 

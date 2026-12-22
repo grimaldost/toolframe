@@ -119,7 +119,7 @@ def typed_tools(adapter: Path, version: str) -> dict:
 def find_live_record(name: str) -> str | None:
     """The live record of the named acceptance check under `TOOLFRAME_RECORDS`: a guard-cell record
     `<prefix>-guard-opencode-<name>--<rep>.json` (a mutation record not counted) that is live and whose observed
-    decision is the expected one; its path relative to the records folder, the last by name, or None."""
+    decision is the expected one; its file name, the last by name, or None."""
     root = os.environ.get('TOOLFRAME_RECORDS')
     if not root or not Path(root).is_dir():
         return None
@@ -136,7 +136,7 @@ def find_live_record(name: str) -> str | None:
             continue
         if 'expected' in data and 'observed' in data and data['expected'] != data['observed']:
             continue
-        found.append(path.relative_to(root).as_posix())
+        found.append(path.name)
     return sorted(found)[-1] if found else None
 
 
@@ -693,7 +693,7 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
                 files = [f for c in corpora if entry in c.entries for f in corpus_files(craft, c)]
                 keys[entry] = cache_module.key(entry=entry, adapter_digest=digest, plugins=plugin_keys,
                                                opencode_version=VERSION,
-                                               corpus_files=files, package_digest=package, selection=run.selected)
+                                               corpus_files=files, package_digest=package)
                 found = store.lookup(keys[entry], entry)
                 if found is not None:
                     hits[entry] = found

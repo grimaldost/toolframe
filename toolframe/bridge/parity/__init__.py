@@ -50,7 +50,7 @@ output record of the same plugin was judged in the run and every such record pas
 call with no log line, or a line that lacks an entry the plan lists for the call's event and type, fails the entry's
 record. Every difference must be one of `LISTED_ROWS`; a difference not listed fails, and so does a listed row that no
 longer differs. A record of an entry with a named acceptance check cites it as `acceptance_check`: `{"name", "record"}`,
-the record being the path, relative to `TOOLFRAME_RECORDS`, of the check's live guard-cell record, or null when none
+the record being the file name of the check's live guard-cell record under `TOOLFRAME_RECORDS`, or null when none
 was found.
 
 The adapter's enforcing layer is compared too, on every replayed call: for a PreToolUse call the runner's log line must

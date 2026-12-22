@@ -20,8 +20,7 @@ def inputs(tmp_path: Path, **changes) -> dict:
         module.write_text('def test_x():\n    pass\n', encoding='utf-8')
     base = {'entry': 'alpha/x-pre', 'adapter_digest': 'a' * 64,
             'plugins': [('alpha', '1.0.0', 'b' * 64), ('beta', '2.0.0', 'c' * 64)],
-            'opencode_version': '2.2.5', 'corpus_files': [module], 'package_digest': 'd' * 64,
-            'selection': ['alpha/x-pre']}
+            'opencode_version': '2.2.5', 'corpus_files': [module], 'package_digest': 'd' * 64}
     base.update(changes)
     return base
 
@@ -95,3 +94,4 @@ def test_no_cache_folder_means_no_hit_and_no_store():
     store = cache.Cache(None)
     store.store('k1', 'alpha/x-pre', {'verdict': 'pass'})
     assert store.lookup('k1') is None
+

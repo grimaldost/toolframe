@@ -27,7 +27,7 @@ NAMES = sorted(entry.replace('/', '--') + '.json' for entry in ENTRIES)
 CLASSES = {'parity-gate/decide-pre': ['decision'], 'parity-gate/note-post': ['state'],
            'parity-gate/hint-prompt': ['output'], 'parity-gate/start-session-start': ['output'],
            'parity-gate/stop-stop': ['output'], 'parity-gate/batch-post-tool-batch': ['state']}
-LIVE = 'fx/fx-guard-opencode-fixture-batch--1.json'
+LIVE = 't2-guard-opencode-fixture-batch--1.json'
 # Each break: the marker of the stand-in's line, what replaces the line, and the records that must fail.
 BREAKS = {
     'context dropped': ('// break: prompt route', '// the prompt route drops the context',
@@ -73,9 +73,9 @@ def standin(folder: Path, broken: str | None = None) -> Path:
 
 def records_folder(folder: Path) -> Path:
     records = folder / 'records'
-    live = records / LIVE
+    live = records / 'fx' / LIVE
     live.parent.mkdir(parents=True, exist_ok=True)
-    live.write_text(json.dumps({'probe_id': 'fx-guard-opencode-fixture-batch', 'live': True, 'expected': 'allow',
+    live.write_text(json.dumps({'probe_id': 't2-guard-opencode-fixture-batch', 'live': True, 'expected': 'allow',
                                 'observed': 'allow'}), encoding='utf-8')
     return records
 
@@ -176,6 +176,15 @@ def test_the_cache_hits_on_a_second_run_and_writes_a_fresh_record_naming_the_reu
         assert record['run_id'] != first['run_id'], name
         assert record['craft_collection_sha'] != first['craft_collection_sha'], name
         assert record['counts'] == first['counts'], name
+
+
+def test_a_run_of_one_entry_reuses_the_record_a_run_of_all_entries_stored(control, tmp_path):
+    assert control['code'] == 0, explain(control)
+    result = run_parity(FIXTURE, control['adapter'], tmp_path / 'out', control['records_folder'],
+                        '--entry', 'parity-gate/hint-prompt')
+    assert result['code'] == 0, explain(result)
+    record = result['records']['parity-gate--hint-prompt.json']
+    assert record['cached_from']['run'] == control['records']['parity-gate--hint-prompt.json']['run_id']
 
 
 def edit_adapter(craft: Path, adapter: Path) -> None:
