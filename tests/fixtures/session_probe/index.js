@@ -5,7 +5,7 @@
 //
 // options: `out` (the log folder); `post_route`: "instruction" or "synthetic", put or admitted in the first
 // `execute.after` of the session; `prompt_entries`: a list of values, the n-th prompt of the process putting the n-th
-// value under the key `a2.probe` (an empty string included); `compact_after_calls`: compact the session after that
+// value under the key `probe.entry` (an empty string included); `compact_after_calls`: compact the session after that
 // many `execute.after` events.
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -86,7 +86,7 @@ export default {
       const values = Array.isArray(options.prompt_entries) ? options.prompt_entries : [];
       if (prompts <= values.length) {
         await settle("instructions.put.prompt", () => ctx.session.instructions.entry.put({
-          sessionID: event.sessionID, key: "a2.probe", value: values[prompts - 1],
+          sessionID: event.sessionID, key: "probe.entry", value: values[prompts - 1],
         }));
       }
     });
@@ -107,10 +107,10 @@ export default {
         status: event.status });
       if (options.post_route && !posted) {
         posted = true;
-        const marker = `A2POST-${options.post_route.toUpperCase()}-MARKER`;
+        const marker = `PROBE-POST-${options.post_route.toUpperCase()}-MARKER`;
         if (options.post_route === "instruction") {
           await settle("instructions.put.post", () => ctx.session.instructions.entry.put({
-            sessionID: event.sessionID, key: "a2.post", value: marker,
+            sessionID: event.sessionID, key: "probe.post", value: marker,
           }));
         } else {
           await settle("synthetic.post", () => ctx.session.synthetic({ sessionID: event.sessionID, text: marker }));

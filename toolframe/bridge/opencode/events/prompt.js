@@ -5,9 +5,63 @@
 // and the refusal's reason reaches no one. A child session's prompt is not sent; nor is a prompt whose root lookup
 // failed, which marks its session. The plugin writes marks but never clears one: only the runner's clean `prompt`
 // run does. The prompts of one session are judged one after another, in the order opencode delivered them.
+//
+// Before a root session's prompt entries run, its SessionStart entries do (`events/session.js`), and the session's
+// count of Stop continuations starts again (`events/idle.js`).
+//
+// The prompt's origin: before each prompt the plugin sends through `ctx.session.prompt` (`sendPrompt` in
+// `index.js`), it records the session id, the exact text and the origin (`adapter`, or `command` with the command
+// line for a command's expansion) in this process's pending list (`recordPending`). The prompt hook takes the first
+// entry of its session whose text is the event's text and drops that session's entries recorded before it, each
+// logged as a `pending-dropped` line; with no such entry, every entry of the session recorded so far is dropped
+// the same way, and the prompt's origin is `harness`. The runner's envelope carries `prompt_origin` and, for a
+// command, `command_line`.
+//
+// The prompt route: each context the runner's answer hands on is appended to the event's prompt text, after the
+// runner ran the entries, as `<hook-context entry="<entry id>">` text `</hook-context>`, one block per entry, each
+// after a blank line, so it becomes part of that user message.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TAG, isObject, text } from "../lib/runner_call.js";
+import { resetStops } from "./idle.js";
+import { note, runSessionStart } from "./session.js";
+
+const ORIGINS = ["adapter", "command"];
+
+// The prompts this process sent and has not seen arrive: {sessionID, text, origin, commandLine}.
+const pending = [];
+
+// Record a prompt the plugin is about to send, before it calls `ctx.session.prompt`.
+export const recordPending = (sessionID, promptText, extra = {}) => {
+  const origin = ORIGINS.includes(extra?.origin) ? extra.origin : "adapter";
+  const commandLine = origin === "command" && typeof extra?.commandLine === "string" ? extra.commandLine : null;
+  pending.push({ sessionID, text: promptText, origin, commandLine });
+};
+
+// The origin of a prompt the hook delivered, taken from the pending list as the module's head says.
+const originOf = (bridge, event) => {
+  const sessionID = event.sessionID;
+  const promptText = isObject(event.prompt) ? event.prompt.text : event.prompt;
+  const mine = pending.filter((entry) => entry.sessionID === sessionID);
+  const match = mine.find((entry) => entry.text === promptText);
+  const dropped = match ? mine.slice(0, mine.indexOf(match)) : mine;
+  for (const entry of [...dropped, ...(match ? [match] : [])]) pending.splice(pending.indexOf(entry), 1);
+  for (const entry of dropped) {
+    note(bridge, "pending-dropped", event, null, { origin: entry.origin, text_length: String(entry.text).length });
+  }
+  return match ? { origin: match.origin, commandLine: match.commandLine } : { origin: "harness", commandLine: null };
+};
+
+// The prompt text with one block per context the runner's answer hands on.
+const withContexts = (promptText, answer) => {
+  const blocks = [];
+  for (const ending of Array.isArray(answer?.entries) ? answer.entries : []) {
+    if (isObject(ending) && typeof ending.entry === "string" && typeof ending.context === "string" && ending.context) {
+      blocks.push(`<hook-context entry="${ending.entry}">${ending.context}</hook-context>`);
+    }
+  }
+  return blocks.length ? [promptText, ...blocks].join("\n\n") : promptText;
+};
 
 // The prompt mark's file name for a root session id, or null when the id names no mark.
 export const markName = (id) => {
@@ -36,6 +90,7 @@ const judgePrompt = async (bridge, event) => {
   await bridge.ready;
   if (bridge.state.failure) return;
   const prompt = isObject(event) ? event : {};
+  const { origin, commandLine } = originOf(bridge, prompt);
   const root = await bridge.rootOf(prompt, prompt.messageID, null, true);
   if (root.lookup === "ok") {
     // A child session's prompt, which opencode writes: not sent.
@@ -48,9 +103,20 @@ const judgePrompt = async (bridge, event) => {
     writeMark(bridge, root.id, `the prompt was not sent, since the root session lookup failed: ${root.why}`);
     return;
   }
+  if (root.lookup === "not-needed") {
+    // The event's session is a root session: a subagent's prompt starts no session and keeps the root's count.
+    resetStops(bridge, root.id);
+    await runSessionStart(bridge, prompt, root);
+  }
   let cause = null;
   try {
-    const answer = await bridge.runRunner("prompt", bridge.envelope(event, root), bridge.budgetMs("UserPromptSubmit", null));
+    const answer = await bridge.runRunner("prompt", {
+      ...bridge.envelope(event, root), prompt_origin: origin,
+      ...(commandLine !== null ? { command_line: commandLine } : {}),
+    }, bridge.budgetMs("UserPromptSubmit", null));
+    if (isObject(prompt.prompt) && typeof prompt.prompt.text === "string") {
+      prompt.prompt.text = withContexts(prompt.prompt.text, answer);
+    }
     if (answer.clean !== true) cause = "the runner's prompt answer did not report a clean run";
   } catch (error) {
     // A file changed after setup is one such failure: the mark is written, and the next watched call is refused

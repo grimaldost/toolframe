@@ -171,12 +171,12 @@ def record(name: str, home: live.Home, *, outcome: str, finding: str, expected, 
 
 
 def post_route_home(route: str) -> tuple[live.Home, dict]:
-    script = {'main': [{'tool': 'shell', 'args': {'command': 'echo a2-post'}}, {'text': 'post-done'},
+    script = {'main': [{'tool': 'shell', 'args': {'command': 'echo probe-post'}}, {'text': 'post-done'},
                        {'text': 'extra-turn-1'}, {'text': 'extra-turn-2'}]}
     home = open_home(f'post-{route}', script, {'post_route': route})
     run(home, 'run', f'{MAIN} Run the scripted tool call.')
     log = live.finish(home)
-    marker = f'A2POST-{route.upper()}-MARKER'
+    marker = f'PROBE-POST-{route.upper()}-MARKER'
     requests = agent_requests(log)
     steps = [{'step_index': entry.get('step_index'), 'reply': entry.get('reply'),
               'marker_at': where(entry['body'], marker)} for entry in requests]
@@ -215,7 +215,7 @@ def measure_post_route() -> Path:
 
 
 def measure_empty_instruction() -> Path:
-    marker = 'A2EMPTY-NONEMPTY-MARKER'
+    marker = 'PROBE-EMPTY-NONEMPTY-MARKER'
     script = {'main': [{'text': 'first-done'}, {'text': 'second-done'}, {'text': 'third-done'}]}
     home = open_home('empty-instruction', script, {'prompt_entries': [marker]})
     run(home, 'run-1-put', f'{MAIN} first prompt')
@@ -231,7 +231,7 @@ def measure_empty_instruction() -> Path:
     first, second, third = (by_step.get(i) for i in (0, 1, 2))
     ok = first is not None and second is not None and third is not None and system_holds(first, marker)
     stays = ok and (system_holds(second, marker) or system_holds(third, marker))
-    updates = [place for body in (second, third) if body for place in where(body, 'a2.probe')
+    updates = [place for body in (second, third) if body for place in where(body, 'probe.entry')
                if place['role'] != 'system']
     if not ok:
         outcome, finding = 'lost', 'the run did not give the three requests the measurement reads, so it is unmeasured.'
@@ -253,10 +253,10 @@ def measure_empty_instruction() -> Path:
 
 
 def measure_auto_compaction(limit: int = 6000, buffer: str = '50%') -> Path:
-    script = {'main': [{'tool': 'shell', 'args': {'command': 'echo a2-auto-1'}},
-                       {'tool': 'shell', 'args': {'command': 'echo a2-auto-2'}},
-                       {'tool': 'shell', 'args': {'command': 'echo a2-auto-3'}}, {'text': 'auto-done'}],
-              'after': [{'tool': 'shell', 'args': {'command': 'echo a2-after-1'}}, {'text': 'after-done'}]}
+    script = {'main': [{'tool': 'shell', 'args': {'command': 'echo probe-auto-1'}},
+                       {'tool': 'shell', 'args': {'command': 'echo probe-auto-2'}},
+                       {'tool': 'shell', 'args': {'command': 'echo probe-auto-3'}}, {'text': 'auto-done'}],
+              'after': [{'tool': 'shell', 'args': {'command': 'echo probe-after-1'}}, {'text': 'after-done'}]}
     model = {'name': 'Stub Model', 'limit': {'context': limit, 'output': 512}}
     extra = {'compaction': {'auto': True, 'buffer': buffer}}
     home = open_home('auto-compaction', script, {}, config_extra=extra, after='after')
@@ -298,7 +298,7 @@ def measure_auto_compaction(limit: int = 6000, buffer: str = '50%') -> Path:
 
 
 def measure_two_calls() -> Path:
-    first, second = 'sleep 3; echo a2-first', 'echo a2-second'
+    first, second = 'sleep 3; echo probe-first', 'echo probe-second'
     script = {'main': [{'calls': [{'tool': 'shell', 'args': {'command': first}},
                                   {'tool': 'shell', 'args': {'command': second}}]}, {'text': 'two-done'}]}
     home = open_home('two-calls', script, {})

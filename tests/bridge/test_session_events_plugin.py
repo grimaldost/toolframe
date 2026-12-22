@@ -1,0 +1,404 @@
+"""The plugin's session events under Node, with a stand-in of the plugin context opencode 2.2.5 hands a plugin (its
+session's `context`, `get`, `prompt`, `synthetic` and instruction entries, and a bus the test feeds), in front of the
+committed runner with stand-in hook entries: SessionStart by startup, resume, fork and compaction, the prompt route,
+the prompt's origin through `sendPrompt`, Stop with its bound and `stop_hook_active`, PostToolBatch per model step
+with refused calls, and the post route."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.bridge import helpers
+from tests.bridge.test_opencode_plugin import PLUGIN, copy_real_bridge, node, node_env, read_lines
+
+JSON_CONTEXT = json.dumps({'hookSpecificOutput': {'hookEventName': 'X', 'additionalContext': 'post context'}})
+# The first 8 hex digits of the SHA-256 of `events/starter-session-start`, the entry id the key is made from.
+KEY_DIGEST = hashlib.sha256(b'events/starter-session-start').hexdigest()[:8]
+TYPES = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': [], 'SessionStart': [], 'Stop': [],
+         'PostToolBatch': []}
+
+# Imports the plugin, hands its setup a stand-in context, runs the steps in order and prints what happened.
+DRIVER = r'''
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const [plugin, input] = process.argv.slice(2);
+const spec = JSON.parse(readFileSync(input, "utf8"));
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+let sessions = spec.sessions ?? {};
+let histories = spec.histories ?? {};
+const hooks = {};
+const out = { results: [], prompts: [], synthetics: [], puts: [], contexts_read: [], setup_error: null, order: [] };
+const queue = [];
+let wake = null;
+const bus = async function* () {
+  while (true) {
+    while (queue.length) yield queue.shift();
+    await new Promise((done) => { wake = done; });
+  }
+};
+const ctx = {
+  location: { directory: spec.directory },
+  options: spec.options,
+  app: { name: "cli", version: "2.2.5" },
+  tool: { hook: async (name, fn) => { hooks[name] = fn; } },
+  event: { subscribe: () => bus() },
+  session: {
+    hook: async (name, fn) => { hooks["session." + name] = fn; },
+    get: async ({ sessionID }) => ({ id: sessionID, ...(sessions[sessionID] ?? {}),
+      location: { directory: (sessions[sessionID] ?? {}).directory ?? spec.directory } }),
+    context: async ({ sessionID }) => { out.contexts_read.push(sessionID); return histories[sessionID] ?? []; },
+    prompt: async (arg) => { out.prompts.push(arg); out.order.push("prompt"); return {}; },
+    synthetic: async (arg) => { out.synthetics.push(arg); out.order.push("synthetic"); return {}; },
+    instructions: { entry: { put: async (arg) => {
+      // opencode 2.2.5 refuses a key outside this pattern (measured).
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(arg.key)) throw new Error(`Expected a string matching the RegExp at key`);
+      out.puts.push(arg); out.order.push("put"); return {};
+    } } },
+  },
+};
+const call = async (step) => {
+  if (step.histories) histories = { ...histories, ...step.histories };
+  if (step.sessions) sessions = { ...sessions, ...step.sessions };
+  if (step.sleep_ms) { await sleep(step.sleep_ms); return { thrown: false }; }
+  if (step.bus) {
+    queue.push(step.bus);
+    if (wake) { const w = wake; wake = null; w(); }
+    await sleep(step.wait_ms ?? 50);
+    return { thrown: false };
+  }
+  const fn = hooks[step.hook];
+  if (!fn) return { thrown: true, message: `no hook ${step.hook}` };
+  try {
+    await fn(step.event);
+    out.order.push(step.hook);
+    return { thrown: false, event: step.event };
+  } catch (error) {
+    return { thrown: true, message: String(error?.message ?? error) };
+  }
+};
+try {
+  const module = await import(pathToFileURL(plugin).href);
+  await module.default.setup(ctx);
+  for (const step of spec.steps) {
+    if (step.send_prompt) {
+      await module.sendPrompt(...step.send_prompt);
+      out.results.push({ thrown: false });
+      continue;
+    }
+    out.results.push(step.parallel ? await Promise.all(step.parallel.map(call)) : await call(step));
+  }
+} catch (error) {
+  out.setup_error = String(error?.stack ?? error);
+}
+console.log(JSON.stringify(out));
+process.exit(0);
+'''
+
+
+class Home:
+    def __init__(self, folder: Path, root: Path, rows: list[dict], **options) -> None:
+        self.folder = folder
+        self.data = folder / 'data'
+        self.work = folder / 'work'
+        self.work.mkdir(parents=True, exist_ok=True)
+        listing = helpers.write_list(folder / 'list' / 'opencode.toml', rows)
+        self.options = {'plugin_roots': [str(root)], 'data_folder': str(self.data), 'python': helpers.python(),
+                        'allowed_list': str(listing), 'test_no_launcher': True, **options}
+
+    def run(self, steps: list, *, sessions: dict | None = None, histories: dict | None = None,
+            plugin: Path = PLUGIN) -> dict:
+        folder = self.folder / 'node'
+        folder.mkdir(parents=True, exist_ok=True)
+        driver = folder / 'driver.mjs'
+        driver.write_text(DRIVER, encoding='utf-8')
+        spec = folder / f'spec-{time.monotonic_ns()}.json'
+        spec.write_text(json.dumps({'options': self.options, 'directory': str(self.work), 'steps': steps,
+                                    'sessions': sessions or {}, 'histories': histories or {}}), encoding='utf-8')
+        done = subprocess.run([node(), str(driver), str(plugin), str(spec)], capture_output=True, text=True,
+                              encoding='utf-8', timeout=600, env=node_env(), check=False)
+        assert done.returncode == 0, (done.stdout, done.stderr)
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        assert out['setup_error'] is None, out['setup_error']
+        return out
+
+    def log(self) -> list[dict]:
+        return read_lines(self.data / 'bridge-log.jsonl')
+
+    def recorded(self, script: str) -> list[dict]:
+        return read_lines(self.data / 'plugins' / 'events' / f'{script}.jsonl')
+
+
+def make_home(tmp_path: Path, hooks: dict, **options) -> Home:
+    root = helpers.make_plugin(tmp_path / 'roots', 'events', hooks)
+    return Home(tmp_path / 'home', root, helpers.rows_for(root, TYPES), **options)
+
+
+def prompt_step(text: str, session: str = 'ses_root', message: str = 'msg_p') -> dict:
+    return {'hook': 'session.prompt', 'event': helpers.prompt_event(text, session=session, message=message)}
+
+
+def marker_entry(script: str, text: str) -> dict:
+    return helpers.recording(script, '--stdout', text)
+
+
+HISTORY = [{'type': 'user', 'content': [{'type': 'text', 'text': 'earlier'}]},
+           {'type': 'assistant', 'content': [{'type': 'text', 'text': 'earlier answer'}], 'finish': 'stop'}]
+
+
+# ---- SessionStart
+
+
+@pytest.fixture
+def start_home(tmp_path) -> Home:
+    hooks = {'SessionStart': [{'matcher': 'startup|resume|compact', 'hooks': [marker_entry('starter', 'START-MARK')]}],
+             'UserPromptSubmit': [{'hooks': [marker_entry('prompter', 'PROMPT-MARK')]}]}
+    return make_home(tmp_path, hooks)
+
+
+def test_a_new_session_s_first_prompt_runs_session_start_as_startup_and_puts_the_context_first(start_home):
+    out = start_home.run([prompt_step('"hello"')])
+    (got,) = start_home.recorded('starter')
+    assert got['payload']['source'] == 'startup'
+    assert got['payload']['toolframe']['session_start_detail'] == 'new'
+    assert out['puts'] == [{'sessionID': 'ses_root', 'key': f'toolframe.events.starter-session-start.{KEY_DIGEST}',
+                            'value': 'START-MARK'}]
+    # The SessionStart entries ran before the prompt's entries.
+    (prompted,) = start_home.recorded('prompter')
+    assert got['started'] < prompted['started']
+    assert out['order'].index('put') < out['order'].index('session.prompt')
+
+
+def test_a_session_with_history_unseen_by_the_process_is_a_resume_and_runs_once(start_home):
+    start_home.run([prompt_step('one'), prompt_step('two', message='msg_2')], histories={'ses_root': HISTORY})
+    starts = start_home.recorded('starter')
+    assert [s['payload']['source'] for s in starts] == ['resume']
+    assert starts[0]['payload']['toolframe']['session_start_detail'] == 'continued'
+    assert starts[0]['payload']['toolframe']['start_folder'] == str(start_home.work)
+
+
+def test_a_forked_session_resumes_with_the_fork_detail(start_home):
+    start_home.run([prompt_step('one', session='ses_fork')], histories={'ses_fork': HISTORY},
+                   sessions={'ses_fork': {'fork': {'sessionID': 'ses_root', 'boundary': 'x'}}})
+    (got,) = start_home.recorded('starter')
+    assert got['payload']['source'] == 'resume'
+    assert got['payload']['toolframe']['session_start_detail'] == 'fork'
+
+
+def test_a_subagent_session_gets_no_session_start(start_home):
+    start_home.run([prompt_step('task', session='ses_child')], sessions={'ses_child': {'parentID': 'ses_root'}})
+    assert start_home.recorded('starter') == []
+
+
+def test_a_compaction_runs_session_start_as_compact_awaited_by_the_next_context_hook(start_home):
+    ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
+    out = start_home.run([prompt_step('one'), {'bus': ended, 'wait_ms': 5},
+                          {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
+    sources = [s['payload']['source'] for s in start_home.recorded('starter')]
+    assert sources == ['startup', 'compact']
+    compact = start_home.recorded('starter')[1]['payload']
+    assert compact['toolframe']['session_start_detail'] == 'compaction'
+    assert compact['toolframe']['route'] == 'session.compaction.ended'
+    # The compaction's put landed before the context hook returned.
+    assert out['order'].count('put') == 2
+    assert out['order'].index('session.context') > [i for i, o in enumerate(out['order']) if o == 'put'][-1]
+
+
+# ---- the prompt route and the prompt's origin
+
+
+def test_a_prompt_context_is_appended_to_the_prompt_text_and_kept_out_of_the_prompt_field(start_home):
+    out = start_home.run([prompt_step('"hello"')])
+    text = out['results'][0]['event']['prompt']['text']
+    assert text == '"hello"\n\n<hook-context entry="events/prompter-prompt">PROMPT-MARK</hook-context>'
+    assert start_home.recorded('prompter')[0]['payload']['prompt'] == 'hello'
+
+
+def test_a_prompt_sent_through_sendprompt_is_marked_adapter_and_a_command_s_expansion_command(start_home):
+    start_home.run([
+        {'send_prompt': ['ses_root', 'sent by the adapter', {}]},
+        prompt_step('sent by the adapter'),
+        {'send_prompt': ['ses_root', 'The expanded template.', {'origin': 'command', 'commandLine': '/demo:run a b'}]},
+        prompt_step('The expanded template.', message='msg_2'),
+        prompt_step('typed by a person', message='msg_3'),
+    ])
+    got = [p['payload'] for p in start_home.recorded('prompter')]
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'command', 'harness']
+    assert got[1]['prompt'] == '/demo:run a b'
+
+
+def test_an_entry_not_matched_by_its_session_s_next_prompt_is_dropped(start_home):
+    start_home.run([
+        {'send_prompt': ['ses_root', 'never delivered', {}]},
+        prompt_step('a different prompt'),
+        prompt_step('never delivered', message='msg_2'),
+    ])
+    got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
+    assert got == ['harness', 'harness']
+    assert any(line.get('command') == 'pending-dropped' for line in start_home.log())
+
+
+def test_a_compaction_between_a_send_and_its_prompt_keeps_the_entry(start_home):
+    ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
+    start_home.run([
+        prompt_step('first'),
+        {'send_prompt': ['ses_root', 'after the compaction', {}]},
+        {'bus': ended},
+        {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}},
+        prompt_step('after the compaction', message='msg_2'),
+    ])
+    got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
+    assert got == ['harness', 'adapter']
+
+
+def test_two_prompts_sent_back_to_back_each_take_their_own_origin(start_home):
+    start_home.run([
+        {'send_prompt': ['ses_root', 'first sent', {}]},
+        {'send_prompt': ['ses_root', 'second sent', {'origin': 'command', 'commandLine': '/x'}]},
+        prompt_step('first sent'),
+        prompt_step('second sent', message='msg_2'),
+    ])
+    got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
+    assert got == ['adapter', 'command']
+
+
+# ---- Stop
+
+
+def stop_home(tmp_path, *args: str) -> Home:
+    hooks = {'Stop': [{'hooks': [helpers.recording('stopper', *args)]}]}
+    return make_home(tmp_path, hooks)
+
+
+IDLE = {'hook': 'session.experimental.idle', 'event': {'sessionID': 'ses_root', 'background': []}}
+LAST = [{'type': 'user', 'content': [{'type': 'text', 'text': 'q'}]},
+        {'type': 'assistant', 'content': [{'type': 'text', 'text': 'part one'}, {'type': 'text', 'text': 'part two'}]}]
+
+
+def test_a_stop_block_continues_once_with_its_reason_and_the_next_idle_says_stop_hook_active(tmp_path):
+    home = stop_home(tmp_path, '--stdout', json.dumps({'decision': 'block', 'reason': 'not yet'}))
+    out = home.run([IDLE, IDLE], histories={'ses_root': LAST})
+    assert out['synthetics'][0] == {'sessionID': 'ses_root', 'text': 'not yet'}
+    payloads = [r['payload'] for r in home.recorded('stopper')]
+    assert [p['stop_hook_active'] for p in payloads] == [False, True]
+    assert payloads[0]['last_assistant_message'] == 'part one\npart two'
+    assert payloads[0]['background_tasks'] == []
+
+
+def test_a_stop_context_continues_the_turn_as_a_block_does(tmp_path):
+    context = json.dumps({'hookSpecificOutput': {'hookEventName': 'Stop', 'additionalContext': 'final advice'}})
+    home = stop_home(tmp_path, '--stdout', context)
+    out = home.run([IDLE, IDLE], histories={'ses_root': LAST})
+    assert out['synthetics'][0]['text'] == 'final advice'
+    assert [r['payload']['stop_hook_active'] for r in home.recorded('stopper')] == [False, True]
+
+
+def test_no_more_than_three_continuations_run_before_a_new_prompt(tmp_path):
+    home = stop_home(tmp_path, '--stderr', 'again', '--exit', '2')
+    out = home.run([IDLE] * 5 + [prompt_step('new prompt'), IDLE], histories={'ses_root': LAST})
+    assert len(out['synthetics']) == 4
+    assert any(line.get('command') == 'stop-continuation-dropped' for line in home.log())
+
+
+def test_a_subagent_s_idle_runs_no_stop_entry(tmp_path):
+    home = stop_home(tmp_path, '--stdout', json.dumps({'decision': 'block', 'reason': 'x'}))
+    out = home.run([{'hook': 'session.experimental.idle', 'event': {'sessionID': 'ses_child', 'background': []}}],
+                   sessions={'ses_child': {'parentID': 'ses_root'}})
+    assert home.recorded('stopper') == [] and out['synthetics'] == []
+
+
+# ---- PostToolBatch
+
+
+def batch_home(tmp_path) -> Home:
+    hooks = {'PostToolBatch': [{'hooks': [helpers.recording('batcher')]}],
+             'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('gate', '--deny-path', 'never')]}]}
+    root = helpers.make_plugin(tmp_path / 'roots', 'events', hooks)
+    return Home(tmp_path / 'home', root, helpers.rows_for(root, TYPES))
+
+
+def call(command: str, call_id: str, message: str = 'msg_1') -> dict:
+    return dict(helpers.shell_event(command, call=call_id), messageID=message)
+
+
+def done(command: str, call_id: str, message: str = 'msg_1', output: str = 'out') -> dict:
+    return dict(helpers.after_event(command, call=call_id, output=output), messageID=message)
+
+
+def test_a_batch_runs_at_the_next_context_hook_with_every_call_of_its_step_in_start_order(tmp_path):
+    home = batch_home(tmp_path)
+    home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
+              {'hook': 'execute.before', 'event': call('echo b', 'call_b')},
+              {'hook': 'execute.after', 'event': done('echo b', 'call_b', output='b-out')},
+              {'hook': 'execute.after', 'event': done('echo a', 'call_a', output='a-out')},
+              {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
+    (got,) = home.recorded('batcher')
+    calls = got['payload']['tool_calls']
+    assert [c['tool_use_id'] for c in calls] == ['call_a', 'call_b']
+    assert [c['tool_response'] for c in calls] == ['a-out', 'b-out']
+    assert got['payload']['toolframe']['route'] == 'context'
+
+
+def test_a_refused_call_joins_its_step_s_batch_with_its_refusal_text(tmp_path):
+    hooks = {'PostToolBatch': [{'hooks': [helpers.recording('batcher')]}],
+             'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.standin('gate', '--stderr', 'refused here',
+                                                                          '--exit', '2')]}]}
+    root = helpers.make_plugin(tmp_path / 'roots', 'events', hooks)
+    home = Home(tmp_path / 'home', root, helpers.rows_for(root, TYPES))
+    out = home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
+                    IDLE])
+    assert out['results'][0]['thrown'] is True
+    (got,) = home.recorded('batcher')
+    (element,) = got['payload']['tool_calls']
+    assert element['tool_use_id'] == 'call_a'
+    assert 'refused here' in element['tool_response']
+    assert got['payload']['toolframe']['route'] == 'experimental.idle'
+
+
+def test_each_ended_step_runs_its_own_batch_and_a_step_runs_once(tmp_path):
+    home = batch_home(tmp_path)
+    home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a', 'msg_1')},
+              {'hook': 'execute.after', 'event': done('echo a', 'call_a', 'msg_1')},
+              {'hook': 'execute.before', 'event': call('echo b', 'call_b', 'msg_2')},
+              {'hook': 'execute.after', 'event': done('echo b', 'call_b', 'msg_2')},
+              {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}},
+              {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}},
+              IDLE])
+    got = [[c['tool_use_id'] for c in r['payload']['tool_calls']] for r in home.recorded('batcher')]
+    assert got == [['call_a'], ['call_b']]
+
+
+# ---- the post route
+
+
+def test_a_post_context_is_delivered_by_the_measured_post_route(tmp_path):
+    hooks = {'PostToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('poster', '--stdout', JSON_CONTEXT)]}],
+             'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('gate')]}]}
+    home = make_home(tmp_path, hooks)
+    out = home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
+                    {'hook': 'execute.after', 'event': done('echo a', 'call_a')}])
+    # The measured post route: the session's instruction entry of the hook entry, one key per entry.
+    digest = hashlib.sha256(b'events/poster-post').hexdigest()[:8]
+    assert out['puts'] == [{'sessionID': 'ses_root', 'key': f'toolframe.events.poster-post.{digest}',
+                            'value': 'post context'}]
+    assert out['synthetics'] == []
+
+
+# ---- the copy without the context registration
+
+
+def test_without_the_context_registration_the_batch_never_runs(tmp_path):
+    home = batch_home(tmp_path)
+    plugin = copy_real_bridge(tmp_path / 'copy')
+    index = plugin.read_text(encoding='utf-8')
+    plugin.write_text(index.replace('await ctx.session.hook("context",', 'await (async () => {})("context",'),
+                      encoding='utf-8')
+    home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
+              {'hook': 'execute.after', 'event': done('echo a', 'call_a')},
+              {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}], plugin=plugin)
+    assert home.recorded('batcher') == []

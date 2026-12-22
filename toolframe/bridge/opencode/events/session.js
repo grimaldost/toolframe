@@ -1,3 +1,181 @@
-// The bus subscription's events (a session's compaction among them). No SessionStart entry runs yet: the plan
-// writes them as losses, so this handler does nothing.
-export const onBusEvent = async (bridge, event) => {};
+// SessionStart, carried at two points: the prompt hook of a root session (`runSessionStart`, called by
+// `events/prompt.js` before the prompt's own entries) and the bus event `session.compaction.ended` of a root session
+// (`onBusEvent`). Also the helpers the session events share: the plan's budget per event, and the plugin's own log
+// lines with their extra fields.
+//
+// - Sources: `startup` when `ctx.session.context` returns no message for the session; `resume` for a session with
+//   history that this plugin process has not seen before (each `opencode run` is a new process, so every run of a
+//   continued session is a resume), with the detail `fork` when `ctx.session.get` shows the session's `fork`, else
+//   `continued`; `compact` at `session.compaction.ended`. A session seen once in a process gets no second start
+//   there. No subagent session gets a SessionStart, and `clear` has no counterpart in opencode.
+// - The session's `location.directory`, from `ctx.session.get`, is the payload's `start_folder`.
+// - Delivery (the session route): each entry's context is put as the session's instruction entry named by
+//   `entryKey`: opencode 2.2.5 refuses a key outside `^[a-z0-9][a-z0-9._-]*$` (measured), so `toolframe/<entry id>`
+//   cannot be put as written; the key is `toolframe.`, the entry id lowercased with `/` written `.` and every other
+//   character outside that set written `-`, then `.` and the first 8 hex digits of the id's SHA-256, which keeps two
+//   ids that read alike apart. Put before the session's first request it renders in the system prompt; it persists
+//   across processes and is rendered again after compaction; a changed value arrives as an update message. An entry
+//   that hands on nothing after it put a text in this process puts the empty value.
+// - The compaction's run starts at the bus event and is kept per session; the session's next `context` hook awaits
+//   it (`awaitCompaction`), bounded by the largest SessionStart timeout plus 5 s.
+// - Nothing here refuses anything: a failed lookup, read, runner call or put is logged and the prompt goes on.
+import { createHash } from "node:crypto";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+import { MARGIN_S, isObject, text } from "../lib/runner_call.js";
+
+const COMPACTION_ENDED = "session.compaction.ended";
+
+// The instruction entry key of a hook entry id, as the module's head says.
+export const entryKey = (entryId) => {
+  const readable = String(entryId).toLowerCase().replaceAll("/", ".").replace(/[^a-z0-9._-]/g, "-");
+  const digest = createHash("sha256").update(String(entryId), "utf8").digest("hex").slice(0, 8);
+  return `toolframe.${readable}.${digest}`;
+};
+
+// One plugin log line with the fields of the plugin's own lines and the extra `fields`; a lost line changes nothing.
+export const note = (bridge, command, event, root, fields = {}) => {
+  const line = {
+    time: new Date().toISOString(), source: "plugin", command,
+    native_session_id: isObject(event) ? event.sessionID ?? null : null,
+    root_session_id: root ? root.id : null, root_lookup: root ? root.lookup : null,
+    call_id: null, tool: null, type: null, entries: [], decision: null,
+    losses: bridge.state.plan?.losses ?? [], refusals: [], test_options: bridge.state.plan?.test_options ?? {},
+    ...fields,
+  };
+  try {
+    appendFileSync(join(bridge.data, "bridge-log.jsonl"), JSON.stringify(line) + "\n");
+  } catch {
+    // The log is evidence beside the event; losing a line changes nothing.
+  }
+};
+
+// Whether the plan runs any entry of `eventName`.
+export const planned = (bridge, eventName) => Array.isArray(bridge.state.plan?.entries)
+  && bridge.state.plan.entries.some((entry) => entry.event === eventName);
+
+// The plugin's wait for a runner call of `eventName`: the largest timeout of the plan's entries of that event, plus
+// 5 s (5 s with none).
+export const budgetMs = (bridge, eventName) => {
+  let largest = 0;
+  for (const entry of bridge.state.plan?.entries ?? []) {
+    if (entry.event === eventName) largest = Math.max(largest, entry.timeout_s);
+  }
+  return Math.round((largest + MARGIN_S) * 1000);
+};
+
+const sessionState = (bridge) => {
+  bridge.sessions ??= { seen: new Set(), put: new Map(), compactions: new Map() };
+  return bridge.sessions;
+};
+
+// The source of a root session's start at its prompt, or null when this process has seen the session already.
+const startOf = async (bridge, sessionID) => {
+  const { seen } = sessionState(bridge);
+  if (seen.has(sessionID)) return null;
+  seen.add(sessionID);
+  const history = await bridge.ctx.session.context({ sessionID });
+  let info = null;
+  try {
+    info = await bridge.ctx.session.get({ sessionID });
+  } catch {
+    info = null;
+  }
+  const folder = isObject(info) && isObject(info.location) && typeof info.location.directory === "string"
+    ? info.location.directory : null;
+  if (Array.isArray(history) && history.length === 0) return { source: "startup", detail: "new", folder };
+  if (isObject(info) && info.fork) return { source: "resume", detail: "fork", folder };
+  return { source: "resume", detail: "continued", folder };
+};
+
+// Run the session start's entries and put what each hands on as the session's instruction entry.
+const runAndPut = async (bridge, event, root, start, route) => {
+  const answer = await bridge.runRunner("session-start", {
+    ...bridge.envelope(event, root), source: start.source, session_start_detail: start.detail,
+    start_folder: start.folder, route,
+  }, budgetMs(bridge, "SessionStart"));
+  const { put } = sessionState(bridge);
+  const held = put.get(root.id) ?? new Map();
+  put.set(root.id, held);
+  for (const ending of Array.isArray(answer.entries) ? answer.entries : []) {
+    if (!isObject(ending) || typeof ending.entry !== "string") continue;
+    const context = typeof ending.context === "string" ? ending.context : "";
+    if (!context && !held.get(ending.entry)) continue;
+    try {
+      await bridge.ctx.session.instructions.entry.put({ sessionID: root.id, key: entryKey(ending.entry),
+        value: context });
+      held.set(ending.entry, context);
+    } catch (error) {
+      note(bridge, "session-start-put-failed", event, root, { entry: ending.entry, error: text(error) });
+    }
+  }
+};
+
+// At a root session's prompt, before its UserPromptSubmit entries: SessionStart by the session's source, once per
+// session and process. Never throws.
+export const runSessionStart = async (bridge, event, root) => {
+  if (!planned(bridge, "SessionStart") || typeof root?.id !== "string") return;
+  let start;
+  try {
+    start = await startOf(bridge, root.id);
+  } catch (error) {
+    note(bridge, "session-start-failed", event, root, { error: `the session could not be read: ${text(error)}` });
+    return;
+  }
+  if (start === null) return;
+  try {
+    await runAndPut(bridge, event, root, start, "prompt");
+  } catch (error) {
+    note(bridge, "session-start-failed", event, root, { start_source: start.source, error: text(error) });
+  }
+};
+
+const compactionSession = (event) => {
+  const data = isObject(event?.data) ? event.data : isObject(event?.properties) ? event.properties : {};
+  const id = data.sessionID ?? event?.sessionID;
+  return typeof id === "string" && id ? id : null;
+};
+
+// The bus subscription's events: a root session's `session.compaction.ended` starts its SessionStart run with the
+// source `compact`, which the session's next `context` hook awaits.
+export const onBusEvent = async (bridge, event) => {
+  if (!isObject(event) || event.type !== COMPACTION_ENDED) return;
+  const sessionID = compactionSession(event);
+  if (sessionID === null) return;
+  const { compactions } = sessionState(bridge);
+  const run = (async () => {
+    await bridge.ready;
+    if (bridge.state.failure || !planned(bridge, "SessionStart")) return;
+    const root = await bridge.rootOf({ sessionID }, null, null, true);
+    if (root.lookup !== "not-needed") return;
+    sessionState(bridge).seen.add(sessionID);
+    let folder = null;
+    try {
+      const info = await bridge.ctx.session.get({ sessionID });
+      folder = isObject(info?.location) && typeof info.location.directory === "string" ? info.location.directory : null;
+    } catch {
+      folder = null;
+    }
+    await runAndPut(bridge, { sessionID }, root, { source: "compact", detail: "compaction", folder }, COMPACTION_ENDED);
+  })().catch((error) => note(bridge, "session-start-failed", { sessionID }, null,
+    { start_source: "compact", error: text(error) }));
+  compactions.set(sessionID, run);
+};
+
+// At a session's `context` hook: wait for the compaction run the bus started for it, bounded by the largest
+// SessionStart timeout plus 5 s.
+export const awaitCompaction = async (bridge, sessionID) => {
+  const { compactions } = sessionState(bridge);
+  const run = compactions.get(sessionID);
+  if (!run) return;
+  let timer;
+  const late = new Promise((done) => {
+    timer = setTimeout(() => done("late"), budgetMs(bridge, "SessionStart"));
+  });
+  const outcome = await Promise.race([run.then(() => "done"), late]);
+  clearTimeout(timer);
+  if (compactions.get(sessionID) === run) compactions.delete(sessionID);
+  if (outcome === "late") {
+    note(bridge, "session-start-late", { sessionID }, null, { start_source: "compact" });
+  }
+};

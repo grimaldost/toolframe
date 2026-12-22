@@ -1,8 +1,9 @@
 # The typed bridge's opencode plugin
 
 `index.js` is an opencode V2 plugin, `{id: "toolframe-bridge", setup(ctx)}`. It types each tool call by the bridge's
-type table (`../tables/opencode.toml`) and hands the calls of watched types, the completed calls and the root
-session's prompts to the bridge's runner (`../runner.py`). The runner runs the Claude Code hook entries on the list
+type table (`../tables/opencode.toml`) and hands the calls of watched types, the completed calls, the root
+session's prompts and the session events (a session's start, the end of its turn, each model step's calls) to the
+bridge's runner (`../runner.py`). The runner runs the Claude Code hook entries on the list
 (`../allowed/opencode.toml`) as their plugins publish them, in Claude Code's payload shape, with opencode's own tool
 name and the call's type in `tool_profile`.
 
@@ -111,6 +112,11 @@ Every runner command gets one JSON object on stdin:
   root session (its own id), `ok` for a subagent's session (the root's id), `failed` when the walk failed (the
   session's own id, or null when the event's session id is not a string). A failed lookup is logged and tried again
   on the session's next call.
+- `prompt_origin`, in `prompt` only: `harness`, or `adapter` and `command` for a prompt the plugin sent itself, with
+  `command_line` beside a command's expansion (see "Session events");
+- in `session-start`: `source`, `session_start_detail`, `start_folder` and `route`; in `stop`: `stop_hook_active`,
+  `last_assistant_message` and `route`; in `batch`: `route` and `calls`, each call's `execute.before` event, its
+  `execute.after` event (null for a refused call) and its refusal text (null for a call that ran);
 - `call_seq`, in `pre` and `post` only: the plugin's number of the call, which the runner's log lines name;
   `execute.before` takes the next number of a counter and keeps it under the call's id and tool name until
   `execute.after` takes it, and a `post` carries null when no number was kept.
@@ -205,12 +211,11 @@ and no guard to judge it, nothing refuses it, and opencode refuses a patch whose
 Reads are not guarded: the `protected-folders` rule judges the file tools that write (`write`, `edit`, `patch`), and
 a read of a protected or forbidden folder by `read`, `grep`, `glob` or a shell command is not refused by it.
 
-session-workflow's other hooks (its SessionStart, Stop and other entries) do not run on opencode in this phase; the
-runner's plan writes each as a loss.
+A listed SessionStart, Stop or PostToolBatch entry runs as "Session events" says; an entry of any other event the
+adapter does not carry (PreCompact, SubagentStop, Notification and the rest) does not run, and the plan writes it as
+a loss.
 
 `owner_acts_gate` guards Claude Code's governed home (its settings, hooks and plugins), not opencode's configuration.
-
-`PostToolBatch` and `Stop` are not emulated: an entry of either event does not run.
 
 cmd is not read: the copied shell rule never names cmd, and the gates read a command in the bash and PowerShell
 dialects only.
@@ -291,6 +296,71 @@ Losses of content delivery:
   tool by Claude Code's name does not match. A server that starts slowly misses the first model request. Variables in
   an MCP server's settings other than the two plugin variables are not expanded.
 
+## Session events
+
+The runner's commands `session-start`, `stop` and `batch` carry SessionStart, Stop and PostToolBatch; `prompt` and
+`post` also hand on what their entries give the model. What each entry hands on is read from its ending: for a
+UserPromptSubmit or SessionStart entry, a JSON `additionalContext` on exit 0, else its non-empty stdout, trimmed; for
+a PostToolUse entry, a JSON `additionalContext` or a block's reason, never plain stdout; for a Stop entry, a block's
+reason or exit 2's stderr asks to continue, and a JSON `additionalContext` is a context; a PostToolBatch entry hands
+on nothing. An ending carries `context` and `continue`; the log line keeps each by its length and SHA-256, never its
+text. Nothing a session event gives refuses anything, and a block or exit 2 on a prompt is not honoured.
+
+- SessionStart, at the prompt hook of a root session, before the prompt's UserPromptSubmit entries: `startup` when
+  `ctx.session.context` holds no message; `resume` when the session has history and the plugin process has not seen
+  it before (each `opencode run` is a new process, so `--continue` and `--session` start a resume), with the detail
+  `fork` when the session is a fork, else `continued`. `compact` starts at the bus event `session.compaction.ended`
+  of a root session, and the session's next `context` hook awaits it, bounded by the largest SessionStart timeout
+  plus 5 s. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model context limit) was
+  measured to publish that event with the reason `auto`, so it starts the same run. The matcher names sources and an empty matcher takes every source. The payload's `cwd` is the agent's
+  folder and `toolframe.start_folder` the session's own folder. No subagent session gets a SessionStart.
+- The session route: each SessionStart context is put as the session's instruction entry of its hook entry. Put
+  before the session's first request, it lands in that request's system prompt; later it arrives as a
+  `<system-update>` user message, and after a compaction in the checkpoint message. It persists across processes.
+  opencode 2.2.5 refuses an instruction key that does not match `^[a-z0-9][a-z0-9._-]*$` (measured), so the key
+  is not `toolframe/<entry id>` but `toolframe.` and the entry id lowercased,
+  `/` written `.` and any other character outside the set written `-`, then `.` and the first 8 hex digits of the
+  id's SHA-256. An entry that hands on nothing after it put a text in the same process puts the empty value.
+- The prompt route: each UserPromptSubmit context is appended to the prompt's text, after a blank line, as
+  `<hook-context entry="<entry id>">` text `</hook-context>`, so it is part of that user message.
+- The prompt's origin: before each prompt the plugin sends (`sendPrompt`, which content delivery uses to run a
+  command), it records the session, the exact text and the origin in a list kept per process. The session's next
+  prompt hook takes the first entry of that session with the same text and drops the session's entries recorded
+  before it; with none, every entry of the session is dropped and the origin is `harness`. Each drop is logged. A
+  command's expansion is `command`, and the payload's `prompt` is the command line the person wrote.
+- The prompt mark: only a UserPromptSubmit row with `marks_session = true` (an entry whose recorded state a listed
+  PreToolUse entry reads) leaves the session's mark when it fails; any other prompt entry's failure is logged and
+  refuses nothing.
+- The post route, measured: each PostToolUse context is put in `execute.after` as the session's instruction entry
+  of its hook entry, one key per entry, and reaches the same execution's next model request as a `<system-update>`
+  message without starting a new turn. A synthetic message admitted there reached it too; the instruction entry was
+  kept, since a later call's context supersedes the entry's earlier one and the entries kept stay bounded by the
+  listed PostToolUse entries.
+- Stop, at `experimental.idle` of a root session: `last_assistant_message` is the text parts of the last assistant
+  message in `ctx.session.context`, joined by line breaks; `background_tasks` is the idle event's `background` list;
+  `stop_hook_active` is true when the idle ends a continuation the plugin started. A block, exit 2 or a context
+  continues the same execution through one synthetic message holding the texts, joined by blank lines. At most 3
+  continuations run in a row per session before a new prompt; a further one is logged and not admitted.
+- PostToolBatch: every `execute.after` of one model step shares the step's message id and comes before the next
+  request's `context` hook (measured with two calls in one response). At each `context` hook the plugin runs the
+  entries once per step of that session that ended since the last request, and at idle once for the last step,
+  before Stop. `tool_calls` are in the order of `execute.before`, which was the response's order (measured, though
+  the second call ended first), a refused call included, its `tool_response` the refusal text.
+
+Written losses of the session events:
+
+- `clear` has no counterpart in opencode: no SessionStart runs with that source.
+- A context withdrawn by an empty put stays in the system prompt of the session's later requests; opencode tells the
+  model in an update message that the value under the key changed (measured). A SessionStart context therefore stays
+  until the session ends, and so does the last context of each PostToolUse entry.
+- A PostToolUse context equal to the one its entry put last may not be announced again; whether opencode announces
+  a put of an unchanged value is unmeasured.
+- A Stop context, unlike Claude Code's, continues the turn as a block does.
+- A step whose calls ran inside Code Mode's `execute` tool is unmeasured: its inner calls may not reach the batch.
+- The origin list is a reading of "the session's next prompt hook": an entry sent and never delivered is dropped at
+  the session's next prompt. A prompt the plugin sent with the same text as one typed in the meantime takes the
+  typed prompt's place.
+
 ## Losses against harness-kit's opencode contract
 
 One line per `[[loss]]` id of harness-kit's opencode contract (`harness-kit/src/harness_kit/contracts/opencode.toml`
@@ -316,6 +386,12 @@ differently, as the line says.
 - project-file-removes-plugin-after-switch: not carried in this phase — the checks of a project switched to in the interface come with the launcher.
 
 ## Tests
+
+`tests/bridge/test_session_events_plugin.py` runs the session events under Node with a stand-in context that also
+has the session's history, its synthetic messages, its instruction entries and a bus the test feeds;
+`tests/bridge/test_session_events_runner.py` runs the runner's side. `tests/bridge/session_measure.py` holds the
+measurements the session events rest on and `tests/bridge/session_live.py` the live checks, both run by hand in test
+homes against the stub model.
 
 `tests/bridge/test_opencode_plugin.py` runs the plugin under Node, which must be on `PATH`, with a stand-in of the
 plugin context, in front of the committed runner and of a copy of the bridge folder whose runner can be made to fail.

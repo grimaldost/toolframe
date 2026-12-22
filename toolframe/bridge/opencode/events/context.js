@@ -1,8 +1,15 @@
-// The `context` hook, awaited before each model request, where the PostToolBatch entries of the steps that ended
-// since the last request are to run. The plugin does not track steps yet and the plan writes PostToolBatch entries
-// as losses, so no step is handed on and nothing runs.
-import { runBatch } from "./batch.js";
+// The `context` hook, awaited before each model request of any session: it first waits for the session's compaction
+// run (SessionStart with the source `compact`, started at `session.compaction.ended`, `events/session.js`), bounded
+// by the largest SessionStart timeout plus 5 s, then runs the PostToolBatch entries once for each model step of that
+// session that ended since the last request (`events/batch.js`). The output style stays with `content.onContext`,
+// which `index.js` calls after this handler.
+import { isObject } from "../lib/runner_call.js";
+import { runSteps } from "./batch.js";
+import { awaitCompaction } from "./session.js";
 
 export const onContext = async (bridge, event) => {
-  for (const step of []) await runBatch(bridge, step);
+  await bridge.ready;
+  if (bridge.state.failure || !isObject(event) || typeof event.sessionID !== "string") return;
+  await awaitCompaction(bridge, event.sessionID);
+  await runSteps(bridge, event.sessionID, "context");
 };

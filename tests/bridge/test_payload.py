@@ -18,7 +18,7 @@ RECORDED = sorted(p for p in (PAYLOADS / 'opencode-2.2.5').glob('*.json')
                   if json.loads(p.read_text(encoding='utf-8'))['hook_event'] == 'execute.before')
 FACTS = PAYLOADS / 'opencode-2.2.5-facts'
 EXTENSION = {'harness', 'harness_version', 'shell', 'agent', 'native_session_id', 'root_lookup', 'agent_folder',
-             'adapter'}
+             'adapter', 'route', 'prompt_origin', 'start_folder', 'session_start_detail'}
 
 
 def load(path: Path, folder: Path) -> dict:

@@ -61,9 +61,14 @@ const TRANSFORMS = ["skill", "command", "agent", "mcp"];
 // The context of the last plugin set up, for `sendPrompt`.
 let promptContext = null;
 
-// Send a prompt to a session as the adapter's own. The third argument (`origin`, `commandLine`) is not read yet.
+// Send a prompt to a session as the adapter's own. The third argument names its origin: `{origin: "command",
+// commandLine}` for a command's expansion, anything else `adapter`. The prompt is recorded in the process's pending
+// list first (`events/prompt.js`), so the session's prompt hook gives its entries that origin and, for a command,
+// the command line as `prompt`.
 export const sendPrompt = async (sessionID, promptText, extra = {}) => {
   if (!promptContext) throw new Error(`${TAG} no plugin has set up, so no prompt can be sent`);
+  const { recordPending } = await import("./events/prompt.js");
+  recordPending(sessionID, promptText, extra);
   return promptContext.session.prompt({ sessionID, text: promptText });
 };
 

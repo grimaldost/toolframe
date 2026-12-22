@@ -6,7 +6,9 @@ the same plugin roots and the same envelopes: the recorded opencode `execute.bef
 `plan`, `pre`, `post` and `prompt` envelopes (every ending kind, the prompt mark, the canary, a digest refusal, an
 unknown version, test control and malformed envelopes). Their answers, their log lines and the payloads the entries
 received must be equal apart from times, milliseconds and hooks digest values, and apart from the tools this phase's
-type table adds to the known set (`ADDED_TOOLS`), which the plan answer lists.
+type table adds to the known set (`ADDED_TOOLS`), which the plan answer lists, and apart from what the session events
+added to every runner (`ADDED_KEYS`): the extension object's `route`, `prompt_origin`, `start_folder` and
+`session_start_detail`, an ending's `context` and `continue`, and a prompt log line's `prompt_origin`.
 """
 
 from __future__ import annotations
@@ -31,6 +33,8 @@ SHA = re.compile(r'\b[0-9a-f]{64}\b')
 # `execute`, Code Mode's outer tool. Shell envelopes get the same answers either way.
 ADDED_TOOLS = ('execute', 'patch')
 NONCE = '0123456789abcdef0123'
+# Added by the session events: the extension object's new fields, what an ending hands on, a prompt line's origin.
+ADDED_KEYS = ('route', 'prompt_origin', 'start_folder', 'session_start_detail', 'context', 'continue')
 
 
 def first_phase_bridge(dest: Path) -> Path:
@@ -54,6 +58,8 @@ def normalise(value, homes: list[str]):
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
+            if key in ADDED_KEYS:
+                continue
             if key in ('time', 'ms'):
                 out[key] = None
             elif key in ('digest', 'listed_digest', 'hooks_digest'):
