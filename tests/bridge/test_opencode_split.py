@@ -50,6 +50,17 @@ def with_modules(home: FakeHome | Home, *, content: str | None = None, launch: s
     return plugin
 
 
+def launched(folder: Path, monkeypatch) -> str:
+    """The launcher's token for a home in `folder`: its digest written to the home's data folder and the token put
+    in the environment the plugin runs with; the digest, the value of the option `launch_token`."""
+    from toolframe.launcher import token
+
+    value = token.new()
+    token.write(folder / 'data', value)
+    monkeypatch.setenv(token.ENV, value)
+    return token.digest(value)
+
+
 def calls(home: Home) -> list[dict]:
     return read_lines(home.data / 'content-calls.jsonl')
 
@@ -131,9 +142,9 @@ def test_a_launch_check_answering_through_a_promise_is_awaited(tmp_path):
             assert 'the launch check' in result['message'], result['message']
 
 
-def test_the_committed_launch_check_answers_ok(tmp_path):
+def test_the_committed_launch_check_answers_ok_for_the_launcher_s_token(tmp_path, monkeypatch):
     root, rows = shell_plugin(tmp_path)
-    home = Home(tmp_path / 'home', [root], rows, launch_token='a-token')
+    home = Home(tmp_path / 'home', [root], rows, launch_token=launched(tmp_path / 'home', monkeypatch))
     out = home.run([before(shell_call())])
     assert out['results'][0]['thrown'] is False, out['results']
 
@@ -141,8 +152,8 @@ def test_the_committed_launch_check_answers_ok(tmp_path):
 # ---- the launcher's options
 
 
-def test_the_options_file_holds_the_launcher_s_option_keys(tmp_path):
-    keys = {'launch_token': 'nonce', 'test_no_launcher': True, 'real_guard': True, 'forbidden_roots': ['C:/x'],
+def test_the_options_file_holds_the_launcher_s_option_keys(tmp_path, monkeypatch):
+    keys = {'launch_token': launched(tmp_path / 'home', monkeypatch), 'test_no_launcher': True, 'real_guard': True, 'forbidden_roots': ['C:/x'],
             'allowed_roots': ['C:/y'], 'protected_paths': ['C:/z'], 'model_clients': ['client'],
             'config_shell': '', 'env_shell': GIT_BASH}
     root, rows = shell_plugin(tmp_path)
@@ -154,9 +165,10 @@ def test_the_options_file_holds_the_launcher_s_option_keys(tmp_path):
     assert 'unknown_key' not in written
 
 
-def test_the_launcher_s_shell_inputs_reach_the_envelope_when_the_token_is_accepted(tmp_path):
+def test_the_launcher_s_shell_inputs_reach_the_envelope_when_the_token_is_accepted(tmp_path, monkeypatch):
     root, rows = shell_plugin(tmp_path)
-    fake = FakeHome(tmp_path / 'home', [root], rows, config_shell='', env_shell=GIT_BASH, launch_token='t')
+    fake = FakeHome(tmp_path / 'home', [root], rows, config_shell='', env_shell=GIT_BASH,
+                    launch_token=launched(tmp_path / 'home', monkeypatch))
     fake.run([before(shell_call())], shell='C:/other/sh.exe')
     (envelope,) = fake.envelopes('pre')
     inputs = envelope['shell_inputs']
@@ -170,6 +182,15 @@ def test_without_the_launcher_s_options_the_shell_inputs_are_as_before(tmp_path)
     fake.run([before(shell_call())], shell='C:/other/sh.exe')
     (envelope,) = fake.envelopes('pre')
     assert (envelope['shell_inputs']['config_shell'], envelope['shell_inputs']['env_shell']) == (None, 'C:/other/sh.exe')
+
+
+def test_the_launcher_s_shell_inputs_without_a_token_keep_the_shell_inputs_as_before(tmp_path):
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('gate_pre')]}]}
+    root = helpers.make_plugin(tmp_path / 'roots', 'demo', hooks)
+    home = Home(tmp_path / 'home', [root], helpers.rows_for(root), config_shell='', env_shell=GIT_BASH)
+    home.run([before(shell_call())], shell='C:/other/sh.exe')
+    (line,) = home.recorded('demo', 'gate_pre')
+    assert line['payload']['toolframe']['shell'] == 'unknown'
 
 
 def test_a_launch_token_the_check_does_not_accept_keeps_the_shell_inputs_as_before(tmp_path):
@@ -194,10 +215,11 @@ def test_a_token_answer_given_through_a_promise_is_awaited(tmp_path, accepts, la
     assert (inputs['config_shell'], inputs['env_shell']) == expected
 
 
-def test_the_shell_inputs_reach_the_copied_rule_through_the_committed_runner(tmp_path):
+def test_the_shell_inputs_reach_the_copied_rule_through_the_committed_runner(tmp_path, monkeypatch):
     hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('gate_pre')]}]}
     root = helpers.make_plugin(tmp_path / 'roots', 'demo', hooks)
-    home = Home(tmp_path / 'home', [root], helpers.rows_for(root), config_shell='', env_shell=GIT_BASH)
+    home = Home(tmp_path / 'home', [root], helpers.rows_for(root), config_shell='', env_shell=GIT_BASH,
+                launch_token=launched(tmp_path / 'home', monkeypatch))
     home.run([before(shell_call())], shell='C:/other/sh.exe')
     (line,) = home.recorded('demo', 'gate_pre')
     assert line['payload']['toolframe']['shell'] == GIT_BASH

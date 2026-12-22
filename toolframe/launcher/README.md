@@ -1,0 +1,284 @@
+# The launcher
+
+The launcher is the only way a session starts with the typed bridge's opencode adapter. It checks the policy, the
+working folder, its repositories and the environment, renders an opencode home, proves the adapter is loaded, starts
+the relay that holds the provider key, and starts opencode, watching what the session must not change.
+
+```
+python -m toolframe.launcher run --policy <file> --home <dir> [--] [<opencode arguments>]
+python -m toolframe.launcher record-policy --policy <file>
+```
+
+`run` starts opencode from the current folder with the arguments given (`run ...`, `serve ...`, or none for the
+interface). A refused start exits 3 and prints one line on standard error, `launcher: refused: <reason>`. A session
+stopped by the watch exits 4 and prints `launcher: stopped: <what changed>`. Otherwise the exit code is opencode's.
+`record-policy` writes the policy's SHA-256 to `<file>.sha256`; a `real` start refuses a policy whose hash differs
+from the record, or has none.
+
+The launcher's rules catch mistakes, not intent: under `boundary = "same-user"` the session runs as the owner, and a
+program the model writes can reach what the owner's account can reach. The list of what stays open is in the
+adapter's README and in the section "What the launcher does not hold" below.
+
+## What a start does
+
+1. Reads the policy and checks its recorded hash.
+2. Refuses the start when Git Bash's `bash.exe` is not a regular file, or when opencode's system configuration folder
+   exists (`%ProgramData%\opencode`, from the `ProgramData` value opencode would get; opencode reads that layer last
+   and no variable turns it off).
+3. Checks the working folder and the home folder: in `test`, the working folder under the test roots (the test
+   roots bound working folders and roots; the rendered home may lie outside them, never inside one) and a
+   `SESSION_WORKFLOW_GOVERNED_HOME` the launcher
+   is given under them too; in `real`, the working folder under a root and under no forbidden root, inside a git work
+   tree too, and the home outside every root and under no forbidden root, protected path, owner secret or second
+   Claude home.
+4. Refuses a project configuration (`opencode.json`, `opencode.jsonc`, or a `.opencode` folder) in the working folder
+   or any folder above it, since a project configuration is merged over the rendered one.
+5. In `real`, refuses a protected path inside a root, a root under a protected path, a forbidden root, a default
+   owner secret (`~/.claude`, `~/.claude.json`, `~/.ssh`, `~/.git-credentials`, `~/.docker`, the `gh` folder) or a
+   second Claude home named by `CLAUDE_CONFIG_DIR` inside a root (`grep` and `glob` are not denied there by folder;
+   an owner secret the policy lists, such as a `.env` file, is accepted inside a root), the relay's state folder
+   inside a root, plugin roots or the installation under a forbidden root, an owner secret or a second Claude home,
+   a root under an owner secret or a second Claude home, a
+   `feedback_targets_file` outside the roots, and `token` or `owner` with a `hosts` entry that is not a loopback
+   host. A policy key outside the profile's fields or the relay table's is refused in both profiles.
+6. Requires the plugin roots under one parent folder (so humblepowers' router finds its sibling plugins), refuses a
+   symbolic link, junction or other reparse point under a plugin root or the bridge folder, then removes every
+   `__pycache__` folder there, never descending into a link.
+7. Renders the home under `<dir>`: `xdg/config/opencode/opencode.json` (the configuration and the adapter's plugin
+   entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file, written empty at every start),
+   `xdg/config/opencode/service.json` (opencode's background-service settings, `{"disabled": true}`, with any
+   registration an earlier session left in `xdg/state/opencode/service.json` removed), each of the three unlinked
+   before it is written so a link left in the home is replaced, never written through (a link or junction at the
+   home or at any folder on the way to one it renders into refuses the start, and so does a file that appears
+   between the removal and the write); `registries/` (copies
+   of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`; a link or junction at `registries/`,
+   or earlier copies that cannot be cleared, refuse the start), `db/opencode.db` (`OPENCODE_DB`, alone in
+   its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
+   session's `TEMP`, `TMP` and `TMPDIR`.
+8. Checks every repository the session reaches (the start folder's and, in `real`, every one under the roots;
+   submodule configurations included; in `test`, the start folder's work tree only, since everything else under the
+   test roots is scratch a test session holds no credential for) under the rendered git configuration: no local key that runs a program or reaches a
+   credential (`credential.*`, `include*`, `url.*`, `http.*extraheader`, `core.sshCommand`, `core.fsmonitor`,
+   `core.pager`, `core.editor`, `core.askPass`, `sequence.editor`, `filter.*`, `diff.*.textconv`, and a
+   `core.hooksPath` other than a relative, tracked, clean folder of the same work tree); in `test`, no remote that can
+   push; in `real`, the effective remote and push URLs and every `insteadOf` result HTTPS or HTTP on a loopback
+   address in `none` and `token`, no URL with user information, and every remote on a loopback address in `token`
+   and `owner`.
+   In `test`, the refusal of a remote that pushes without a credential applies to the start's work tree only; `real` keeps refusing anything outside the `roots`.
+9. Starts the relay when the policy names an upstream, checks that the session's environment carries no secret-shaped
+   name other than the ones its credential mode sets, then sets the launch token.
+10. Hashes what the watch covers (step 11), then runs the load canary in the same home: opencode with a private
+    stub that asks for two shell calls; every call of the canary goes through the runner (`real_guard` on in the
+    canary's copy of the plugin entry, so the canary rule is reached even when no listed entry watches `shell`); the
+    adapter must deny the first with its canary rule, writing a marker, and run the second. The canary proves that
+    the adapter loaded and that the `real_guard` route reaches the runner. In `test`, whose session entry has no
+    `real_guard`, it does not prove the listed-entry route the session uses. The watch already runs: a change while
+    the canary runs stops the start.
+11. Starts opencode and hashes, every 2 s (each look starts 2 s after the previous one started), the home's opencode
+    configuration folder (the global rules file in it), the project configuration names in the working folder and
+    above it, the system configuration folder, the installation's `toolframe/bridge/` files and every file under the
+    plugin roots, `__pycache__` folders included. Any change stops the session.
+
+## The session
+
+- In `test`, the session's PATH is the test homes' one (the shim folder, git's, the system folders and a copy of uv)
+  plus the folder of the node the launcher finds, since skill scripts run under node as under python; a folder
+  holding a pip, a harness binary or a Python launcher is refused, never skipped. In `real`, PATH passes as given.
+- opencode 2.2.5 rewrites `NO_PROXY` at start as the distinct entries of `NO_PROXY`, `no_proxy` and
+  `127.0.0.1,localhost,::1`, in that order (read in the binary), so a loopback host the policy names is there once.
+- Code Mode's `execute`, `opencode_worktree_create`, `opencode_session_move` and image generation are switched off,
+  and opencode's file watcher is off, so a configuration write does not reload the running process.
+- `OPENCODE_DISABLE_PROJECT_CONFIG`, `OPENCODE_CONFIG_PROJECT_DISABLE`, `OPENCODE_DISABLE_CLAUDE_CODE` and
+  `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS` are set in every profile. No opencode configuration variable the launcher did
+  not render reaches opencode (`OPENCODE_CONFIG_CONTENT` among them).
+- The shell is fixed: `SHELL` names Git Bash's `bash.exe`, no `shell` key is rendered, the plugin entry carries
+  `config_shell` empty and `env_shell` that path, and the adapter's shell hook sets each shell call's program to it
+  in a launched session. Every launched call is read in the bash dialect.
+- `PYTHONDONTWRITEBYTECODE=1` is set and an inherited `PYTHONPYCACHEPREFIX` removed; the launcher itself writes no
+  bytecode.
+- The governed Claude Code home: the launcher sets no `SESSION_WORKFLOW_GOVERNED_HOME`. In `test` the test home's
+  `CLAUDE_CONFIG_DIR` passes through; in `real`, `CLAUDE_CONFIG_DIR` is the launcher's own value, else the owner's
+  `~/.claude`, read before the home moves the profile. The governance gates do not read opencode's global rules
+  file; a change to it inside a launched session stops the session.
+- The launch token: each start makes a token (`tf-` and 64 hex digits, never shaped as a digest), writes its
+  SHA-256 to the data folder, names that digest in the plugin entry's `launch_token` and passes the token in
+  `TOOLFRAME_LAUNCH_TOKEN`. The adapter accepts a session whose token hashes to a digest-shaped option, or equals an
+  option that is not digest-shaped, and refuses one whose data folder names another token; a start given the
+  rendered digest itself as its token is refused. opencode started from the
+  rendered home without the launcher has no token, and the adapter refuses every call. The shell hook removes the token from the
+  shell's environment.
+- The rendered permissions deny writes (`edit`, which covers `write`, `edit` and `patch`) under the home (its
+  temporary folder excepted), the adapter's data folder, the bridge folder and the plugin roots, in every profile;
+  `external_directory` outside the start roots, the plugin roots, the session's temporary folder and, in `real`,
+  the home's `registries/` copies (the Claude Code homes stay denied); and allow `read` under the plugin roots.
+- The background service: measured on 2.2.5, `run` without `--standalone` starts a background `serve --service`
+  that outlives the session on a fixed port (a second home's session then fails on that port) and writes a fresh
+  password into `xdg/config/opencode/service.json` mid-session, which the 2 s watch would read as a configuration
+  change. The rendered `service.json` turns the service off, so opencode runs in the session's own process, writes
+  nothing there, and the watch stays total over the configuration folder. Measured under the setting: `run`,
+  `serve --port 0` and the TUI each left `service.json` unchanged (23 bytes) and wrote no registration in
+  `xdg/state/opencode/service.json`; no `serve --service` process ran (the TUI runs its own `serve --stdio` child,
+  which ends with it). A registration an earlier session left in the state folder is removed at every start.
+
+## The relay
+
+The relay holds the provider key out of the model's environment and files (the configuration names only a per-run
+capability), forwards chat requests to the upstream, and refuses a request when the run's, the day's or the month's
+spend would pass its ceiling. A request for a model without a price in `[relay].prices` is refused; a `real` policy whose relay model has no price is refused at start, and in `test`, whose only upstream is the loopback stub, an unpriced relay model is charged a fixed stub price (USD 0.01 per million tokens), so a ceiling of 0 still refuses. The relay writes
+the output cap (`max_output_tokens`) into each request and reserves its worst cost before forwarding it: the
+forwarded body's bytes counted as input tokens plus the capped output, at the model's prices. The answer settles the
+request at the larger of its reported cost and its token counts at the model's prices, else at the reservation. The
+ledger (`<state_dir>/ledger.ndjson`, `state_dir` by default `<policy name>.relay-state` beside the policy file, never
+inside a root) carries the day and month totals across starts; a ledger that cannot be read or holds a bad line
+refuses the start, and the relay holds an exclusive lock on the state folder while it runs. The relay is also the session's proxy: a proxied request or a `CONNECT` to a host the policy does not
+name is refused and logged, so web tools, package downloads and API hosts the policy does not name fail for clients
+that honour the proxy variables. `upstream = "none"` points opencode at `endpoint` directly, and the launcher refuses
+it unless that endpoint is the stub on a loopback address.
+
+The ceilings catch mistakes. A program the model writes can read the key from the relay's process and rewrite the
+ledger, so the hard cap on spend through the key is the credit limit set on that key at the provider, and it caps
+spend through that key only: the owner's Claude Code login and any other paid credential the owner's account can
+read have no ceiling here.
+
+## The two profiles
+
+`test`: every start inside the test roots, no remote that can push, the relay's upstream and the endpoint the stub on
+a loopback address, and the isolated environment of the test homes (no owner path but the uv folders).
+
+`real`: daily use with `credential = "none"`. Its policy file lives outside every repository and holds:
+
+| Field | Meaning |
+|---|---|
+| `roots` | the daily clones, outside `Documents/` and the forbidden roots |
+| `forbidden_roots` | folders no session starts in or reads (list `Documents/` here) |
+| `boundary` | required; only `"same-user"` is built, any other value is refused |
+| `credential` | required: `"none"` (daily use), `"token"` or `"owner"` (the test path, loopback remotes only) |
+| `owner_secrets` | added to the defaults the read tools are denied: the whole `~/.claude` folder (and a second Claude home named by `CLAUDE_CONFIG_DIR`), denied to every read tool and to `external_directory`, `~/.claude.json`, `~/.ssh`, `~/.git-credentials`, `~/.docker`, the `gh` folder, the token file and the relay's key file; a secret the policy lists may lie inside a root (a `.env` file), where `read` is denied and `grep` and `glob` are not (see "What the launcher does not hold"); a default secret or a second Claude home inside a root refuses the start |
+| `token_file` | for `"token"`: the file holding the token |
+| `git_global_config`, `git_system_config` | the global git file the rendered configuration includes; the system file `"owner"` uses (required for `"owner"`, so git never reads the machine's system file and its credential helper) |
+| `hosts` | hosts put in `NO_PROXY` (each remote's forge and its API host) |
+| `model_clients` | model clients the guard rules refuse beyond their built-in list |
+| `feedback_targets_file` | a registry inside a root, named in the session's `FEEDBACK_TARGETS_FILE` |
+| `opencode_bin` | the opencode 2.2.5 binary |
+| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok` and `output_usd_per_mtok`; required for the relay model when an upstream is set) |
+| `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
+
+In `real` the plugin entry also carries `real_guard`, `forbidden_roots` (with the session's database folder and the
+owner's real opencode data folder, whose database keeps provider and login secrets in plain text), `allowed_roots`
+(the roots and the session's temporary folder), `protected_paths` (the policy and its hash record, the token file,
+the relay's key file, the opencode binary, the global git file, the installation and the plugin roots) and
+`model_clients`. The rendered permissions also deny writes under the forbidden roots, the protected paths and the
+owner secrets, reads under the forbidden roots and the owner secrets (and `.env` files anywhere), `gh pr merge` and a
+`git push` naming `main` or `master` by text. A path inside the session's folder is also rendered in the relative
+form opencode matches it by. Outside the roots, `grep` and `glob` are stopped by `external_directory`. The owner's
+`~/.claude` folder, and a second Claude home named by `CLAUDE_CONFIG_DIR`, are closed: denied to every read tool and
+to `external_directory`, and refused inside a root, where `grep` and `glob` would reach them. Measured in a test home with a fake `~/.claude` and a fake second Claude home, each holding
+a fake `.credentials.json` with a marker: `read` of it, `grep` of the folder and of the file, and `glob` in the
+folder were all refused ("Permission denied: external_directory"), and the marker reached neither the model, nor
+opencode's output, nor the bridge log (record `a4-claude-home-closed`). At every start the launcher copies
+`feedback-targets.toml` and `model-mirrors.toml` from the session's Claude home (else `~/.claude`) into the home's
+`registries/` folder, fresh each time, and names the copies to the plugins: `FEEDBACK_TARGETS_FILE` (unless the
+policy names `feedback_targets_file`, which wins) and `MODEL_MIRRORS_FILE` (humblepowers' `refresh-models` reads it
+before `~/.claude/model-mirrors.toml`). A registry the owner lacks is not copied and its variable is not set. The
+copies are readable by the read tool and denied to writes. `APPDATA` and `LOCALAPPDATA` are folders of the home
+(`roaming`, `local`), as in the test profile.
+
+Credential modes:
+
+- `none`: no push credential. The rendered git configuration includes the global file and then resets
+  `credential.helper` to empty; `GIT_CONFIG_NOSYSTEM`, `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never` are set;
+  `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_SSH_COMMAND` and `core.sshCommand` name a program that exits non-zero;
+  `GH_TOKEN` and `GH_ENTERPRISE_TOKEN` hold the marker `toolframe-none`, so `gh` reads no keyring; the command-scope
+  reset (`GIT_CONFIG_COUNT=1`, `credential.helper` empty) is read after every configuration file; `GH_CONFIG_DIR` is
+  a fresh folder of the home; `GITHUB_TOKEN`, `SSH_AUTH_SOCK` and `GIT_SSH` are not passed. A push fails for want of
+  a credential, and every `gh` call fails, reads of public repositories included. This is a rule against mistakes,
+  not a boundary: a construct the guard rules do not read can clear these settings.
+- `token`: the same, with a helper that answers the token file's token, passed to `gh` as `GH_TOKEN` and
+  `GH_ENTERPRISE_TOKEN`. A test path in this version: every remote and host must be on a loopback address.
+- `owner`: the owner's global git configuration and the system file the policy names (`git_system_config`, required),
+  no `GH_TOKEN`. The rendered file resets `credential.helper` before including the owner's global file, so a helper
+  of the system file is never called. A test path too.
+
+In every profile the session's global git file resets `credential.helper` and ends with `credential.interactive =
+false`, so git asks for no credential itself and never runs `GIT_ASKPASS` (measured: a push in `none` with stdin
+closed fails at once with "unable to get password from user"); `GCM_INTERACTIVE=never` is set.
+
+In every mode the included global file's `~/` paths (a signing key, a hooks folder) are rendered under the owner's
+profile, since git reads `~` from the `HOME` the home moves.
+
+## Owner setup for the `real` profile
+
+Work in a real repository with a push credential waits for the separate-user wave. Until then daily use runs with
+`credential = "none"`, in clones made for it. Each step says who acts.
+
+1. Owner act: install the opencode 2.2.5 binary, uv and Python 3.14.3.
+2. Owner act: clone the tool repositories for daily use by HTTPS URL into a folder outside `Documents/` and outside
+   every forbidden root, with no push credential. Update those clones outside the session (`git pull` from a normal
+   terminal); a private repository does not fetch inside a session, since `none` holds no credential.
+   Then update the launcher and plugin copies (step 6) the same way, outside the session and outside `~/.claude`,
+   and record the policy's hash again (step 8) when the policy changes. Keep nested scratch clones in the session's
+   `TEMP`.
+3. Owner act: list `Documents/` among `forbidden_roots`; a daily session then reads none of the repositories or notes kept there.
+   `Documents/` is where the working copies live, so a daily session reads neither those repositories nor the notes
+   kept there: the isolation the daily setup asks for.
+4. Owner act: keep no unlocked GitHub key in the Windows ssh-agent or Pageant.
+5. Owner act: give the provider key a credit limit at the provider, and keep the key in a file outside the roots
+   (`[relay].key_file`). The limit caps spend through that key only.
+6. Owner act: install the launcher (a clone of this repository) and the plugins outside the roots, the forbidden
+   roots and `~/.claude`, the plugins under one parent folder.
+7. Owner act: write the policy file outside every repository: `profile = "real"`, `roots` naming the daily clones,
+   `forbidden_roots`, `boundary = "same-user"`, `owner_secrets`, `credential = "none"`, `git_global_config`, `hosts`,
+   `model_clients`, `feedback_targets_file` (a registry inside a daily clone naming feedback folders inside the daily
+   clones; the launcher sets the session's `FEEDBACK_TARGETS_FILE` from it), `opencode_bin` (where the launcher finds
+   the binary), `plugin_roots`, and the `[relay]` table with its upstream, endpoint, `key_file` and run, day and month
+   ceilings. The policy says where the provider key is kept (`[relay].key_file`, a file outside the roots) and
+   where the launcher finds the opencode binary (`opencode_bin`). Read the first item of "What the launcher does
+   not hold" before listing secrets: `grep` and `glob` reach any owner secret the policy lists inside a root. Keep
+   Claude Code's files in `~/.claude` (closed to the session) and edit `feedback-targets.toml` and `model-mirrors.toml` there; the
+   session reads the copies made at its start.
+8. Launcher act: `python -m toolframe.launcher record-policy --policy <file>` records the policy's hash. Record it
+   again after every change to the policy.
+9. Launcher act: from a daily clone, `python -m toolframe.launcher run --policy <file> --home <dir>` checks, renders,
+   runs the canary and starts opencode.
+
+In `none` every `gh` call fails, reads of public repositories included, and skills that write outside the daily clones are refused unless their registries
+name folders inside the roots: refresh-models' edits outside the clones are refused. The token, the branch protection
+with no bypass and the tag ruleset are acts of the separate-user wave, for a machine account.
+
+## harness-kit's opencode losses, measured against the launcher
+
+Each loss id of harness-kit's opencode contract, marked carried (the launcher holds it as harness-kit did), changed
+(held in another way, said how) or not carried.
+
+| Loss id | Status | How |
+|---|---|---|
+| `plugin-load-failure-silent` | carried | the canary at each start refuses a start whose adapter did not load or does not run its entries |
+| `config-write-drops-plugin-in-process` | changed | the file watcher is off; the rendered permissions deny writes under the home, its configuration included; a shell write is found by the 2 s watch, which stops the session |
+| `later-plugin-rewrites-input` | carried | the rendered `plugin.use` statements load the adapter's plugin alone |
+| `fetch-inside-execute` | carried | Code Mode's `execute` is switched off and MCP servers are denied; `webfetch` and `websearch` still make requests the hooks do not judge |
+| `no-origin-field` | not carried | the event still names no prompt's source; the launcher adds nothing here |
+| `bare-start-without-plugin` | changed | a bare start of the rendered home loads the adapter, whose launch check refuses every call without the launcher's token; a configuration that does not list the adapter at all is still not caught |
+| `prompt-origin-unproved` | not carried | as `no-origin-field` |
+| `prompt-note-lost-keeps-earlier` | changed | the adapter's prompt mark refuses watched calls until a later prompt is recorded; the launcher adds nothing here |
+| `facts-do-not-cross-runs` | not carried | what a continued session remembers is the plugins' own rule |
+| `account-stores-reachable` | not carried | under `same-user` the session runs as the owner |
+| `network-beside-proxy` | not carried | a client that ignores the proxy variables reaches the network |
+| `shell-config-write-window` | carried | the 2 s watch, widened to the bridge files, the plugin roots and their `__pycache__` folders; a write restored within one poll is still unseen |
+| `owner-typed-shell-unjudged` | not carried | a line typed with `!` in the interface fires no hook |
+| `project-file-removes-plugin-in-bare-start` | changed | the launcher refuses a start with a project configuration and turns opencode's project layer off; a bare start is still exposed |
+| `project-file-removes-plugin-after-switch` | changed | the project layer is off in launched sessions; a project switched to in the interface was not measured |
+
+## What the launcher does not hold
+
+- `grep` and `glob` inside the roots (measured): inside a folder that passes `external_directory`, a `grep` or a
+  `glob` under a folder whose `grep` and `glob` are denied by path was not refused (it reached ripgrep): opencode keys
+  their permission by the search, not by the folder. Outside the roots `external_directory` stops them (measured on
+  the closed `~/.claude`). The launcher therefore refuses a forbidden root, a default owner secret and a second
+  Claude home inside a root. An owner secret the policy lists inside a root (a `.env` file) is accepted: `read` of it is denied, and `grep` and `glob` can still
+  read it. 2.2.5 has no `list` tool (measured: "No tool named list"), so its deny rules are inert.
+- Reads by shell programs: the rendered permissions reach the `read`, `grep`, `glob` and `list` tools only; a
+  shell command (`cat`, `rg`, an interpreter) is judged by the guard rules where they read it, and the `skill` tool
+  loads plugin skills by id whatever the read rules say.
+- Anything a program the model writes does under the owner's account: reading the relay's key or the owner's
+  credential stores, rewriting the ledger, or clearing the environment settings of the credential mode.
+- A write restored within one poll of the 2 s watch.

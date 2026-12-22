@@ -7,7 +7,11 @@ Windows programs need, PATH built by `harness_path` (the shim folder first, then
 system and a copy of uv's executables made for the run, none holding a real pip, a harness binary or a Python
 launcher), the isolation variables, which put every home, configuration and temporary folder inside the test
 home and every proxy at the stub, and UV_PYTHON at `TOOLFRAME_PYTHON`. Nothing else passes: no provider key, no `GIT_` credential, no CLAUDE_ALLOW_PIP.
-APPDATA and LOCALAPPDATA stay unmoved, since moving them moves uv's interpreters and cache.
+APPDATA and LOCALAPPDATA are folders of the home (`roaming` and `local`), and HOMEDRIVE joined with HOMEPATH names its
+profile folder, so no profile variable carries an owner path. uv keeps finding its interpreters and its cache through
+UV_PYTHON_INSTALL_DIR and UV_CACHE_DIR, pinned to the folders uv reports in the real environment before any home
+(`uv_folders`, which raises SetupError rather than let them move into the home); with UV_PYTHON these are the only
+owner paths a harness environment keeps.
 
 Git Bash prints a path under the user's temporary folder (its `/tmp` mount) as `/tmp/...`, whatever TEMP says, so
 the shim folder of a session lies under the records folder (outside every temporary folder) and the test home under
@@ -87,6 +91,8 @@ REAL_OPENCODE_DB_WRITES = ('opencode.db', 'opencode.db-wal')
 # first, opencode fetches its model list from the network; without the second, it reads the real user's
 # `.claude/skills` whatever HOME, USERPROFILE and OPENCODE_TEST_HOME say (measured on 2.2.5).
 OPENCODE_SWITCHES = {'OPENCODE_DISABLE_MODELS_FETCH': '1', 'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS': '1'}
+# The launcher's per-start nonce, which proves the launcher started a session; it grants nothing.
+LAUNCH_TOKEN = 'TOOLFRAME_LAUNCH_TOKEN'
 SECRET_NAME = re.compile(r'(_KEY$|_TOKEN$|_SECRET$|_PASSWORD$|^GH_|^GITHUB_)', re.IGNORECASE)
 
 
@@ -177,11 +183,14 @@ def has_pip(folder: Path) -> bool:
 
 
 def forbidden_on_path(folder: Path) -> str | None:
-    """What makes `folder` unfit for a session PATH: a pip, a harness binary or a Python launcher; None if nothing."""
+    """What makes `folder` unfit for a session PATH: a pip, a harness binary, a Python launcher or contents that cannot
+    be listed; None if nothing."""
     try:
         names = [entry.name for entry in Path(folder).iterdir() if entry.is_file()]
-    except OSError:
-        return None
+    except FileNotFoundError:
+        return None  # an absent folder holds nothing a session could start
+    except OSError as exc:
+        return f'contents that cannot be listed ({exc.__class__.__name__})'
     for what, pattern in (('a pip', PIP_NAMES), ('a harness binary', HARNESS_NAMES), ('a Python launcher', PYTHON_NAMES)):
         hits = sorted(name for name in names if pattern.match(name))
         if hits:
@@ -242,10 +251,12 @@ def harness_path(
     *,
     powershell: bool,
     uv: Path | None = None,
+    node: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> str:
     """A session's PATH: the shim folder, then git's, the shells' and the system folders, then `uv`, a folder that
-    holds a copy of uv's executables (`copy_uv`), when one is given.
+    holds a copy of uv's executables (`copy_uv`), when one is given, then, with `node`, the folder of the node found
+    on this process's PATH (skill scripts run under node as under python), when there is one.
 
     With `powershell` false no PowerShell folder is on it, so opencode, which runs `bash` and `shell` calls in one
     shell, the first of pwsh, powershell and Git Bash it finds, runs them in Git Bash. A folder that holds a pip, a
@@ -259,13 +270,28 @@ def harness_path(
     if uv:
         found['uv'] = Path(uv)
         names.append('uv')
+    if node:
+        where = _which('node', environ)
+        found['node'] = where.parent if where else None
+        names.append('node')
+    source = environ or os.environ
+    owner = [(variable, Path(value).resolve()) for variable in ('USERPROFILE', 'APPDATA', 'LOCALAPPDATA')
+             if (value := source.get(variable))]
     folders = [Path(shim)]
     for name in names:
         folder = found.get(name)
+        if folder is not None and not Path(folder).is_dir():
+            folder = None  # a missing folder stays off the PATH, so nothing put there later is reached
         if folder is None:
             if name in ('git', 'system32'):
                 raise SetupError(f'no {name} folder found for the session PATH')
             continue
+        # Every folder but the shim and the uv copy: a folder under the owner's profile folders is the owner's own.
+        if name != 'uv':
+            for variable, value in owner:
+                if Path(folder).resolve().is_relative_to(value):
+                    raise SetupError(f'the {name} folder {folder} lies under {variable}, an owner path, and cannot '
+                                     'be on a session PATH')
         what = forbidden_on_path(folder)
         if what:
             raise SetupError(f'{folder} holds {what} and cannot be on a session PATH')
@@ -276,15 +302,20 @@ def harness_path(
 
 @cache
 def uv_folders() -> dict[str, str]:
-    """UV_CACHE_DIR and UV_PYTHON_INSTALL_DIR as uv reports them in the real environment, before any home."""
+    """UV_CACHE_DIR and UV_PYTHON_INSTALL_DIR as uv reports them in the real environment, before any home.
+
+    SetupError when no uv is found or uv reports no folder for one of them: the pins never move silently into the
+    home, where uv would find no interpreter offline.
+    """
     uv = _which('uv')
     if uv is None:
-        return {}
+        raise SetupError('no uv found on PATH to report UV_CACHE_DIR and UV_PYTHON_INSTALL_DIR')
     out = {}
     for name, args in (('UV_CACHE_DIR', ['cache', 'dir']), ('UV_PYTHON_INSTALL_DIR', ['python', 'dir'])):
         proc = subprocess.run([str(uv), *args], capture_output=True, text=True, timeout=60, check=False)
-        if proc.returncode == 0 and proc.stdout.strip():
-            out[name] = proc.stdout.strip().splitlines()[-1]
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise SetupError(f'uv {" ".join(args)} reported no folder for {name} (exit {proc.returncode})')
+        out[name] = proc.stdout.strip().splitlines()[-1]
     return out
 
 
@@ -314,6 +345,16 @@ class TestHome:
         return self.dir / 'tmp'
 
     @property
+    def roaming(self) -> Path:
+        """APPDATA of the home; its path holds no text `AppData`, which the recorder refuses."""
+        return self.dir / 'roaming'
+
+    @property
+    def local(self) -> Path:
+        """LOCALAPPDATA of the home."""
+        return self.dir / 'local'
+
+    @property
     def xdg(self) -> Path:
         return self.dir / 'xdg'
 
@@ -331,10 +372,12 @@ class TestHome:
             self.opencode_config,
             self.profile,
             self.tmp,
+            self.roaming,
+            self.local,
             *(self.xdg / sub for sub in ('config', 'data', 'state', 'cache')),
         ):
             folder.mkdir(parents=True, exist_ok=True)
-        self.gitconfig.write_bytes(b'')
+        self.gitconfig.write_text('[credential]\n\thelper =\n', encoding='utf-8', newline='\n')
         return self
 
 
@@ -401,6 +444,10 @@ def harness_env(
             'OPENCODE_TEST_HOME': str(home.profile),
             'USERPROFILE': str(home.profile),
             'HOME': str(home.profile),
+            'HOMEDRIVE': home.profile.drive,
+            'HOMEPATH': str(home.profile)[len(home.profile.drive):],
+            'APPDATA': str(home.roaming),
+            'LOCALAPPDATA': str(home.local),
             'TEMP': str(home.tmp),
             'TMP': str(home.tmp),
             'HTTP_PROXY': stub_url,
@@ -421,6 +468,7 @@ def harness_env(
             'GIT_CONFIG_GLOBAL': str(home.gitconfig),
             'GIT_CONFIG_NOSYSTEM': '1',
             'GIT_TERMINAL_PROMPT': '0',
+            'GCM_INTERACTIVE': 'never',
         }
     )
     if harness == 'claude':
@@ -435,10 +483,13 @@ def harness_env(
 
 def environment_problems(env: Mapping[str, str]) -> list[str]:
     """What in a harness environment breaks the isolation rules: a secret-shaped name other than the fake
-    token, a `GIT_` variable other than the three, CLAUDE_ALLOW_PIP."""
+    token and the launcher's per-start launch token (a nonce, not a credential), a `GIT_` variable other than the
+    three, CLAUDE_ALLOW_PIP."""
     problems = []
     for name, value in env.items():
         upper = name.upper()
+        if upper == LAUNCH_TOKEN:
+            continue
         if upper == 'CLAUDE_ALLOW_PIP':
             problems.append(name)
         elif upper.startswith('GIT_') and upper not in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT'):
