@@ -20,9 +20,8 @@ export const POST_ROUTE = "instruction-entry";
 // `<system-update>` user message in the next request.
 const deliverPost = async (bridge, event, root, answer) => {
   for (const ending of Array.isArray(answer?.entries) ? answer.entries : []) {
-    if (!isObject(ending) || typeof ending.entry !== "string" || typeof ending.context !== "string" || !ending.context) {
-      continue;
-    }
+    if (!isObject(ending) || typeof ending.entry !== "string") continue;
+    if (typeof ending.context !== "string" || !ending.context) continue;
     try {
       await bridge.ctx.session.instructions.entry.put({ sessionID: event.sessionID, key: entryKey(ending.entry),
         value: ending.context });

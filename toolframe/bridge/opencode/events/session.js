@@ -20,7 +20,10 @@
 //   it (`awaitCompaction`), bounded by the largest SessionStart timeout plus 5 s. On opencode 2.2.5 the bus delivers
 //   `session.compaction.ended` after the next request's `context` hook has fired, and `session.compaction.started`
 //   before it (measured), so the wait is opened at `started` and closed when the run ends, or at
-//   `session.compaction.failed`.
+//   `session.compaction.failed`. An instruction entry put while a `context` hook runs reaches the request after
+//   that hook's own (measured), so the awaiting hook also adds each context of the compaction's run to its own
+//   request's system parts, written as opencode renders an instruction entry (`<context key="...">`); the requests
+//   after it carry the instruction entry.
 // - Nothing here refuses anything: a failed lookup, read, runner call or put is logged and the prompt goes on.
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
@@ -93,8 +96,10 @@ const startOf = async (bridge, sessionID) => {
   return { source: "resume", detail: "continued", folder };
 };
 
-// Run the session start's entries and put what each hands on as the session's instruction entry.
+// Run the session start's entries and put what each hands on as the session's instruction entry; the contexts put,
+// as [{key, text}].
 const runAndPut = async (bridge, event, root, start, route) => {
+  const contexts = [];
   const answer = await bridge.runRunner("session-start", {
     ...bridge.envelope(event, root), source: start.source, session_start_detail: start.detail,
     start_folder: start.folder, route,
@@ -110,10 +115,12 @@ const runAndPut = async (bridge, event, root, start, route) => {
       await bridge.ctx.session.instructions.entry.put({ sessionID: root.id, key: entryKey(ending.entry),
         value: context });
       held.set(ending.entry, context);
+      if (context) contexts.push({ key: entryKey(ending.entry), text: context });
     } catch (error) {
       note(bridge, "session-start-put-failed", event, root, { entry: ending.entry, error: text(error) });
     }
   }
+  return contexts;
 };
 
 // At a root session's prompt, before its UserPromptSubmit entries: SessionStart by the session's source, once per
@@ -148,7 +155,7 @@ const compactionWait = (bridge, sessionID) => {
   if (!wait) {
     let done;
     const promise = new Promise((resolve) => { done = resolve; });
-    wait = { promise, done, ran: false };
+    wait = { promise, done, ran: false, contexts: [] };
     compactions.set(sessionID, wait);
   }
   return wait;
@@ -181,14 +188,16 @@ export const onBusEvent = async (bridge, event) => {
     } catch {
       folder = null;
     }
-    await runAndPut(bridge, { sessionID }, root, { source: "compact", detail: "compaction", folder }, COMPACTION_ENDED);
+    wait.contexts = await runAndPut(bridge, { sessionID }, root, { source: "compact", detail: "compaction", folder },
+      COMPACTION_ENDED);
   })().catch((error) => note(bridge, "session-start-failed", { sessionID }, null,
     { start_source: "compact", error: text(error) })).finally(() => wait.done());
 };
 
 // At a session's `context` hook: wait for the compaction run the bus started for it, bounded by the largest
-// SessionStart timeout plus 5 s.
-export const awaitCompaction = async (bridge, sessionID) => {
+// SessionStart timeout plus 5 s, and add the run's contexts to the hook's system parts.
+export const awaitCompaction = async (bridge, event) => {
+  const sessionID = event.sessionID;
   const { compactions } = sessionState(bridge);
   const wait = compactions.get(sessionID);
   if (!wait) return;
@@ -201,5 +210,11 @@ export const awaitCompaction = async (bridge, sessionID) => {
   if (compactions.get(sessionID) === wait) compactions.delete(sessionID);
   if (outcome === "late") {
     note(bridge, "session-start-late", { sessionID }, null, { start_source: "compact" });
+    return;
+  }
+  if (Array.isArray(event.system)) {
+    for (const { key, text: value } of wait.contexts) {
+      event.system.push({ type: "text", text: `<context key="${key}">\n${value}\n</context>` });
+    }
   }
 };

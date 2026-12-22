@@ -315,7 +315,9 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   measured to publish that event with the reason `auto`, so it starts the same run. The matcher names sources and an empty matcher takes every source. The payload's `cwd` is the agent's
   folder and `toolframe.start_folder` the session's own folder. No subagent session gets a SessionStart.
 - The session route: each SessionStart context is put as the session's instruction entry of its hook entry, inside
-  the prompt hook that runs it (for `compact`, before the awaiting `context` hook returns). Put
+  the prompt hook that runs it (for `compact`, before the awaiting `context` hook returns). An entry put while a
+  `context` hook runs reaches only the request after that hook's own (measured), so for `compact` the awaiting hook
+  also adds each context to its own request's system parts, written as opencode renders an instruction entry. Put
   before the session's first request, it lands in that request's system prompt; later it arrives as a
   `<system-update>` user message, and after a compaction in the checkpoint message. It persists across processes.
   opencode 2.2.5 refuses an instruction key that does not match `^[a-z0-9][a-z0-9._-]*$` (measured), so the key

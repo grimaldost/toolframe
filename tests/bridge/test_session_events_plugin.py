@@ -223,6 +223,22 @@ def test_a_context_hook_that_comes_before_the_compaction_s_end_event_waits_for_i
     assert len(puts) == 2 and out['order'].index('session.context') > puts[-1]
 
 
+def test_the_compaction_s_context_is_also_a_system_part_of_the_first_request_after_it(start_home):
+    # Measured on opencode 2.2.5: an instruction entry put while the `context` hook runs reaches the request after
+    # the one that hook belongs to, so the hook adds the compaction's contexts to its own request's system parts.
+    started = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'auto'}}
+    ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'auto'}}
+    out = start_home.run([prompt_step('one'), {'bus': started, 'wait_ms': 5},
+                          {'parallel': [{'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}},
+                                        {'bus': ended, 'delay_ms': 300, 'wait_ms': 5}]},
+                          {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
+    key = f'toolframe.events.starter-session-start.{KEY_DIGEST}'
+    assert out['results'][2][0]['event']['system'] == [
+        {'type': 'text', 'text': f'<context key="{key}">\nSTART-MARK\n</context>'}]
+    # Only that request: the next one has the instruction entry itself.
+    assert out['results'][3]['event']['system'] == []
+
+
 def test_a_failed_compaction_does_not_hold_the_next_context_hook(start_home):
     started = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
     failed = {'type': 'session.compaction.failed', 'data': {'sessionID': 'ses_root', 'error': 'no summary'}}
