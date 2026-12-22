@@ -851,16 +851,30 @@ def test_a_heredoc_expanding_an_earlier_assignment_names_only_its_rule(layout):
     assert dict(layout.judge(command)).keys() == {'owner-repo'}
 
 
-def test_an_msys_drive_form_is_a_drive_path_in_bash_and_a_rooted_path_in_powershell_and_cmd(layout):
-    # PowerShell and cmd resolve `/c/x` against the working folder's drive root (`C:\c\x`), outside the roots here
+def test_an_msys_drive_form_is_read_both_ways_in_powershell_and_cmd(layout):
+    # an MSYS program run from PowerShell or cmd converts `/c/x` to `C:\\x` (the drive reading), while PowerShell's own
+    # commands resolve it to `C:\\c\\x` on the working folder's drive (the native reading): either reading under a
+    # forbidden root or a protected path refuses, and the allowed roots are judged by the drive reading
     side = layout.side.as_posix()
     msys = '/' + side[0].lower() + side[2:]
+    for shell in (None, 'pwsh', 'cmd'):
+        assert layout.judge(f'mkdir {msys}/out', shell=shell) == [], shell
+        assert layout.judge(f'cat {msys}/notes.txt', shell=shell) == [], shell
     assert layout.judge(f'mkdir {msys}/out', launched=True) == []
-    assert 'protected-folders' in dict(layout.judge(f'mkdir {msys}/out'))
-    assert 'protected-folders' in dict(layout.judge(f'mkdir {msys}/out', shell='pwsh'))
     forbidden = layout.forbidden.as_posix()
+    for shell in (None, 'pwsh', 'cmd'):
+        assert 'protected-folders' in dict(layout.judge(f'cat /{forbidden[0].lower()}{forbidden[2:]}/notes.txt',
+                                                        shell=shell)), shell
     assert 'protected-folders' in dict(layout.judge(f'cat /{forbidden[0].lower()}{forbidden[2:]}/notes.txt',
                                                     launched=True))
+    # only the native reading lands in a forbidden root (a folder that need not exist): refused in PowerShell and cmd,
+    # and not in bash, which has the drive reading only
+    native = f'{side[0]}:\\{side[0].lower()}\\' + side[3:].replace('/', '\\')
+    options = layout.options(forbidden_roots=[str(layout.forbidden), native])
+    for shell in (None, 'pwsh', 'cmd'):
+        assert 'protected-folders' in dict(layout.judge(f'cat {msys}/notes.txt', options=options, shell=shell)), shell
+    launched = layout.launched(forbidden_roots=[str(layout.forbidden), native])
+    assert layout.judge(f'cat {msys}/notes.txt', options=launched, shell=GIT_BASH) == []
 
 
 # ---- the fourth round: forms a review of the reader found

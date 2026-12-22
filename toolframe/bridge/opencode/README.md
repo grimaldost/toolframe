@@ -236,7 +236,9 @@ that is not there and that the call does not create, what follows `&&` is judged
 and what follows the chain is refused the same way. A git fact a rule needs (the branch, the push configuration, what a push changes, the hooks folder, the
 staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
 `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
-other `/X` is under Git's install folder; PowerShell and cmd resolve `/c/...` against the drive root, `C:\c\...`.
+other `/X` is under Git's install folder. In PowerShell and cmd a `/c/...` token is read both ways: as `C:\...`, as
+an MSYS program converts it, and as `C:\c\...` on the working folder's drive, as PowerShell's own commands resolve
+it; either reading under a forbidden root or a protected path refuses, and the allowed roots are judged by the first.
 
 ## What the adapter covers in this phase
 

@@ -966,6 +966,18 @@ class Judge:
         text = self.resolve(inv, arg.value, role)
         if text is None or text == '':
             return
+        msys = re.match(r'^/([A-Za-z])(/.*)$', arg.value) if inv.dialect in ('powershell', 'cmd') else None
+        if msys:
+            # an MSYS program run from PowerShell or cmd converts `/c/x` to `C:\x`, while PowerShell's own commands
+            # resolve it on the working folder's drive (`C:\c\x`, what `text` holds): the native reading is held to
+            # the forbidden roots and the protected paths, and the drive reading is judged in full
+            native = ctx.canon(text, inv.cwd, provider=provider, drives=inv.drives)['path']
+            excepted = native and role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(native) and \
+                qualifies(inv, role, native, ctx)
+            if native and not excepted and (ctx.under_forbidden(native) or ctx.under_protected(native)):
+                self.refuse('protected-folders')
+                return
+            text = msys.group(1).upper() + ':' + msys.group(2).replace('/', '\\')
         answer = ctx.canon(text, inv.cwd, provider=provider, drives=inv.drives)
         if answer['refused'] == paths.UNREADABLE and not writes:
             return
