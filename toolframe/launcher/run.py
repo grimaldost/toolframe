@@ -248,18 +248,28 @@ def start(found: Plan) -> int:
     evidence(found, run_id=found.home.run_id, profile=found.policy.profile, workdir=str(found.workdir),
              env_names=sorted(found.env), removed_pycache=[str(p) for p in found.removed],
              repositories=found.repositories, argv=found.argv)
+    # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
+    # runs stops the start as one made during the session does.
+    watch = watched(found).start()
     result = canary.run(binary=found.policy.opencode_bin, config=canary_config(found), folder=found.home.canary,
-                        env=found.env, model=found.policy.relay.model, write_config=render.write_config)
+                        env=found.env, model=found.policy.relay.model, write_config=render.write_config,
+                        abort=watch.changed)
     evidence(found, canary=result)
+    if watch.changed.is_set():
+        watch.stop()
+        if found.relay is not None:
+            found.relay.stop()
+        evidence(found, stopped=watch.change)
+        print(f'launcher: stopped: {watch.change}', file=sys.stderr, flush=True)
+        return EXIT_STOPPED
     if not result['ok']:
+        watch.stop()
         if found.relay is not None:
             found.relay.stop()
         raise Refused(result['reason'])
-    watch = watched(found)
     if found.relay is not None:
         found.relay.start()
     proc = subprocess.Popen(found.argv, cwd=str(found.workdir), env=found.env)
-    watch.start()
     try:
         while True:
             try:

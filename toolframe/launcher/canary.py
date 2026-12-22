@@ -125,9 +125,11 @@ def kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def run(*, binary: Path, config: dict, folder: Path, env: dict, model: str, write_config) -> dict:
+def run(*, binary: Path, config: dict, folder: Path, env: dict, model: str, write_config,
+        abort: threading.Event | None = None) -> dict:
     """Run the canary in `folder` with the session's `config` (copied, its provider replaced) and environment `env`;
-    the result, with `ok` and, on a failure, `reason`."""
+    the result, with `ok` and, on a failure, `reason`. When `abort` is set (the watch saw a change), opencode's
+    process tree is killed and the result carries `stopped`."""
     work, tmp, xdg = folder / 'work', folder / 'tmp', folder / 'xdg'
     for path in (work, tmp, xdg / 'config' / 'opencode', xdg / 'data', xdg / 'state', xdg / 'cache',
                  folder / 'db'):
@@ -151,12 +153,20 @@ def run(*, binary: Path, config: dict, folder: Path, env: dict, model: str, writ
         argv = [str(binary), 'run', '--standalone', '--auto', '--format', 'json', '--model', f'{name}/{model}', PROMPT]
         with open(folder / 'stdout.txt', 'wb') as out, open(folder / 'stderr.txt', 'wb') as err:
             proc = subprocess.Popen(argv, cwd=str(work), env=child, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
-            try:
-                code = proc.wait(timeout=TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                kill_tree(proc)
-                proc.wait(timeout=60)
-                return {'ok': False, 'reason': 'the canary timed out', 'nonce': nonce}
+            deadline = time.monotonic() + TIMEOUT_S
+            code = None
+            while code is None:
+                try:
+                    code = proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    stopped = abort is not None and abort.is_set()
+                    if stopped or time.monotonic() > deadline:
+                        kill_tree(proc)
+                        proc.wait(timeout=60)
+                        if stopped:
+                            return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary',
+                                    'nonce': nonce}
+                        return {'ok': False, 'reason': 'the canary timed out', 'nonce': nonce}
     finally:
         stub.shutdown()
         stub.server_close()

@@ -158,6 +158,55 @@ def test_the_canary_copy_routes_every_typed_call_to_the_runner(s, profile):
     assert found.config['plugins'][0]['options'].get('real_guard', False) is (profile == 'real')
 
 
+def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monkeypatch, capsys):
+    # The watch's baseline is the state before the canary: a write while the canary runs (a slow plugin set can keep
+    # it running for tens of seconds) stops the start, and the session's opencode never starts.
+    import threading
+    import time
+
+    found = s.plan(s.test_policy())
+
+    def slow_canary(**kw):
+        found.home.rules.write_text('a new rule', encoding='utf-8')
+        abort = kw.get('abort')
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if abort is not None and abort.is_set():
+                return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary'}
+            time.sleep(0.05)
+        return {'ok': True}
+
+    def no_session(*a, **kw):
+        raise AssertionError('the session started')
+
+    monkeypatch.setattr(run.canary, 'run', slow_canary)
+    monkeypatch.setattr(run.subprocess, 'Popen', no_session)
+    started = time.time()
+    code = run.start(found)
+    assert code == run.EXIT_STOPPED
+    assert time.time() - started < 4
+    assert 'launcher: stopped:' in capsys.readouterr().err
+    assert threading.active_count() >= 1
+
+
+def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
+    import threading
+    import time
+
+    from toolframe.launcher import canary
+
+    binary = tmp_path / 'slow.cmd'
+    binary.write_text('@ping -n 30 127.0.0.1 >nul\r\n', encoding='utf-8')
+    config = {'providers': {'stub': {'settings': {}}}}
+    abort = threading.Event()
+    threading.Timer(0.5, abort.set).start()
+    started = time.time()
+    result = canary.run(binary=binary, config=config, folder=tmp_path / 'canary', env=dict(os.environ),
+                        model='stub-model', write_config=lambda path, c: path.write_text(json.dumps(c)), abort=abort)
+    assert time.time() - started < 5
+    assert result['ok'] is False and result.get('stopped') is True
+
+
 def test_a_home_outside_the_test_roots_is_accepted(s):
     # The test roots bound working folders and roots, not the launcher's rendered home.
     found = s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
