@@ -5,6 +5,7 @@ profile is a scratch folder named in the environment given to the plan."""
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -287,13 +288,18 @@ def test_token_and_owner_with_a_host_that_is_not_loopback_are_refused(s, mode):
 def test_none_sets_the_markers_and_closes_every_credential_channel(s):
     s.environ.update(GITHUB_TOKEN='ghp_owner', SSH_AUTH_SOCK='x', GIT_SSH='plink', GH_ENTERPRISE_TOKEN='owner-value')
     env = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
-    assert env['GH_TOKEN'] == render.NONE_MARKER and env['GH_ENTERPRISE_TOKEN'] == render.NONE_MARKER
+    assert env['GH_TOKEN'] == 'toolframe-none' == env['GH_ENTERPRISE_TOKEN']
     for name in ('GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'GIT_SSH'):
         assert name not in env
     assert env['GIT_CONFIG_NOSYSTEM'] == '1' and env['GIT_TERMINAL_PROMPT'] == '0' and env['GCM_INTERACTIVE'] == 'never'
     assert (env['GIT_CONFIG_COUNT'], env['GIT_CONFIG_KEY_0'], env['GIT_CONFIG_VALUE_0']) == ('1', 'credential.helper', '')
     assert Path(env['GIT_ASKPASS']).name == 'false.exe' and env['SSH_ASKPASS'] == env['GIT_ASKPASS']
-    assert Path(env['GIT_SSH_COMMAND']).name == 'false.exe'
+    # git runs GIT_SSH_COMMAND through the shell, so a path with a space is quoted (measured: unquoted, the shell
+    # split `C:/Program Files/...` and ran nothing).
+    assert env['GIT_SSH_COMMAND'] == f'"{render.posix(Path(env["GIT_ASKPASS"]))}"'
+    done = subprocess.run(['sh', '-c', env['GIT_SSH_COMMAND'] + ' git@example.invalid'], capture_output=True, text=True,
+                          env=env, timeout=30)
+    assert done.returncode != 0 and 'No such file' not in done.stderr
     assert Path(env['GH_CONFIG_DIR']).is_relative_to(s.tmp / 'realhome')
 
 
@@ -422,5 +428,36 @@ def test_execute_and_the_other_switched_off_tools_are_denied_last(rules):
 
 def test_the_test_profile_also_denies_writes_to_the_adapter_s_folders(s):
     found = s.plan(s.test_policy())
-    for path in (found.home.data / 'x', render.BRIDGE / 'runner.py', s.roots[0] / 'hooks' / 'x.py'):
+    for path in (found.home.data / 'x', render.BRIDGE / 'runner.py', s.roots[0] / 'hooks' / 'x.py', found.home.config,
+                 found.home.rules):
         assert effect(found.config['permissions'], 'edit', path) == 'deny'
+    assert effect(found.config['permissions'], 'edit', found.home.tmp / 'x') == 'allow'
+
+
+# ---- measured in live sessions: policy statements are not carved out by later allows, and opencode matches a path
+# inside the session folder by its relative form
+
+
+def test_the_policy_statements_carry_no_path_rule(rules):
+    found, _ = rules
+    for item in found.config['policies']:
+        if item['action'] == 'tool.use':
+            assert item['resource'] in {f'{t}:*' for t in render.SWITCHED_OFF}, item
+
+
+def test_a_secret_inside_the_session_folder_is_denied_by_its_relative_form(s):
+    (s.profile / '.claude').mkdir()
+    work = s.tmp / 'daily'
+    found = s.plan(s.real_policy(owner_secrets=[str(work / 'secret-notes')]), home=s.tmp / 'realhome', workdir=work)
+    for tool in render.READ_TOOLS:
+        assert effect(found.config['permissions'], tool, 'secret-notes/a.txt') == 'deny', tool
+        assert effect(found.config['permissions'], tool, 'secret-notes') == 'deny', tool
+    assert effect(found.config['permissions'], 'read', 'notes/a.txt') != 'deny'
+
+
+def test_the_claude_home_is_reachable_as_an_external_folder_and_never_writable(rules, s):
+    _, permissions = rules
+    assert effect(permissions, 'external_directory', s.profile / '.claude' / '*') == 'allow'
+    assert effect(permissions, 'edit', s.profile / '.claude' / 'settings.json') == 'deny'
+    assert effect(permissions, 'edit', s.profile / '.claude' / 'feedback-targets.toml') == 'deny'
+    assert effect(permissions, 'read', s.profile / '.claude' / 'settings.json') == 'deny'

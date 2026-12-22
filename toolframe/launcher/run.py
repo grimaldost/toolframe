@@ -180,7 +180,9 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         token.write(home.data, value)
         env[token.ENV] = value
         options = render.plugin_options(pol, home, facts, token.digest(value))
-        config = render.opencode_config(pol, home, facts, url, options)
+        top = gitcheck.work_tree_top(workdir, env)
+        folders = [Path(workdir)] + ([top] if top is not None and not tree.within(top, workdir) else [])
+        config = render.opencode_config(pol, home, facts, url, options, folders)
         render.write_config(home.config, config)
         if not home.rules.exists():
             home.rules.write_text('', encoding='utf-8')

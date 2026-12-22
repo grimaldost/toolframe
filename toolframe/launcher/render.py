@@ -202,38 +202,59 @@ def protected_paths(policy: Policy) -> list[Path]:
     return found
 
 
-def permissions(policy: Policy, home: Home, facts: Facts) -> list[dict]:
-    """opencode's `permissions` for this home, in order (the last match wins)."""
+def relative_forms(path: Path | str, session_folders: list[Path]) -> list[str]:
+    """The patterns of a folder inside a session folder in the relative form opencode matches such a path by
+    (measured: an absolute pattern never matched a `read` inside the session folder)."""
+    found = []
+    for folder in session_folders:
+        base, target = posix(folder).rstrip('/').lower(), posix(path).rstrip('/')
+        if target.lower().startswith(base + '/'):
+            relative = target[len(base) + 1:]
+            found += [relative, relative + '/*']
+    return found
+
+
+def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[Path] = ()) -> list[dict]:
+    """opencode's `permissions` for this home, in order (the last match wins). `session_folders` are the folders a
+    path inside of which opencode matches by its relative form (the working folder and its work tree's top)."""
     rules: list[dict] = []
+    folders = list(session_folders)
+
+    def forms(folder):
+        return under(folder) + relative_forms(folder, folders)
     roots = list(policy.start_roots)
     claude_files = [facts.claude_home / name for name in CLAUDE_FILES]
     rules.append(statement('external_directory', '*', 'deny'))
     for folder in [*roots, *policy.plugin_roots, home.tmp]:
         rules += [statement('external_directory', p, 'allow') for p in under(folder)]
-    rules += [statement('external_directory', posix(f), 'allow') for f in claude_files]
+    if policy.real:
+        # The two registries the plugins read: opencode asks external_directory for their folder.
+        rules += [statement('external_directory', p, 'allow') for p in under(facts.claude_home)]
     for folder in policy.plugin_roots:
         rules += [statement('read', p, 'allow') for p in under(folder)]
-    denied_writes = [home.data, BRIDGE, *policy.plugin_roots]
+    denied_writes = [home.dir, home.data, BRIDGE, *policy.plugin_roots]
     if policy.real:
-        denied_writes += [*policy.forbidden_roots, *model_forbidden(home, facts), *protected_paths(policy)]
+        denied_writes += [*policy.forbidden_roots, *model_forbidden(home, facts), *protected_paths(policy),
+                          *owner_secrets(policy, facts)]
     for folder in denied_writes:
-        rules += [statement(WRITE_ACTION, p, 'deny') for p in under(folder)]
+        rules += [statement(WRITE_ACTION, p, 'deny') for p in forms(folder)]
     if policy.real:
         for folder in [*policy.forbidden_roots, *model_forbidden(home, facts), *owner_secrets(policy, facts)]:
             for tool in READ_TOOLS:
-                rules += [statement(tool, p, 'deny') for p in under(folder)]
+                rules += [statement(tool, p, 'deny') for p in forms(folder)]
         for tool in READ_TOOLS:
-            rules += [statement(tool, '*/.env', 'deny'), statement(tool, '*/.env.*', 'deny')]
+            rules += [statement(tool, pattern, 'deny') for pattern in ('.env', '.env.*', '*/.env', '*/.env.*')]
         for f in claude_files:
             rules.append(statement('read', posix(f), 'allow'))
-        for tool in ('read', WRITE_ACTION):
-            rules += [statement(tool, p, 'allow') for p in under(home.tmp)]
         for branch in ('main', 'master'):
             rules += [statement('shell', f'git push *{branch}', 'deny'),
                       statement('shell', f'git push *{branch} *', 'deny'),
                       statement('shell', f'git push *:{branch}', 'deny'),
                       statement('shell', f'git push *:refs/heads/{branch}*', 'deny')]
         rules.append(statement('shell', 'gh pr merge*', 'deny'))
+    # The session's own temporary folder, inside the home, stays readable and writable.
+    for tool in ('read', WRITE_ACTION):
+        rules += [statement(tool, p, 'allow') for p in under(home.tmp)]
     rules += [statement(tool, '*', 'deny') for tool in SWITCHED_OFF]
     return rules
 
@@ -249,9 +270,9 @@ def policies(provider: str, permission_rules: list[dict]) -> list[dict]:
         statement('integration.use', '*', 'deny'),
         statement('integration.use', provider, 'allow'),
     ]
+    # Only whole tools are switched off here: a policy statement is not carved out by a later permission allow
+    # (measured: a mirrored path deny refused the session's temporary folder), so path rules stay in `permissions`.
     out += [statement('tool.use', f'{tool}:*', 'deny') for tool in SWITCHED_OFF]
-    out += [statement('tool.use', f'{r["action"]}:{r["resource"]}', 'deny') for r in permission_rules
-            if r['effect'] == 'deny' and r['action'] not in SWITCHED_OFF]
     return out
 
 
@@ -289,9 +310,10 @@ def provider(policy: Policy, url: str) -> tuple[str, dict]:
     }
 
 
-def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options: dict) -> dict:
+def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options: dict,
+                    session_folders: list[Path] = ()) -> dict:
     name, entry = provider(policy, url)
-    rules = permissions(policy, home, facts)
+    rules = permissions(policy, home, facts, session_folders)
     return {
         'update': 'disable',
         'model': f'{name}/{policy.relay.model}',
@@ -423,7 +445,7 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
             env.update({'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'credential.helper', 'GIT_CONFIG_VALUE_0': ''})
         if policy.credential == 'none':
             env.update({'GH_TOKEN': NONE_MARKER, 'GH_ENTERPRISE_TOKEN': NONE_MARKER,
-                        'GIT_SSH_COMMAND': posix(facts.false_program)})
+                        'GIT_SSH_COMMAND': _quote(facts.false_program)})
             exempt |= {'GH_TOKEN', 'GH_ENTERPRISE_TOKEN'}
         elif policy.credential == 'token':
             value = Path(policy.token_file).read_text(encoding='utf-8').strip()

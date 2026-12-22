@@ -75,3 +75,11 @@ def test_the_running_watch_sets_its_event_within_two_polls(tmp_path):
         assert 'gate.py' in watch.change
     finally:
         watch.stop()
+
+
+def test_the_watch_polls_every_two_seconds_by_default(tmp_path):
+    from toolframe.launcher import watch as watch_module
+
+    folders, names = layout(tmp_path)
+    assert watch_module.POLL_S == 2.0
+    assert Watch(folders, names).poll_s == 2.0
