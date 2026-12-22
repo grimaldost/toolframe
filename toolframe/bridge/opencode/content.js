@@ -24,13 +24,16 @@
 //   main agent's and subagents'; any other style is a written loss.
 // - Shells: with exactly one plugin root, the two variables are set in `shell.create.before`; with several, neither,
 //   since the event names no call to choose a root by.
-// Every loss and failure of the content is logged once, in a plugin line with the command `content`.
+// Every loss and failure of the content is logged once, in a plugin line with the command `content`, in the
+// content's own log `<data_folder>/content-log.jsonl`, so the bridge's log holds the hook calls alone.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BRIDGE, PYTHON_FLAGS, RUNNER, TAG, isObject, text } from "./lib/runner_call.js";
 
 const CONTENT_OPTIONS = "content-options.json";
+// The content's own log, beside the bridge's: delivering content changes no line of `bridge-log.jsonl`.
+const CONTENT_LOG = "content-log.jsonl";
 const OPTION_KEYS = ["plugin_roots", "data_folder", "allowed_list", "python"];
 const CONTENT_TIMEOUT_MS = 30000;
 // Claude Code's tool names to opencode 2.2.5's tool ids, for an agent's tool list.
@@ -95,7 +98,7 @@ const logContent = (bridge, losses, detail) => {
   };
   try {
     mkdirSync(bridge.data, { recursive: true });
-    appendFileSync(join(bridge.data, "bridge-log.jsonl"), JSON.stringify(line) + "\n");
+    appendFileSync(join(bridge.data, CONTENT_LOG), JSON.stringify(line) + "\n");
   } catch {
     // The log is evidence beside the content; losing a line changes nothing delivered.
   }

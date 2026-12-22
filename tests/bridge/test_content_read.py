@@ -84,7 +84,8 @@ def test_lists_and_nested_mappings():
 
 
 def test_crlf_line_endings_and_comments_are_read():
-    data, body = content.split_frontmatter('---\r\nname: x # a comment\r\n# whole line\r\nb: "y # kept"\r\n---\r\nB\r\n')
+    data, body = content.split_frontmatter(
+        '---\r\nname: x # a comment\r\n# whole line\r\nb: "y # kept"\r\n---\r\nB\r\n')
     assert data == {'name': 'x', 'b': 'y # kept'}
     assert body == 'B\r\n'
 
@@ -209,8 +210,11 @@ def test_the_runner_content_command_answers_every_root_and_logs_one_line(tmp_pat
     assert answer['ok'] is True
     assert [p['name'] for p in answer['plugins']] == ['content-fixture', 'hooked']
     assert answer['plugins'][0]['data'] == str(bridge.data / 'plugins' / 'content-fixture')
-    (line,) = [line for line in bridge.log() if line['command'] == 'content']
-    assert line['source'] == 'runner'
+    # The content's line goes to its own log, so the bridge's log holds the hook calls alone.
+    assert [line for line in bridge.log() if line['command'] == 'content'] == []
+    (line,) = [json.loads(text) for text in (bridge.data / 'content-log.jsonl').read_text(encoding='utf-8')
+               .splitlines()]
+    assert line['source'] == 'runner' and line['command'] == 'content'
     assert line['content'] == [{'plugin': 'content-fixture', 'skills': 2, 'commands': 2, 'agents': 1,
                                 'mcp_servers': 2, 'output_styles': 2, 'problems': 0},
                                {'plugin': 'hooked', 'skills': 0, 'commands': 0, 'agents': 0, 'mcp_servers': 0,

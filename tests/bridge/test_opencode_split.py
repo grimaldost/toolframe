@@ -91,8 +91,7 @@ def test_the_stub_handlers_change_no_event(tmp_path):
                     {'hook': 'session.experimental.idle', 'event': {'sessionID': 'ses_root'}},
                     {'hook': 'shell.create.before', 'event': {'command': 'echo hi'}}], full=True)
     assert [r['thrown'] for r in out['results']] == [False, False, False]
-    # The content is read once, at the transforms; nothing else runs.
-    assert not [line for line in home.log() if line['command'] not in ('plan', 'content')]
+    assert not [line for line in home.log() if line['command'] not in ('plan',)]
 
 
 # ---- the launch check

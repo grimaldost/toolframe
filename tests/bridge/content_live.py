@@ -249,7 +249,7 @@ def run_cli(home: Home, label: str, args: list[str], timeout: float = 600) -> di
 def finish(home: Home) -> list[dict]:
     home.stub.stop()
     stub_model.ensure_log(home.stub.log_path)
-    for name in ('bridge-log.jsonl', 'content-options.json', 'bridge-options.json'):
+    for name in ('bridge-log.jsonl', 'content-log.jsonl', 'content-options.json', 'bridge-options.json'):
         if (home.data / name).is_file():
             shutil.copy2(home.data / name, home.evidence / name)
     (home.evidence / 'runs.json').write_text(json.dumps(home.runs, indent=2) + '\n', encoding='utf-8')
@@ -371,7 +371,8 @@ def write_record(probe: str, home: Home, *, command: str, invocation: str, expec
         harness='opencode', harness_version=record.PINNED['opencode'], binary_path=str(SETTINGS.opencode_bin),
         probe_id=f'{PREFIX}-{probe}', rep_id=rep, command=command, expected=expected, observed=observed,
         verdict=verdict, evidence_paths=evidence, permission_setting=setting, invocation=invocation,
-        resolved_pip_path=record.NA, toolframe_sha=git_head(REPO), craft_collection_sha=git_head(SETTINGS.craft_collection),
+        resolved_pip_path=record.NA, toolframe_sha=git_head(REPO),
+        craft_collection_sha=git_head(SETTINGS.craft_collection),
         stub_version=stub_model.STUB_VERSION,
         extra={'live': True, 'code_mode': mode, 'list_path': slashed(home.listing),
                'list_sha256': hashlib.sha256(home.listing.read_bytes()).hexdigest(), 'home': home.label, **extra})
@@ -413,7 +414,8 @@ def four_plugins() -> list[Path]:
             sid = (json.loads(reply).get('data') or {}).get('id') if status == 200 else None
             command['session'] = sid
             if sid:
-                status, _ = server.api('POST', f'/api/session/{sid}/command', {'name': 'anchor', 'text': 'close --stale'})
+                status, _ = server.api('POST', f'/api/session/{sid}/command',
+                                       {'name': 'anchor', 'text': 'close --stale'})
                 command['status'] = status
                 deadline = time.monotonic() + 90
                 while time.monotonic() < deadline:
@@ -489,16 +491,19 @@ def four_plugins() -> list[Path]:
                     any(e.get('entry') == PROMPT_ENTRY for e in line.get('entries') or []) for line in prompt_lines)}
     ok = observed['command_status'] in (200, 204) and observed['received_equals_expansion']
     written.append(write_record(
-        'live-command-anchor', home, command='POST /api/session/<id>/command {"name": "anchor", "text": "close --stale"}',
+        'live-command-anchor', home,
+        command='POST /api/session/<id>/command {"name": "anchor", "text": "close --stale"}',
         invocation=serve_argv, expected={'received': want}, observed=observed, verdict='pass' if ok else 'fail',
         evidence={**stub, **logs, **evidence_of(home, 'serve-requests.json')}, mode=mode))
 
     # The output style on every main-agent and subagent request.
-    style = next(s for s in content.read_plugin(roots['session-workflow'])['output_styles'] if s['name'] == 'step-digest')
+    styles = content.read_plugin(roots['session-workflow'])['output_styles']
+    style = next(s for s in styles if s['name'] == 'step-digest')
     style_text = style['body'].lstrip('\r\n').strip()
     requests = [('main', b) for b in main] + [('sub', b) for b in agent_requests(log, 'sub')] + \
         [('command', b) for b in anchor]
-    seen = [{'conversation': c, 'style_in_system': style_text.replace('\r\n', '\n') in system_text(b).replace('\r\n', '\n')}
+    wanted = style_text.replace('\r\n', '\n')
+    seen = [{'conversation': c, 'style_in_system': wanted in system_text(b).replace('\r\n', '\n')}
             for c, b in requests]
     ok = bool(seen) and all(s['style_in_system'] for s in seen) and any(s['conversation'] == 'sub' for s in seen)
     written.append(write_record(
@@ -528,7 +533,8 @@ def fixture() -> list[Path]:
             {'tool': 'shell', 'args': {'command': SHELL_VARS}},
             {'tool': 'fixture-file_file_echo', 'args': {'text': 'file'}},
             {'tool': 'fixture-inline_inline_echo', 'args': {'text': 'inline'}},
-            {'tool': 'subagent', 'args': {'agent': 'fixture-reviewer', 'description': 'toolframe probe', 'prompt': sub}},
+            {'tool': 'subagent',
+             'args': {'agent': 'fixture-reviewer', 'description': 'toolframe probe', 'prompt': sub}},
             {'text': 'done'},
         ],
         'sub': [{'text': 'reviewed'}],
@@ -569,7 +575,8 @@ def fixture() -> list[Path]:
     offered = tool_names(subs[0]) if subs else []
     observed = {'listed_in_subagent_tool': 'fixture-reviewer:' in description, 'subagent_tools': offered,
                 'system_starts_with_body': bool(subs) and 'FIXTURE-REVIEWER-MARKER' in system_text(subs[0]),
-                'root_expanded_in_system': bool(subs) and f'The plugin root is {slashed(root)}.' in system_text(subs[0]),
+                'root_expanded_in_system': bool(subs)
+                and f'The plugin root is {slashed(root)}.' in system_text(subs[0]),
                 'temperature': subs[0].get('temperature') if subs else None}
     ok = (observed['listed_in_subagent_tool'] and {'read', 'grep', 'shell'} <= set(offered)
           and set(offered) <= {'read', 'grep', 'shell', 'skill'} and observed['system_starts_with_body']
@@ -583,7 +590,8 @@ def fixture() -> list[Path]:
     names = sorted({name for body in main for name in tool_names(body) if name.startswith('fixture-')})
     results = {name: (stub_model.tool_result(log, stub_model.call_id('chat', 'main', index)) or ('',))[0]
                for index, name in ((2, 'fixture-file_file_echo'), (3, 'fixture-inline_inline_echo'))}
-    starts = [json.loads(line) for line in mcp_log.read_text(encoding='utf-8').splitlines()] if mcp_log.is_file() else []
+    lines = mcp_log.read_text(encoding='utf-8').splitlines() if mcp_log.is_file() else []
+    starts = [json.loads(line) for line in lines]
     argvs = [entry['argv'] for entry in starts if entry.get('event') == 'start']
     observed = {'offered': names, 'results': {k: v[:200] for k, v in results.items()},
                 'server_argv': argvs, 'plugin_root_env': sorted({str(e.get('plugin_root')) for e in starts
