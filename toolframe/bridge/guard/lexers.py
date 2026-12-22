@@ -75,6 +75,7 @@ class Simple:
     arith: str | None = None
     after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
     background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
+    bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
 
 
 @dataclass
@@ -529,6 +530,7 @@ def parse_bash(text: str) -> Script:
                     # `&` runs the whole and-or list (a group or subshell in it included) in the background
                     for command in script.commands[list_start:]:
                         command.background = True
+                        command.bg_list = list_start + 1
                 if value not in ('&&', '||'):
                     list_start = len(script.commands)
                 current.after = value if value == '&&' else ''
@@ -851,6 +853,7 @@ def parse_powershell(text: str) -> Script:
             finish(True)
             for command in script.commands[list_start:]:
                 command.background = True  # PowerShell 7's `&` starts the whole chain as a job
+                command.bg_list = list_start + 1
             list_start = len(script.commands)
             lexer.i += 1
             continue

@@ -421,12 +421,21 @@ class Reader:
         scopes: list[State] = []
         piped = {c.pipeline for c in script.commands if c.stage > 0}
         saved = self.detached
+        apart: tuple[int, State] | None = None  # the backgrounded list being read and its own state
         for simple in script.commands:
-            # bash and cmd run each stage of a pipe apart; bash and PowerShell run a command ended by `&` apart
+            # bash and cmd run each stage of a pipe apart; bash and PowerShell run a list ended by `&` apart, its
+            # commands sharing one state that nothing after the list sees
             self.detached = simple.background or (simple.pipeline in piped and dialect != 'powershell')
-            if st.failing and simple.after != '&&' and simple.stage == 0:
+            if simple.background:
+                if apart is None or apart[0] != simple.bg_list:
+                    apart = (simple.bg_list, st.copy())
+                active = apart[1]
+            else:
+                apart = None
+                active = st.copy() if self.detached else st
+            if active.failing and simple.after != '&&' and simple.stage == 0:
                 # the failed `cd`'s `&&` chain has ended: what follows runs where the call was, which is not known
-                st.move(None)
+                active.move(None)
             if simple.scope > 0:
                 for _ in range(simple.scope):
                     scopes.append(st)
@@ -434,7 +443,7 @@ class Reader:
             key = (id(script), simple.pipeline)
             line = pipelines.setdefault(key, [])
             # a command run apart changes no state the rest of the call is judged with
-            self.simple(simple, dialect, st.copy() if self.detached else st, depth, via, wrapped, line, key,
+            self.simple(simple, dialect, active, depth, via, wrapped, line, key,
                         stdin if simple.stage == 0 else None)
             if simple.scope < 0:
                 for _ in range(-simple.scope):
@@ -788,11 +797,13 @@ class Reader:
     def posix_shell(self, inv, args, dialect, st, depth, via, wrapped, text, kind) -> None:
         script_given = False
         values = [a.value for a in args]
-        if any(v in ('-O', '+O', '-o', '+o') and k + 1 < len(values) and values[k + 1] in (None, 'cdable_vars')
-               for k, v in enumerate(values)):
+        # a short-option word ending in `o` or `O` (`-o`, `-euo`, `+O`) takes the next word as its value
+        takes = [k for k, v in enumerate(values) if v is not None and re.fullmatch(r'[-+][A-Za-z]*[oO]', v)
+                 and 'c' not in v]
+        if any(k + 1 < len(values) and values[k + 1] in (None, 'cdable_vars') for k in takes):
             st = st.copy()
             st.cdable = True  # `bash -O cdable_vars`, or a shell option that cannot be read
-        skip = {k + 1 for k, v in enumerate(values) if v in ('-O', '+O', '-o', '+o')}
+        skip = {k + 1 for k in takes}
         for k, arg in enumerate(args):
             if k in skip:
                 continue  # the value of `-O`/`-o`, not a script operand
@@ -998,8 +1009,6 @@ class Reader:
     def state_effects(self, inv: Inv, name: str, args: list[Arg], dialect: str, st: State) -> None:
         values = [a.value for a in args]
         if name in CD_NAMES:
-            if self.detached:
-                return  # a `cd` run apart (in the background, or a stage of a pipe) moves nothing after it
             operands = cd_operands(args, dialect)
             if name == 'pushd':
                 st.stack.append(st.cwd)

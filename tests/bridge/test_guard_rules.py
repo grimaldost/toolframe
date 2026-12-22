@@ -1235,3 +1235,66 @@ def test_a_powershell_list_ended_by_and_runs_apart(layout, cd_layout):
 @pytest.mark.parametrize('command', ['D=<F>/x; D=<SIDE>/ok | true; rm -rf "$D"', 'D=<F>/x; D=<SIDE>/ok & rm -rf "$D"'])
 def test_a_command_run_apart_changes_no_variable(layout, command):
     assert 'protected-folders' in dict(layout.judge(layout.fill(command), launched=True)), command
+
+
+# ---- the sixth round: a backgrounded list shares its own state; bundled shell options
+
+BACKGROUND_LIST_ROUTES = [
+    # (command, cwd, shell): inside a list ended by `&` a `cd` reaches the list's later commands
+    ('cd a && rm -rf keep &', 'side', None),
+    ('(cd ../main-checkout && git push) &', 'clone', None),
+    ('{ cd a; rm -f keep/f; } &', 'side', None),
+    ('Set-Location a && Remove-Item keep &', 'side', 'pwsh'),
+]
+
+
+@pytest.mark.parametrize('case', BACKGROUND_LIST_ROUTES, ids=[c[0] for c in BACKGROUND_LIST_ROUTES])
+def test_a_backgrounded_list_shares_its_own_state(layout, cd_layout, case):
+    command, place, shell = case
+    cwd = layout.side if place == 'side' else layout.clone
+    answer = dict(layout.judge(command, cwd=cwd, options=cd_layout, shell=shell or GIT_BASH))
+    assert answer.keys() & {'protected-folders', 'owner-merge'}, (command, answer)
+
+
+def test_a_backgrounded_list_s_state_ends_with_it(layout, cd_layout):
+    assert layout.judge('cd b && true & rm -rf x', cwd=layout.side, options=cd_layout, shell=GIT_BASH) == []
+    assert layout.judge('(cd b && true) & rm -rf x', cwd=layout.side, options=cd_layout, shell=GIT_BASH) == []
+
+
+BUNDLED_OPTION_ROUTES = [
+    "bash -euo pipefail -c 'git push origin main'",
+    "bash -eo pipefail <<'EOF'\ngit push origin main\nEOF",
+    "bash -o pipefail -c 'git push origin main'",
+    "bash +o posix -c 'git push origin main'",
+    "sh -xO cdable_vars -c 'git push origin main'",
+]
+
+
+@pytest.mark.parametrize('command', BUNDLED_OPTION_ROUTES)
+def test_a_shell_option_value_is_not_taken_for_a_script(layout, command):
+    assert 'owner-merge' in dict(layout.judge(command, launched=True)), command
+
+
+def test_a_bundled_capital_o_reads_cdable_vars(layout, cd_layout):
+    command = layout.fill("bash -eO cdable_vars -c 'd=<SIDE>/a/b; cd d && rm -rf ../keep/x'")
+    assert 'protected-folders' in dict(layout.judge(command, cwd=layout.side, options=cd_layout, shell=GIT_BASH))
+
+
+@pytest.mark.parametrize('command', [
+    PS_HEAD + 'echo "a\ngit push origin main\nEOF',
+    PS_HEAD + 'Write-Output a#b\ngit push origin main\nEOF',
+    PS_HEAD + 'echo \u2018a\ngit push origin main\nEOF',
+    PS_HEAD + 'echo \u201ca\ngit push origin main\nEOF',
+])
+def test_each_unsafe_stdin_character_refuses_on_its_own(layout, command):
+    assert dict(layout.judge(command, launched=True)).keys() == {'shell-reader'}, command
+
+
+def test_a_lone_carriage_return_ends_a_line_of_a_stdin_script_read_whole(layout):
+    assert 'owner-merge' in dict(layout.judge("pwsh <<'EOF'\necho x\rgit push origin main\nEOF", launched=True))
+
+
+def test_a_set_bashopts_leaves_a_relative_cd_unknown(layout, cd_layout):
+    answer = layout.judge('BASHOPTS=checkwinsize; cd b; rm -rf x', cwd=layout.side, options=cd_layout,
+                          shell=GIT_BASH)
+    assert 'protected-folders' in dict(answer)
