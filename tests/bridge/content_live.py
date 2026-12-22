@@ -112,16 +112,20 @@ def capture_runs() -> list[tuple[datetime, datetime | None, bool]] | None:
     except OSError:
         return None
     runs: list[list] = []
-    stamp = re.compile(r'(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)')
+    # Stamped lines open with `[dd/mm/yyyy HH:MM:SS.ff]`; the command-sample lines carry no stamp.
+    stamp = re.compile(r'^\[(\d{2})/(\d{2})/(\d{4}) (\d{2}):(\d{2}):(\d{2})(?:[.,](\d+))?\]')
     for line in text.splitlines():
-        found = stamp.search(line)
+        if runs and line.startswith('capture: command ccusage-'):
+            runs[-1][2] = True
+            continue
+        found = stamp.match(line)
         if not found:
             continue
-        when = datetime.fromisoformat(found.group(1).replace(',', '.').replace('T', ' '))
+        day, month, year, hour, minute, second, fraction = found.groups()
+        when = datetime(int(year), int(month), int(day), int(hour), int(minute), int(second),
+                        int((fraction or '0').ljust(6, '0')[:6]))
         if 'capture starting' in line:
             runs.append([when, None, False])
-        elif runs and 'capture: command ccusage-' in line:
-            runs[-1][2] = True
         elif runs and 'capture exit=' in line:
             runs[-1][1] = when
     return [tuple(run) for run in runs]
