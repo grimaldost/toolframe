@@ -18,9 +18,12 @@ ENV = 'TOOLFRAME_LAUNCH_TOKEN'
 FILE = 'launch-token.json'
 
 
+PREFIX = 'tf-'
+
+
 def new() -> str:
-    """A fresh token: 64 lowercase hex digits."""
-    return secrets.token_hex(32)
+    """A fresh token: `tf-` and 64 lowercase hex digits, never shaped as the digest the configuration shows."""
+    return PREFIX + secrets.token_hex(32)
 
 
 def digest(value: str) -> str:

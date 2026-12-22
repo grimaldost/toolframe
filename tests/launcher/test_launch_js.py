@@ -96,6 +96,24 @@ def test_the_option_may_name_the_token_itself_and_a_data_folder_without_the_file
     assert out['check']['ok'] is False and 'differs' in out['check']['reason']
 
 
+def test_a_bare_start_with_the_rendered_digest_as_its_token_is_refused(tmp_path):
+    # The rendered configuration shows the digest; naming it as the environment's token does not pass, with or
+    # without the data folder's record.
+    value = launch_token.new()
+    named = launch_token.digest(value)
+    for data in (tmp_path / 'empty-data', tmp_path / 'data'):
+        if data.name == 'data':
+            launch_token.write(data, value)
+        out = call(tmp_path, {'data_folder': str(data), 'launch_token': named}, named)
+        assert out['check']['ok'] is False and out['accepts'] is False
+
+
+def test_a_fresh_token_is_not_shaped_as_a_digest():
+    import re
+
+    assert not re.fullmatch(r'[0-9a-f]{64}', launch_token.new())
+
+
 def test_a_malformed_token_option_is_refused(tmp_path):
     out = call(tmp_path, {'data_folder': str(tmp_path / 'data'), 'launch_token': 'not-a-digest'}, 'x' * 64)
     assert out['check']['ok'] is False
@@ -123,7 +141,8 @@ def test_outside_a_launched_session_the_shell_hook_changes_nothing(tmp_path):
 
 def test_the_digest_is_the_sha256_of_the_token_text():
     value = launch_token.new()
-    assert len(value) >= 32 and all(c in '0123456789abcdef' for c in value)
+    assert value.startswith(launch_token.PREFIX)
+    assert len(value) >= 32 and all(c in '0123456789abcdef' for c in value[len(launch_token.PREFIX):])
     assert launch_token.digest(value) == hashlib.sha256(value.encode('ascii')).hexdigest()
     assert launch_token.new() != value
 

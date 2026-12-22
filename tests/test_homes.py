@@ -138,6 +138,18 @@ def test_path_can_carry_node_s_folder_and_refuses_one_holding_a_harness(tmp_path
         homes.harness_path(shim, powershell=False, node=True, environ=environ)
 
 
+@pytest.mark.parametrize('variable', ['USERPROFILE', 'APPDATA', 'LOCALAPPDATA'])
+def test_path_refuses_a_node_folder_under_the_user_s_profile_folders(tmp_path, variable):
+    environ = fake_environ(tmp_path)
+    environ[variable] = str(tmp_path / 'user' / variable)
+    node = tmp_path / 'user' / variable / 'nodejs'
+    node.mkdir(parents=True)
+    (node / 'node.exe').write_bytes(b'MZ')
+    environ['PATH'] += os.pathsep + str(node)
+    with pytest.raises(homes.SetupError, match='node'):
+        homes.harness_path(tmp_path / 'shim', powershell=False, node=True, environ=environ)
+
+
 def test_path_refuses_a_folder_holding_pip(tmp_path):
     environ = fake_environ(tmp_path)
     (tmp_path / 'tools' / 'git' / 'pip3.exe').write_bytes(b'MZ')
@@ -530,9 +542,9 @@ def test_a_stand_in_child_of_the_launcher_s_test_profile_gets_the_allow_list_and
     policy = write_policy(tmp_path / 'policy.toml', {
         'profile': 'test', 'test_roots': [str(probes)], 'opencode_bin': 'C:/x/opencode.exe',
         'plugin_roots': [str(plugin_root(tmp_path / 'plugins', 'demo'))]})
-    found = run.plan(policy, probes / 'home', probes / 'work', [], dict(os.environ))
+    found = run.plan(policy, tmp_path / 'home', probes / 'work', [], dict(os.environ))
     received = stand_in_child(found.env, probes / 'work')
-    stand_in = homes.TestHome(probes / 'home' / 'test-home')
+    stand_in = homes.TestHome(tmp_path / 'home' / 'test-home')
     allow = set(homes.harness_env(stand_in, harness='opencode', stub_url='http://127.0.0.1:9', path='x'))
     launcher = {token.ENV, 'SHELL', 'TMPDIR', 'PYTHONDONTWRITEBYTECODE', *render.LAYERS_OFF, *render.WATCHER_OFF,
                 *render.OPENCODE_SWITCHES}
@@ -541,7 +553,7 @@ def test_a_stand_in_child_of_the_launcher_s_test_profile_gets_the_allow_list_and
     assert homes.environment_problems(received) == []
     assert owner_paths(received, [tmp_path, Path(os.environ.get('TOOLFRAME_RECORDS', tmp_path))]) == []
     for name in ('APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOME', 'TEMP'):
-        assert Path(received[name]).is_relative_to(probes / 'home'), name
+        assert Path(received[name]).is_relative_to(tmp_path / 'home'), name
 
 
 def test_a_test_home_resets_credential_helpers_and_keeps_the_credential_manager_quiet(tmp_path):

@@ -3,10 +3,12 @@
 //
 // The launcher makes a token for each start, passes it in the environment variable `TOOLFRAME_LAUNCH_TOKEN`, writes
 // its SHA-256 to `<data_folder>/launch-token.json` and names the same digest in the option `launch_token`, so the
-// rendered configuration never holds the token. The option may also name the token itself. When the option is
-// present, the session is sound only when the environment's token is the option or hashes to it, and a data folder
-// that holds `launch-token.json` names the same token; opencode started from the rendered home without the launcher
-// has no token in its environment and is refused. Without the option the check is inactive and answers ok.
+// rendered configuration never holds the token. The option may also name the token itself, when the token is not
+// shaped as a digest. When the option is present, the session is sound only when the environment's token hashes to a
+// digest-shaped option, or equals an option that is not digest-shaped, and a data folder that holds
+// `launch-token.json` names the same token; opencode started from the rendered home without the launcher has no
+// token in its environment and is refused, and so is one given the digest itself as its token. Without the option
+// the check is inactive and answers ok.
 //
 // `acceptsLaunchToken(options)` answers true only for a session whose token passes that check; the launcher's shell
 // inputs (`config_shell`, `env_shell`) reach the copied shell rule only then. `onShellCreate`, called first in
@@ -31,7 +33,8 @@ const tokenProblem = (options) => {
     return `the launcher's token is absent from the environment (${ENV}), so the launcher did not start this session`;
   }
   const digest = sha256(given);
-  if (given !== named && digest !== named) {
+  const sound = DIGEST.test(named) ? digest === named : given === named;
+  if (!sound) {
     return `the token in the environment (${ENV}) differs from the plugin entry's launch_token`;
   }
   const data = options?.data_folder;

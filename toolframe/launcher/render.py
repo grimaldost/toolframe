@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -113,6 +114,15 @@ class Home:
         return self.config_dir / 'AGENTS.md'
 
     @property
+    def registries(self) -> Path:
+        """The copies of the owner's Claude Code registries the plugins read, made at every start."""
+        return self.dir / 'registries'
+
+    @property
+    def service_registration(self) -> Path:
+        return self.dir / 'xdg' / 'state' / 'opencode' / 'service.json'
+
+    @property
     def service(self) -> Path:
         return self.config_dir / 'service.json'
 
@@ -180,6 +190,26 @@ def owner_facts(environ: dict, git_bash: Path) -> Facts:
                  false_program=false, program_data=program_data)
 
 
+# The variable each copied registry is named in, for the plugins that read it.
+REGISTRY_VARIABLES = {'feedback-targets.toml': 'FEEDBACK_TARGETS_FILE', 'model-mirrors.toml': 'MODEL_MIRRORS_FILE'}
+
+
+def copy_registries(home: Home, facts: Facts) -> dict[str, Path]:
+    """Copy the Claude Code registries the plugins read from the session's Claude home (else `~/.claude`) into the
+    home, fresh at every start; the variable each copy is named in. A registry the owner lacks is not copied."""
+    shutil.rmtree(home.registries, ignore_errors=True)
+    home.registries.mkdir(parents=True, exist_ok=True)
+    found: dict[str, Path] = {}
+    for name, variable in REGISTRY_VARIABLES.items():
+        source = next((folder / name for folder in [facts.claude_home, facts.owner_profile / '.claude']
+                       if (folder / name).is_file()), None)
+        if source is not None:
+            copy = home.registries / name
+            shutil.copyfile(source, copy)
+            found[variable] = copy
+    return found
+
+
 def claude_homes(facts: Facts) -> list[Path]:
     """The owner's `~/.claude` and, when the session's `CLAUDE_CONFIG_DIR` names another folder, that one too."""
     found = [facts.owner_profile / '.claude']
@@ -239,15 +269,14 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     def forms(folder):
         return under(folder) + relative_forms(folder, folders)
     roots = list(policy.start_roots)
-    claude_files = [folder / name for folder in claude_homes(facts) for name in CLAUDE_FILES]
     rules.append(statement('external_directory', '*', 'deny'))
     for folder in [*roots, *policy.plugin_roots, home.tmp]:
         rules += [statement('external_directory', p, 'allow') for p in under(folder)]
     if policy.real:
-        # opencode asks external_directory for a file's folder (measured), so the Claude Code home passes it; the
-        # read rules below reach only the two registries the plugins read, and grep, glob and list stay denied there.
+        # The Claude Code homes are closed: their registries reach the session as copies in the home.
+        rules += [statement('external_directory', p, 'allow') for p in under(home.registries)]
         for folder in claude_homes(facts):
-            rules += [statement('external_directory', p, 'allow') for p in under(folder)]
+            rules += [statement('external_directory', p, 'deny') for p in under(folder)]
     for folder in policy.plugin_roots:
         rules += [statement('read', p, 'allow') for p in under(folder)]
     denied_writes = [home.dir, home.data, BRIDGE, *policy.plugin_roots]
@@ -257,15 +286,14 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     for folder in denied_writes:
         rules += [statement(WRITE_ACTION, p, 'deny') for p in forms(folder)]
     if policy.real:
-        # The session's CLAUDE_CONFIG_DIR, when it is not ~/.claude, keeps the same read rules as ~/.claude.
+        # The session's CLAUDE_CONFIG_DIR, when it is not ~/.claude, is closed as ~/.claude is.
         for folder in [*policy.forbidden_roots, *model_forbidden(home, facts), *owner_secrets(policy, facts),
                        *claude_homes(facts)[1:]]:
             for tool in READ_TOOLS:
                 rules += [statement(tool, p, 'deny') for p in forms(folder)]
         for tool in READ_TOOLS:
             rules += [statement(tool, pattern, 'deny') for pattern in ('.env', '.env.*', '*/.env', '*/.env.*')]
-        for f in claude_files:
-            rules.append(statement('read', posix(f), 'allow'))
+        rules += [statement('read', p, 'allow') for p in under(home.registries)]
         for branch in ('main', 'master'):
             rules += [statement('shell', f'git push *{branch}', 'deny'),
                       statement('shell', f'git push *{branch} *', 'deny'),
@@ -353,7 +381,10 @@ SERVICE_SETTINGS = '{\n  "disabled": true\n}\n'
 
 
 def write_service_settings(home: Home) -> Path:
+    """opencode's service settings with the background service off, and no registration left in the state folder
+    by an earlier session in the same home."""
     home.service.write_text(SERVICE_SETTINGS, encoding='utf-8', newline='\n')
+    home.service_registration.unlink(missing_ok=True)
     return home.service
 
 
@@ -468,6 +499,7 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
         env['APPDATA'] = str(home.dir / 'roaming')
         env['LOCALAPPDATA'] = str(home.dir / 'local')
         env['CLAUDE_CONFIG_DIR'] = str(facts.claude_home)
+        env.update({name: str(copy) for name, copy in copy_registries(home, facts).items()})
         if policy.feedback_targets_file is not None:
             env['FEEDBACK_TARGETS_FILE'] = str(policy.feedback_targets_file)
         env.update({

@@ -271,6 +271,13 @@ def harness_path(
         where = _which('node', environ)
         found['node'] = where.parent if where else None
         names.append('node')
+        if where is not None:
+            source = os.environ if environ is None else environ
+            for variable in ('USERPROFILE', 'APPDATA', 'LOCALAPPDATA'):
+                value = source.get(variable)
+                if value and where.parent.resolve().is_relative_to(Path(value).resolve()):
+                    raise SetupError(f'the node folder {where.parent} lies under {variable}, an owner path, and '
+                                     'cannot be on a session PATH')
     folders = [Path(shim)]
     for name in names:
         folder = found.get(name)

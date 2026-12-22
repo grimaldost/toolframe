@@ -119,6 +119,25 @@ def test_a_snapshot_hashes_every_file_as_one_by_one_would(tmp_path):
         assert state[watch_module.tree.norm(path)] == watch_module._digest(path)
 
 
+def test_an_error_raised_while_hashing_stops_the_watch(tmp_path, monkeypatch):
+    # A hashing thread's error other than OSError comes back through the pool and stops the session.
+    from toolframe.launcher import watch as watch_module
+
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names, poll_s=0.1)
+
+    def broken(path):
+        raise RuntimeError('scratch hashing failure')
+
+    monkeypatch.setattr(watch_module, '_digest', broken)
+    watch.start()
+    try:
+        assert watch.changed.wait(2.0)
+        assert 'RuntimeError' in watch.change and 'scratch hashing failure' in watch.change
+    finally:
+        watch.stop()
+
+
 def test_an_error_in_the_watch_loop_is_recorded_as_the_change_and_stops_the_session(tmp_path, monkeypatch):
     folders, names = layout(tmp_path)
     watch = Watch(folders, names, poll_s=0.1)

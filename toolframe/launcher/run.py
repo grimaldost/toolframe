@@ -87,7 +87,10 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
     if not pol.real:
         if not any(tree.within(workdir, r) for r in pol.test_roots):
             raise Refused(f'the working folder {workdir} is outside the test roots')
-        # The test roots bound working folders and roots, not the launcher's rendered home.
+        # The test roots bound working folders and roots; the rendered home may lie outside them, never inside one.
+        for root in pol.test_roots:
+            if tree.within(home_dir, root):
+                raise Refused(f'the home {home_dir} lies inside the root {root}, where the session could change it')
         return
     for root in pol.forbidden_roots:
         if tree.within(workdir, root):
@@ -113,10 +116,11 @@ def check_real_layout(pol: Policy, facts: render.Facts) -> None:
             if tree.within(root, path):
                 raise Refused(f'the root {root} lies under the protected path {path}')
     for root in pol.roots:
-        for path in [*pol.forbidden_roots, *render.owner_secrets(pol, facts)]:
+        # An owner secret may lie inside a root (a .env file); a forbidden root may not.
+        for path in pol.forbidden_roots:
             if tree.within(path, root):
-                raise Refused(f'the forbidden root or owner secret {path} lies inside the root {root}, where grep '
-                              'and glob are not denied by folder')
+                raise Refused(f'the forbidden root {path} lies inside the root {root}, where grep and glob are not '
+                              'denied by folder')
         if pol.state_dir is not None and tree.within(pol.state_dir, root):
             raise Refused(f'the relay state folder {pol.state_dir} lies inside the root {root}')
     guarded = [*pol.forbidden_roots, *render.owner_secrets(pol, facts)]
@@ -204,8 +208,8 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         config = render.opencode_config(pol, home, facts, url, options, folders)
         render.write_config(home.config, config)
         render.write_service_settings(home)
-        if not home.rules.exists():
-            home.rules.write_text('', encoding='utf-8')
+        # Rendered fresh at every start, so the watch's baseline is the rendered state.
+        home.rules.write_text('', encoding='utf-8')
     except BaseException:
         if relay is not None:
             relay.stop()

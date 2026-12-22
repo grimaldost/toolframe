@@ -28,7 +28,7 @@ class Scratch:
         self.probes = tmp_path / 'probes'
         self.work = self.probes / 'work'
         self.work.mkdir(parents=True)
-        self.home = self.probes / 'home'
+        self.home = tmp_path / 'home'
         self.plugins = tmp_path / 'install' / 'plugins'
         self.roots = [plugin_root(self.plugins, 'alpha'), plugin_root(self.plugins, 'beta')]
         self.profile = tmp_path / 'owner'
@@ -186,7 +186,6 @@ def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monke
     assert code == run.EXIT_STOPPED
     assert time.time() - started < 4
     assert 'launcher: stopped:' in capsys.readouterr().err
-    assert threading.active_count() >= 1
 
 
 def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
@@ -207,14 +206,36 @@ def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
     assert result['ok'] is False and result.get('stopped') is True
 
 
-@pytest.mark.skipif(not __import__('shutil').which('node'), reason='no node on this PATH')
 def test_the_test_session_finds_node_as_the_launcher_does(s):
-    # Skill scripts run under node as under python; the test session's PATH carries node's folder.
+    # Skill scripts run under node as under python; the test session's PATH carries node's folder when the
+    # launcher's PATH has one, and none otherwise.
     import shutil
 
     found = s.plan(s.test_policy())
     where = shutil.which('node', path=found.env['PATH'])
-    assert where and Path(where).parent == Path(shutil.which('node')).parent
+    launcher = shutil.which('node', path=s.environ.get('PATH'))
+    if launcher is None:
+        assert where is None
+    else:
+        assert where and Path(where).parent == Path(launcher).parent
+
+
+def test_a_registration_left_in_the_state_folder_is_cleared_at_render(s):
+    # opencode's background-service registration (<state>/opencode/service.json) from an earlier session in a reused
+    # home does not survive the render.
+    left = s.home / 'xdg' / 'state' / 'opencode' / 'service.json'
+    left.parent.mkdir(parents=True)
+    left.write_text('{"id": "x", "password": "p", "pid": 1, "url": "http://127.0.0.1:28894", "version": "2.2.5"}',
+                    encoding='utf-8')
+    s.plan(s.test_policy())
+    assert not left.exists()
+
+
+def test_the_rules_file_is_rendered_fresh_at_every_start(s):
+    found = s.plan(s.test_policy())
+    found.home.rules.write_text('a rule left by an earlier session', encoding='utf-8')
+    again = s.plan(s.test_policy())
+    assert again.home.rules.read_text(encoding='utf-8') == ''
 
 
 def test_a_home_outside_the_test_roots_is_accepted(s):
@@ -472,7 +493,7 @@ def test_external_directory_is_denied_outside_the_roots_and_allowed_inside(rules
     assert effect(permissions, 'external_directory', s.tmp / 'daily' / 'x') == 'allow'
     assert effect(permissions, 'external_directory', s.roots[0] / 'skills' / 'x') == 'allow'
     assert effect(permissions, 'external_directory', found.home.tmp / 'x') == 'allow'
-    assert effect(permissions, 'external_directory', s.profile / '.claude' / 'feedback-targets.toml') == 'allow'
+    assert effect(permissions, 'external_directory', s.profile / '.claude' / 'feedback-targets.toml') == 'deny'
 
 
 def test_a_read_under_a_plugin_root_is_allowed_and_an_edit_there_denied(rules, s):
@@ -497,10 +518,8 @@ def test_reads_under_forbidden_roots_and_owner_secrets_are_denied(rules, s, tool
         assert effect(permissions, tool, path) == 'deny', (tool, path)
 
 
-def test_the_two_claude_files_and_the_session_temp_stay_readable(rules, s):
+def test_the_session_temp_stays_readable(rules, s):
     found, permissions = rules
-    assert effect(permissions, 'read', s.profile / '.claude' / 'feedback-targets.toml') == 'allow'
-    assert effect(permissions, 'read', s.profile / '.claude' / 'model-mirrors.toml') == 'allow'
     assert effect(permissions, 'read', found.home.tmp / 'scratch.txt') == 'allow'
     assert effect(permissions, 'edit', found.home.tmp / 'scratch.txt') == 'allow'
 
@@ -552,22 +571,21 @@ def test_a_path_inside_the_session_folder_is_rendered_in_its_relative_form(s):
     assert render.relative_forms(s.tmp / 'elsewhere', [work]) == []
 
 
-def test_the_claude_home_folder_passes_external_directory_and_read_reaches_only_the_two_registries(rules, s):
-    # opencode asks external_directory for the folder (measured), so the folder passes it; the read rules keep the
-    # rest of the folder away from the read tool.
+def claude_paths(folder: Path) -> list[Path]:
+    return [folder, folder / '*', folder / '.credentials.json', folder / 'settings.json', folder / 'projects' / 'x',
+            *(folder / name for name in render.CLAUDE_FILES)]
+
+
+def test_the_claude_home_is_closed_to_every_read_tool_and_to_external_directory(rules, s):
     _, permissions = rules
-    claude = s.profile / '.claude'
-    for path in (claude, claude / '*', claude / 'settings.json', claude / 'projects' / 'x'):
-        assert effect(permissions, 'external_directory', path) == 'allow', path
-    for name in render.CLAUDE_FILES:
-        assert effect(permissions, 'read', claude / name) == 'allow'
-    for path in (claude / 'settings.json', claude / 'projects' / 'x', claude / 'feedback-targets.toml.bak'):
-        assert effect(permissions, 'read', path) == 'deny', path
-    assert effect(permissions, 'edit', claude / 'settings.json') == 'deny'
-    assert effect(permissions, 'edit', claude / 'feedback-targets.toml') == 'deny'
+    for path in claude_paths(s.profile / '.claude'):
+        assert effect(permissions, 'external_directory', path) == 'deny', path
+        for tool in render.READ_TOOLS:
+            assert effect(permissions, tool, path) == 'deny', (tool, path)
+        assert effect(permissions, 'edit', path) == 'deny', path
 
 
-def test_with_another_claude_config_dir_both_claude_homes_keep_the_same_rules(s):
+def test_with_another_claude_config_dir_both_claude_homes_are_closed(s):
     (s.profile / '.claude').mkdir()
     other = s.tmp / 'scratch-claude-home'
     other.mkdir()
@@ -575,19 +593,51 @@ def test_with_another_claude_config_dir_both_claude_homes_keep_the_same_rules(s)
     found = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
     permissions = found.config['permissions']
     for folder in (s.profile / '.claude', other):
-        assert effect(permissions, 'external_directory', folder / 'x') == 'allow', folder
-        for name in render.CLAUDE_FILES:
-            assert effect(permissions, 'read', folder / name) == 'allow', folder
-        assert effect(permissions, 'read', folder / 'settings.json') == 'deny', folder
-        assert effect(permissions, 'grep', folder / 'x') == 'deny', folder
-        assert effect(permissions, 'edit', folder / 'feedback-targets.toml') == 'deny', folder
+        for path in claude_paths(folder):
+            assert effect(permissions, 'external_directory', path) == 'deny', path
+            for tool in render.READ_TOOLS:
+                assert effect(permissions, tool, path) == 'deny', (tool, path)
 
 
-@pytest.mark.parametrize('tool', ['grep', 'glob', 'list'])
-def test_grep_glob_and_list_under_the_claude_home_are_denied(rules, s, tool):
-    _, permissions = rules
-    for path in (s.profile / '.claude', s.profile / '.claude' / 'x', s.profile / '.claude' / 'feedback-targets.toml'):
-        assert effect(permissions, tool, path) == 'deny', path
+def test_the_registries_are_copied_into_the_home_and_named_to_the_plugins(s):
+    claude = s.profile / '.claude'
+    claude.mkdir()
+    (claude / 'feedback-targets.toml').write_text('# targets\n', encoding='utf-8')
+    (claude / 'model-mirrors.toml').write_text('# mirrors\n', encoding='utf-8')
+    found = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    targets, mirrors = Path(found.env['FEEDBACK_TARGETS_FILE']), Path(found.env['MODEL_MIRRORS_FILE'])
+    assert targets.is_relative_to(found.home.dir) and mirrors.is_relative_to(found.home.dir)
+    assert targets.read_text(encoding='utf-8') == '# targets\n'
+    assert mirrors.read_text(encoding='utf-8') == '# mirrors\n'
+    permissions = found.config['permissions']
+    for copy in (targets, mirrors):
+        assert effect(permissions, 'read', copy) == 'allow'
+        assert effect(permissions, 'external_directory', copy) == 'allow'
+        assert effect(permissions, 'edit', copy) == 'deny'
+
+
+def test_a_registry_the_owner_lacks_is_not_named_and_an_old_copy_is_removed(s):
+    claude = s.profile / '.claude'
+    claude.mkdir()
+    (claude / 'model-mirrors.toml').write_text('# mirrors\n', encoding='utf-8')
+    first = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    assert 'FEEDBACK_TARGETS_FILE' not in first.env
+    (claude / 'model-mirrors.toml').unlink()
+    again = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    assert 'MODEL_MIRRORS_FILE' not in again.env
+    assert not Path(first.env['MODEL_MIRRORS_FILE']).exists()
+
+
+def test_the_policy_s_feedback_targets_file_wins_over_the_copy(s):
+    claude = s.profile / '.claude'
+    claude.mkdir()
+    (claude / 'feedback-targets.toml').write_text('# owner\n', encoding='utf-8')
+    registry = s.tmp / 'daily' / 'registry.toml'
+    (s.tmp / 'daily').mkdir(exist_ok=True)
+    registry.write_text('# daily\n', encoding='utf-8')
+    found = s.plan(s.real_policy(feedback_targets_file=str(registry)), home=s.tmp / 'realhome',
+                   workdir=s.tmp / 'daily')
+    assert found.env['FEEDBACK_TARGETS_FILE'] == str(registry)
 
 
 # ---- review round: credentials, profile folders, layout
@@ -659,16 +709,27 @@ def test_the_real_profile_moves_appdata_and_localappdata_into_the_home(s):
     assert found.facts.gh_folder == s.profile / 'AppData' / 'Roaming' / 'GitHub CLI'
 
 
-def test_a_home_inside_a_root_is_refused(s):
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_a_home_inside_a_root_is_refused(s, profile):
     with pytest.raises(Refused, match='home .* inside the root'):
-        s.plan(s.real_policy(), home=s.tmp / 'daily' / 'home', workdir=s.tmp / 'daily')
+        if profile == 'test':
+            s.plan(s.test_policy(), home=s.probes / 'home')
+        else:
+            s.plan(s.real_policy(), home=s.tmp / 'daily' / 'home', workdir=s.tmp / 'daily')
 
 
-@pytest.mark.parametrize('field', ['forbidden_roots', 'owner_secrets'])
-def test_a_forbidden_root_or_owner_secret_inside_a_root_is_refused(s, field):
+def test_a_forbidden_root_inside_a_root_is_refused(s):
     with pytest.raises(Refused, match='inside the root'):
-        s.plan(s.real_policy(**{field: [str(s.tmp / 'daily' / 'inner')]}), home=s.tmp / 'realhome',
+        s.plan(s.real_policy(forbidden_roots=[str(s.tmp / 'daily' / 'inner')]), home=s.tmp / 'realhome',
                workdir=s.tmp / 'daily')
+
+
+def test_an_owner_secret_inside_a_root_is_accepted_and_denied(s):
+    # owner_secrets holds secrets inside the roots, such as .env files: accepted, and denied to the model's tools.
+    secret = s.tmp / 'daily' / 'keys' / 'secret.pem'
+    found = s.plan(s.real_policy(owner_secrets=[str(secret)]), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    for tool in render.READ_TOOLS:
+        assert render.decide(found.config['permissions'], tool, render.posix(secret)) == 'deny', tool
 
 
 def test_a_state_folder_inside_a_root_is_refused(s):
