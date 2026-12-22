@@ -6,7 +6,8 @@ Classes, compared between Claude Code's direct run of a script and the opencode 
 - `output`: the context text the entry delivers (or the Stop decision), read on the direct side by the event's
   reading rule and on the opencode side from what the stand-in plugin context captured;
 - `state`: an entry with no output; both sides end exit 0 with empty stdout, and the entry is judged through the later
-  decisions or outputs of the same plugin in the same run;
+  decisions or outputs of the same plugin in the same fixture (its corpus), or, when the fixture has none, through
+  its named acceptance check;
 - a named acceptance check: an emulated event boundary with no one-to-one Claude Code counterpart, proved by a live
   check whose name and record the parity record cite.
 

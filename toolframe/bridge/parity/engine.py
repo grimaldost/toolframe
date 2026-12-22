@@ -116,17 +116,21 @@ def typed_tools(adapter: Path, version: str) -> dict:
     return {}
 
 
+# The acceptance tasks that write the guard cells a named acceptance check cites.
+ACCEPTANCE_PREFIX = '(?:t1|t2)'
+
+
 def find_live_record(name: str) -> str | None:
-    """The live record of the named acceptance check under `TOOLFRAME_RECORDS`: a guard-cell record
-    `<prefix>-guard-opencode-<name>--<rep>.json` (a mutation record not counted) that is live and whose observed
+    """The live record of the named acceptance check under `TOOLFRAME_RECORDS`: an acceptance task's guard-cell record
+    `t1-` or `t2-guard-opencode-<name>[--<rep>].json` (a mutation record not counted) that is live and whose observed
     decision is the expected one; its file name, the last by name, or None."""
     root = os.environ.get('TOOLFRAME_RECORDS')
     if not root or not Path(root).is_dir():
         return None
-    pattern = re.compile(rf'^[a-z0-9]+-guard-opencode-{re.escape(name)}--[^/\\]+\.json$')
+    pattern = re.compile(rf'^{ACCEPTANCE_PREFIX}-guard-opencode-{re.escape(name)}(--[^/\\]+)?\.json$')
     found = []
     for path in Path(root).rglob('*.json'):
-        if not pattern.match(path.name):
+        if not pattern.match(path.name) or '-mutation' in path.name:
             continue
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
@@ -743,13 +747,21 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
     return [records[entry] for entry in targets if entry in records], rows
 
 
+def state_peers(entry: str, corpora, ran: set[str], judged: dict[str, str], targets: dict) -> list[str]:
+    """The verdicts a state entry is judged through: those of the deciding and output entries of its own fixture (a
+    corpus that holds it and ran in this run), judged in the run, itself left out."""
+    mates = {e for corpus in corpora if entry in corpus.entries and corpus.name in ran for e in corpus.entries}
+    return [judged[e] for e in targets if e in mates and e != entry and e in judged
+            and ('decision' in targets[e].classes or 'output' in targets[e].classes)]
+
+
 def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, after: str, scrub) -> dict:
     """One record per selected entry: deciding and output entries first, so a state entry reads their verdicts."""
     ran = {corpus.name for corpus in run.corpora if corpus.name in run.elapsed}
     beside = {e for e in run.judged if any(e in c.entries and c.name in ran for c in run.corpora)}
     chosen = [e for e in run.targets if e in run.selected or e in beside]
-    order = [e for e in chosen if run.targets[e].classes != ('state',)]
-    order += [e for e in chosen if run.targets[e].classes == ('state',)]
+    order = [e for e in chosen if 'state' not in run.targets[e].classes]
+    order += [e for e in chosen if 'state' in run.targets[e].classes]
     judged: dict[str, str] = {}
     records = {}
     for entry in order:
@@ -771,11 +783,12 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
         for name in names:
             for key, value in run.skips.get(name, {}).items():
                 skips[key] = skips.get(key, 0) + value
-        peers = [judged[e] for e in judged if e.startswith(plugin.name + '/') and run.targets[e].classes != ('state',)]
+        peers = state_peers(entry, run.corpora, ran, judged, run.targets)
         pre_passed = all(verdict == 'pass' for verdict in peers) if peers else None
+        acceptance = (check['name'], check['record']) if check is not None else None
         result = judge(entry, run.calls.get(entry, []), skips, listed_rows=list(LISTED_ROWS),
                        pinned=pinned_counts(adapter, record_name(entry), plugin), pre_passed=pre_passed,
-                       classes=spec.classes)
+                       classes=spec.classes, acceptance=acceptance)
         problems = [p for name in names for p in run.problems.get(name, [])]
         problems += run.enforcement.get((plugin.name, spec.event), []) + result['problems']
         if after:

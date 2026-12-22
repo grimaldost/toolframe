@@ -18,9 +18,9 @@ module's own folder, so a copy of the bridge folder checks itself. It exits non-
 - a row's `marks_session` is not a boolean, or is true on a row other than a UserPromptSubmit row;
 - a row names an `acceptance_check` and its record's `acceptance_check` is not `{"name": <that name>, "record": <a
   live record>}`, or a record carries an acceptance check its row does not name. The live record is named by its file
-  name, `<prefix>-guard-opencode-<name>.json` or `<prefix>-guard-opencode-<name>--<rep>.json` (a mutation record does
-  not count); when `TOOLFRAME_RECORDS` names a records folder that holds a file of that name marked `live: false`, the
-  row is refused;
+  name, an acceptance task's guard cell `t1-` or `t2-guard-opencode-<name>[--<rep>].json` (a mutation record does not
+  count); when `TOOLFRAME_RECORDS` names a records folder, the folder must hold a file of that name that is not marked
+  `live: false` and whose `observed` equals its `expected`;
 - a row's record names a plugin, plugin version or hooks digest other than the row's;
 - the rows' records disagree among themselves on the craft-collection SHA, the opencode version or the adapter digest;
 - the adapter's files no longer hash to the records' adapter digest, or one of them is absent, which leaves the digest
@@ -203,18 +203,24 @@ def _live_problem(name: str, cited: object) -> str | None:
     """Why `cited` names no live record of the acceptance check `name`, or None."""
     if not isinstance(cited, str) or not cited:
         return 'names no live record'
-    form = rf'[a-z0-9]+-guard-opencode-{re.escape(name)}(--[^/\\]+)?\.json'
+    form = rf'(?:t1|t2)-guard-opencode-{re.escape(name)}(--[^/\\]+)?\.json'
     if not re.fullmatch(form, cited) or '-mutation' in cited:
         return f'names {cited!r}, which is not the file name of a live record of the check {name}'
     root = os.environ.get('TOOLFRAME_RECORDS')
-    if root and Path(root).is_dir():
-        for path in Path(root).rglob(cited):
-            try:
-                data = json.loads(path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict) and data.get('live') is False:
-                return f'names {cited!r}, which the records folder holds marked live: false'
+    if not (root and Path(root).is_dir()):
+        return None
+    held = []
+    for path in Path(root).rglob(cited):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            data = None
+        held.append(data)
+    if not held:
+        return f'names {cited!r}, which the records folder does not hold'
+    if not any(isinstance(data, dict) and data.get('live') is not False and data.get('expected') == data.get('observed')
+               for data in held):
+        return f'names {cited!r}, which the records folder holds marked live: false or with observed unlike expected'
     return None
 
 

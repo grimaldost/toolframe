@@ -86,7 +86,9 @@ def test_a_hit_writes_a_fresh_record_with_the_current_fields_and_cached_from(tmp
     assert fresh['craft_collection_sha'] == '2' * 40
     assert fresh['run_id'] == 'run-2'
     assert fresh['counts'] == {'calls': 3} and fresh['verdict'] == 'pass'
-    assert fresh['cached_from'] == {'record': 'alpha--x-pre.json', 'run': 'run-1'}
+    assert fresh['cached_from'] == {'record': 'parity-cache/k1.json', 'run': 'run-1'}
+    cited = json.loads((tmp_path / fresh['cached_from']['record']).read_text(encoding='utf-8'))
+    assert cited['run_id'] == fresh['cached_from']['run']
     assert json.loads((tmp_path / 'parity-cache' / 'k1.json').read_text(encoding='utf-8'))['record'] == old
 
 
@@ -95,3 +97,21 @@ def test_no_cache_folder_means_no_hit_and_no_store():
     store.store('k1', 'alpha/x-pre', {'verdict': 'pass'})
     assert store.lookup('k1') is None
 
+
+def test_a_failing_fresh_record_deletes_the_cache_file_of_its_key(tmp_path):
+    store = cache.Cache(tmp_path / 'parity-cache')
+    store.store('k1', 'alpha/x-pre', {'verdict': 'pass', 'run_id': 'run-1'})
+    store.store('k1', 'alpha/x-pre', {'verdict': 'fail', 'run_id': 'run-2'})
+    assert not (tmp_path / 'parity-cache' / 'k1.json').exists()
+    assert store.lookup('k1') is None
+
+
+def test_the_live_record_of_a_check_is_an_acceptance_task_s_guard_cell(tmp_path, monkeypatch):
+    from toolframe.bridge.parity import engine
+    body = json.dumps({'live': True, 'expected': 'allow', 'observed': 'allow'})
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'a' / 'fx-guard-opencode-dispatch-hint--1.json').write_text(body, encoding='utf-8')
+    monkeypatch.setenv('TOOLFRAME_RECORDS', str(tmp_path))
+    assert engine.find_live_record('dispatch-hint') is None
+    (tmp_path / 'a' / 't2-guard-opencode-dispatch-hint--1.json').write_text(body, encoding='utf-8')
+    assert engine.find_live_record('dispatch-hint') == 't2-guard-opencode-dispatch-hint--1.json'

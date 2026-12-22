@@ -395,6 +395,7 @@ def test_a_row_whose_acceptance_check_s_record_is_marked_not_live_fails(tmp_path
 
 @pytest.mark.parametrize('cited', ['t2-guard-opencode-final-block-advice--1-mutation.json',
                                    't2-guard-opencode-final-block-advice.txt',
+                                   'fx-guard-opencode-final-block-advice--1.json',
                                    'fx/t2-guard-opencode-final-block-advice--1.json'])
 def test_a_row_whose_acceptance_check_s_record_is_not_a_live_record_file_name_fails(tmp_path, cited):
     fixture = with_session_rows(Fixture(tmp_path))
@@ -402,9 +403,23 @@ def test_a_row_whose_acceptance_check_s_record_is_not_a_live_record_file_name_fa
     fails_with(fixture, live_records(tmp_path, *CHECKS), 'beta/final_block_gate-stop', 'acceptance_check')
 
 
-def test_a_cited_live_record_file_name_passes_when_the_records_folder_does_not_hold_it(tmp_path):
+def test_a_cited_live_record_the_records_folder_does_not_hold_fails(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path))
+    fails_with(fixture, live_records(tmp_path, 'anchor-reinjection', 'ruff-after-write'),
+               'beta/final_block_gate-stop', 'acceptance_check')
+
+
+def test_a_cited_live_record_whose_observed_differs_from_its_expected_fails(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path))
+    records = live_records(tmp_path, *CHECKS)
+    path = records / 'fx' / 't2-guard-opencode-final-block-advice--1.json'
+    path.write_text(json.dumps({'live': True, 'expected': 'allow', 'observed': 'deny'}), encoding='utf-8')
+    fails_with(fixture, records, 'beta/final_block_gate-stop', 'acceptance_check')
+
+
+def test_a_cited_live_record_file_name_is_read_by_its_form_alone_with_no_records_folder(tmp_path):
     fixture = with_session_rows(Fixture(tmp_path)).write()
-    done = check(fixture.folder, tmp_path / 'empty-records')
+    done = check(fixture.folder)
     assert done.returncode == 0, done.stdout + done.stderr
 
 

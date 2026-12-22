@@ -39,19 +39,19 @@ second, comes on the opencode side from a child session of it, so the plugin's r
 A fixture root (a folder holding `parity_cases.json` and `plugins/`) is replayed from its cases instead: each case
 session's Claude Code payloads, each run directly by every matching entry's command and once through the plugin.
 
-Every listed entry for the call's event and type runs on each opencode call. A deciding entry's opencode decision is
-its own ending in the runner's log line for the call, matched by the call's id; decisions compare as deny or no
-opinion (`ask` reads as deny), and two denies compare by their channel too (exit 0 with a JSON deny, or exit 2). An
-`output` entry compares the context text: the direct side read by the event's rule, the opencode side from what the
-stand-in context captured (`reading.py`); the same text, or none on both sides, is equal, and a text that differs by
-one character is not. A `state` entry's own ending must be exit 0 with empty stdout on both sides (on the opencode
-side, exit 0 with no opinion, no reason and no context), and its record passes only when at least one deciding or
-output record of the same plugin was judged in the run and every such record passes. A failure on either side, a
-call with no log line, or a line that lacks an entry the plan lists for the call's event and type, fails the entry's
-record. Every difference must be one of `LISTED_ROWS`; a difference not listed fails, and so does a listed row that no
-longer differs. A record of an entry with a named acceptance check cites it as `acceptance_check`: `{"name", "record"}`,
-the record being the file name of the check's live guard-cell record under `TOOLFRAME_RECORDS`, or null when none
-was found.
+Every listed entry for the call's event and type runs on each opencode call. A deciding entry's opencode decision is its
+own ending in the runner's log line for the call, matched by the call's id; decisions compare as deny or no opinion
+(`ask` reads as deny), and two denies compare by their channel too (exit 0 with a JSON deny, or exit 2). An `output`
+entry compares the context text: the direct side read by the event's rule, the opencode side from what the stand-in
+context captured (`reading.py`); the same text, or none on both sides, is equal, and a text that differs by one
+character is not. A `state` entry's own ending must be exit 0 with empty stdout on both sides (on the opencode side,
+exit 0 with no opinion, no reason and no context), and it is judged through the deciding and output entries of its
+fixture (the corpus that drives it) judged in the run: its record passes only when every such record passes, and, for an
+entry whose fixture has none, only when its named acceptance check cites a live record. A failure on either side, a call
+with no log line, or a line that lacks an entry the plan lists for the call's event and type, fails the entry's record.
+Every difference must be one of `LISTED_ROWS`; a difference not listed fails, and so does a listed row that no longer
+differs. A record of an entry with a named acceptance check cites it as `acceptance_check`: `{"name", "record"}`, the
+record being the file name of the check's live guard-cell record under `TOOLFRAME_RECORDS`, or null when none was found.
 
 The adapter's enforcing layer is compared too, on every replayed call: for a PreToolUse call the runner's log line must
 decide deny exactly when one of its endings is a deny, an ask or a failure, or its refusals are not empty; the plugin's
@@ -73,8 +73,10 @@ craft-collection commit, the plugin's version and hooks digest, the opencode ver
 version label), the adapter digest, the counts, the listed rows, the seconds the entry's calls took, its parity
 classes, its acceptance check, the run's id, and the verdict; a failing record also holds its problems. It exits 0
 only when every record passes. `--write`, on a passing run of the default selection, also writes the records to
-`<adapter>/allowed/parity/` and their rows to `<adapter>/allowed/opencode.toml`. `--entry` replays only the named
-entries' calls, under a list of their rows alone, and writes nothing to the adapter.
+`<adapter>/allowed/parity/` and their rows to `<adapter>/allowed/opencode.toml`. `--entry` writes records for the named
+entries only; every other entry their corpora drive runs beside them, listed and judged in the run with no record of
+its own, so an entry replayed alone meets the list and plugin state of a whole run. It writes nothing to the
+adapter. Each run reuses a cached record unless `--no-cache` is given.
 """
 
 from __future__ import annotations

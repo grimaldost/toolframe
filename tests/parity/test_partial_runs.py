@@ -19,14 +19,14 @@ PLUGINS = ('engineering-discipline', 'session-workflow')
 
 
 def test_a_result_entry_replayed_alone_is_judged_through_its_fixture_s_decisions(craft, tmp_path):
-    result = run_parity(craft, BRIDGE, tmp_path / 'out', '--no-cache', '--entry', 'session-workflow/series_guard-post')
+    result = run_parity(craft, BRIDGE, tmp_path / 'out', '--entry', 'session-workflow/series_guard-post')
     assert result['code'] == 0, result['stdout'][-3000:]
     assert sorted(result['records']) == ['session-workflow--series_guard-post.json']
     assert result['records']['session-workflow--series_guard-post.json']['verdict'] == 'pass'
 
 
 def test_a_result_entry_whose_fixture_decisions_fail_fails(craft, tmp_path):
-    result = run_parity_patched(DENY_ALL, craft, BRIDGE, tmp_path / 'out', '--no-cache',
+    result = run_parity_patched(DENY_ALL, craft, BRIDGE, tmp_path / 'out',
                                 '--entry', 'session-workflow/series_guard-post')
     assert result['code'] != 0, result['stdout'][-3000:]
     post = result['records']['session-workflow--series_guard-post.json']

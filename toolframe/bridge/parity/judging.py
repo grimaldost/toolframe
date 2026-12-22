@@ -4,8 +4,9 @@ Every difference of a deciding entry must be one of the listed rows (the two-dia
 is not known), matched by its command, the tool Claude Code read it in, and its direction; a difference not listed
 fails, and so does a listed row that no longer differs. An entry with no decision passes a call when both sides give
 the same output (`none` or the same `context:<text>`) for an `output` entry, or both end clean for a `state` entry;
-and its record passes only when at least one record of the same plugin that decides or outputs was judged in the run
-and every such record passes, since a state shows only in those later decisions and outputs.
+and a `state` entry is judged through the deciding and output entries of its fixture (its corpus) judged in the run,
+since a state shows only in those later decisions and outputs, or, when its fixture has none, through its named
+acceptance check.
 """
 
 from __future__ import annotations
@@ -69,7 +70,8 @@ def _equal_value(value: str) -> bool:
 
 
 def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict], pinned: dict | None,
-          pre_passed: bool | None, classes: tuple[str, ...] | None = None) -> dict:
+          pre_passed: bool | None, classes: tuple[str, ...] | None = None,
+          acceptance: tuple[str, str | None] | None = None) -> dict:
     """The counts, listed rows, verdict and problems of one entry's record.
 
     `calls` holds one `{command, tool, direct, opencode, direct_exit, opencode_exit}` per replayed call. For a deciding
@@ -77,8 +79,10 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
     entry `none`, `context:<text>` or `failure`. The opencode side is `missing` when its log line is absent or lacks a
     listed entry (with the details in `note`). `tool` is the tool Claude Code read the call in, and the exits are each
     side's exit code, which tell a deny's channel (exit 0 with a JSON deny, or exit 2). `pre_passed` is whether the
-    deciding and output records of the entry's plugin judged in the same run all passed, and None when none was
-    judged. `classes` defaults to `decision` for an entry whose id ends in `-pre` and `state` otherwise."""
+    deciding and output entries of the entry's fixture (its corpus) judged in the run all passed, and None when none
+    was judged. A `state` entry is judged through them; one whose fixture has none is judged through its named
+    acceptance check, `acceptance` (the check's name and its live record's file name, or None for the record), and
+    fails without one. `classes` defaults to `decision` for an entry whose id ends in `-pre` and `state` otherwise."""
     if classes is None:
         classes = ('decision',) if entry.endswith('-pre') else ('state',)
     deciding = 'decision' in classes
@@ -130,12 +134,16 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
             problems.append(f'listed row {label(row)} ({row["direction"]}) no longer differs')
     if counts['calls'] == 0:
         problems.append('no call was replayed for this entry')
-    if classes == ('state',) and pre_passed is None:
-        problems.append('no PreToolUse record of the plugin judged this entry\'s state in this run, nor an output '
-                        'record, and that state shows only in those decisions and outputs')
-    elif classes == ('state',) and not pre_passed:
-        problems.append('a PreToolUse record of the same plugin did not pass, or an output record of it, and this '
-                        'entry\'s state shows only in those decisions and outputs')
+    if 'state' in classes and pre_passed is None:
+        if acceptance is None:
+            problems.append('no PreToolUse record of the plugin judged this entry\'s state in this run, nor an output '
+                            'record of its fixture, and the entry names no acceptance check to judge it through')
+        elif not acceptance[1]:
+            problems.append(f'no deciding or output entry of its fixture judged this entry\'s state in the run, and '
+                            f'its acceptance check {acceptance[0]} cites no live record')
+    elif 'state' in classes and not pre_passed:
+        problems.append('a PreToolUse record of its fixture did not pass, or an output record of it, and this entry\'s '
+                        'state shows only in those decisions and outputs')
     if pinned is not None and dict(pinned) != counts:
         problems.append(f'the counts {counts} differ from the first passing run\'s {dict(pinned)}')
     return {'counts': counts, 'listed_rows': [{k: row[k] for k in ('command', 'direction', 'reason')} for row in rows],

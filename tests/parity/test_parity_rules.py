@@ -444,3 +444,42 @@ def test_the_first_wave_targets_are_phase_one_s_five_entries_and_their_types():
         'session-workflow/owner_acts_gate-pre': ['shell', 'file.modify'],
         'session-workflow/owner_acts_gate-prompt': [],
     }
+
+
+# ---- a state entry judged through its fixture, or through its named acceptance check
+
+
+def test_a_state_entry_with_no_peer_in_its_fixture_passes_through_its_acceptance_check_s_live_record():
+    calls = [pre_call('x', 'clean', 'clean')]
+    result = parity.judge('engineering-discipline/ruff_format-post-tool-batch', calls, {}, listed_rows=[],
+                          pinned=None, pre_passed=None, classes=('state',),
+                          acceptance=('ruff-after-write', 't2-guard-opencode-ruff-after-write--1.json'))
+    assert result['verdict'] == 'pass', result['problems']
+
+
+def test_a_state_entry_with_no_peer_in_its_fixture_fails_when_its_acceptance_check_cites_no_live_record():
+    calls = [pre_call('x', 'clean', 'clean')]
+    result = parity.judge('engineering-discipline/ruff_format-post-tool-batch', calls, {}, listed_rows=[],
+                          pinned=None, pre_passed=None, classes=('state',), acceptance=('ruff-after-write', None))
+    assert result['verdict'] == 'fail'
+    assert any('ruff-after-write' in problem for problem in result['problems']), result['problems']
+
+
+def test_an_output_and_state_entry_fails_when_a_peer_of_its_fixture_fails():
+    calls = [pre_call('x', 'none', 'none')]
+    result = parity.judge('session-workflow/anchor_inject-post', calls, {}, listed_rows=[], pinned=None,
+                          pre_passed=False, classes=('output', 'state'))
+    assert result['verdict'] == 'fail'
+    assert any('did not pass' in problem for problem in result['problems']), result['problems']
+
+
+def test_a_state_entry_s_peers_are_the_deciding_and_output_entries_of_its_own_corpus_judged_in_the_run():
+    from toolframe.bridge.parity import drivers, engine
+    judged = {'session-workflow/owner_acts_gate-pre': 'fail', 'session-workflow/series_guard-pre': 'pass'}
+    peers = engine.state_peers('session-workflow/series_guard-post', drivers.CORPORA, {'series', 'owner'}, judged,
+                               parity.ENTRIES)
+    assert peers == ['pass']
+    assert engine.state_peers('session-workflow/series_guard-post', drivers.CORPORA, {'owner'}, judged,
+                              parity.ENTRIES) == []
+    assert engine.state_peers('engineering-discipline/ruff_format-post-tool-batch', drivers.CORPORA, {'ruff', 'uv'},
+                              {'engineering-discipline/uv_enforce-pre': 'pass'}, parity.ENTRIES) == []
