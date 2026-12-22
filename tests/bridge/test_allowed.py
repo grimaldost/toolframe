@@ -24,9 +24,12 @@ ADAPTER = ['runner.py', 'bridge_plan.py', 'datafolder.py', 'entries.py', 'payloa
 CRAFT = 'a' * 40
 
 
-def check(folder: Path) -> subprocess.CompletedProcess:
+def check(folder: Path, records: Path | None = None) -> subprocess.CompletedProcess:
+    env = {key: value for key, value in os.environ.items() if key != 'TOOLFRAME_RECORDS'}
+    if records is not None:
+        env['TOOLFRAME_RECORDS'] = str(records)
     return subprocess.run([python(), '-I', str(folder / 'allowed.py'), '--check'], capture_output=True, text=True,
-                          encoding='utf-8', timeout=60)
+                          encoding='utf-8', timeout=60, env=env)
 
 
 def table_row(version: str = '2.2.5') -> dict:
@@ -43,7 +46,10 @@ def record(row: dict, adapter_digest: str, **changes) -> dict:
             'counts': {'calls': 10, 'equal': 9, 'listed': 1, 'skip_file_tool': 0, 'skip_unreadable': 0,
                        'skip_no_session': 0, 'skip_background': 0, 'skip_foreign_tool': 0},
             'listed_rows': [{'command': 'x', 'direction': 'opencode denies', 'reason': 'two dialects'}],
-            'elapsed_s': 1.5, 'verdict': 'pass'}
+            'elapsed_s': 1.5, 'parity_classes': list(row['parity_classes']), 'verdict': 'pass'}
+    if row.get('acceptance_check'):
+        data['acceptance_check'] = {'name': row['acceptance_check'],
+                                    'record': f't2-guard-opencode-{row["acceptance_check"]}--1.json'}
     data.update(changes)
     return data
 
@@ -52,7 +58,8 @@ def row(plugin: str, entry: str, digest: str) -> dict:
     return {'entry': f'{plugin}/{entry}-pre', 'plugin': plugin, 'plugin_version': '1.0.0', 'hooks_digest': digest,
             'event': 'PreToolUse', 'matcher': 'Bash|PowerShell', 'command': 'uv',
             'args': ['run', '--no-project', '--', 'python', '${CLAUDE_PLUGIN_ROOT}/hooks/' + entry + '.py'],
-            'types': ['shell'], 'parity_record': f'{plugin}--{entry}-pre.json'}
+            'types': ['shell'], 'parity_record': f'{plugin}--{entry}-pre.json', 'parity_classes': ['decision'],
+            'marks_session': False}
 
 
 class Fixture:
@@ -169,7 +176,7 @@ def test_a_record_missing_a_fixed_field_fails(tmp_path):
 def prompt_row(plugin: str, entry: str, digest: str) -> dict:
     data = row(plugin, entry, digest)
     data.update(entry=f'{plugin}/{entry}-prompt', event='UserPromptSubmit', matcher='', types=[],
-                parity_record=f'{plugin}--{entry}-prompt.json')
+                parity_record=f'{plugin}--{entry}-prompt.json', parity_classes=['state'], marks_session=True)
     return data
 
 
@@ -294,3 +301,184 @@ def test_a_crlf_copy_of_the_adapter_files_keeps_the_digest(tmp_path):
         path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
     done = check(fixture.folder)
     assert done.returncode == 0, done.stdout
+
+
+# ---- the parity classes, the acceptance check and the session mark
+
+
+def event_row(plugin: str, entry: str, digest: str, event: str, suffix: str, classes: list[str],
+              check_name: str | None = None) -> dict:
+    data = row(plugin, entry, digest)
+    data.update(entry=f'{plugin}/{entry}-{suffix}', event=event, matcher='', types=[],
+                parity_record=f'{plugin}--{entry}-{suffix}.json', parity_classes=classes)
+    if check_name:
+        data['acceptance_check'] = check_name
+    return data
+
+
+def live_records(tmp_path: Path, *names: str) -> Path:
+    records = tmp_path / 'records'
+    for name in names:
+        path = records / 'fx' / f't2-guard-opencode-{name}--1.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'live': True, 'expected': 'allow', 'observed': 'allow'}), encoding='utf-8')
+    return records
+
+
+def with_session_rows(fixture: Fixture) -> Fixture:
+    for extra in (event_row('beta', 'anchor_inject', '2' * 64, 'SessionStart', 'session-start', ['output'],
+                            'anchor-reinjection'),
+                  event_row('beta', 'final_block_gate', '2' * 64, 'Stop', 'stop', ['output'], 'final-block-advice'),
+                  event_row('alpha', 'ruff_format', '1' * 64, 'PostToolBatch', 'post-tool-batch', ['state'],
+                            'ruff-after-write')):
+        fixture.rows.append(extra)
+        fixture.records[extra['parity_record']] = record(extra, fixture.digest)
+    return fixture
+
+
+CHECKS = ('anchor-reinjection', 'final-block-advice', 'ruff-after-write')
+
+
+def test_rows_of_session_start_stop_and_batch_with_no_types_and_their_checks_pass(tmp_path):
+    fixture = with_session_rows(with_prompt_row(Fixture(tmp_path))).write()
+    done = check(fixture.folder, live_records(tmp_path, *CHECKS))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert 'ok: 6 rows' in done.stdout
+
+
+@pytest.mark.parametrize('suffix', ['session-start', 'stop', 'post-tool-batch'])
+def test_a_session_start_stop_or_batch_row_with_types_fails(tmp_path, suffix):
+    fixture = with_session_rows(Fixture(tmp_path))
+    target = next(r for r in fixture.rows if r['entry'].endswith('-' + suffix))
+    target['types'] = ['shell']
+    fails_with(fixture, live_records(tmp_path, *CHECKS), target['entry'], 'types')
+
+
+def fails_with(fixture: Fixture, records: Path | None, *needles: str) -> str:
+    done = check(fixture.write().folder, records)
+    assert done.returncode != 0, done.stdout
+    for needle in needles:
+        assert needle in done.stdout, (needle, done.stdout)
+    return done.stdout
+
+
+def test_a_row_without_parity_classes_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    del fixture.rows[0]['parity_classes']
+    fails_with(fixture, None, 'alpha/uv_enforce-pre', 'parity_classes')
+
+
+@pytest.mark.parametrize('classes', [[], ['verdict'], ['state', 'output'], ['decision', 'decision'], 'decision'])
+def test_a_row_whose_classes_are_not_drawn_from_the_three_in_order_fails(tmp_path, classes):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['parity_classes'] = classes
+    fixture.records['alpha--uv_enforce-pre.json']['parity_classes'] = classes
+    fails_with(fixture, None, 'alpha/uv_enforce-pre', 'parity_classes')
+
+
+def test_a_row_whose_classes_differ_from_its_record_s_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.records['alpha--uv_enforce-pre.json']['parity_classes'] = ['output']
+    fails_with(fixture, None, 'alpha/uv_enforce-pre', 'parity_classes')
+
+
+def test_a_record_without_parity_classes_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    del fixture.records['alpha--uv_enforce-pre.json']['parity_classes']
+    fails_with(fixture, None, 'alpha/uv_enforce-pre', 'parity_classes')
+
+
+def test_a_row_whose_acceptance_check_s_record_names_no_live_record_fails(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path))
+    fixture.records['beta--final_block_gate-stop.json']['acceptance_check']['record'] = None
+    fails_with(fixture, live_records(tmp_path, *CHECKS), 'beta/final_block_gate-stop', 'acceptance_check')
+
+
+def test_a_row_whose_acceptance_check_s_record_is_marked_not_live_fails(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path))
+    records = live_records(tmp_path, *CHECKS)
+    path = records / 'fx' / 't2-guard-opencode-final-block-advice--1.json'
+    path.write_text(json.dumps({'live': False}), encoding='utf-8')
+    fails_with(fixture, records, 'beta/final_block_gate-stop', 'acceptance_check')
+
+
+@pytest.mark.parametrize('cited', ['t2-guard-opencode-final-block-advice--1-mutation.json',
+                                   't2-guard-opencode-final-block-advice.txt',
+                                   'fx-guard-opencode-final-block-advice--1.json',
+                                   'fx/t2-guard-opencode-final-block-advice--1.json'])
+def test_a_row_whose_acceptance_check_s_record_is_not_a_live_record_file_name_fails(tmp_path, cited):
+    fixture = with_session_rows(Fixture(tmp_path))
+    fixture.records['beta--final_block_gate-stop.json']['acceptance_check']['record'] = cited
+    fails_with(fixture, live_records(tmp_path, *CHECKS), 'beta/final_block_gate-stop', 'acceptance_check')
+
+
+def test_a_cited_live_record_the_records_folder_does_not_hold_fails(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path))
+    fails_with(fixture, live_records(tmp_path, 'anchor-reinjection', 'ruff-after-write'),
+               'beta/final_block_gate-stop', 'acceptance_check')
+
+
+def test_a_cited_live_record_whose_observed_differs_from_its_expected_fails(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path))
+    records = live_records(tmp_path, *CHECKS)
+    path = records / 'fx' / 't2-guard-opencode-final-block-advice--1.json'
+    path.write_text(json.dumps({'live': True, 'expected': 'allow', 'observed': 'deny'}), encoding='utf-8')
+    fails_with(fixture, records, 'beta/final_block_gate-stop', 'acceptance_check')
+
+
+def test_a_cited_live_record_with_an_observed_decision_and_no_expected_one_passes(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path)).write()
+    records = live_records(tmp_path, *CHECKS)
+    path = records / 'fx' / 't2-guard-opencode-final-block-advice--1.json'
+    path.write_text(json.dumps({'probe_id': 't2-guard-opencode-final-block-advice', 'verdict': 'pass',
+                                'observed': 'allow'}), encoding='utf-8')
+    done = check(fixture.folder, records)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_cited_live_record_file_name_is_read_by_its_form_alone_with_no_records_folder(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path)).write()
+    done = check(fixture.folder)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_a_record_whose_acceptance_check_names_another_check_fails(tmp_path):
+    fixture = with_session_rows(Fixture(tmp_path))
+    fixture.records['beta--final_block_gate-stop.json']['acceptance_check'] = {
+        'name': 'dispatch-hint', 'record': 't2-guard-opencode-dispatch-hint--1.json'}
+    fails_with(fixture, live_records(tmp_path, *CHECKS, 'dispatch-hint'), 'beta/final_block_gate-stop',
+               'acceptance_check')
+
+
+def test_a_record_with_an_acceptance_check_its_row_does_not_name_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.records['alpha--uv_enforce-pre.json']['acceptance_check'] = {
+        'name': 'x', 'record': 't2-guard-opencode-x--1.json'}
+    fails_with(fixture, live_records(tmp_path, 'x'), 'alpha/uv_enforce-pre', 'acceptance_check')
+
+
+@pytest.mark.parametrize('value', ['yes', 1, None])
+def test_a_row_whose_marks_session_is_not_a_boolean_fails(tmp_path, value):
+    fixture = Fixture(tmp_path)
+    if value is None:
+        del fixture.rows[0]['marks_session']
+    else:
+        fixture.rows[0]['marks_session'] = value
+    fails_with(fixture, None, 'alpha/uv_enforce-pre', 'marks_session')
+
+
+def test_a_tool_row_that_marks_the_session_fails(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['marks_session'] = True
+    fails_with(fixture, None, 'alpha/uv_enforce-pre', 'marks_session')
+
+
+def test_records_that_mix_cache_hits_from_an_earlier_candidate_with_fresh_runs_pass(tmp_path):
+    fixture = with_prompt_row(Fixture(tmp_path))
+    hit = fixture.records['alpha--uv_enforce-pre.json']
+    hit['run_id'] = 'run-now'
+    hit['cached_from'] = {'record': 'alpha--uv_enforce-pre.json', 'run': 'run-earlier'}
+    for name in ('beta--series_guard-pre.json', 'beta--owner_acts_gate-prompt.json'):
+        fixture.records[name]['run_id'] = 'run-now'
+    done = check(fixture.write().folder)
+    assert done.returncode == 0, done.stdout + done.stderr

@@ -39,9 +39,20 @@ def test_a_payload_with_no_string_session_id_is_skipped_as_no_session(session):
     assert parity.classify(raw(data)) == 'skip_no_session'
 
 
-@pytest.mark.parametrize('tool', ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
-def test_a_call_to_a_file_tool_is_skipped_as_a_file_tool(tool):
+@pytest.mark.parametrize('tool', ['Edit', 'Write', 'MultiEdit'])
+def test_a_call_to_a_file_tool_the_type_table_does_not_type_is_skipped_as_a_file_tool(tool):
     assert parity.classify(raw(pre(tool))) == 'skip_file_tool'
+
+
+@pytest.mark.parametrize(('tool', 'typed'), [('Write', 'write'), ('Edit', 'edit'), ('MultiEdit', 'patch')])
+def test_a_call_to_a_file_tool_the_type_table_types_is_replayed(tool, typed):
+    assert parity.classify(raw(pre(tool)), typed={typed}) == 'replay'
+    assert parity.classify(raw(pre(tool)), typed={'shell'}) == 'skip_file_tool'
+
+
+@pytest.mark.parametrize('typed', [set(), {'write', 'edit', 'patch'}])
+def test_a_notebook_edit_is_skipped_in_its_own_class(typed):
+    assert parity.classify(raw(pre('NotebookEdit')), typed=typed) == 'skip_notebook'
 
 
 @pytest.mark.parametrize('tool', ['shell', 'bash', 'Read', 'mcp__x__y', 7])
@@ -64,7 +75,23 @@ def test_shell_calls_their_results_and_prompts_are_replayed(data):
     assert parity.classify(raw(data)) == 'replay'
 
 
-@pytest.mark.parametrize('event', [None, 'Stop', 'SessionStart'])
+def test_a_session_start_with_the_clear_source_is_skipped_in_its_own_class():
+    data = {'session_id': SESSION, 'hook_event_name': 'SessionStart', 'cwd': 'C:/w', 'source': 'clear'}
+    assert parity.classify(raw(data)) == 'skip_clear'
+
+
+@pytest.mark.parametrize('data', [
+    {'session_id': SESSION, 'hook_event_name': 'SessionStart', 'cwd': 'C:/w', 'source': 'startup'},
+    {'session_id': SESSION, 'hook_event_name': 'SessionStart', 'cwd': 'C:/w', 'source': 'resume'},
+    {'session_id': SESSION, 'hook_event_name': 'SessionStart', 'cwd': 'C:/w', 'source': 'compact'},
+    {'session_id': SESSION, 'hook_event_name': 'Stop', 'cwd': 'C:/w', 'last_assistant_message': 'done'},
+    {'session_id': SESSION, 'hook_event_name': 'PostToolBatch', 'cwd': 'C:/w', 'tool_calls': []},
+])
+def test_the_session_events_the_entries_use_are_replayed(data):
+    assert parity.classify(raw(data)) == 'replay'
+
+
+@pytest.mark.parametrize('event', [None, 'SubagentStop', 'PreCompact', 'SessionEnd'])
 def test_a_call_of_no_replayed_event_is_in_no_class_and_named_unhandled(event):
     data = pre()
     if event is None:
@@ -211,7 +238,8 @@ def test_equal_decisions_pass_and_are_counted():
     result = judge(calls, skips={'skip_unreadable': 3})
     assert result['verdict'] == 'pass', result['problems']
     assert result['counts'] == {'calls': 3, 'equal': 2, 'listed': 1, 'skip_file_tool': 0, 'skip_unreadable': 3,
-                                'skip_no_session': 0, 'skip_background': 0, 'skip_foreign_tool': 0}
+                                'skip_no_session': 0, 'skip_background': 0, 'skip_foreign_tool': 0,
+                                'skip_notebook': 0, 'skip_clear': 0}
     assert result['listed_rows'] == [{k: ROW[k] for k in ('command', 'direction', 'reason')}]
 
 
@@ -407,11 +435,51 @@ def test_every_listed_row_names_a_listed_entry_a_tool_a_direction_and_a_reason()
         assert row['reason'].strip() and row['reason'].isascii(), row
 
 
-def test_the_targets_are_the_five_entries_and_their_types():
-    assert parity.TARGETS == {
+def test_the_first_wave_targets_are_phase_one_s_five_entries_and_their_types():
+    first = {entry: types for entry, types in parity.TARGETS.items() if parity.ENTRIES[entry].wave == 1}
+    assert first == {
         'engineering-discipline/uv_enforce-pre': ['shell'],
         'session-workflow/series_guard-pre': ['shell'],
         'session-workflow/series_guard-post': ['shell'],
-        'session-workflow/owner_acts_gate-pre': ['shell'],
+        'session-workflow/owner_acts_gate-pre': ['shell', 'file.modify'],
         'session-workflow/owner_acts_gate-prompt': [],
     }
+
+
+# ---- a state entry judged through its fixture, or through its named acceptance check
+
+
+def test_a_state_entry_with_no_peer_in_its_fixture_passes_through_its_acceptance_check_s_live_record():
+    calls = [pre_call('x', 'clean', 'clean')]
+    result = parity.judge('engineering-discipline/ruff_format-post-tool-batch', calls, {}, listed_rows=[],
+                          pinned=None, pre_passed=None, classes=('state',),
+                          acceptance=('ruff-after-write', 't2-guard-opencode-ruff-after-write--1.json'))
+    assert result['verdict'] == 'pass', result['problems']
+
+
+def test_a_state_entry_with_no_peer_in_its_fixture_fails_when_its_acceptance_check_cites_no_live_record():
+    calls = [pre_call('x', 'clean', 'clean')]
+    result = parity.judge('engineering-discipline/ruff_format-post-tool-batch', calls, {}, listed_rows=[],
+                          pinned=None, pre_passed=None, classes=('state',), acceptance=('ruff-after-write', None))
+    assert result['verdict'] == 'fail'
+    assert any('ruff-after-write' in problem for problem in result['problems']), result['problems']
+
+
+def test_an_output_and_state_entry_fails_when_a_peer_of_its_fixture_fails():
+    calls = [pre_call('x', 'none', 'none')]
+    result = parity.judge('session-workflow/anchor_inject-post', calls, {}, listed_rows=[], pinned=None,
+                          pre_passed=False, classes=('output', 'state'))
+    assert result['verdict'] == 'fail'
+    assert any('did not pass' in problem for problem in result['problems']), result['problems']
+
+
+def test_a_state_entry_s_peers_are_the_deciding_and_output_entries_of_its_own_corpus_judged_in_the_run():
+    from toolframe.bridge.parity import drivers, engine
+    judged = {'session-workflow/owner_acts_gate-pre': 'fail', 'session-workflow/series_guard-pre': 'pass'}
+    peers = engine.state_peers('session-workflow/series_guard-post', drivers.CORPORA, {'series', 'owner'}, judged,
+                               parity.ENTRIES)
+    assert peers == ['pass']
+    assert engine.state_peers('session-workflow/series_guard-post', drivers.CORPORA, {'owner'}, judged,
+                              parity.ENTRIES) == []
+    assert engine.state_peers('engineering-discipline/ruff_format-post-tool-batch', drivers.CORPORA, {'ruff', 'uv'},
+                              {'engineering-discipline/uv_enforce-pre': 'pass'}, parity.ENTRIES) == []
