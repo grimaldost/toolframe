@@ -18,6 +18,9 @@ printed) and a scratch list naming every entry of that root. Each check writes o
 - `stop-context`: a Stop entry handing on `additionalContext` once: the turn continues as a block does, and the next
   idle says `stop_hook_active`.
 - `stop-bound`: a Stop entry asking to continue at every idle: at most 3 continuations.
+- `auto-compact`: one `opencode run` whose configuration compacts automatically by threshold (a small model context
+  limit): the compaction marker in the first request after the compaction, though opencode fires that request's
+  `context` hook before the bus delivers `session.compaction.ended`.
 
 Before and after the whole run the owner's four real opencode folders are read and compared, with the shared-memory
 file's exception for the owner's capture runs.
@@ -386,7 +389,33 @@ def stop_bound_home(written: list[Path]) -> None:
                     'dropped_lines': len(dropped)})
 
 
-CHECKS = {'session': session_home, 'stop-context': stop_context_home, 'stop-bound': stop_bound_home}
+def auto_compact_home(written: list[Path]) -> None:
+    script = {'main': [{'tool': 'shell', 'args': {'command': 'echo ev-auto-1'}}, {'text': 'auto-done'}],
+              'after': [{'tool': 'shell', 'args': {'command': 'echo ev-after-1'}}, {'text': 'after-done'},
+                        {'text': 'spare-1'}]}
+    home = open_home('auto-compact', script, '', after='after')
+    home.config['compaction'] = {'auto': True, 'buffer': '50%'}
+    home.config['providers']['stub']['models']['stub-model'] = {'name': 'Stub Model',
+                                                                'limit': {'context': 6000, 'output': 512}}
+    measure.write_config(home)
+    run = measure.run(home, 'run', f'{MAIN} Run the scripted tool calls.')
+    log = live.finish(home)
+    keep_markers(home)
+    compact = [e for e in of_kind(markers(home), 'start') if e['payload'].get('source') == 'compact']
+    marker = compact[0]['marker'] if compact else None
+    first_after = at_step(log, 'after', 0)
+    places = measure.where(first_after or {}, marker or '-')
+    ok = bool(marker) and bool(places)
+    check(written, 'live-session-start-auto-compact', home, log, ok=ok, invocation=run['argv'],
+          command='one opencode run with compaction auto, buffer 50%, a model context of 6000 tokens',
+          expected={'marker_in_first_request_after_compaction': True},
+          observed={'marker': marker, 'places': places,
+                    'steps': [(e.get('conversation'), e.get('step_index')) for e in measure.agent_requests(log)],
+                    'starts': [e['payload'].get('source') for e in of_kind(markers(home), 'start')]})
+
+
+CHECKS = {'session': session_home, 'stop-context': stop_context_home, 'stop-bound': stop_bound_home,
+          'auto-compact': auto_compact_home}
 
 
 def main(argv: list[str]) -> int:

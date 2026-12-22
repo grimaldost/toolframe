@@ -314,7 +314,8 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   plus 5 s. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model context limit) was
   measured to publish that event with the reason `auto`, so it starts the same run. The matcher names sources and an empty matcher takes every source. The payload's `cwd` is the agent's
   folder and `toolframe.start_folder` the session's own folder. No subagent session gets a SessionStart.
-- The session route: each SessionStart context is put as the session's instruction entry of its hook entry. Put
+- The session route: each SessionStart context is put as the session's instruction entry of its hook entry, inside
+  the prompt hook that runs it (for `compact`, before the awaiting `context` hook returns). Put
   before the session's first request, it lands in that request's system prompt; later it arrives as a
   `<system-update>` user message, and after a compaction in the checkpoint message. It persists across processes.
   opencode 2.2.5 refuses an instruction key that does not match `^[a-z0-9][a-z0-9._-]*$` (measured), so the key
@@ -349,12 +350,13 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
 
 Written losses of the session events:
 
-- `clear` has no counterpart in opencode: no SessionStart runs with that source.
-- A context withdrawn by an empty put stays in the system prompt of the session's later requests; opencode tells the
-  model in an update message that the value under the key changed (measured). A SessionStart context therefore stays
-  until the session ends, and so does the last context of each PostToolUse entry.
-- A PostToolUse context equal to the one its entry put last may not be announced again; whether opencode announces
-  a put of an unchanged value is unmeasured.
+- SessionStart's `clear` source is a written loss: opencode has no counterpart, so no SessionStart runs with it.
+- An empty SessionStart context after a non-empty one was measured: the plugin puts the empty value, opencode tells
+  the model in an update message that the value under the key changed, and the earlier text stays in the system
+  prompt of the session's later requests, so a withdrawn SessionStart context stays until the session ends (a
+  written loss). The last context of each PostToolUse entry stays the same way.
+- A PostToolUse context equal to the one its entry put last is not announced again: opencode does not re-announce
+  an unchanged instruction value (measured in the probe round).
 - A Stop context, unlike Claude Code's, continues the turn as a block does.
 - A step whose calls ran inside Code Mode's `execute` tool is unmeasured: its inner calls may not reach the batch.
 - The origin list is a reading of "the session's next prompt hook": an entry sent and never delivered is dropped at
