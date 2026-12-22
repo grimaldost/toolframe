@@ -40,6 +40,9 @@ CREDENTIALS = ('none', 'token', 'owner')
 BOUNDARY = 'same-user'
 DEFAULT_MODEL = 'stub-model'
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
+# The price (USD per million input and output tokens) of an unpriced model in the test profile, whose only upstream
+# is the loopback stub: nothing can be spent, and a positive price keeps a ceiling of 0 refusing the first request.
+TEST_STUB_PRICE = (0.01, 0.01)
 COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay')
 PROFILE_KEYS = {
     'test': COMMON_KEYS + ('test_roots',),
@@ -197,6 +200,8 @@ def _relay(raw: dict, base: Path, profile: str) -> Relay:
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
         raise Refused('the policy field relay.max_output_tokens is not a positive integer')
     prices = _prices(table.get('prices', {}))
+    if not none and model not in prices and profile == 'test':
+        prices[model] = TEST_STUB_PRICE
     if not none and model not in prices:
         raise Refused(f'the relay model {model!r} has no price in relay.prices; the relay refuses unpriced models')
     return Relay(

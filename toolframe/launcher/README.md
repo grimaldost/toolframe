@@ -88,7 +88,7 @@ adapter's README and in the section "What the launcher does not hold" below.
 
 The relay holds the provider key out of the model's environment and files (the configuration names only a per-run
 capability), forwards chat requests to the upstream, and refuses a request when the run's, the day's or the month's
-spend would pass its ceiling. A request for a model without a price in `[relay].prices` is refused. The relay writes
+spend would pass its ceiling. A request for a model without a price in `[relay].prices` is refused; a `real` policy whose relay model has no price is refused at start, and in `test`, whose only upstream is the loopback stub, an unpriced relay model is charged a fixed stub price (USD 0.01 per million tokens), so a ceiling of 0 still refuses. The relay writes
 the output cap (`max_output_tokens`) into each request and reserves its worst cost before forwarding it: the
 forwarded body's bytes counted as input tokens plus the capped output, at the model's prices. The answer settles the
 request at the larger of its reported cost and its token counts at the model's prices, else at the reservation. The

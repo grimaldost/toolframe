@@ -192,12 +192,21 @@ def test_an_unknown_relay_key_is_refused(tmp_path):
                                        'plugin_roots': roots(tmp_path)}, {'reserve': 0.1}), ENV)
 
 
-def test_an_upstream_whose_model_has_no_price_is_refused(tmp_path):
-    relay = {'upstream': 'http://127.0.0.1:9', 'endpoint': None, 'key_file': str(tmp_path / 'k')}
+def test_a_real_upstream_whose_model_has_no_price_is_refused(tmp_path):
+    relay = {'upstream': 'https://provider.example.invalid/api', 'key_file': str(tmp_path / 'outside' / 'k')}
     with pytest.raises(Refused, match='price'):
-        policy.load(write_policy(
-            tmp_path / 'policy.toml', {'profile': 'test', 'test_roots': [str(tmp_path / 'probes')],
-                                       'plugin_roots': roots(tmp_path)}, relay), ENV)
+        policy.load(real_policy(tmp_path, relay=relay), ENV)
+
+
+def test_an_unpriced_model_on_the_test_stub_takes_the_fixed_stub_price(tmp_path):
+    # The test profile reaches only the loopback stub, so nothing can be spent; a positive price keeps a ceiling of 0
+    # refusing the first request.
+    relay = {'upstream': 'http://127.0.0.1:9', 'endpoint': None, 'key_file': str(tmp_path / 'k')}
+    found = policy.load(write_policy(
+        tmp_path / 'policy.toml', {'profile': 'test', 'test_roots': [str(tmp_path / 'probes')],
+                                   'plugin_roots': roots(tmp_path)}, relay), ENV)
+    assert found.relay.prices == {policy.DEFAULT_MODEL: policy.TEST_STUB_PRICE}
+    assert all(price > 0 for price in policy.TEST_STUB_PRICE)
 
 
 def test_prices_and_the_output_cap_load(tmp_path):
