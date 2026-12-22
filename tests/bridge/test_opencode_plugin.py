@@ -254,7 +254,8 @@ def mark_file(data: Path, session: str) -> Path:
 
 
 class Home:
-    """A plugin home: plugin roots, a list, a data folder and an agent folder, and the plugin's options for them."""
+    """A plugin home: plugin roots, a list, a data folder and an agent folder, and the plugin's options for them, as a
+    session the launcher did not start has them (`helpers.off_launcher`)."""
 
     def __init__(self, folder: Path, roots: list[Path], rows: list[dict], **test_options) -> None:
         self.folder = folder
@@ -263,7 +264,8 @@ class Home:
         self.work.mkdir(parents=True, exist_ok=True)
         self.list = helpers.write_list(folder / 'list' / 'opencode.toml', rows)
         self.options = {'plugin_roots': [str(r) for r in roots], 'data_folder': str(self.data),
-                        'python': helpers.python(), 'allowed_list': str(self.list), **test_options}
+                        'python': helpers.python(), 'allowed_list': str(self.list),
+                        **helpers.off_launcher(test_options)}
 
     @property
     def options_file(self) -> Path:
@@ -707,7 +709,7 @@ def test_an_unknown_tool_passes_and_is_logged(home):
     (line,) = home.plugin_lines('unknown-tool')
     assert set(line) == LOG_KEYS
     assert (line['tool'], line['call_id'], line['native_session_id']) == ('my_plugin_tool', 'call_u', 'ses_root')
-    assert line['type'] is None and line['decision'] is None and line['test_options'] == {}
+    assert line['type'] is None and line['decision'] is None and line['test_options'] == {'test_no_launcher': True}
     assert home.runner_lines('pre') == []
 
 

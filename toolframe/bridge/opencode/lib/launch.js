@@ -8,7 +8,8 @@
 // digest-shaped option, or equals an option that is not digest-shaped, and a data folder that holds
 // `launch-token.json` names the same token; opencode started from the rendered home without the launcher has no
 // token in its environment and is refused, and so is one given the digest itself as its token. Without the option
-// the check is inactive and answers ok.
+// the setup is refused too, unless the entry carries `test_no_launcher: true`: a test session the launcher did not
+// start, which the log line of every call and `status` then name. A value other than `true` lifts nothing.
 //
 // `acceptsLaunchToken(options)` answers true only for a session whose token passes that check; the launcher's shell
 // inputs (`config_shell`, `env_shell`) reach the copied shell rule only then. `onShellCreate`, called first in
@@ -58,9 +59,16 @@ const tokenProblem = (options) => {
   return null;
 };
 
+const NO_TOKEN =
+  "the plugin entry carries no launch_token and no test_no_launcher: true, so the launcher did not start this " +
+  "session";
+
 // `{ok: true}` when the launch is sound, `{ok: false, reason: <string>}` on a problem.
 export const checkLaunch = (options) => {
-  if (!options || typeof options !== "object" || !("launch_token" in options)) return { ok: true };
+  if (!options || typeof options !== "object") return { ok: false, reason: NO_TOKEN };
+  if (!("launch_token" in options)) {
+    return options.test_no_launcher === true ? { ok: true } : { ok: false, reason: NO_TOKEN };
+  }
   const problem = tokenProblem(options);
   return problem === null ? { ok: true } : { ok: false, reason: problem };
 };

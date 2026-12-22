@@ -29,7 +29,7 @@ def plugin(tmp_path, *entries: dict, prompt: dict | None = None, name: str = 'ga
 
 def test_test_default_timeout_replaces_the_60_second_default_of_an_entry_with_none(tmp_path):
     root = plugin(tmp_path, standin('slow', '--sleep', '20'), standin('timed', '--sleep', '20', timeout=0.4))
-    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.3)
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.3, test_no_launcher=None)
     plan = bridge.plan()
     timeouts = {e['entry']: e['timeout_s'] for e in plan['entries']}
     assert timeouts == {'gates/slow-pre': 0.3, 'gates/timed-pre': 0.4}
@@ -42,7 +42,7 @@ def test_test_default_timeout_replaces_the_60_second_default_of_an_entry_with_no
 
 def test_test_default_timeout_shows_in_status_and_in_every_log_line(tmp_path):
     root = plugin(tmp_path, standin('gate'))
-    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.05)
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.05, test_no_launcher=None)
     bridge.plan()
     bridge.pre('echo x')
     assert 'test option: test_default_timeout_s = 0.05' in bridge.status().splitlines()
@@ -88,7 +88,7 @@ def test_test_control_switches_off_the_prompt_mark_refusal(tmp_path):
 
 def test_test_control_shows_in_status_and_in_every_log_line(tmp_path):
     root = plugin(tmp_path, standin('gate'))
-    bridge = Bridge(tmp_path, [root], rows_for(root), test_control=True)
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_control=True, test_no_launcher=None)
     assert bridge.plan()['test_options'] == {'test_control': True}
     bridge.pre('echo x')
     assert 'test option: test_control = true' in bridge.status().splitlines()
@@ -97,7 +97,7 @@ def test_test_control_shows_in_status_and_in_every_log_line(tmp_path):
 
 def test_without_test_options_status_and_log_show_none(tmp_path):
     root = plugin(tmp_path, standin('gate'))
-    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_no_launcher=None)
     bridge.plan()
     bridge.pre('echo x')
     assert 'test option:' not in bridge.status()

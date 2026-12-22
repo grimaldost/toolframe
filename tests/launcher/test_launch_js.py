@@ -55,10 +55,29 @@ def launched(tmp_path: Path) -> tuple[dict, str]:
     return {'data_folder': str(data), 'launch_token': launch_token.digest(value)}, value
 
 
-def test_without_the_token_option_the_check_is_inactive_and_accepts_nothing(tmp_path):
+def test_without_the_token_option_the_check_refuses_and_accepts_nothing(tmp_path):
     out = call(tmp_path, {'data_folder': str(tmp_path / 'data')}, None)
+    assert out['check']['ok'] is False
+    assert 'launch_token' in out['check']['reason'] and 'test_no_launcher' in out['check']['reason']
+    assert out['accepts'] is False
+
+
+@pytest.mark.parametrize('value', [False, 'true', 1, None])
+def test_a_test_no_launcher_value_other_than_true_does_not_lift_the_refusal(tmp_path, value):
+    out = call(tmp_path, {'data_folder': str(tmp_path / 'data'), 'test_no_launcher': value}, None)
+    assert out['check']['ok'] is False
+
+
+def test_with_test_no_launcher_true_and_no_token_option_the_check_passes_and_accepts_nothing(tmp_path):
+    out = call(tmp_path, {'data_folder': str(tmp_path / 'data'), 'test_no_launcher': True}, None)
     assert out['check'] == {'ok': True}
     assert out['accepts'] is False
+
+
+def test_test_no_launcher_does_not_lift_the_check_of_a_token_option(tmp_path):
+    options, _ = launched(tmp_path)
+    out = call(tmp_path, {**options, 'test_no_launcher': True}, None)
+    assert out['check']['ok'] is False and 'absent' in out['check']['reason']
 
 
 def test_the_launcher_s_token_in_the_environment_passes_and_is_accepted(tmp_path):
@@ -160,6 +179,15 @@ def test_a_plugin_entry_with_a_token_option_refuses_every_call_without_the_token
     out = home.run([before(shell_call(call='a')), before(shell_call(call='b'))])
     assert [r['thrown'] for r in out['results']] == [True, True]
     assert all('launch' in r['message'] for r in out['results'])
+
+
+def test_a_plugin_entry_with_neither_a_token_option_nor_test_no_launcher_refuses_every_call(tmp_path, monkeypatch):
+    monkeypatch.delenv(launch_token.ENV, raising=False)
+    root, rows = shell_plugin(tmp_path)
+    home = Home(tmp_path / 'home', [root], rows, test_no_launcher=None)
+    out = home.run([before(shell_call(call='a')), before(shell_call(call='b'))])
+    assert [r['thrown'] for r in out['results']] == [True, True], out['results']
+    assert all('launch_token' in r['message'] for r in out['results'])
 
 
 def test_a_plugin_entry_with_a_token_option_runs_with_the_launcher_s_token(tmp_path, monkeypatch):

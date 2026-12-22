@@ -239,8 +239,20 @@ def envelope(event: dict | None, agent_folder, *, version: str | None = VERSION,
 # ---- the bridge under test
 
 
+def off_launcher(options: dict) -> dict:
+    """Options of a session the launcher did not start: `test_no_launcher` set, unless the options carry a
+    `launch_token` or name `test_no_launcher` themselves; `test_no_launcher=None` leaves the option out."""
+    found = dict(options)
+    if 'test_no_launcher' in found and found['test_no_launcher'] is None:
+        del found['test_no_launcher']
+    elif 'launch_token' not in found and 'test_no_launcher' not in found:
+        found['test_no_launcher'] = True
+    return found
+
+
 class Bridge:
-    """A runner's options, data folder and list in a temporary folder."""
+    """A runner's options, data folder and list in a temporary folder, as a session the launcher did not start has
+    them (`off_launcher`)."""
 
     def __init__(self, folder: Path, roots: list[Path], rows: list[dict] | None = None, *, runner: Path = RUNNER,
                  **test_options) -> None:
@@ -252,7 +264,7 @@ class Bridge:
         self.list = write_list(self.folder / 'list' / 'opencode.toml', rows or [])
         self.runner = Path(runner)
         self.options = {'plugin_roots': [str(r) for r in roots], 'data_folder': str(self.data),
-                        'python': python(), 'allowed_list': str(self.list), **test_options}
+                        'python': python(), 'allowed_list': str(self.list), **off_launcher(test_options)}
         self.options_file = self.data / 'bridge-options.json'
         self.write_options()
 

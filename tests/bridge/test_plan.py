@@ -33,7 +33,7 @@ def by_id(items, key='entry'):
 def test_the_plan_lists_entries_per_event_and_type_with_their_timeouts(tmp_path):
     root = three_events(tmp_path)
     rows = rows_for(root, only={'gates/gate-pre', 'gates/gate-post', 'gates/words-prompt'})
-    plan = Bridge(tmp_path, [root], rows).plan()
+    plan = Bridge(tmp_path, [root], rows, test_no_launcher=None).plan()
     assert plan['ok'] is True
     assert plan['harness_version'] == '2.2.5'
     entries = by_id(plan['entries'])

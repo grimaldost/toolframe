@@ -289,11 +289,12 @@ def test_with_test_no_launcher_the_plan_every_log_line_and_status_name_it(tmp_pa
     assert 'test option: test_no_launcher = true' in bridge.status()
 
 
-def test_without_test_no_launcher_no_log_line_names_it(tmp_path):
+def test_without_test_no_launcher_no_log_line_names_it(tmp_path, monkeypatch):
     root, rows = shell_plugin(tmp_path)
-    home = Home(tmp_path / 'home', [root], rows)
+    home = Home(tmp_path / 'home', [root], rows, launch_token=launched(tmp_path / 'home', monkeypatch))
     home.run([before(shell_call())])
-    assert all('test_no_launcher' not in line['test_options'] for line in home.log())
+    lines = home.log()
+    assert lines and all('test_no_launcher' not in line['test_options'] for line in lines), lines
 
 
 # ---- the processes the plugin starts
