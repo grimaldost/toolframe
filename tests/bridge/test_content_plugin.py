@@ -10,6 +10,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 from tests.bridge import helpers
 from tests.bridge.test_opencode_plugin import FakeHome, node, node_env, shell_plugin
 
@@ -39,6 +41,7 @@ const bridge = {
   options: spec.options, data: spec.options.data_folder, python: spec.options.python,
   state: { failure: null }, ready: Promise.resolve(),
   sendPrompt: async (sessionID, text, extra) => { out.prompts.push({ sessionID, text, extra }); },
+  ...(spec.bridge ?? {}),
 };
 for (const domain of spec.domains ?? ["skill", "command", "agent", "mcp"]) {
   const before = { skill: out.skills.length, command: out.commands.length, agent: out.agents.length,
@@ -82,7 +85,7 @@ def run_content(folder: Path, roots: list[Path], *, module: Path = CONTENT_JS, *
     spec_file = folder / f'spec-{time.monotonic_ns()}.json'
     spec_file.write_text(json.dumps({'options': options, **spec}), encoding='utf-8')
     done = subprocess.run([node(), str(driver), str(module), str(spec_file)], capture_output=True, text=True,
-                          encoding='utf-8', timeout=120, env=node_env(), check=False)
+                          encoding='utf-8', timeout=120, env=node_env(), cwd=folder, check=False)
     assert done.returncode == 0, (done.stdout, done.stderr)
     out = json.loads(done.stdout.strip().splitlines()[-1])
     out['log'] = helpers_log(data)
@@ -284,6 +287,59 @@ def test_a_failed_content_read_registers_nothing_and_is_logged(tmp_path):
     assert any('plugin.json' in loss for loss in content_losses(out)), out['log']
 
 
+def no_content(out: dict) -> bool:
+    return out['skills'] == out['commands'] == out['agents'] == out['mcp'] == [] and out['errors'] == []
+
+
+@pytest.mark.parametrize('field', ['python', 'data'])
+def test_a_relative_python_or_data_folder_is_refused_before_the_runner_starts(tmp_path, field):
+    # Node runs in tmp_path, so a relative folder would land there.
+    relative = {'python': 'python', 'data': 'relative-data'}[field]
+    out = run_content(tmp_path, [FIXTURE], bridge={field: relative})
+    assert no_content(out)
+    if field == 'python':
+        assert any('python' in loss and 'absolute' in loss for loss in content_losses(out)), out['log']
+    assert not (tmp_path / 'relative-data').exists()
+    assert not (tmp_path / 'data' / 'content-options.json').exists()
+    assert not [line for line in out['log'] if line['source'] == 'runner']
+
+
+def test_a_missing_interpreter_gives_no_content_and_a_logged_loss(tmp_path):
+    out = run_content(tmp_path, [FIXTURE], bridge={'python': str(tmp_path / 'no-such-python.exe')})
+    assert no_content(out) and out['failure'] is None
+    assert any('ENOENT' in loss for loss in content_losses(out)), out['log']
+
+
+def test_a_runner_past_the_timeout_gives_no_content_and_a_logged_loss(tmp_path):
+    # No interpreter starts within a millisecond, so the runner is always past this timeout.
+    out = run_content(tmp_path, [FIXTURE], bridge={'contentTimeoutMs': 1})
+    assert no_content(out) and out['failure'] is None
+    assert any('ETIMEDOUT' in loss for loss in content_losses(out)), out['log']
+
+
+def variable_plugin(folder: Path) -> Path:
+    """A plugin whose descriptions and argument hint name both plugin variables."""
+    root = helpers.make_plugin(folder, 'vars', {})
+    (root / 'skills' / 's').mkdir(parents=True)
+    (root / 'skills' / 's' / 'SKILL.md').write_text(
+        '---\nname: s\ndescription: runs ${CLAUDE_PLUGIN_ROOT}/x.py\n---\nS\n')
+    (root / 'commands').mkdir()
+    (root / 'commands' / 'c.md').write_text(
+        '---\ndescription: reads ${CLAUDE_PLUGIN_DATA}/c.txt\nargument-hint: "[${CLAUDE_PLUGIN_ROOT}/file]"\n---\nC\n')
+    (root / 'agents').mkdir()
+    (root / 'agents' / 'a.md').write_text('---\nname: vars-agent\ndescription: lives in ${CLAUDE_PLUGIN_ROOT}\n---\nA\n')
+    return root
+
+
+def test_descriptions_and_the_argument_hint_have_the_plugin_variables_expanded(tmp_path):
+    root = variable_plugin(tmp_path / 'roots')
+    out = run_content(tmp_path, [root])
+    data = slashed(tmp_path / 'data' / 'plugins' / 'vars')
+    assert [s['description'] for s in out['skills']] == [f'runs {slashed(root)}/x.py']
+    assert {c['description'] for c in out['commands']} == {f'reads {data}/c.txt (arguments: [{slashed(root)}/file])'}
+    assert [a['description'] for a in out['agents']] == [f'lives in {slashed(root)}']
+
+
 def test_the_runner_is_asked_for_the_content_once_for_every_domain(tmp_path):
     out = run_content(tmp_path, [FIXTURE])
     assert len([line for line in out['log'] if line['source'] == 'runner' and line['command'] == 'content']) == 1
@@ -296,6 +352,8 @@ def test_content_js_and_content_py_start_no_runner_command_but_content():
     js = CONTENT_JS.read_text(encoding='utf-8')
     assert 'runRunner' not in js and 'onExecute' not in js
     assert re.findall(r'RUNNER\s*,\s*"([a-z-]+)"', js) == ['content']
+    # The runner's answer is read whole: its buffer is set, not left at Node's default.
+    assert re.search(r'maxBuffer:\s*CONTENT_MAX_BUFFER', js)
     tree = ast.parse(CONTENT_PY.read_text(encoding='utf-8'))
     imported = {alias.name.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
                 for alias in node.names}

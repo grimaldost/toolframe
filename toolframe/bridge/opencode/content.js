@@ -27,12 +27,14 @@
 // Every loss and failure of the content is logged once, in a plugin line with the command `content`.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { BRIDGE, PYTHON_FLAGS, RUNNER, TAG, isObject, text } from "./lib/runner_call.js";
 
 const CONTENT_OPTIONS = "content-options.json";
 const OPTION_KEYS = ["plugin_roots", "data_folder", "allowed_list", "python"];
 const CONTENT_TIMEOUT_MS = 30000;
+// The runner's answer carries every plugin body; Node's default buffer (1 MiB) would cut a large one.
+const CONTENT_MAX_BUFFER = 64 * 1024 * 1024;
 // Claude Code's tool names to opencode 2.2.5's tool ids, for an agent's tool list.
 export const TOOL_MAP = {
   Read: "read", Grep: "grep", Glob: "glob", Bash: "shell", Edit: "edit", Write: "write", WebFetch: "webfetch",
@@ -41,8 +43,9 @@ export const TOOL_MAP = {
 const EDITOR_METHOD = { skill: "add", command: "add", agent: "update", mcp: "set" };
 
 const slashed = (path) => String(path).replace(/\\/g, "/");
-const expandVariables = (value, root, data) => String(value)
-  .replaceAll("${CLAUDE_PLUGIN_ROOT}", root).replaceAll("${CLAUDE_PLUGIN_DATA}", data);
+// A missing description stays missing rather than becoming the text "undefined".
+const expandVariables = (value, root, data) => (typeof value !== "string" ? value
+  : value.replaceAll("${CLAUDE_PLUGIN_ROOT}", root).replaceAll("${CLAUDE_PLUGIN_DATA}", data));
 const stripLeadingBlank = (body) => String(body ?? "").replace(/^(?:[ \t]*\r?\n)+/, "");
 
 // The arguments split into words, a double-quoted run of text being one word without its quotes.
@@ -87,7 +90,7 @@ export const expandArguments = (template, args) => {
 };
 
 const logContent = (bridge, losses, detail) => {
-  if (typeof bridge.data !== "string") return;
+  if (typeof bridge.data !== "string" || !isAbsolute(bridge.data)) return;
   const line = {
     time: new Date().toISOString(), source: "plugin", command: "content", native_session_id: null,
     root_session_id: null, root_lookup: null, call_id: null, tool: null, type: null, entries: [], decision: null,
@@ -113,8 +116,12 @@ const failSetup = (bridge, reason) => {
 // The runner's `content` answer, asked synchronously.
 const askRunner = (bridge) => {
   const options = isObject(bridge.options) ? bridge.options : {};
-  if (typeof bridge.python !== "string" || typeof bridge.data !== "string") {
-    throw new Error("the options python and data_folder are not both set");
+  // As the plugin's setup refuses them: a relative path would resolve against wherever opencode runs.
+  if (typeof bridge.python !== "string" || !isAbsolute(bridge.python)) {
+    throw new Error("the option python is not an absolute interpreter path");
+  }
+  if (typeof bridge.data !== "string" || !isAbsolute(bridge.data)) {
+    throw new Error("the option data_folder is not an absolute folder");
   }
   mkdirSync(bridge.data, { recursive: true });
   const file = join(bridge.data, CONTENT_OPTIONS);
@@ -122,8 +129,9 @@ const askRunner = (bridge) => {
   for (const key of OPTION_KEYS) if (key in options) kept[key] = options[key];
   writeFileSync(file, JSON.stringify(kept));
   const done = spawnSync(bridge.python, [...PYTHON_FLAGS, RUNNER, "content", "--options", file], {
-    cwd: BRIDGE, env: process.env, input: "{}", encoding: "utf8", timeout: CONTENT_TIMEOUT_MS, windowsHide: true,
-    shell: false,
+    cwd: BRIDGE, env: process.env, input: "{}", encoding: "utf8", windowsHide: true, shell: false,
+    // `contentTimeoutMs` is a test seam on the bridge object; the plugin never sets it.
+    timeout: bridge.contentTimeoutMs ?? CONTENT_TIMEOUT_MS, maxBuffer: CONTENT_MAX_BUFFER,
   });
   if (done.error) throw new Error(`the runner's content did not run: ${text(done.error)}`);
   if (done.status !== 0) throw new Error(`the runner's content exited ${done.status ?? done.signal}`);
@@ -143,7 +151,8 @@ const modelOf = (alias, table) => {
 };
 
 const mcpConfig = (config, root, data) => {
-  const expand = (value) => expandVariables(value, root, data);
+  // Arguments and environment values reach the server as text, numbers included.
+  const expand = (value) => expandVariables(String(value), root, data);
   const expandMap = (map) => Object.fromEntries(Object.entries(isObject(map) ? map : {})
     .map(([key, value]) => [key, expand(value)]));
   if (typeof config.command === "string") {
@@ -178,13 +187,14 @@ const build = (plugins, bridge) => {
     for (const problem of plugin.problems) losses.push(`${plugin.name}: ${problem}`);
     for (const skill of plugin.skills) {
       const id = `${plugin.name}:${skill.skill}`;
-      const info = { id, name: id, description: skill.description, path: skill.path, content: expand(skill.body) };
+      const info = { id, name: id, description: expand(skill.description), path: skill.path,
+        content: expand(skill.body) };
       if (skill.disable_model_invocation) info.autoinvoke = false;
       found.skills.push(info);
     }
     for (const command of plugin.commands) {
       const description = command.argument_hint
-        ? `${command.description} (arguments: ${command.argument_hint})` : command.description;
+        ? `${expand(command.description)} (arguments: ${expand(command.argument_hint)})` : expand(command.description);
       const template = expand(stripLeadingBlank(command.body));
       const names = [`${plugin.name}:${command.command}`];
       if (bareCount.get(command.command) === 1) names.push(command.command);
@@ -207,7 +217,8 @@ const build = (plugins, bridge) => {
       if (agent.model && agent.model !== "inherit" && !model) {
         losses.push(`the agent ${agent.name}'s model ${agent.model} has no entry in the option agent_models`);
       }
-      found.agents.push({ id: agent.name, description: agent.description, system: expand(stripLeadingBlank(agent.body)),
+      found.agents.push({ id: agent.name, description: expand(agent.description),
+        system: expand(stripLeadingBlank(agent.body)),
         tools: tools ? mapped : null, model, temperature: agent.temperature });
     }
     for (const server of plugin.mcp_servers) {

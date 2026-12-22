@@ -33,6 +33,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -131,25 +132,87 @@ def capture_runs() -> list[tuple[datetime, datetime | None, bool]] | None:
     return [tuple(run) for run in runs]
 
 
-def owner_folder_differences(before: dict, after: dict) -> tuple[list[str], list[str]]:
-    """The differences that fail, and the shared-memory changes recorded under the capture rule."""
-    failing, recorded = [], []
-    runs = capture_runs()
+SHM = 'opencode.db-shm'
+CAPTURE_WAIT_S = 3 * 3600
+
+
+class ShmSampler:
+    """The owner's shared-memory file's modification time read once a second for the whole run, so a run past ten
+    minutes sees every change of it, not only the last one."""
+
+    def __init__(self) -> None:
+        self.path = owner_folders()['data'] / SHM
+        self.seen: set[int] = set()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+
+    def read(self) -> None:
+        try:
+            self.seen.add(self.path.stat().st_mtime_ns)
+        except OSError:
+            pass
+
+    def loop(self) -> None:
+        while not self.stop.is_set():
+            self.read()
+            self.stop.wait(1)
+
+    def __enter__(self) -> ShmSampler:
+        self.read()
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+        self.thread.join(timeout=5)
+        self.read()
+
+
+def shm_verdict(mtimes: list[int]) -> tuple[list[str], list[str]]:
+    """Each changed modification time of the shared-memory file: recorded when it falls inside a capture run that
+    sampled ccusage (5 s slack), failing otherwise. A change after a capture start with no exit line yet waits for
+    that line, up to CAPTURE_WAIT_S."""
     slack = timedelta(seconds=5)
+    deadline = time.monotonic() + CAPTURE_WAIT_S
+    while True:
+        runs = capture_runs()
+        times = [datetime.fromtimestamp(m / 1e9) for m in mtimes]
+        open_run = runs is not None and any(
+            end is None and any(start - slack <= when for when in times) for start, end, _ in runs)
+        if not open_run or time.monotonic() > deadline:
+            break
+        time.sleep(15)
+    failing, recorded = [], []
+    for when in times:
+        inside = runs is not None and any(
+            sampled and end is not None and start - slack <= when <= end + slack for start, end, sampled in runs)
+        if inside:
+            recorded.append(f'data/{SHM} changed at {when.isoformat()}, inside a capture run that sampled ccusage')
+        else:
+            reason = 'a capture run still had no exit line' if open_run else 'outside any capture run sampling ccusage'
+            failing.append(f'data/{SHM} changed at {when.isoformat()}, {reason}')
+    return failing, recorded
+
+
+def owner_folder_differences(before: dict, after: dict, shm_seen: set[int]) -> tuple[list[str], list[str]]:
+    """The differences that fail, and the shared-memory changes recorded under the capture rule."""
+    failing = []
     for kind in before:
-        names = set(before[kind]) | set(after[kind])
-        for name in sorted(names):
-            if before[kind].get(name) == after[kind].get(name):
+        for name in sorted(set(before[kind]) | set(after[kind])):
+            if kind == 'data' and name == SHM and name in before[kind] and name in after[kind]:
                 continue
-            if kind == 'data' and name == 'opencode.db-shm' and name in after[kind] and name in before[kind]:
-                mtime = datetime.fromtimestamp(after[kind][name][1] / 1e9)
-                inside = runs is not None and any(
-                    sampled and end is not None and start - slack <= mtime <= end + slack
-                    for start, end, sampled in runs)
-                if inside:
-                    recorded.append(f'{kind}/{name} changed at {mtime.isoformat()}, inside a capture run')
-                    continue
-            failing.append(f'{kind}/{name}: {before[kind].get(name)} -> {after[kind].get(name)}')
+            if before[kind].get(name) != after[kind].get(name):
+                failing.append(f'{kind}/{name}: {before[kind].get(name)} -> {after[kind].get(name)}')
+    shm_before = before['data'].get(SHM)
+    shm_after = after['data'].get(SHM)
+    if shm_before and shm_after:
+        if shm_before[0] != shm_after[0]:
+            failing.append(f'data/{SHM}: size {shm_before[0]} -> {shm_after[0]}')
+        changed = sorted(m for m in shm_seen | {shm_after[1]} if m != shm_before[1])
+        shm_failing, recorded = shm_verdict(changed)
+        failing += shm_failing
+    else:
+        recorded = []
     return failing, recorded
 
 
@@ -577,7 +640,7 @@ def fixture() -> list[Path]:
                 'temperature': subs[0].get('temperature') if subs else None}
     ok = (observed['listed_in_subagent_tool'] and {'read', 'grep', 'shell'} <= set(offered)
           and set(offered) <= {'read', 'grep', 'shell', 'skill'} and observed['system_starts_with_body']
-          and observed['root_expanded_in_system'])
+          and observed['root_expanded_in_system'] and observed['temperature'] == 0.42)
     written.append(write_record(
         'live-agent', home, command=prompt, invocation=run['argv'],
         expected={'subagent_tools': ['grep', 'read', 'shell', 'skill (kept by opencode)'], 'temperature': 0.42},
@@ -605,10 +668,7 @@ def fixture() -> list[Path]:
     return written, {'home': home, 'before': before, 'after': after}
 
 
-def main() -> int:
-    RECORDS.mkdir(parents=True, exist_ok=True)
-    owner_before = read_owner_folders()
-    written = []
+def run_checks(written: list[Path]) -> None:
     homes_seen = []
     for check in (four_plugins, fixture):
         found, seen = check()
@@ -628,14 +688,32 @@ def main() -> int:
         invocation=first.runs[0]['argv'], expected={label: [] for label in changes}, observed=changes,
         verdict='pass' if not any(changes.values()) else 'fail', evidence={'config_folders': rel(path)},
         mode=code_mode(log)))
-    owner_after = read_owner_folders()
-    failing, recorded = owner_folder_differences(owner_before, owner_after)
-    report = {'failing': failing, 'recorded': recorded, 'records': [rel(p) for p in written]}
-    (RUN / 'owner-folders.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+
+
+def main() -> int:
+    RECORDS.mkdir(parents=True, exist_ok=True)
+    RUN.mkdir(parents=True, exist_ok=True)
+    owner_before = read_owner_folders()
+    written: list[Path] = []
+    error = None
+    sampler = ShmSampler()
+    try:
+        with sampler:
+            run_checks(written)
+    except BaseException as caught:  # the owner's folders are read after a failed run too
+        error = caught
+    finally:
+        owner_after = read_owner_folders()
+        failing, recorded = owner_folder_differences(owner_before, owner_after, sampler.seen)
+        report = {'failing': failing, 'recorded': recorded, 'records': [rel(p) for p in written],
+                  'error': None if error is None else repr(error)}
+        (RUN / 'owner-folders.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+        print(json.dumps({'owner_folders_failing': failing, 'owner_folders_recorded': recorded}))
+    if error is not None:
+        raise error
     for path in written:
         verdict = json.loads(path.read_text(encoding='utf-8'))['verdict']
         print(f'{rel(path)}: {verdict}')
-    print(json.dumps({'owner_folders_failing': failing, 'owner_folders_recorded': recorded}))
     return 1 if failing else 0
 
 
