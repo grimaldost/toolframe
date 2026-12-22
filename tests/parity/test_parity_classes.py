@@ -171,7 +171,8 @@ def test_the_cache_hits_on_a_second_run_and_writes_a_fresh_record_naming_the_reu
     assert result['code'] == 0, explain(result)
     for name, record in result['records'].items():
         first = control['records'][name]
-        cited = control['records_folder'] / record['cached_from']['record']
+        assert record['cached_from']['record'] == name, name
+        cited = control['records_folder'] / record['cached_from']['cache_file']
         assert cited.is_file(), name
         assert json.loads(cited.read_text(encoding='utf-8'))['run_id'] == record['cached_from']['run'], name
         assert record['cached_from']['run'] == first['run_id'], name
