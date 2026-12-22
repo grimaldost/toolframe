@@ -400,17 +400,21 @@ class Reader:
         if depth > MAX_DEPTH:
             self.problems.append('the command nests wrappers too deeply to be read')
             return
+        if not one_parse:
+            # a script fed on stdin: pwsh and cmd end a line at `\r\n` and at a lone `\r` too
+            text = text.replace('\r\n', '\n').replace('\r', '\n')
         script = lexers.parse(text, dialect)
         self.problems.extend(script.problems)
         if never_parses(script, dialect):
             if one_parse:
                 return
-            # pwsh and cmd run a script fed on stdin a statement at a time: a statement that does not parse fails alone
-            parts = lexers.statements(text, dialect)
-            if parts is None:
-                self.problems.append('the statements of the script fed on stdin cannot be told apart')
+            # pwsh and cmd run a script fed on stdin a statement at a time; the reader judges it line by line only
+            # when no line could join lines or hide one, and refuses it otherwise
+            lines = lexers.stdin_lines(text)
+            if lines is None:
+                self.problems.append('the script fed on stdin holds a form that may join or hide its lines')
                 return
-            for part in parts:
+            for part in lines:
                 self.read(part, dialect, st, depth, via, wrapped)
             return
         pipelines: dict = {}
@@ -429,7 +433,8 @@ class Reader:
                     st = st.copy()
             key = (id(script), simple.pipeline)
             line = pipelines.setdefault(key, [])
-            self.simple(simple, dialect, st, depth, via, wrapped, line, key,
+            # a command run apart changes no state the rest of the call is judged with
+            self.simple(simple, dialect, st.copy() if self.detached else st, depth, via, wrapped, line, key,
                         stdin if simple.stage == 0 else None)
             if simple.scope < 0:
                 for _ in range(-simple.scope):
@@ -782,7 +787,15 @@ class Reader:
 
     def posix_shell(self, inv, args, dialect, st, depth, via, wrapped, text, kind) -> None:
         script_given = False
+        values = [a.value for a in args]
+        if any(v in ('-O', '+O', '-o', '+o') and k + 1 < len(values) and values[k + 1] in (None, 'cdable_vars')
+               for k, v in enumerate(values)):
+            st = st.copy()
+            st.cdable = True  # `bash -O cdable_vars`, or a shell option that cannot be read
+        skip = {k + 1 for k, v in enumerate(values) if v in ('-O', '+O', '-o', '+o')}
         for k, arg in enumerate(args):
+            if k in skip:
+                continue  # the value of `-O`/`-o`, not a script operand
             v = arg.value or ''
             if not arg.quoted and re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', v):
                 rest = [a for a in args[k + 1:]]
@@ -1005,9 +1018,11 @@ class Reader:
                 st.move(st.oldcwd)
                 return
             if dialect == 'bash' and not re.match(r'^(?:/|\.{1,2}(?:/|$)|~|[A-Za-z]:)', operand.value) and (
-                    st.cdable or (st.lookup('CDPATH', 'bash')[1] or '') or
-                    'cdable_vars' in (st.lookup('BASHOPTS', 'bash')[1] or '')):
-                st.move(None)  # CDPATH or cdable_vars may take a relative `cd` elsewhere
+                    st.cdable or any(st.lookup(name, 'bash')[0] and st.lookup(name, 'bash')[1] != ''
+                                     for name in ('CDPATH', 'BASHOPTS'))):
+                # CDPATH or cdable_vars may take a relative `cd` elsewhere; one set to a value that cannot be read
+                # might
+                st.move(None)
                 return
             folder = self.ctx.folder_of(operand.value, st.cwd, self.reading, dialect, st.drives,
                                         cmdlet=is_cmdlet(name) and dialect == 'powershell')

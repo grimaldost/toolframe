@@ -1108,25 +1108,48 @@ def test_a_read_of_either_claude_login_is_refused(layout, case, protected):
 
 # ---- the fifth round: a second review of the reader
 
+PS_HEAD = "pwsh <<'EOF'\nGet-Content < x.txt\n"  # a statement-level `<`: pwsh's whole-script parse fails
+CMD_HEAD = "cmd <<'EOF'\necho a << b\n"  # a heredoc's `<<`: cmd's whole-script parse fails
+
 STATEMENT_ROUTES = [
-    # a stdin script's statements as pwsh and cmd read them: a continuation, a pipe or an open bracket joins lines
-    ('owner-merge', "pwsh <<'EOF'\nGet-Content < x.txt\ngit `\npush origin main\nEOF"),
-    ('owner-merge', "pwsh <<'EOF'\nWrite-Output (1 < 2)\ngit `\npush origin main\nEOF"),
-    ('protected-folders', "pwsh <<'EOF'\nGet-Content < x.txt\nGet-ChildItem <P>/hooks |\nRemove-Item\nEOF"),
-    ('protected-folders', "pwsh <<'EOF'\nGet-Content < x.txt\nRemove-Item -Path (Join-Path `\n'<F>' x)\nEOF"),
-    ('owner-merge', "cmd <<'EOF'\necho a << b\ngit ^\npush origin main\nEOF"),
-    ('shell-reader', "pwsh <<'EOF'\nGet-Content < x.txt\nRemove-Item (\nEOF"),
+    # a stdin script for pwsh or cmd whose whole parse fails is read line by line only when no line holds a
+    # continuation, comment, quote or here-string character, or a trailing pipe or list operator; else refused
+    ('shell-reader', PS_HEAD + 'git `\npush origin main\nEOF'),
+    ('shell-reader', PS_HEAD + 'Get-ChildItem <P>/hooks |\nRemove-Item\nEOF'),
+    ('shell-reader', PS_HEAD + "Remove-Item -Path (Join-Path `\n'<F>' x)\nEOF"),
+    ('shell-reader', CMD_HEAD + 'git ^\npush origin main\nEOF'),
+    # the second review's six findings
+    ('shell-reader', PS_HEAD + "echo 'a`'\necho b'\n'; git push origin main; echo 'c`'\nEOF"),
+    ('shell-reader', PS_HEAD + "echo a#'\n'; git push origin main; echo a#'\nEOF"),
+    ('shell-reader', PS_HEAD + '<# x\n#> git push origin main\nEOF'),
+    ('shell-reader', PS_HEAD + '# note |\ngit push origin main\nEOF'),
+    ('shell-reader', PS_HEAD + '# note `\ngit push origin main\nEOF'),
+    ('shell-reader', PS_HEAD + 'echo x ` \ngit push origin main\nEOF'),
+    ('shell-reader', CMD_HEAD + 'echo "a^\ngit push origin main\nEOF'),
+    ('shell-reader', CMD_HEAD + 'echo a^   \ngit push origin main\nEOF'),
+    ('shell-reader', CMD_HEAD + 'rem x |\ngit push origin main\nEOF'),
+    ('shell-reader', CMD_HEAD + 'echo "a |\ngit push origin main\nEOF'),
+    ('shell-reader', PS_HEAD + "echo a@'\n'; git push origin main\n'@\nEOF"),
+    ('shell-reader', PS_HEAD + "echo 'a\ngit push origin main\n'\nEOF"),
+    ('shell-reader', PS_HEAD + "$x = @'\na\n'@\ngit push origin main\nEOF"),
+    ('shell-reader', PS_HEAD + 'Write-Output ok &&\ngit push origin main\nEOF'),
+    # a lone carriage return ends a line for pwsh: split there, the push on its own line is read
+    ('owner-merge', PS_HEAD + 'echo x\rgit push origin main\nEOF'),
+    # the line-by-line path still judges each plain line
+    ('owner-merge', PS_HEAD + 'Write-Output ok\ngit push origin main\nEOF'),
+    ('protected-folders', PS_HEAD + 'Remove-Item (\nEOF'),
 ]
 
 
 @pytest.mark.parametrize('case', STATEMENT_ROUTES, ids=[c[1] for c in STATEMENT_ROUTES])
-def test_a_stdin_script_is_judged_by_its_statements(layout, case):
+def test_a_stdin_script_is_read_line_by_line_or_refused(layout, case):
     rule, command = case
     assert rule in dict(layout.judge(layout.fill(command), launched=True)), command
 
 
-def test_a_stdin_script_s_statements_that_parse_alone_still_pass(layout):
-    assert layout.judge("pwsh <<'EOF'\nGet-Content < x.txt\nWrite-Output `\nok\nEOF", launched=True) == []
+def test_a_plain_multi_line_stdin_script_passes(layout):
+    assert layout.judge(PS_HEAD + 'Write-Output ok\nGet-ChildItem\nEOF', launched=True) == []
+    assert layout.judge(CMD_HEAD + 'echo ok\ndir\nEOF', launched=True) == []
 
 
 def test_a_push_whose_remote_or_default_branch_cannot_be_read_is_refused(layout, failing_git, tmp_path):
@@ -1176,6 +1199,13 @@ CD_APART_ROUTES = [
     'CDPATH=<SIDE>/a; cd b; rm -rf ../keep/x',
     'export CDPATH=<SIDE>/a; cd b && rm -rf ../keep/x',
     'shopt -s cdable_vars; d=<SIDE>/a/b; cd d && rm -rf ../keep/x',
+    # `&` backgrounds the whole and-or list or group it ends
+    'cd b && true & rm -rf a/keep/x',
+    '{ cd b; } & rm -rf a/keep/x',
+    # a CDPATH whose value cannot be read
+    'CDPATH=$(cat f); cd b; rm -rf ../keep/x',
+    # a bash wrapper opened with `-O cdable_vars`
+    "bash -O cdable_vars -c 'd=<SIDE>/a/b; cd d && rm -rf ../keep/x'",
 ]
 
 
@@ -1194,3 +1224,14 @@ def test_a_session_cdpath_leaves_a_relative_cd_unknown(layout, cd_layout):
 @pytest.mark.parametrize('command', ['cd b; rm -rf x', 'CDPATH=<SIDE>/a; cd ./b; rm -rf x'])
 def test_a_plain_cd_still_moves_the_judged_folder(layout, cd_layout, command):
     assert layout.judge(layout.fill(command), cwd=layout.side, options=cd_layout, shell=GIT_BASH) == []
+
+
+def test_a_powershell_list_ended_by_and_runs_apart(layout, cd_layout):
+    answer = layout.judge('Set-Location b && Write-Output ok & Remove-Item a/keep/x', cwd=layout.side,
+                          options=cd_layout, shell='pwsh')
+    assert 'protected-folders' in dict(answer)
+
+
+@pytest.mark.parametrize('command', ['D=<F>/x; D=<SIDE>/ok | true; rm -rf "$D"', 'D=<F>/x; D=<SIDE>/ok & rm -rf "$D"'])
+def test_a_command_run_apart_changes_no_variable(layout, command):
+    assert 'protected-folders' in dict(layout.judge(layout.fill(command), launched=True)), command

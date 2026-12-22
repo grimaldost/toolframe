@@ -480,6 +480,8 @@ def parse_bash(text: str) -> Script:
     in_case = 0
     skip_to_separator = False
     pending_scope = 0
+    list_start = 0  # the first command of the and-or list being read
+    groups: list[int] = []  # the list starts saved at each `{` or `(`
 
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage, pending_scope
@@ -510,6 +512,8 @@ def parse_bash(text: str) -> Script:
                     continue
                 finish(True)
                 pending_scope += 1
+                groups.append(list_start)
+                list_start = len(script.commands)
             elif value == ')':
                 if in_case and current.words:
                     current = Simple(pipeline=pipeline, stage=stage)  # a case pattern
@@ -517,12 +521,16 @@ def parse_bash(text: str) -> Script:
                 finish(True)
                 if script.commands:
                     script.commands[-1].scope -= 1
+                if groups:
+                    list_start = groups.pop()
             else:
-                if value == ';;':
-                    pass
-                ending = current
                 finish(True)
-                ending.background = value == '&'
+                if value == '&':
+                    # `&` runs the whole and-or list (a group or subshell in it included) in the background
+                    for command in script.commands[list_start:]:
+                        command.background = True
+                if value not in ('&&', '||'):
+                    list_start = len(script.commands)
                 current.after = value if value == '&&' else ''
                 skip_to_separator = False
             continue
@@ -541,8 +549,13 @@ def parse_bash(text: str) -> Script:
         if not current.words:
             raw = word.raw
             if raw in RESERVED_PREFIX and not word.quoted:
+                if raw == '{':
+                    groups.append(list_start)
+                    list_start = len(script.commands)
                 continue
             if raw in RESERVED_END and not word.quoted:
+                if raw == '}' and groups:
+                    list_start = groups.pop()
                 continue
             if raw in ('for', 'select') and not word.quoted:
                 if k < len(tokens) and tokens[k][0] == 'word':
@@ -799,6 +812,7 @@ def parse_powershell(text: str) -> Script:
             stage += 1
         current = Simple(pipeline=pipeline, stage=stage)
 
+    list_start = 0  # the first command of the `&&`/`||` chain being read
     while lexer.i < n:
         c = t[lexer.i]
         if c in ' \t\r':
@@ -822,6 +836,7 @@ def parse_powershell(text: str) -> Script:
             continue
         if c in '\n;':
             finish(True)
+            list_start = len(script.commands)
             lexer.i += 1
             continue
         if c == '|':
@@ -833,8 +848,10 @@ def parse_powershell(text: str) -> Script:
             lexer.i += 1
             continue
         if c == '&':
-            current.background = True  # PowerShell's `&` at the end of a pipeline starts a job
             finish(True)
+            for command in script.commands[list_start:]:
+                command.background = True  # PowerShell 7's `&` starts the whole chain as a job
+            list_start = len(script.commands)
             lexer.i += 1
             continue
         if c == '}' or c == ')':
@@ -1071,88 +1088,18 @@ def parse_cmd(text: str) -> Script:
     return script
 
 
-def statements(text: str, dialect: str) -> list[str] | None:
-    """A script fed on stdin to pwsh or cmd, split into the statements those shells read from it: a line ending in a
-    continuation (PowerShell's backtick, cmd's `^`) or a pipe joins the next, and so does every line while a bracket, a
-    quote or a here-string is open. None when the split cannot be told (something still open at the end)."""
-    out: list[str] = []
-    current = ''
-    depth = 0
-    quote = ''  # the closing quote characters of an open PowerShell string, or '"' for cmd
-    here = ''  # the closing line of an open PowerShell here-string
-    for line in text.split('\n'):
-        line = line.rstrip('\r')
-        if here:
-            current += line
-            if line.startswith(here):
-                depth, quote, here = scan(line[2:], dialect, depth, '', '')
-        else:
-            depth, quote, here = scan(line, dialect, depth, quote, here)
-            current += line
-        stripped = current.rstrip()
-        if dialect == 'powershell' and stripped.endswith('`') and not quote and not here:
-            current = stripped[:-1] + ' '
-            continue
-        if dialect == 'cmd' and stripped.endswith('^') and not stripped.endswith('^^'):
-            current = stripped[:-1]
-            continue
-        if dialect == 'cmd' and quote:
-            quote = ''  # cmd's quotes end with the line
-        if depth > 0 or quote or here:
-            current += '\n'
-            continue
-        if stripped.endswith('|') and not stripped.endswith('||'):
-            current = stripped + ' '
-            continue
-        if current.strip():
-            out.append(current)
-        current = ''
-    if current.strip() or depth > 0 or quote or here:
+# what a stdin script for pwsh or cmd may hold for the reader to judge it line by line: no continuation, comment,
+# quote or here-string character, and no trailing pipe or list operator
+STDIN_UNSAFE = re.compile('[`^#\'"\u2018\u2019\u201a\u201b\u201c\u201d\u201e]|@[\'"]|<#|#>|(?:\\||&&|\\|\\|)\\s*$')
+
+
+def stdin_lines(text: str) -> list[str] | None:
+    """A stdin script for pwsh or cmd as the lines those shells read (`\\r\\n` and a lone `\\r` end a line), or None
+    when a line holds anything that could join lines or hide one, which the reader does not model."""
+    lines = text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    if any(STDIN_UNSAFE.search(line) for line in lines):
         return None
-    return out
-
-
-def scan(line: str, dialect: str, depth: int, quote: str, here: str) -> tuple[int, str, str]:
-    """The bracket depth, the open quote and the open here-string after one line of a stdin script."""
-    k = 0
-    n = len(line)
-    while k < n:
-        c = line[k]
-        if quote:
-            if dialect == 'powershell' and c == '`':
-                k += 2
-                continue
-            if c in quote:
-                if k + 1 < n and line[k + 1] in quote:
-                    k += 2
-                    continue
-                quote = ''
-            k += 1
-            continue
-        if dialect == 'powershell':
-            if c == '`':
-                k += 2
-                continue
-            if c == '#':
-                break
-            if c == '@' and k + 1 < n and line[k + 1] in '\'"' and not line[k + 2:].strip():
-                return depth, '', line[k + 1] + '@'
-            if c in PS_SINGLE:
-                quote = PS_SINGLE
-            elif c in PS_DOUBLE:
-                quote = PS_DOUBLE
-        else:
-            if c == '^':
-                k += 2
-                continue
-            if c == '"':
-                quote = '"'
-        if c in '([{' if dialect == 'powershell' else c == '(':
-            depth += 1
-        elif c in ')]}' if dialect == 'powershell' else c == ')':
-            depth = max(0, depth - 1)
-        k += 1
-    return depth, quote, here
+    return [line for line in lines if line.strip()]
 
 
 def parse(text: str, dialect: str) -> Script:
