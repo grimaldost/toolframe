@@ -1,0 +1,34 @@
+{
+  "payload": {
+    "tool": "write",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_7",
+    "input": {
+      "path": "../../outside.txt",
+      "content": "outside project\n"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "operation": "write",
+        "target": "<case>\\outside.txt",
+        "resource": "<case>/outside.txt",
+        "existed": false
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Created file successfully: <case>/outside.txt"
+        }
+      ]
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "write",
+  "agent_folder": "<case>\\work\\sub",
+  "source": "files/sessions/20261219T165225-paths-7340cd/recordings/1797709961422-0019-execute.after.json"
+}

@@ -8,11 +8,21 @@ and the root session's id or the failed lookup. From it this module builds:
   `cwd` (for a call the table types `shell`, the folder the command runs in: the input's `workdir` resolved against
   the agent's folder when given, else the agent's folder; for anything else, the agent's folder);
 - `PreToolUse`: `tool_name` and `tool_input` as opencode gave them, `tool_use_id` from the event's `id`, and, for a
-  tool the table types `shell`, `tool_profile` `{"name": "shell", "input": {"command": ...}}`;
-- `PostToolUse`: the same, with `tool_response` `{"stdout": <output text>}` for a call that completed with exit 0 and
-  the output text as a string for any other ending (an errored call's text is its error message); and, when the
-  event carries the exit code, the profile with its result, `{"output": ..., "exit_code": ...}`; an ending with no
-  exit code gets no `tool_profile`, since the profile's exit code is a required integer;
+  tool the table types `shell`, `tool_profile` `{"name": "shell", "input": {"command": ...}}`; for a tool the table
+  types `file.modify` (`write`, `edit`, `patch`), `tool_profile` `{"name": "file.modify", "input": {"operations":
+  [...]}}`, one operation per file the call changes: `write` gives `{"kind": "write", "path": P}`, `edit` gives
+  `{"kind": "edit", "path": P}`, and `patch` one operation per file header of its patch text (`patch_text.py`: an
+  added file is a `write`, an updated one an `edit`, a moved one an `edit` and a `move` with `from` and `to`, a
+  deleted one a `delete`). Every path is absolute: an absolute path is kept as given, and a relative one is joined
+  to the agent's folder and normalised (`resolve_cwd`), never to the git root or a shell's folder. A call whose
+  operations cannot be read gets no profile;
+- `PostToolUse`: the same; for `shell`, `tool_response` `{"stdout": <output text>}` for a call that completed with
+  exit 0 and the output text as a string for any other ending (an errored call's text is its error message); and,
+  when the event carries the exit code, the profile with its result, `{"output": ..., "exit_code": ...}`; an ending
+  with no exit code gets no `tool_profile`, since the profile's exit code is a required integer. For `file.modify`,
+  `tool_response` is the result's `output` as opencode gave it for a completed call and the error's message for an
+  errored one, and the profile carries the result `{}` for a completed call and `{"error": <message>}` for an errored
+  one;
 - `UserPromptSubmit`: `prompt`, the text of the event's prompt, with the one pair of double quotes opencode adds
   around a prompt given on its command line removed on the versions where that was measured.
 
@@ -39,6 +49,8 @@ from __future__ import annotations
 
 import ntpath
 import posixpath
+
+import patch_text
 
 HARNESS = 'opencode'
 EXTENSION_FIELDS = ('harness', 'harness_version', 'shell', 'agent', 'native_session_id', 'root_lookup',
@@ -129,8 +141,36 @@ def _tool_fields(envelope: dict, event_name: str, typed: dict | None) -> dict:
     }
 
 
+# The operation kind of each file tool that names one file by a path field.
+PATH_KINDS = {'write': 'write', 'edit': 'edit'}
+OPERATION_PATHS = ('path', 'from', 'to')
+
+
+def file_operations(event: dict, typed: dict | None, agent_folder: object) -> list[dict] | None:
+    """The `file.modify` operations of a file call, with absolute paths; None when they cannot be read."""
+    tool_input = event.get('input')
+    if not typed or typed.get('profile') != 'file.modify' or not isinstance(tool_input, dict):
+        return None
+    if 'patch_field' in typed:
+        found = patch_text.operations(tool_input.get(typed['patch_field']))
+    else:
+        path, kind = tool_input.get(typed.get('path_field', 'path')), PATH_KINDS.get(event.get('tool'))
+        found = [{'kind': kind, 'path': path}] if kind and isinstance(path, str) and path else None
+    if found is None:
+        return None
+    folder = agent_folder if isinstance(agent_folder, str) else None
+    return [{key: (resolve_cwd(folder, value) if key in OPERATION_PATHS else value) for key, value in op.items()}
+            for op in found]
+
+
 def pre_tool_use(envelope: dict, *, typed: dict | None, shell: str | None, adapter: str | None) -> dict:
     payload = _tool_fields(envelope, 'PreToolUse', typed)
+    if typed and typed.get('profile') == 'file.modify':
+        found = file_operations(_event(envelope), typed, envelope.get('agent_folder'))
+        if found is not None:
+            payload['tool_profile'] = {'name': 'file.modify', 'input': {'operations': found}}
+        payload['toolframe'] = extension(envelope, shell=shell, adapter=adapter)
+        return payload
     command = _command(_event(envelope), typed)
     if typed and isinstance(command, str):
         payload['tool_profile'] = {'name': typed['profile'], 'input': {'command': command}}
@@ -166,9 +206,29 @@ def output_text(event: dict) -> str:
     return ''
 
 
+def _file_post(envelope: dict, payload: dict, typed: dict) -> None:
+    event = _event(envelope)
+    result, error = event.get('result'), event.get('error')
+    message = error.get('message') if isinstance(error, dict) else error
+    status = event.get('status')
+    if status == 'completed':
+        payload['tool_response'] = result.get('output') if isinstance(result, dict) else None
+        outcome = {}
+    else:
+        payload['tool_response'] = message if isinstance(message, str) else output_text(event)
+        outcome = {'error': message} if status == 'error' and isinstance(message, str) else None
+    found = file_operations(event, typed, envelope.get('agent_folder'))
+    if found is not None and outcome is not None:
+        payload['tool_profile'] = {'name': 'file.modify', 'input': {'operations': found}, 'result': outcome}
+
+
 def post_tool_use(envelope: dict, *, typed: dict | None, shell: str | None, adapter: str | None) -> dict:
     event = _event(envelope)
     payload = _tool_fields(envelope, 'PostToolUse', typed)
+    if typed and typed.get('profile') == 'file.modify':
+        _file_post(envelope, payload, typed)
+        payload['toolframe'] = extension(envelope, shell=shell, adapter=adapter)
+        return payload
     text = output_text(event)
     code = exit_code(event)
     completed = event.get('status') == 'completed'

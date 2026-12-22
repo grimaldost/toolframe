@@ -1,0 +1,34 @@
+{
+  "payload": {
+    "tool": "write",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_9",
+    "input": {
+      "path": "sub/deep/nested.txt",
+      "content": "nested\n"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "operation": "write",
+        "target": "<case>\\work\\sub\\deep\\nested.txt",
+        "resource": "sub/deep/nested.txt",
+        "existed": false
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Created file successfully: sub/deep/nested.txt"
+        }
+      ]
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "write",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165038-files-edit-110839/recordings/1797709847561-0023-execute.after.json"
+}

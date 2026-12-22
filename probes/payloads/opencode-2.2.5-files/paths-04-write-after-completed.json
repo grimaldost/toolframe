@@ -1,0 +1,34 @@
+{
+  "payload": {
+    "tool": "write",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_4",
+    "input": {
+      "path": "after-cd.txt",
+      "content": "after cd\n"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "operation": "write",
+        "target": "<case>\\work\\sub\\after-cd.txt",
+        "resource": "after-cd.txt",
+        "existed": false
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Created file successfully: after-cd.txt"
+        }
+      ]
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "write",
+  "agent_folder": "<case>\\work\\sub",
+  "source": "files/sessions/20261219T165225-paths-7340cd/recordings/1797709958042-0012-execute.after.json"
+}

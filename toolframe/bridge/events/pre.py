@@ -1,9 +1,23 @@
-"""`pre`: build the PreToolUse payload, apply the canary's rule, check the listed plugins' digests again, run every
-listed entry for the call's type at once, and answer one decision: deny when an entry denied or failed, when a
-digest differs, or while the session's prompt mark stands; else none.
+"""`pre`: build the PreToolUse payload, apply the adapter's own rules (the canary's for `shell`; for `file.modify`, the
+unreadable call and the `protected-folders` rule), check the listed plugins' digests again, run every listed entry
+for the call's type at once, and answer one decision: deny when a rule or an entry denied, when an entry failed, when
+a digest differs, or while the session's prompt mark stands; else none.
 
 A typed call that no listed entry watches still gets an answer, none, and a log line; the plugin sends such calls
 only under the guard option `real_guard`.
+
+The `file.modify` rules apply when `file.modify` is a watched type or `real_guard` is true, before any entry runs:
+
+- a call whose operations cannot be read (a patch text the patch reader cannot read, a `write` or `edit` with no
+  path) is refused, since the files it changes cannot be judged; otherwise such a call passes;
+- `protected-folders`: a call any of whose paths lies in the adapter's data folder, the bridge folder or a plugin
+  root is refused with `[toolframe bridge] the adapter's own folders are not writable by the model`; under
+  `real_guard` the folders the option `forbidden_roots` names are protected too, and a UNC or device path is refused.
+  Each path and each folder is canonicalised alike (`paths.py`), and a path in the MSYS form is judged both as the
+  drive path it names and as the folder opencode reads at the root of the agent folder's drive.
+
+The log line of a `file.modify` call names the operations it was judged by, and every log line names the plugin's
+number of the call, `call_seq`, when the envelope carries one.
 """
 
 from __future__ import annotations
@@ -11,14 +25,59 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import bridge_plan
 import canary
 import datafolder
 import entries
+import patch_text
+import paths
 import payload
 
 from . import shared
 
 TAG = shared.TAG
+PROTECTED = f"{TAG} the adapter's own folders are not writable by the model"
+NO_PATH = f"{TAG} the file call's path cannot be read, so the file it changes cannot be judged"
+
+
+def shared_call_seq(line: dict, envelope: dict) -> None:
+    """The plugin's number of the call, `call_seq` in the envelope, named in the log line when it is an integer."""
+    seq = envelope.get('call_seq')
+    if isinstance(seq, int) and not isinstance(seq, bool):
+        line['call_seq'] = seq
+
+
+def protected_folders(options: dict, cwd: str, real_guard: bool) -> list[str]:
+    """The canonical folders the `protected-folders` rule protects."""
+    named = [options.get('data_folder'), str(bridge_plan.HERE), *options.get('plugin_roots', [])]
+    if real_guard and isinstance(options.get('forbidden_roots'), list):
+        named += options['forbidden_roots']
+    found = []
+    for folder in named:
+        answer = paths.canonical(folder, cwd=cwd) if isinstance(folder, str) and folder else {'path': None}
+        if answer['path']:
+            found.append(answer['path'])
+    return found
+
+
+def protected_refusal(options: dict, operations: list[dict], cwd: str, real_guard: bool) -> str | None:
+    """The `protected-folders` rule's reason for refusing a call with these operations, or None."""
+    folders = protected_folders(options, cwd, real_guard)
+    for operation in operations:
+        for key in payload.OPERATION_PATHS:
+            value = operation.get(key)
+            if not isinstance(value, str):
+                continue
+            for reading in paths.file_tool_readings(value):
+                answer = paths.canonical(reading, cwd=cwd)
+                if answer['refused']:
+                    if real_guard:
+                        return (f'{TAG} the path {value} is {answer["refused"]}, which cannot be judged as a local '
+                                'path, so the call is refused')
+                    continue
+                if answer['path'] and any(paths.inside(answer['path'], folder) for folder in folders):
+                    return PROTECTED
+    return None
 
 
 def run(options: dict, envelope: dict, data: Path) -> dict:
@@ -27,10 +86,16 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
     tool, call_id = event.get('tool'), event.get('id')
     kind = plan.type_of(tool)
     control = plan.tests.get('test_control', False)
+    real_guard = options.get('real_guard') is True
+    operations = None
 
     def finish(decision: str, reasons: list, endings: list, refusals: list) -> dict:
-        datafolder.append_log(data, shared.log_line(plan, 'pre', envelope, call_id=call_id, tool=tool, kind=kind,
-                                                    endings=endings, decision=decision, refusals=refusals))
+        line = shared.log_line(plan, 'pre', envelope, call_id=call_id, tool=tool, kind=kind, endings=endings,
+                               decision=decision, refusals=refusals)
+        if kind == 'file.modify':
+            line['operations'] = operations
+        shared_call_seq(line, envelope)
+        datafolder.append_log(data, line)
         return {'decision': decision, 'reasons': reasons, 'entries': endings, 'refusals': refusals}
 
     problem = shared.envelope_problem('pre', envelope)
@@ -48,6 +113,18 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
         field_name = (typed or {}).get('command_field', 'command')
         if not isinstance(raw_input, dict) or not isinstance(raw_input.get(field_name), str):
             return finish('deny', [f"{TAG} the shell call's command cannot be read"], [], ['failure'])
+    if kind == 'file.modify':
+        guarded = kind in plan.watched or real_guard
+        folder = envelope.get('agent_folder') if isinstance(envelope.get('agent_folder'), str) else ''
+        operations = payload.file_operations(event, typed, folder or None)
+        if operations is None:
+            if not guarded:
+                return finish('none', [], [], [])
+            reason = patch_text.UNREADABLE if 'patch_field' in (typed or {}) else NO_PATH
+            return finish('deny', [reason], [], ['failure'])
+        refused = protected_refusal(options, operations, folder, real_guard) if guarded else None
+        if refused:
+            return finish('deny', [refused], [], ['protected-folders'])
     body = payload.pre_tool_use(envelope, typed=typed, shell=shared.shell_answer(envelope, kind),
                                 adapter=datafolder.read_adapter(data))
     tool_input = event.get('input') if isinstance(event.get('input'), dict) else {}

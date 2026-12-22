@@ -114,12 +114,55 @@ Every runner command gets one JSON object on stdin:
 
 The prompt text is passed as opencode gave it; the runner removes the one pair of double quotes opencode 2.2.5 adds.
 
+## The file tools
+
+opencode 2.2.5 changes files through three tools: `write` and `edit`, and `patch`, which a gpt-like model id is
+offered in place of both (the model id alone decides it). The type table types all three as `file.modify` and
+knows Code Mode's `execute` with no profile: under Code Mode each tool `execute` runs reaches `execute.before` and
+`execute.after` under its own name, with the outer call's id.
+
+- One payload per call carries every file the call changes, as the `file.modify` profile's operations: `write`
+  gives one `write` operation and `edit` one `edit` operation for its `path`; `patch` gives one operation per file
+  header of its patch text (`../patch_text.py`): an added file is a `write`, an updated one an `edit`, an updated and
+  moved one an `edit` and a `move` from the old path to the new one, and a deleted one a `delete`. `tool_name` and
+  `tool_input` stay as opencode gave them.
+- Every path is absolute. opencode passes a path as the model wrote it and resolves a relative one against the
+  agent's folder, `ctx.location.directory`, never against the git root or a shell's folder, so the runner does the
+  same: an absolute path is kept as given, and a relative one is joined to the agent's folder and normalised.
+- The patch text is read as opencode reads it: trimmed, its heredoc wrapper stripped, each line read without one
+  trailing carriage return and trimmed. A file header names its file wherever it stands, indented or not;
+  `*** Begin Patch`, `*** End Patch`, `*** End of File`, a line starting `*** Environment ID:` and every line not
+  starting with `*** ` name none. When `file.modify` is watched or the guard option `real_guard` is true, a patch
+  whose first line is not `*** Begin Patch`, that names no file or that holds any other line starting with `*** ` is
+  refused with `[toolframe bridge] the patch text cannot be read, so the files it changes cannot be judged`, since
+  such a line could name a file the runner would not judge. A `write` or `edit` with no path is refused the same way.
+- A deny by any entry refuses the whole call, and opencode then applies none of it: a deny that concerns one file
+  of a patch refuses every file of that patch.
+- PostToolUse: `tool_response` is the result's `output` as opencode gave it for a completed call, and the error's
+  message for a failed one; the profile carries the result `{}` for a completed call and `{"error": <message>}` for
+  a failed one.
+- The `protected-folders` rule, built into the runner: when `file.modify` is watched or `real_guard` is true, a
+  file call any of whose paths lies in the bridge's data folder, the bridge folder or a plugin root is refused before
+  any entry runs, with `[toolframe bridge] the adapter's own folders are not writable by the model`. Under
+  `real_guard` the folders the option `forbidden_roots` names are protected too, and a UNC or device path
+  (`\\server\share`, `\\?\UNC\`, `\\?\Volume{`, `\\?\GLOBALROOT`, `\\.\`, `\??\`, with either slash) is
+  refused, judged from its text before any filesystem call, so no host is looked up. Each path and each folder is
+  canonicalised alike (`../paths.py`): `..` normalised, an MSYS form (`/c/...`) read as its drive path and also as
+  the folder opencode writes at the root of the agent folder's drive, a `\\?\` prefix before a drive stripped, case
+  folded, and the deepest existing ancestor resolved, which follows junctions and expands 8.3 names. A folder beside
+  a protected one whose name only starts the same (`data-other` beside `data`) is not protected.
+- Per-call state is keyed on the call's id and tool name together, with an event counter: each `execute.before`
+  takes the counter's next number, a call sent to the runner keeps it until its `execute.after` takes it, and the
+  runner's log lines name it as `call_seq`, so a `post` line pairs with its `pre` line. The runner's log line of a
+  file call names its operations.
+
 ## What the adapter covers in this phase
 
 - engineering-discipline's `uv_enforce` PreToolUse entry, on opencode's `shell` tool, with the payload's `cwd` the
   folder the command runs in (the call's `workdir` resolved against the agent's folder, else the agent's folder);
 - session-workflow's `series_guard` PreToolUse and PostToolUse entries, on `shell`;
-- session-workflow's `owner_acts_gate` PreToolUse entry on `shell`, and its UserPromptSubmit entry;
+- session-workflow's `owner_acts_gate` PreToolUse entry on `shell` and, once its list row names `file.modify`, on
+  the file tools, and its UserPromptSubmit entry;
 - the canary's deny and allow rule, applied by the runner in `pre`. The launcher's canary therefore shows that the
   adapter is loaded and judging shell: with no listed entry for shell, the plugin starts no `pre` for a shell call,
   and the canary is not reached;
@@ -136,12 +179,27 @@ as a gate, not at run time: the runner does not read the parity records.
 opencode's user shell, a line the person types starting with `!`, runs with no `execute.before` event, so no entry
 judges it.
 
+A file written through `shell` (a redirection, `cp`, `sed -i`) is judged as a shell call, by the command's text, and
+not as `file.modify`: the owner-acts gate's file arm does not see it, though its shell arm still reads the command.
+Claude Code judges such a write the same way.
+
+A deny or a block from a PreToolUse entry for a tool that Code Mode's `execute` runs is unmeasured: whether opencode
+2.2.5 refuses that inner tool when `execute.before` throws for it was not observed.
+
+A PreToolUse entry's `updatedInput` and its `additionalContext` are not honoured, and not logged; an `ask` refuses
+the call, since opencode has no channel to ask the person.
+
+A patch the runner cannot read passes when `file.modify` is not watched and `real_guard` is not set: with no entry
+and no guard to judge it, nothing refuses it, and opencode refuses a patch whose first line is wrong itself.
+
+Without `real_guard`, a UNC or device path in a file call is not refused by the `protected-folders` rule: it cannot
+be compared with the protected folders without a lookup on the network, so it is left to the listed entries.
+
+Reads are not guarded: the `protected-folders` rule judges the file tools that write (`write`, `edit`, `patch`), and
+a read of a protected or forbidden folder by `read`, `grep`, `glob` or a shell command is not refused by it.
+
 session-workflow's other hooks (its SessionStart, Stop and other entries) do not run on opencode in this phase; the
 runner's plan writes each as a loss.
-
-`owner_acts_gate`'s file arm does not run on opencode: opencode's file tools (`write`, `edit`, `patch`) are not typed
-in this phase, so a write to a governed file through them is not judged, and harness-kit keeps carrying the
-owner-acts rule for real sessions.
 
 `owner_acts_gate` guards Claude Code's governed home (its settings, hooks and plugins), not opencode's configuration.
 
@@ -150,8 +208,8 @@ owner-acts rule for real sessions.
 cmd is not read: the copied shell rule never names cmd, and the gates read a command in the bash and PowerShell
 dialects only.
 
-A shell call made through Code Mode's `execute` tool is unmeasured on opencode 2.2.5; the test homes switch Code Mode
-off, and `execute` is not a known tool of the type table.
+A shell call made through Code Mode's `execute` tool is unmeasured on opencode 2.2.5. `execute` itself is known and
+has no profile, so it passes with no runner; the tools it runs arrive under their own names.
 
 A failed `post`, of an entry, of the runner or of the plugin at `execute.after`, leaves `series_guard`'s series record
 of a created pull request unwritten, so a later second create passes. opencode gives a plugin no way to refuse after
@@ -168,8 +226,8 @@ the prompt mark kept under the root session's id are not seen for that call. The
 sent, and its session is marked.
 
 The bridge's data folder (the options file, each plugin's own state there, such as `series_guard`'s records and
-`owner_acts_gate`'s recorded prompt, and the prompt marks) is writable by the model's shell and file tools; no gate
-guards it in this phase. An edit of the list, the type table, a listed plugin's `plugin.json` or the options file
+`owner_acts_gate`'s recorded prompt, and the prompt marks) is writable by the model's shell; the file tools are
+refused there by the `protected-folders` rule only when `file.modify` is watched or `real_guard` is set. An edit of the list, the type table, a listed plugin's `plugin.json` or the options file
 made after the plugin set up refuses every runner call until the file is restored. One window remains: a file
 written and restored again while one runner runs, between the plugin's check before the runner starts and its
 check after the runner answers, is read by that runner and seen by neither check. The same edit made
