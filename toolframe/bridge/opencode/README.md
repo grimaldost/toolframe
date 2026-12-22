@@ -226,15 +226,18 @@ started. Where the dialect is unknown (a test session the launcher did not start
 PowerShell and as cmd, and a refusal in any reading refuses the call. It opens wrappers and prefixes (`bash -c`,
 `pwsh -Command`, `cmd /c`, `env`, `eval`, `sudo`, `xargs`, the package runners, `$( )`, script blocks, a heredoc
 fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; a script fed on stdin to
-`pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read a line at a time, as those shells run it, and PowerShell's
-`--%` hands the rest of the line to the native program as cmd-style arguments. Variables are read by value, from
-the session's environment or a literal assignment earlier in the same command; a value it cannot read is refused
-where it names a write target, a reading program's operand or a refspec. `cd` moves the working folder it judges
-against (cmd takes the rest of the line as one folder, and stays put when it is not there); after a `cd` it cannot
-read or with more than one operand, every later command but a plain `echo` is refused; after a `cd` into a folder
-that is not there and that the call does not create, what follows `&&` is judged in that folder (it never runs)
-and what follows the chain is refused the same way. A git fact a rule needs (the branch, the push configuration, what a push changes, the hooks folder, the
-staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
+`pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read a statement at a time, as those shells run it (a line
+ending in a continuation or a pipe, or with a bracket, quote or here-string still open, joins the next; a script
+whose statements cannot be told apart is refused), and PowerShell's `--%` hands the rest of the line to the native
+program as cmd-style arguments. Variables are read by value, from the session's environment or a literal assignment
+earlier in the same command; a value it cannot read is refused where it names a write target, a reading program's
+operand or a refspec. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
+and stays put when it is not there); a `cd` run apart (ended by `&`, or a stage of a bash or cmd pipe) moves nothing;
+after a `cd` it cannot read, with more than one operand, or relative while `CDPATH` or `cdable_vars` is set, every
+later command but a plain `echo` is refused; after a `cd` into a folder that is not there, what follows `&&` is
+judged in that folder (it never runs) and what follows the chain is refused the same way. A git fact a rule needs
+(the remotes, the remote's default branch, the branch, the push configuration, what a push changes, the hooks
+folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
 `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
 other `/X` is under Git's install folder. In PowerShell and cmd a `/c/...` token is read both ways: as `C:\...`, as
 an MSYS program converts it, and as `C:\c\...` on the working folder's drive, as PowerShell's own commands resolve

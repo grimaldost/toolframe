@@ -230,8 +230,9 @@ class Unread(str):
 
 
 UNREAD = Unread('')
-# git's words for a folder that holds no repository or no work tree: "not there", not a failure
-NO_REPOSITORY = ('not a git repository', 'must be run in a work tree')
+# git's lines for a folder that holds no repository or no work tree: "not there" on the `top` read only
+NO_REPOSITORY = ('fatal: not a git repository (or any of the parent directories)',
+                 'fatal: this operation must be run in a work tree')
 
 
 def unread(value) -> bool:
@@ -250,7 +251,8 @@ class Repos:
         self.cache: dict = {}
         self.refusals: set = set()  # reads git answered with an error exit, not a timeout
 
-    def git(self, folder: str, *args: str, configs: tuple = (), absent: tuple = ()) -> str | None:
+    def git(self, folder: str, *args: str, configs: tuple = (), absent: tuple = (),
+            no_repository: bool = False, absent_lines: tuple = ()) -> str | None:
         key = (folder, configs, args)
         if key in self.cache:
             return self.cache[key]
@@ -263,8 +265,8 @@ class Repos:
                                   env=self.environ, timeout=20, stdin=subprocess.DEVNULL)
             if done.returncode == 0:
                 answer: str | None = done.stdout
-            elif done.returncode in absent or done.returncode == 128 and any(
-                    text in (done.stderr or '') for text in NO_REPOSITORY):
+            elif done.returncode in absent or done.returncode == 128 and (done.stderr or '').startswith(
+                    (NO_REPOSITORY if no_repository else ()) + absent_lines):
                 answer = None
             else:
                 answer = UNREAD
@@ -280,7 +282,7 @@ class Repos:
     def top(self, folder: str | None) -> str | None:
         if not self.exists(folder):
             return None
-        out = self.git(folder, 'rev-parse', '--show-toplevel')
+        out = self.git(folder, 'rev-parse', '--show-toplevel', no_repository=True)
         if unread(out):
             return UNREAD
         return out.strip().replace('/', '\\') if out else None
@@ -342,16 +344,30 @@ class Repos:
         return out.strip() if out else None
 
     def remotes(self, folder) -> list[str]:
-        out = self.git(folder, 'remote') if self.exists(folder) else None
+        """The repository's remotes; `UNREAD` when git cannot list them."""
+        if not self.exists(folder):
+            return []
+        out = self.git(folder, 'remote')
+        if unread(out):
+            return UNREAD  # type: ignore[return-value]
         return [line.strip() for line in (out or '').splitlines() if line.strip()]
 
     def default_branches(self, folder, remote: str | None) -> set[str]:
-        """The remote's default branch from its local `HEAD` ref; both `main` and `master` when it is absent."""
+        """The remote's default branch from its local `HEAD` ref; both `main` and `master` when that ref is absent;
+        `UNREAD` when git cannot say."""
         found: set[str] = set()
-        names = [remote] if remote else (self.remotes(folder) or ['origin'])
-        for name in names:
-            out = self.git(folder, 'symbolic-ref', '--quiet', f'refs/remotes/{name}/HEAD', absent=(1,)) \
-                if self.exists(folder) else None
+        names = [remote] if remote else self.remotes(folder)
+        if unread(names):
+            return UNREAD  # type: ignore[return-value]
+        for name in names or ['origin']:
+            ref = f'refs/remotes/{name}/HEAD'
+            if not self.exists(folder):
+                found |= {'main', 'master'}
+                continue
+            out = self.git(folder, 'symbolic-ref', '--quiet', ref, absent=(1,),
+                           absent_lines=('fatal: No such ref: ',))
+            if unread(out):
+                return UNREAD  # type: ignore[return-value]
             target = out.strip() if out else ''
             prefix = f'refs/remotes/{name}/'
             if target.startswith(prefix):

@@ -74,6 +74,7 @@ class Simple:
     scope: int = 0  # +1 opens a subshell before it, -1 closes one after it
     arith: str | None = None
     after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
+    background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
 
 
 @dataclass
@@ -519,7 +520,9 @@ def parse_bash(text: str) -> Script:
             else:
                 if value == ';;':
                     pass
+                ending = current
                 finish(True)
+                ending.background = value == '&'
                 current.after = value if value == '&&' else ''
                 skip_to_separator = False
             continue
@@ -830,6 +833,7 @@ def parse_powershell(text: str) -> Script:
             lexer.i += 1
             continue
         if c == '&':
+            current.background = True  # PowerShell's `&` at the end of a pipeline starts a job
             finish(True)
             lexer.i += 1
             continue
@@ -1065,6 +1069,90 @@ def parse_cmd(text: str) -> Script:
         current.words.append(word)
     finish(True)
     return script
+
+
+def statements(text: str, dialect: str) -> list[str] | None:
+    """A script fed on stdin to pwsh or cmd, split into the statements those shells read from it: a line ending in a
+    continuation (PowerShell's backtick, cmd's `^`) or a pipe joins the next, and so does every line while a bracket, a
+    quote or a here-string is open. None when the split cannot be told (something still open at the end)."""
+    out: list[str] = []
+    current = ''
+    depth = 0
+    quote = ''  # the closing quote characters of an open PowerShell string, or '"' for cmd
+    here = ''  # the closing line of an open PowerShell here-string
+    for line in text.split('\n'):
+        line = line.rstrip('\r')
+        if here:
+            current += line
+            if line.startswith(here):
+                depth, quote, here = scan(line[2:], dialect, depth, '', '')
+        else:
+            depth, quote, here = scan(line, dialect, depth, quote, here)
+            current += line
+        stripped = current.rstrip()
+        if dialect == 'powershell' and stripped.endswith('`') and not quote and not here:
+            current = stripped[:-1] + ' '
+            continue
+        if dialect == 'cmd' and stripped.endswith('^') and not stripped.endswith('^^'):
+            current = stripped[:-1]
+            continue
+        if dialect == 'cmd' and quote:
+            quote = ''  # cmd's quotes end with the line
+        if depth > 0 or quote or here:
+            current += '\n'
+            continue
+        if stripped.endswith('|') and not stripped.endswith('||'):
+            current = stripped + ' '
+            continue
+        if current.strip():
+            out.append(current)
+        current = ''
+    if current.strip() or depth > 0 or quote or here:
+        return None
+    return out
+
+
+def scan(line: str, dialect: str, depth: int, quote: str, here: str) -> tuple[int, str, str]:
+    """The bracket depth, the open quote and the open here-string after one line of a stdin script."""
+    k = 0
+    n = len(line)
+    while k < n:
+        c = line[k]
+        if quote:
+            if dialect == 'powershell' and c == '`':
+                k += 2
+                continue
+            if c in quote:
+                if k + 1 < n and line[k + 1] in quote:
+                    k += 2
+                    continue
+                quote = ''
+            k += 1
+            continue
+        if dialect == 'powershell':
+            if c == '`':
+                k += 2
+                continue
+            if c == '#':
+                break
+            if c == '@' and k + 1 < n and line[k + 1] in '\'"' and not line[k + 2:].strip():
+                return depth, '', line[k + 1] + '@'
+            if c in PS_SINGLE:
+                quote = PS_SINGLE
+            elif c in PS_DOUBLE:
+                quote = PS_DOUBLE
+        else:
+            if c == '^':
+                k += 2
+                continue
+            if c == '"':
+                quote = '"'
+        if c in '([{' if dialect == 'powershell' else c == '(':
+            depth += 1
+        elif c in ')]}' if dialect == 'powershell' else c == ')':
+            depth = max(0, depth - 1)
+        k += 1
+    return depth, quote, here
 
 
 def parse(text: str, dialect: str) -> Script:

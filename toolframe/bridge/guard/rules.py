@@ -560,6 +560,9 @@ class Judge:
             self.refuse('owner-merge')
             return
         remotes = repos.remotes(folder)
+        if unread(remotes):
+            self.refuse('owner-merge')  # which remotes there are cannot be read
+            return
         current = repos.branch(folder)
         current_unread = unread(current)
         if current_unread:
@@ -571,9 +574,13 @@ class Judge:
                 or 'origin'
         elif repo_arg in remotes:
             remote = repo_arg
-        defaults = repos.default_branches(folder, remote) if remote else (
-            set().union(*[repos.default_branches(folder, r) for r in remotes]) | {'main', 'master'}
-            if remotes else {'main', 'master'})
+        found = [repos.default_branches(folder, remote)] if remote else [
+            repos.default_branches(folder, r) for r in remotes]
+        if any(unread(d) for d in found):
+            self.refuse('owner-merge')  # the remote's default branch cannot be read
+            return
+        defaults = found[0] if remote else (set().union(*found) | {'main', 'master'} if remotes else
+                                            {'main', 'master'})
         if any(r is None for r in refspecs):
             self.refuse('owner-merge')
         if not refspecs and not deleting:

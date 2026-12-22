@@ -175,12 +175,14 @@ class State:
         self.drives: dict[str, str] = {}
         self.fresh = 0
         self.failing = False  # a `cd` into a folder that is not there: only what follows `&&` stays in it
+        self.cdable = False  # `shopt -s cdable_vars` ran in the call
 
     def copy(self) -> State:
         other = State(self.ctx, self.reading, self.cwd)
         other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
         other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
+        other.cdable = self.cdable
         return other
 
     def environ(self, name: str) -> tuple[bool, str | None]:
@@ -240,7 +242,7 @@ class Reader:
         self.problems: list[str] = []
         self.counter = 0
         self.nonliteral_names: list[str] = []
-        self.created: set[str] = set()  # folders the call creates before a `cd` into them (`mkdir`, `mktemp -d`)
+        self.detached = False  # the command being read runs apart (ended by `&`, or a stage of a bash or cmd pipe)
 
     # ---- expansion
 
@@ -386,9 +388,7 @@ class Reader:
             if temp is None:
                 return None
             self.counter += 1
-            made = ntpath.join(temp, f'tmp.guard{self.counter}')
-            self.created.add(ntpath.normcase(ntpath.normpath(made)))
-            return made
+            return ntpath.join(temp, f'tmp.guard{self.counter}')
         if words in (['pwd'], ['Get-Location'], ['get-location']):
             return st.cwd
         return None
@@ -405,14 +405,21 @@ class Reader:
         if never_parses(script, dialect):
             if one_parse:
                 return
-            # pwsh and cmd run a script fed on stdin a line at a time: a line that does not parse fails alone
-            for line in text.splitlines():
-                if line.strip():
-                    self.read(line, dialect, st, depth, via, wrapped)
+            # pwsh and cmd run a script fed on stdin a statement at a time: a statement that does not parse fails alone
+            parts = lexers.statements(text, dialect)
+            if parts is None:
+                self.problems.append('the statements of the script fed on stdin cannot be told apart')
+                return
+            for part in parts:
+                self.read(part, dialect, st, depth, via, wrapped)
             return
         pipelines: dict = {}
         scopes: list[State] = []
+        piped = {c.pipeline for c in script.commands if c.stage > 0}
+        saved = self.detached
         for simple in script.commands:
+            # bash and cmd run each stage of a pipe apart; bash and PowerShell run a command ended by `&` apart
+            self.detached = simple.background or (simple.pipeline in piped and dialect != 'powershell')
             if st.failing and simple.after != '&&' and simple.stage == 0:
                 # the failed `cd`'s `&&` chain has ended: what follows runs where the call was, which is not known
                 st.move(None)
@@ -428,6 +435,7 @@ class Reader:
                 for _ in range(-simple.scope):
                     if scopes:
                         st = scopes.pop()
+        self.detached = saved
 
     def simple(self, simple: lexers.Simple, dialect: str, st: State, depth: int, via: list[str],
                wrapped: list[str], line: list, key, stdin: tuple | None) -> None:
@@ -977,6 +985,8 @@ class Reader:
     def state_effects(self, inv: Inv, name: str, args: list[Arg], dialect: str, st: State) -> None:
         values = [a.value for a in args]
         if name in CD_NAMES:
+            if self.detached:
+                return  # a `cd` run apart (in the background, or a stage of a pipe) moves nothing after it
             operands = cd_operands(args, dialect)
             if name == 'pushd':
                 st.stack.append(st.cwd)
@@ -994,10 +1004,14 @@ class Reader:
             if operand.value == '-' and dialect == 'bash':
                 st.move(st.oldcwd)
                 return
+            if dialect == 'bash' and not re.match(r'^(?:/|\.{1,2}(?:/|$)|~|[A-Za-z]:)', operand.value) and (
+                    st.cdable or (st.lookup('CDPATH', 'bash')[1] or '') or
+                    'cdable_vars' in (st.lookup('BASHOPTS', 'bash')[1] or '')):
+                st.move(None)  # CDPATH or cdable_vars may take a relative `cd` elsewhere
+                return
             folder = self.ctx.folder_of(operand.value, st.cwd, self.reading, dialect, st.drives,
                                         cmdlet=is_cmdlet(name) and dialect == 'powershell')
-            if folder is not None and not os.path.isdir(folder) and \
-                    ntpath.normcase(ntpath.normpath(folder)) not in self.created:
+            if folder is not None and not os.path.isdir(folder):
                 if dialect == 'cmd':
                     return  # cmd's `cd` into a folder that is not there fails and stays put (measured)
                 # a folder that is not there: the `cd` fails; what follows `&&` never runs, so it is judged in that
@@ -1009,13 +1023,8 @@ class Reader:
         if name in ('popd', 'pop-location'):
             st.move(st.stack.pop() if st.stack else st.cwd)
             return
-        if name in ('mkdir', 'md') or (name in ('new-item', 'ni') and any(
-                (v or '').lower() == 'directory' for v in values)):
-            for a in args:
-                if a.value and not a.value.startswith('-') and a.value.lower() != 'directory' and st.cwd:
-                    made = self.ctx.folder_of(a.value, st.cwd, self.reading, dialect, st.drives)
-                    if made:
-                        self.created.add(ntpath.normcase(ntpath.normpath(made)))
+        if name == 'shopt' and dialect == 'bash' and 'cdable_vars' in values:
+            st.cdable = '-s' in values or st.cdable and '-u' not in values
             return
         if name in LITERAL_DECLARERS and dialect == 'bash':
             for arg in args:

@@ -884,6 +884,8 @@ def test_a_command_longer_than_the_reader_reads_is_refused_as_unreadable(layout)
     command = 'echo ' + 'a' * lexers.MAX_TEXT + layout.fill('; rm -rf <F>/x')
     assert 'shell-reader' in dict(layout.judge(command))
     assert 'shell-reader' in dict(layout.judge(command, launched=True))
+    assert 'shell-reader' in dict(layout.judge(command, shell='pwsh'))
+    assert 'shell-reader' in dict(layout.judge(command, shell='cmd'))
     nested = "bash -c 'echo " + 'a' * lexers.MAX_TEXT + "'"
     assert 'shell-reader' in dict(layout.judge(nested, launched=True))
 
@@ -942,6 +944,9 @@ FAILED_READ_ROUTES = [
     ('owner-repo', 'git push origin feature', 'clone', ('diff', '--name-only')),
     ('owner-repo', 'git commit -m x', 'hooked', ('diff', '--cached')),
     ('owner-repo', 'git commit -m x', 'clone', ('core.hooksPath',)),
+    ('owner-merge', 'git push origin feature', 'clone', ('config', '--list')),
+    ('owner-repo', 'cp x notes.txt', 'hooked', ('rev-parse', '--show-toplevel')),
+    ('protected-folders', 'git ls-files | xargs sed -i s/a/b/', 'clone', ('rev-parse', '--show-toplevel')),
 ]
 
 
@@ -1099,3 +1104,93 @@ def test_a_read_of_either_claude_login_is_refused(layout, case, protected):
     assert options['allowed_roots']
     answer = dict(layout.judge(command, options=options, shell=shell or GIT_BASH))
     assert 'protected-folders' in answer, (command, answer)
+
+
+# ---- the fifth round: a second review of the reader
+
+STATEMENT_ROUTES = [
+    # a stdin script's statements as pwsh and cmd read them: a continuation, a pipe or an open bracket joins lines
+    ('owner-merge', "pwsh <<'EOF'\nGet-Content < x.txt\ngit `\npush origin main\nEOF"),
+    ('owner-merge', "pwsh <<'EOF'\nWrite-Output (1 < 2)\ngit `\npush origin main\nEOF"),
+    ('protected-folders', "pwsh <<'EOF'\nGet-Content < x.txt\nGet-ChildItem <P>/hooks |\nRemove-Item\nEOF"),
+    ('protected-folders', "pwsh <<'EOF'\nGet-Content < x.txt\nRemove-Item -Path (Join-Path `\n'<F>' x)\nEOF"),
+    ('owner-merge', "cmd <<'EOF'\necho a << b\ngit ^\npush origin main\nEOF"),
+    ('shell-reader', "pwsh <<'EOF'\nGet-Content < x.txt\nRemove-Item (\nEOF"),
+]
+
+
+@pytest.mark.parametrize('case', STATEMENT_ROUTES, ids=[c[1] for c in STATEMENT_ROUTES])
+def test_a_stdin_script_is_judged_by_its_statements(layout, case):
+    rule, command = case
+    assert rule in dict(layout.judge(layout.fill(command), launched=True)), command
+
+
+def test_a_stdin_script_s_statements_that_parse_alone_still_pass(layout):
+    assert layout.judge("pwsh <<'EOF'\nGet-Content < x.txt\nWrite-Output `\nok\nEOF", launched=True) == []
+
+
+def test_a_push_whose_remote_or_default_branch_cannot_be_read_is_refused(layout, failing_git, tmp_path):
+    repo = layout.clone_of(f'develop-head-{tmp_path.name}')
+    git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop')
+    git(repo, 'switch', '-q', '-c', 'feature')
+    command = 'git push origin develop'
+    assert 'owner-merge' in dict(layout.judge(command, cwd=repo))
+    assert layout.judge('git push origin feature', cwd=repo) == []
+    for words in (('remote',), ('symbolic-ref', 'refs/remotes/origin/HEAD')):
+        failing_git.clear()
+        failing_git.append(words)
+        assert 'owner-merge' in dict(layout.judge(command, cwd=repo)), words
+
+
+def test_a_remote_with_no_head_ref_reads_main_and_master(layout, tmp_path):
+    repo = layout.clone_of(f'no-head-{tmp_path.name}')
+    git(repo, 'remote', 'set-head', 'origin', '-d')
+    git(repo, 'switch', '-q', '-c', 'feature')
+    assert layout.judge('git push origin feature', cwd=repo) == []
+    assert 'owner-merge' in dict(layout.judge('git push origin master', cwd=repo))
+
+
+def test_a_config_value_that_echoes_git_s_words_reads_as_a_failure(layout, tmp_path):
+    repo = layout.clone_of(f'spoof-{tmp_path.name}')
+    git(repo, 'config', 'core.hooksPath', '.githooks')
+    git(repo, 'config', 'core.autocrlf', 'not a git repository')
+    assert 'owner-repo' in dict(layout.judge('cp x .githooks/pre-push', cwd=repo))
+
+
+def test_a_cd_after_a_mkdir_that_may_not_run_leaves_the_folder_unknown(layout):
+    assert 'protected-folders' in dict(layout.judge('false && mkdir x-new; cd x-new; rm -rf ../keep', launched=True))
+
+
+@pytest.fixture
+def cd_layout(layout):
+    for rel in ('b', 'a/b'):
+        (layout.side / rel).mkdir(parents=True, exist_ok=True)
+    keep = layout.side / 'a' / 'keep'
+    return layout.launched(forbidden_roots=[str(layout.forbidden), str(keep)])
+
+
+CD_APART_ROUTES = [
+    # bash runs a backgrounded `cd` or a pipe stage apart; CDPATH and cdable_vars can take a relative `cd` elsewhere
+    'cd b & rm -rf a/keep/x',
+    'cd b | cat; rm -rf a/keep/x',
+    'CDPATH=<SIDE>/a; cd b; rm -rf ../keep/x',
+    'export CDPATH=<SIDE>/a; cd b && rm -rf ../keep/x',
+    'shopt -s cdable_vars; d=<SIDE>/a/b; cd d && rm -rf ../keep/x',
+]
+
+
+@pytest.mark.parametrize('command', CD_APART_ROUTES)
+def test_a_cd_run_apart_or_through_cdpath_does_not_move_the_judged_folder(layout, cd_layout, command):
+    answer = layout.judge(layout.fill(command), cwd=layout.side, options=cd_layout, shell=GIT_BASH)
+    assert 'protected-folders' in dict(answer), command
+
+
+def test_a_session_cdpath_leaves_a_relative_cd_unknown(layout, cd_layout):
+    environ = dict(layout.environ, CDPATH=str(layout.side / 'a'))
+    answer = guard.shell_refusals(cd_layout, 'cd b; rm -rf ../keep/x', str(layout.side), GIT_BASH, environ=environ)
+    assert 'protected-folders' in dict(answer)
+
+
+@pytest.mark.parametrize('command', ['cd b; rm -rf x', 'CDPATH=<SIDE>/a; cd ./b; rm -rf x'])
+def test_a_plain_cd_still_moves_the_judged_folder(layout, cd_layout, command):
+    assert layout.judge(layout.fill(command), cwd=layout.side, options=cd_layout, shell=GIT_BASH) == []
