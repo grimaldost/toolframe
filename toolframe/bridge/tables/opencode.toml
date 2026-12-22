@@ -1,15 +1,21 @@
 # The type table of the opencode adapter: per opencode version, every tool that version offers (`known`), and, for
 # each tool a rule can name by type, its profile and the field of its input the profile reads.
 #
-# opencode 2.2.5: the tools offered to the model in a home with Code Mode's `execute`, `opencode_worktree_create`,
-# `opencode_session_move` and image generation switched off, as harness-kit's homes switch them off. A model call to
-# `bash` runs as `shell` and its event names `shell`, so `bash` is not a tool here.
+# opencode 2.2.5: the tools offered to the model in a home with `opencode_worktree_create`, `opencode_session_move`
+# and image generation switched off, plus `patch`, which a gpt-like model id is offered in place of `write` and `edit`
+# (the model id alone decides it), and Code Mode's `execute`, which is known and has no profile: under Code Mode each
+# tool `execute` runs reaches `execute.before` under its own name. A model call to `bash` runs as `shell` and its
+# event names `shell`, so `bash` is not a tool here.
+#
+# Each typed row names the input field its profile reads in `command_field`: `shell`'s command; the one file `write`
+# and `edit` name; and the patch text of `patch`, whose file headers give the `file.modify` profile's operations.
 schema = 1
 
 [[version]]
 opencode = "2.2.5"
 known = [
     "edit",
+    "execute",
     "glob",
     "grep",
     "opencode_list_mcp_resources",
@@ -18,6 +24,7 @@ known = [
     "opencode_session_rename",
     "opencode_worktree_list",
     "opencode_worktree_remove",
+    "patch",
     "question",
     "read",
     "shell",
@@ -31,3 +38,15 @@ known = [
 [version.typed.shell]
 profile = "shell"
 command_field = "command"
+
+[version.typed.write]
+profile = "file.modify"
+command_field = "path"
+
+[version.typed.edit]
+profile = "file.modify"
+command_field = "path"
+
+[version.typed.patch]
+profile = "file.modify"
+command_field = "patchText"

@@ -1,0 +1,18 @@
+{
+  "payload": {
+    "tool": "patch",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_2",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Delete File: gone.txt\n*** End Patch"
+    }
+  },
+  "hook_event": "execute.before",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "patch",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165050-files-patch-46982c/recordings/1797709856984-0006-execute.before.json"
+}

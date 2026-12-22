@@ -14,6 +14,7 @@ import pytest
 from tests.bridge.helpers import BRIDGE, REPO, c1_digest, python, write_list
 
 ADAPTER = ['runner.py', 'bridge_plan.py', 'datafolder.py', 'entries.py', 'payload.py', 'shell_rule.py', 'canary.py',
+           'patch_text.py', 'paths.py',
            'status.py', 'events/__init__.py', 'events/shared.py', 'events/pre.py', 'events/post.py', 'events/prompt.py',
            'events/session_start.py', 'events/stop.py', 'events/batch.py', 'tables/opencode.toml',
            'opencode/index.js', 'opencode/content.js', 'opencode/lib/runner_call.js', 'opencode/lib/roots.js',
@@ -221,11 +222,19 @@ def test_a_row_whose_entry_id_gives_a_record_name_outside_the_parity_folder_fail
     assert 'plain file name' in done.stdout, done.stdout
 
 
-@pytest.mark.parametrize('types', [[], ['Shell'], ['shell', 'file.modify'], [3]])
+@pytest.mark.parametrize('types', [[], ['Shell'], ['shell', 'file.write'], [3]])
 def test_a_tool_row_whose_types_are_not_profiles_of_the_table_fails(tmp_path, types):
     fixture = Fixture(tmp_path)
     fixture.rows[0]['types'] = types
     fails(fixture, 'alpha/uv_enforce-pre', 'types')
+
+
+def test_a_tool_row_typing_shell_and_file_modify_checks_0(tmp_path):
+    fixture = Fixture(tmp_path)
+    fixture.rows[0]['types'] = ['shell', 'file.modify']
+    fixture.records[fixture.rows[0]['parity_record']] = record(fixture.rows[0], fixture.digest)
+    done = check(fixture.write().folder)
+    assert done.returncode == 0, done.stdout
 
 
 def test_a_prompt_row_with_types_fails(tmp_path):

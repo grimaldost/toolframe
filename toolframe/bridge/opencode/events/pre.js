@@ -6,9 +6,49 @@
 // A session whose last prompt was not recorded has its watched calls refused here too, with the call's listed
 // entries still run and their reasons shown beside the refusal; a call sent only by the guarded routing is not
 // refused for it. Under the test-only option `test_control` this refusal is off, as the runner's is.
+//
+// Per-call state is keyed on the pair of the call's id and tool name, never on the id alone: under Code Mode each tool
+// `execute` runs reaches `execute.before` and `execute.after` under its own name with the outer call's id. Each
+// `execute.before` takes the next number of the plugin's event counter; a call sent to the runner's `pre` keeps its
+// number under its key until its `execute.after` takes it (`events/post.js`), in order for repeated pairs, and a
+// refused call, which gets no `execute.after`, gives it back at once. The runner's envelope carries the number as
+// `call_seq`, which the runner's log lines name, so a `post` line pairs with its `pre` line.
 import { TAG, isObject, text } from "../lib/runner_call.js";
 
+// The key of a call's state: its id and its tool name.
+export const callKey = (event) => JSON.stringify([event?.id ?? null, event?.tool ?? null]);
+
+// The per-call state of one plugin instance: the event counter and, per key, the numbers of the calls under way.
+export const callState = (bridge) => {
+  bridge.calls ??= { counter: 0, pending: new Map() };
+  return bridge.calls;
+};
+
+const keep = (bridge, event, seq) => {
+  const { pending } = callState(bridge);
+  const key = callKey(event);
+  pending.set(key, [...(pending.get(key) ?? []), seq]);
+};
+
+const giveBack = (bridge, event, seq) => {
+  const { pending } = callState(bridge);
+  const key = callKey(event);
+  const left = (pending.get(key) ?? []).filter((n) => n !== seq);
+  if (left.length) pending.set(key, left);
+  else pending.delete(key);
+};
+
 export const onExecuteBefore = async (bridge, event) => {
+  const seq = (callState(bridge).counter += 1);
+  try {
+    await judge(bridge, event, seq);
+  } catch (error) {
+    giveBack(bridge, event, seq);
+    throw error;
+  }
+};
+
+const judge = async (bridge, event, seq) => {
   const { state, runRunner, envelope, budgetMs } = bridge;
   await bridge.ready;
   if (state.failure) bridge.fail();
@@ -36,8 +76,9 @@ export const onExecuteBefore = async (bridge, event) => {
       + "UserPromptSubmit entry, so calls of watched types are refused until a later prompt is recorded"
     : null;
   let answer;
+  keep(bridge, event, seq);
   try {
-    answer = await runRunner("pre", envelope(event, root), budgetMs("PreToolUse", profile));
+    answer = await runRunner("pre", { ...envelope(event, root), call_seq: seq }, budgetMs("PreToolUse", profile));
   } catch (error) {
     if (unrecordedRefusal === null) throw error;
     throw new Error(`${text(error)}\n${unrecordedRefusal}`);

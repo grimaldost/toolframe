@@ -1,0 +1,56 @@
+{
+  "payload": {
+    "tool": "patch",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_6",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Add File: <case>\\work\\abs-patch.txt\n+abs\n*** End Patch"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "applied": [
+          {
+            "type": "add",
+            "resource": "abs-patch.txt",
+            "target": "<case>\\work\\abs-patch.txt"
+          }
+        ],
+        "files": [
+          {
+            "file": "abs-patch.txt",
+            "patch": "Index: <case>\\work\\abs-patch.txt\n===================================================================\n--- <case>\\work\\abs-patch.txt\n+++ <case>\\work\\abs-patch.txt\n@@ -0,0 +1,1 @@\n+abs\n",
+            "additions": 1,
+            "deletions": 0,
+            "status": "added"
+          }
+        ]
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Success. Updated the following files:\nA abs-patch.txt"
+        }
+      ],
+      "metadata": {
+        "files": [
+          {
+            "file": "abs-patch.txt",
+            "patch": "Index: <case>\\work\\abs-patch.txt\n===================================================================\n--- <case>\\work\\abs-patch.txt\n+++ <case>\\work\\abs-patch.txt\n@@ -0,0 +1,1 @@\n+abs\n",
+            "status": "added",
+            "additions": 1,
+            "deletions": 0
+          }
+        ]
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "patch",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165050-files-patch-46982c/recordings/1797709857481-0016-execute.after.json"
+}

@@ -1,0 +1,19 @@
+{
+  "payload": {
+    "tool": "write",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_0",
+    "input": {
+      "path": "rel.txt",
+      "content": "relative\n"
+    }
+  },
+  "hook_event": "execute.before",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "write",
+  "agent_folder": "<case>\\work\\sub",
+  "source": "files/sessions/20261219T165225-paths-7340cd/recordings/1797709952501-0002-execute.before.json"
+}

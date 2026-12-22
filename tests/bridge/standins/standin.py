@@ -16,6 +16,13 @@ import sys
 import time
 
 
+def payload_of(text: str) -> object:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--sleep', type=float, default=0.0)
@@ -28,6 +35,8 @@ def main() -> int:
     parser.add_argument('--hold-stdout', type=float, default=0.0,
                         help='leave a child that keeps stdout open this many seconds, then writes --hold-marker')
     parser.add_argument('--hold-marker', default=None)
+    parser.add_argument('--deny-path', default=None,
+                        help='exit 2 when a path of the payload\'s file operations ends with this text')
     args = parser.parse_args()
     started = time.time()
     text = '' if args.no_stdin else sys.stdin.read()
@@ -58,6 +67,13 @@ def main() -> int:
                 else f'import time; time.sleep({args.hold_stdout!r})')
         subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL, stdout=sys.stdout,
                          stderr=subprocess.DEVNULL)
+    if args.deny_path and isinstance(payload_of(text), dict):
+        profile = payload_of(text).get('tool_profile') or {}
+        operations = (profile.get('input') or {}).get('operations') or []
+        named = [op.get(key) for op in operations for key in ('path', 'from', 'to') if isinstance(op.get(key), str)]
+        if any(path.endswith(args.deny_path) for path in named):
+            sys.stderr.write(f'stand-in denies {args.deny_path}')
+            return 2
     if args.exit_from_env and os.environ.get(args.exit_from_env):
         return int(os.environ[args.exit_from_env])
     return args.exit

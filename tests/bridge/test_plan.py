@@ -197,15 +197,19 @@ def test_the_committed_list_has_its_schema_and_each_row_its_fields_and_parity_re
         assert (BRIDGE / 'allowed' / 'parity' / row['parity_record']).is_file(), row['parity_record']
 
 
-def test_the_type_table_has_one_row_for_2_2_5_with_every_offered_tool_and_shell_typed():
+def test_the_type_table_has_one_row_for_2_2_5_with_every_offered_tool_and_shell_and_the_file_tools_typed():
     table = tomllib.loads((BRIDGE / 'tables' / 'opencode.toml').read_text(encoding='utf-8'))
     assert table['schema'] == 1
     [row] = table['version']
     assert row['opencode'] == '2.2.5'
     offered = json.loads((PAYLOADS / 'version-and-tools-context.json').read_text(encoding='utf-8'))['offered_tools']
-    assert sorted(row['known']) == sorted(offered)
-    assert row['typed'] == {'shell': {'profile': 'shell', 'command_field': 'command'}}
-    assert 'execute' not in row['known']
+    # The tools of a home with Code Mode off and a model id that is not gpt-like, plus `patch`, which a gpt-like
+    # model id is offered instead of `write` and `edit`, and Code Mode's `execute`, known with no profile.
+    assert sorted(row['known']) == sorted([*offered, 'patch', 'execute'])
+    assert row['typed']['shell'] == {'profile': 'shell', 'command_field': 'command'}
+    assert {name for name, spec in row['typed'].items() if spec['profile'] == 'file.modify'} == {
+        'write', 'edit', 'patch'}
+    assert 'execute' not in row['typed']
 
 
 def test_the_plan_records_toolframe_s_commit_from_the_git_files(tmp_path):

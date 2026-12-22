@@ -1,0 +1,75 @@
+{
+  "payload": {
+    "tool": "patch",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_4",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Update File: move-src.txt\n*** Move to: moved.txt\n@@\n-one\n+ONE\n*** Add File: second.txt\n+second\n*** End Patch"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "applied": [
+          {
+            "type": "update",
+            "resource": "moved.txt",
+            "target": "<case>\\work\\moved.txt"
+          },
+          {
+            "type": "add",
+            "resource": "second.txt",
+            "target": "<case>\\work\\second.txt"
+          }
+        ],
+        "files": [
+          {
+            "file": "moved.txt",
+            "patch": "Index: <case>\\work\\move-src.txt\n===================================================================\n--- <case>\\work\\move-src.txt\n+++ <case>\\work\\move-src.txt\n@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n",
+            "additions": 1,
+            "deletions": 1,
+            "status": "modified"
+          },
+          {
+            "file": "second.txt",
+            "patch": "Index: <case>\\work\\second.txt\n===================================================================\n--- <case>\\work\\second.txt\n+++ <case>\\work\\second.txt\n@@ -0,0 +1,1 @@\n+second\n",
+            "additions": 1,
+            "deletions": 0,
+            "status": "added"
+          }
+        ]
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Success. Updated the following files:\nM moved.txt\nA second.txt"
+        }
+      ],
+      "metadata": {
+        "files": [
+          {
+            "file": "moved.txt",
+            "patch": "Index: <case>\\work\\move-src.txt\n===================================================================\n--- <case>\\work\\move-src.txt\n+++ <case>\\work\\move-src.txt\n@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          },
+          {
+            "file": "second.txt",
+            "patch": "Index: <case>\\work\\second.txt\n===================================================================\n--- <case>\\work\\second.txt\n+++ <case>\\work\\second.txt\n@@ -0,0 +1,1 @@\n+second\n",
+            "status": "added",
+            "additions": 1,
+            "deletions": 0
+          }
+        ]
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "patch",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165050-files-patch-46982c/recordings/1797709857265-0012-execute.after.json"
+}
