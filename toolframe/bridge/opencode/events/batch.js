@@ -6,7 +6,8 @@
 // of that session that ended since the last run (calls that ran or were refused) run the PostToolBatch entries once
 // per step, in the order of the steps' first calls, each with its calls in the order they started (`runSteps`). A
 // step whose every call was refused still runs. Nothing an entry gives is honoured and nothing is refused: a failed
-// runner call is logged. With no PostToolBatch entry planned, no call is kept.
+// runner call is logged. A call that started and never ended (an aborted call) is dropped at the next step's batch
+// or at idle, with a `batch-call-dropped` log line. With no PostToolBatch entry planned, no call is kept.
 import { isObject, text } from "../lib/runner_call.js";
 import { budgetMs, note, planned } from "./session.js";
 
@@ -55,11 +56,21 @@ export const noteAfter = (bridge, event) => {
     messageID: event.messageID ?? null, before: kept(event), after: kept(event), refused: null });
 };
 
-// The ended steps of a session, taken out of the store: [{messageID, calls}] in the order of their first calls.
-const takeSteps = (bridge, sessionID) => {
+// The ended steps of a session, taken out of the store: [{messageID, calls}] in the order of their first calls. A
+// call of the session that started before the newest call taken and has neither ended nor been refused was aborted
+// (every call of a step ends before the next request's `context` hook, measured): it is dropped and logged, and so is
+// every call of the session still open at idle.
+const takeSteps = (bridge, sessionID, atIdle = false) => {
   const batch = store(bridge);
-  const ended = batch.calls.filter((c) => c.sessionID === sessionID && (c.after !== null || c.refused !== null));
-  batch.calls = batch.calls.filter((c) => !ended.includes(c));
+  const mine = batch.calls.filter((c) => c.sessionID === sessionID);
+  const ended = mine.filter((c) => c.after !== null || c.refused !== null);
+  const newest = ended.reduce((most, c) => Math.max(most, c.seq), -Infinity);
+  const aborted = mine.filter((c) => !ended.includes(c) && (atIdle || c.seq < newest));
+  batch.calls = batch.calls.filter((c) => !ended.includes(c) && !aborted.includes(c));
+  for (const call of aborted) {
+    note(bridge, "batch-call-dropped", { sessionID, messageID: call.messageID }, null,
+      { dropped_call: call.before?.id ?? null });
+  }
   ended.sort((a, b) => a.seq - b.seq);
   const steps = new Map();
   for (const call of ended) {
@@ -74,7 +85,7 @@ const takeSteps = (bridge, sessionID) => {
 // `experimental.idle`).
 export const runSteps = async (bridge, sessionID, route) => {
   if (!wanted(bridge) || typeof sessionID !== "string") return;
-  const steps = takeSteps(bridge, sessionID);
+  const steps = takeSteps(bridge, sessionID, route === "experimental.idle");
   if (!steps.length) return;
   const root = await bridge.rootOf({ sessionID }, null, null);
   for (const step of steps) {

@@ -15,17 +15,19 @@
 //   character outside that set written `-`, then `.` and the first 8 hex digits of the id's SHA-256, which keeps two
 //   ids that read alike apart; a SessionStart key ends with `.` and the source (`startup`, `resume`, `compact`), so
 //   a later start does not supersede an earlier one: with one key per entry, a compaction at the end of a run was
-//   superseded by the next run's resume before any request showed it (measured). Put before the session's first request it renders in the system prompt; it persists
-//   across processes and is rendered again after compaction; a changed value arrives as an update message. An entry
-//   that hands on nothing after it put a text in this process puts the empty value.
-// - The compaction's run starts at the bus event and is kept per session; the session's next `context` hook awaits
-//   it (`awaitCompaction`), bounded by the largest SessionStart timeout plus 5 s. On opencode 2.2.5 the bus delivers
-//   `session.compaction.ended` after the next request's `context` hook has fired, and `session.compaction.started`
-//   before it (measured), so the wait is opened at `started` and closed when the run ends, or at
-//   `session.compaction.failed`. An instruction entry put while a `context` hook runs reaches the request after
-//   that hook's own (measured), so the awaiting hook also adds each context of the compaction's run to its own
-//   request's system parts, written as opencode renders an instruction entry (`<context key="...">`); the requests
-//   after it carry the instruction entry.
+//   superseded by the next run's resume before any request showed it (measured). Put before the session's first
+//   request it renders in the system prompt; it persists across processes and is rendered again after compaction; a
+//   changed value arrives as an update message. An entry that hands on nothing after it put a text under the same
+//   key in this process puts the empty value.
+// - The compaction's run starts at the bus event `session.compaction.ended`, and the session's next `context` hook
+//   awaits it (`awaitCompaction`). On opencode 2.2.5 the bus delivers `ended` after the next request's `context`
+//   hook has fired, and `session.compaction.started` before it (measured), so the wait opens at `started` and settles
+//   when the run ends or at `session.compaction.failed`; each compaction opens its own wait. The hook waits for the
+//   run to start within the largest SessionStart timeout plus 5 s, then for the run within that budget plus 2 s from
+//   the run's own start. An instruction entry put while a `context` hook runs reaches the request after that hook's
+//   own (measured), so a hook that found the run still open also adds each of its contexts to its own request's
+//   system parts, written as opencode renders an instruction entry (`<context key="...">`); the requests after it
+//   carry the instruction entry.
 // - Nothing here refuses anything: a failed lookup, read, runner call or put is logged and the prompt goes on.
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
@@ -151,39 +153,53 @@ const compactionSession = (event) => {
   return typeof id === "string" && id ? id : null;
 };
 
-// The wait a session's next `context` hook takes for its compaction, opened once per compaction.
-const compactionWait = (bridge, sessionID) => {
-  const { compactions } = sessionState(bridge);
-  let wait = compactions.get(sessionID);
-  if (!wait) {
-    let done;
-    const promise = new Promise((resolve) => { done = resolve; });
-    wait = { promise, done, ran: false, contexts: [] };
-    compactions.set(sessionID, wait);
-  }
+// The wait a session's next `context` hook takes for its compaction. A wait opens at `session.compaction.started`
+// (or at `ended` with none open), records when its run starts (`runStart`, so the hook can bound the run from its own
+// start) and settles when the run ends or the compaction fails. A wait whose compaction already ran or settled is
+// replaced by a fresh one at the next `started`, so two compactions with no request between them each run.
+const openWait = (bridge, sessionID) => {
+  let done;
+  let started;
+  const wait = { ran: false, settled: false, contexts: [], runStart: null };
+  wait.promise = new Promise((resolve) => { done = resolve; });
+  wait.started = new Promise((resolve) => { started = resolve; });
+  wait.done = () => { wait.settled = true; done(); };
+  wait.begin = () => { wait.ran = true; wait.runStart = Date.now(); started(); };
+  sessionState(bridge).compactions.set(sessionID, wait);
   return wait;
 };
 
+const currentWait = (bridge, sessionID) => {
+  const wait = sessionState(bridge).compactions.get(sessionID);
+  return wait && !wait.ran && !wait.settled ? wait : null;
+};
+
 // The bus subscription's events: `session.compaction.started` opens the session's wait; a root session's
-// `session.compaction.ended` runs its SessionStart with the source `compact` and closes the wait when the run ends;
-// `session.compaction.failed` closes it.
+// `session.compaction.ended` runs its SessionStart with the source `compact` and settles the wait when the run ends
+// (a second `ended` for a compaction already running is ignored); `session.compaction.failed` settles it.
 export const onBusEvent = async (bridge, event) => {
   if (!isObject(event) || ![COMPACTION_STARTED, COMPACTION_ENDED, COMPACTION_FAILED].includes(event.type)) return;
   const sessionID = compactionSession(event);
   if (sessionID === null) return;
-  const wait = compactionWait(bridge, sessionID);
-  if (event.type === COMPACTION_STARTED) return;
-  if (event.type === COMPACTION_FAILED || wait.ran) {
-    wait.done();
+  if (event.type === COMPACTION_STARTED) {
+    if (!currentWait(bridge, sessionID)) openWait(bridge, sessionID);
     return;
   }
-  wait.ran = true;
+  if (event.type === COMPACTION_FAILED) {
+    currentWait(bridge, sessionID)?.done();
+    return;
+  }
+  const kept = sessionState(bridge).compactions.get(sessionID);
+  if (kept && kept.ran && !kept.settled) return;
+  const wait = currentWait(bridge, sessionID) ?? openWait(bridge, sessionID);
+  // Seen at once, so a prompt hook that lands while the run looks the session up starts no resume beside it.
+  sessionState(bridge).seen.add(sessionID);
+  wait.begin();
   (async () => {
     await bridge.ready;
     if (bridge.state.failure || !planned(bridge, "SessionStart")) return;
     const root = await bridge.rootOf({ sessionID }, null, null, true);
     if (root.lookup !== "not-needed") return;
-    sessionState(bridge).seen.add(sessionID);
     let folder = null;
     try {
       const info = await bridge.ctx.session.get({ sessionID });
@@ -197,25 +213,45 @@ export const onBusEvent = async (bridge, event) => {
     { start_source: "compact", error: text(error) })).finally(() => wait.done());
 };
 
-// At a session's `context` hook: wait for the compaction run the bus started for it, bounded by the largest
-// SessionStart timeout plus 5 s, and add the run's contexts to the hook's system parts.
+const RUN_MARGIN_MS = 2000;
+
+const timer = (ms) => {
+  let handle;
+  const promise = new Promise((done) => { handle = setTimeout(() => done("late"), Math.max(0, ms)); });
+  return { promise, clear: () => clearTimeout(handle) };
+};
+
+// At a session's `context` hook: wait for the session's compaction run. Before the run starts, the wait is bounded by
+// the largest SessionStart timeout plus 5 s from the hook's start; once it starts, by the same budget plus 2 s from
+// the run's own start, so an entry near its timeout is not cut short. When the run was still open as the hook arrived,
+// its contexts are added to the hook's system parts: a run that ended before the hook already reached this request as
+// the checkpoint's update message.
 export const awaitCompaction = async (bridge, event) => {
   const sessionID = event.sessionID;
   const { compactions } = sessionState(bridge);
   const wait = compactions.get(sessionID);
   if (!wait) return;
-  let timer;
-  const late = new Promise((done) => {
-    timer = setTimeout(() => done("late"), budgetMs(bridge, "SessionStart"));
-  });
-  const outcome = await Promise.race([wait.promise.then(() => "done"), late]);
-  clearTimeout(timer);
-  if (compactions.get(sessionID) === wait) compactions.delete(sessionID);
+  const openAtArrival = !wait.settled;
+  const budget = budgetMs(bridge, "SessionStart");
+  let outcome = "done";
+  if (!wait.settled) {
+    const first = timer(budget);
+    outcome = await Promise.race([wait.promise.then(() => "done"), wait.started.then(() => "started"), first.promise]);
+    first.clear();
+    if (outcome === "started" && !wait.settled) {
+      const second = timer(wait.runStart + budget + RUN_MARGIN_MS - Date.now());
+      outcome = await Promise.race([wait.promise.then(() => "done"), second.promise]);
+      second.clear();
+    } else if (outcome === "started") {
+      outcome = "done";
+    }
+  }
+  if (compactions.get(sessionID) === wait && wait.settled) compactions.delete(sessionID);
   if (outcome === "late") {
     note(bridge, "session-start-late", { sessionID }, null, { start_source: "compact" });
     return;
   }
-  if (Array.isArray(event.system)) {
+  if (openAtArrival && Array.isArray(event.system)) {
     for (const { key, text: value } of wait.contexts) {
       event.system.push({ type: "text", text: `<context key="${key}">\n${value}\n</context>` });
     }

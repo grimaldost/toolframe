@@ -19,7 +19,7 @@
 //
 // The prompt route: each context the runner's answer hands on is appended to the event's prompt text, after the
 // runner ran the entries, as `<hook-context entry="<entry id>">` text `</hook-context>`, one block per entry, each
-// after a blank line, so it becomes part of that user message.
+// after a blank line, so it becomes part of that user message; the id's `&`, `<`, `>` and `"` are written as entities.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TAG, isObject, text } from "../lib/runner_call.js";
@@ -52,12 +52,16 @@ const originOf = (bridge, event) => {
   return match ? { origin: match.origin, commandLine: match.commandLine } : { origin: "harness", commandLine: null };
 };
 
+// An entry id as an attribute value: `&`, `<`, `>` and `"` written as entities.
+const attribute = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+  .replaceAll('"', "&quot;");
+
 // The prompt text with one block per context the runner's answer hands on.
 const withContexts = (promptText, answer) => {
   const blocks = [];
   for (const ending of Array.isArray(answer?.entries) ? answer.entries : []) {
     if (isObject(ending) && typeof ending.entry === "string" && typeof ending.context === "string" && ending.context) {
-      blocks.push(`<hook-context entry="${ending.entry}">${ending.context}</hook-context>`);
+      blocks.push(`<hook-context entry="${attribute(ending.entry)}">${ending.context}</hook-context>`);
     }
   }
   return blocks.length ? [promptText, ...blocks].join("\n\n") : promptText;

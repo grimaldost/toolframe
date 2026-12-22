@@ -32,6 +32,7 @@ const spec = JSON.parse(readFileSync(input, "utf8"));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 let sessions = spec.sessions ?? {};
 let histories = spec.histories ?? {};
+let firstGetDone = false;
 const hooks = {};
 const out = { results: [], prompts: [], synthetics: [], puts: [], contexts_read: [], setup_error: null, order: [] };
 const queue = [];
@@ -50,8 +51,13 @@ const ctx = {
   event: { subscribe: () => bus() },
   session: {
     hook: async (name, fn) => { hooks["session." + name] = fn; },
-    get: async ({ sessionID }) => ({ id: sessionID, ...(sessions[sessionID] ?? {}),
-      location: { directory: (sessions[sessionID] ?? {}).directory ?? spec.directory } }),
+    get: async ({ sessionID }) => {
+      // `slow_first_get_ms`: the first lookup of the run answers late, as a busy server would.
+      if (spec.slow_first_get_ms && !firstGetDone) { firstGetDone = true; await sleep(spec.slow_first_get_ms); }
+      firstGetDone = true;
+      return { id: sessionID, ...(sessions[sessionID] ?? {}),
+      location: { directory: (sessions[sessionID] ?? {}).directory ?? spec.directory } };
+    },
     context: async ({ sessionID }) => { out.contexts_read.push(sessionID); return histories[sessionID] ?? []; },
     prompt: async (arg) => { out.prompts.push(arg); out.order.push("prompt"); return {}; },
     synthetic: async (arg) => { out.synthetics.push(arg); out.order.push("synthetic"); return {}; },
@@ -113,19 +119,21 @@ class Home:
                         'allowed_list': str(listing), 'test_no_launcher': True, **options}
 
     def run(self, steps: list, *, sessions: dict | None = None, histories: dict | None = None,
-            plugin: Path = PLUGIN) -> dict:
+            plugin: Path = PLUGIN, slow_first_get: int = 0) -> dict:
         folder = self.folder / 'node'
         folder.mkdir(parents=True, exist_ok=True)
         driver = folder / 'driver.mjs'
         driver.write_text(DRIVER, encoding='utf-8')
         spec = folder / f'spec-{time.monotonic_ns()}.json'
         spec.write_text(json.dumps({'options': self.options, 'directory': str(self.work), 'steps': steps,
-                                    'sessions': sessions or {}, 'histories': histories or {}}), encoding='utf-8')
+                                    'sessions': sessions or {}, 'histories': histories or {},
+                                    'slow_first_get_ms': slow_first_get}), encoding='utf-8')
         done = subprocess.run([node(), str(driver), str(plugin), str(spec)], capture_output=True, text=True,
                               encoding='utf-8', timeout=600, env=node_env(), check=False)
         assert done.returncode == 0, (done.stdout, done.stderr)
         out = json.loads(done.stdout.strip().splitlines()[-1])
         assert out['setup_error'] is None, out['setup_error']
+        self.last = out
         return out
 
     def log(self) -> list[dict]:
@@ -133,6 +141,10 @@ class Home:
 
     def recorded(self, script: str) -> list[dict]:
         return read_lines(self.data / 'plugins' / 'events' / f'{script}.jsonl')
+
+
+def home_puts(home: Home) -> list[dict]:
+    return home.last['puts']
 
 
 def make_home(tmp_path: Path, hooks: dict, **options) -> Home:
@@ -250,6 +262,81 @@ def test_each_source_puts_its_own_key_so_a_later_start_does_not_supersede_an_ear
     assert [put['key'] for put in out['puts']] == [f'{base}.startup', f'{base}.compact']
 
 
+COUNTER = '''import os, pathlib, sys, time
+sys.stdin.read()
+path = pathlib.Path(os.environ['CLAUDE_PLUGIN_DATA']) / 'count'
+path.parent.mkdir(parents=True, exist_ok=True)
+count = int(path.read_text()) + 1 if path.is_file() else 1
+path.write_text(str(count))
+time.sleep(SLEEP)
+print(f'RUN-{count}')
+'''
+
+
+def counter_home(tmp_path, *, sleep: float = 0.0, timeout: float | None = None) -> Home:
+    """A SessionStart entry that prints `RUN-<n>`, n counting its runs, after sleeping `sleep` seconds."""
+    entry = helpers.standin('counter', timeout=timeout)
+    root = helpers.make_plugin(tmp_path / 'roots', 'events', {'SessionStart': [{'hooks': [entry]}]})
+    script = COUNTER.replace('SLEEP', repr(sleep))
+    (root / 'hooks' / 'counter.py').write_text(script, encoding='utf-8')
+    return Home(tmp_path / 'home', root, helpers.rows_for(root, TYPES))
+
+
+COUNTER_KEY = f'toolframe.events.counter-session-start.{hashlib.sha256(b"events/counter-session-start").hexdigest()[:8]}'
+STARTED = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
+ENDED = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
+CONTEXT = {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}
+
+
+def part(text: str) -> dict:
+    return {'type': 'text', 'text': f'<context key="{COUNTER_KEY}.compact">\n{text}\n</context>'}
+
+
+def test_a_second_compaction_before_any_request_runs_again_and_pushes_only_its_own_context(tmp_path):
+    home = counter_home(tmp_path)
+    out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, {'bus': ENDED, 'wait_ms': 5},
+                    {'sleep_ms': 4000}, {'bus': STARTED, 'wait_ms': 5},
+                    {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 300, 'wait_ms': 5}]}])
+    values = [put['value'] for put in out['puts']]
+    assert values == ['RUN-1', 'RUN-2', 'RUN-3']
+    assert out['results'][5][0]['event']['system'] == [part('RUN-3')]
+
+
+def test_a_compaction_retried_after_a_failure_holds_the_next_context_hook_for_the_retry(tmp_path):
+    home = counter_home(tmp_path)
+    failed = {'type': 'session.compaction.failed', 'data': {'sessionID': 'ses_root', 'error': 'no summary'}}
+    out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, {'bus': failed, 'wait_ms': 5},
+                    {'bus': STARTED, 'wait_ms': 5},
+                    {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 300, 'wait_ms': 5}]}])
+    assert out['results'][4][0]['event']['system'] == [part('RUN-2')]
+
+
+def test_a_compaction_run_finished_before_the_context_hook_adds_no_system_part(tmp_path):
+    # Its put already reached that request as the checkpoint's update message; a part would repeat it.
+    home = counter_home(tmp_path)
+    out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, {'bus': ENDED, 'wait_ms': 5},
+                    {'sleep_ms': 4000}, CONTEXT])
+    assert [put['value'] for put in out['puts']] == ['RUN-1', 'RUN-2']
+    assert out['results'][4]['event']['system'] == []
+
+
+def test_the_wait_counts_the_budget_from_the_run_s_start_not_from_the_hook_s(tmp_path):
+    # Budget 3 + 5 = 8 s. The run starts 6 s after the hook and takes over 2.5 s: past 8 s from the hook, well
+    # within 8 s from its own start.
+    home = counter_home(tmp_path, sleep=2.5, timeout=3)
+    out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
+                    {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 6000, 'wait_ms': 5}]}])
+    assert out['results'][2][0]['event']['system'] == [part('RUN-2')]
+    assert not [line for line in home.log() if line.get('command') == 'session-start-late']
+
+
+def test_a_prompt_right_after_the_compaction_s_end_in_a_new_process_runs_no_resume(tmp_path):
+    home = counter_home(tmp_path)
+    home.run([{'bus': ENDED, 'wait_ms': 0}, prompt_step('one'), {'sleep_ms': 8000}],
+             histories={'ses_root': HISTORY}, slow_first_get=800)
+    assert [put['key'] for put in home_puts(home)] == [f'{COUNTER_KEY}.compact']
+
+
 def test_a_failed_compaction_does_not_hold_the_next_context_hook(start_home):
     started = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
     failed = {'type': 'session.compaction.failed', 'data': {'sessionID': 'ses_root', 'error': 'no summary'}}
@@ -269,6 +356,18 @@ def test_a_prompt_context_is_appended_to_the_prompt_text_and_kept_out_of_the_pro
     text = out['results'][0]['event']['prompt']['text']
     assert text == '"hello"\n\n<hook-context entry="events/prompter-prompt">PROMPT-MARK</hook-context>'
     assert start_home.recorded('prompter')[0]['payload']['prompt'] == 'hello'
+
+
+def test_an_entry_id_is_escaped_in_its_hook_context_attribute(tmp_path):
+    root = helpers.make_plugin(tmp_path / 'roots', 'events', {'UserPromptSubmit': [{'hooks': [
+        marker_entry('prompter', 'PROMPT-MARK')]}]})
+    manifest = root / '.claude-plugin' / 'plugin.json'
+    # A name with `"`, `<` or `>` cannot be a data folder on Windows, so its entries fail there; `&` can.
+    manifest.write_text(json.dumps({'name': 'ev&ents', 'version': '1.0.0'}), encoding='utf-8')
+    home = Home(tmp_path / 'home', root, helpers.rows_for(root, TYPES))
+    out = home.run([prompt_step('"hello"')])
+    text = out['results'][0]['event']['prompt']['text']
+    assert text.endswith('<hook-context entry="ev&amp;ents/prompter-prompt">PROMPT-MARK</hook-context>')
 
 
 def test_a_prompt_sent_through_sendprompt_is_marked_adapter_and_a_command_s_expansion_command(start_home):
@@ -425,6 +524,20 @@ def test_each_ended_step_runs_its_own_batch_and_a_step_runs_once(tmp_path):
     assert got == [['call_a'], ['call_b']]
 
 
+def test_a_call_that_never_ended_is_dropped_when_a_later_step_runs_its_batch(tmp_path):
+    # An aborted call has an `execute.before` and neither an `execute.after` nor a refusal.
+    home = batch_home(tmp_path)
+    home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a', 'msg_1')},
+              {'hook': 'execute.before', 'event': call('echo b', 'call_b', 'msg_2')},
+              {'hook': 'execute.after', 'event': done('echo b', 'call_b', 'msg_2')},
+              {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}},
+              IDLE])
+    got = [[c['tool_use_id'] for c in r['payload']['tool_calls']] for r in home.recorded('batcher')]
+    assert got == [['call_b']]
+    dropped = [line for line in home.log() if line.get('command') == 'batch-call-dropped']
+    assert [line.get('dropped_call') for line in dropped] == ['call_a']
+
+
 # ---- the post route
 
 
@@ -434,11 +547,10 @@ def test_a_post_context_is_delivered_by_the_measured_post_route(tmp_path):
     home = make_home(tmp_path, hooks)
     out = home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
                     {'hook': 'execute.after', 'event': done('echo a', 'call_a')}])
-    # The measured post route: the session's instruction entry of the hook entry, one key per entry.
-    digest = hashlib.sha256(b'events/poster-post').hexdigest()[:8]
-    assert out['puts'] == [{'sessionID': 'ses_root', 'key': f'toolframe.events.poster-post.{digest}',
-                            'value': 'post context'}]
-    assert out['synthetics'] == []
+    # The post route: one synthetic message admitted in `execute.after`, one-shot as Claude Code's context is (both
+    # measured candidates reached the next request; an instruction entry would stay in the system prompt).
+    assert out['synthetics'] == [{'sessionID': 'ses_root', 'text': 'post context'}]
+    assert out['puts'] == []
 
 
 # ---- the copy without the context registration

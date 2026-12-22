@@ -310,14 +310,19 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   `ctx.session.context` holds no message; `resume` when the session has history and the plugin process has not seen
   it before (each `opencode run` is a new process, so `--continue` and `--session` start a resume), with the detail
   `fork` when the session is a fork, else `continued`. `compact` starts at the bus event `session.compaction.ended`
-  of a root session, and the session's next `context` hook awaits it, bounded by the largest SessionStart timeout
-  plus 5 s. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model context limit) was
-  measured to publish that event with the reason `auto`, so it starts the same run. The matcher names sources and an empty matcher takes every source. The payload's `cwd` is the agent's
-  folder and `toolframe.start_folder` the session's own folder. No subagent session gets a SessionStart.
+  of a root session, and the session's next `context` hook awaits it. The bus delivers that event after the next
+  request's `context` hook has fired, and `session.compaction.started` before it (measured), so the wait opens at
+  `started`, once per compaction, and closes when the run ends or at `session.compaction.failed`. The hook waits for
+  the run to start within the largest SessionStart timeout plus 5 s, then for the run within that budget plus 2 s
+  from the run's own start. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
+  context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
+  names sources and an empty matcher takes every source. The payload's `cwd` is the agent's folder and
+  `toolframe.start_folder` the session's own folder. No subagent session gets a SessionStart.
 - The session route: each SessionStart context is put as the session's instruction entry of its hook entry, inside
   the prompt hook that runs it (for `compact`, before the awaiting `context` hook returns). An entry put while a
-  `context` hook runs reaches only the request after that hook's own (measured), so for `compact` the awaiting hook
-  also adds each context to its own request's system parts, written as opencode renders an instruction entry. Put
+  `context` hook runs reaches only the request after that hook's own (measured), so for `compact` an awaiting hook
+  that found the run still open also adds each context to its own request's system parts, written as opencode
+  renders an instruction entry; a run that ended before the hook reached that request through the checkpoint. Put
   before the session's first request, it lands in that request's system prompt; later it arrives as a
   `<system-update>` user message, and after a compaction in the checkpoint message. It persists across processes.
   opencode 2.2.5 refuses an instruction key that does not match `^[a-z0-9][a-z0-9._-]*$` (measured), so the key
@@ -328,7 +333,8 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   before any request showed it (measured). An entry that hands on nothing after it put a text under the same key in
   the same process puts the empty value.
 - The prompt route: each UserPromptSubmit context is appended to the prompt's text, after a blank line, as
-  `<hook-context entry="<entry id>">` text `</hook-context>`, so it is part of that user message.
+  `<hook-context entry="<entry id>">` text `</hook-context>`, so it is part of that user message; the id's `&`, `<`,
+  `>` and `"` are written as entities.
 - The prompt's origin: before each prompt the plugin sends (`sendPrompt`, which content delivery uses to run a
   command), it records the session, the exact text and the origin in a list kept per process. The session's next
   prompt hook takes the first entry of that session with the same text and drops the session's entries recorded
@@ -337,11 +343,11 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
 - The prompt mark: only a UserPromptSubmit row with `marks_session = true` (an entry whose recorded state a listed
   PreToolUse entry reads) leaves the session's mark when it fails; any other prompt entry's failure is logged and
   refuses nothing.
-- The post route, measured: each PostToolUse context is put in `execute.after` as the session's instruction entry
-  of its hook entry, one key per entry, and reaches the same execution's next model request as a `<system-update>`
-  message without starting a new turn. A synthetic message admitted there reached it too; the instruction entry was
-  kept, since a later call's context supersedes the entry's earlier one and the entries kept stay bounded by the
-  listed PostToolUse entries.
+- The post route, measured: the PostToolUse contexts of one call, joined by blank lines, are admitted in
+  `execute.after` as one synthetic message, which reaches the same execution's next model request without starting
+  a new turn. An instruction entry put there reached it too; the synthetic message was taken because it is
+  one-shot, as Claude Code's PostToolUse context is, while an instruction entry stays in the system prompt after the
+  call it was about, even once emptied (measured).
 - Stop, at `experimental.idle` of a root session: `last_assistant_message` is the text parts of the last assistant
   message in `ctx.session.context`, joined by line breaks; `background_tasks` is the idle event's `background` list;
   `stop_hook_active` is true when the idle ends a continuation the plugin started. A block, exit 2 or a context
@@ -351,7 +357,8 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   request's `context` hook (measured with two calls in one response). At each `context` hook the plugin runs the
   entries once per step of that session that ended since the last request, and at idle once for the last step,
   before Stop. `tool_calls` are in the order of `execute.before`, which was the response's order (measured, though
-  the second call ended first), a refused call included, its `tool_response` the refusal text.
+  the second call ended first), a refused call included, its `tool_response` the refusal text. A call that started
+  and never ended (an aborted call) joins no batch: it is dropped at the next step's batch or at idle, and logged.
 
 Written losses of the session events:
 
@@ -359,10 +366,7 @@ Written losses of the session events:
 - An empty SessionStart context after a non-empty one was measured: the plugin puts the empty value, opencode tells
   the model in an update message that the value under the key changed, and the earlier text stays in the system
   prompt of the session's later requests, so a withdrawn SessionStart context stays until the session ends (a
-  written loss). The last context of each PostToolUse entry stays the same way.
-- A PostToolUse context equal to the one its entry put last is not announced again: opencode does not re-announce
-  an unchanged instruction value (measured in the probe round).
-- A Stop context, unlike Claude Code's, continues the turn as a block does.
+  written loss).
 - A step whose calls ran inside Code Mode's `execute` tool is unmeasured: its inner calls may not reach the batch.
 - The origin list is a reading of "the session's next prompt hook": an entry sent and never delivered is dropped at
   the session's next prompt. A prompt the plugin sent with the same text as one typed in the meantime takes the
