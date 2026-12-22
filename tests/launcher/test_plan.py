@@ -277,7 +277,8 @@ def test_a_work_tree_with_a_push_capable_remote_is_refused(s):
         s.plan(s.test_policy(), workdir=work)
 
 
-@pytest.mark.parametrize('name', ['opencode.json', 'opencode.jsonc', '.opencode/plugin/x.js', '.opencode/opencode.json'])
+@pytest.mark.parametrize('name', ['opencode.json', 'opencode.jsonc', '.opencode/plugin/x.js', '.opencode/opencode.json',
+                                  '.opencode/agent/x.md'])
 @pytest.mark.parametrize('where', ['work', 'above'])
 def test_a_project_configuration_in_the_working_folder_or_above_is_refused(s, name, where):
     folder = s.work if where == 'work' else s.probes
