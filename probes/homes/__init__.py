@@ -280,6 +280,8 @@ def harness_path(
     folders = [Path(shim)]
     for name in names:
         folder = found.get(name)
+        if folder is not None and not Path(folder).is_dir():
+            folder = None  # a missing folder stays off the PATH, so nothing put there later is reached
         if folder is None:
             if name in ('git', 'system32'):
                 raise SetupError(f'no {name} folder found for the session PATH')

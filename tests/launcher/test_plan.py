@@ -5,6 +5,7 @@ profile is a scratch folder named in the environment given to the plan."""
 from __future__ import annotations
 
 import os
+import re
 import json
 import subprocess
 from pathlib import Path
@@ -727,12 +728,28 @@ def test_a_forbidden_root_inside_a_root_is_refused(s):
 @pytest.mark.parametrize('name', ['.claude', '.claude.json', '.ssh', '.git-credentials', '.docker'])
 def test_a_default_owner_secret_inside_a_root_is_refused(s, name):
     # Inside a root grep and glob are keyed by the search, not by the folder, so a default secret there would be
-    # searchable: the owner's profile as a root puts every default secret inside it.
-    daily = s.profile / 'daily'
-    daily.mkdir()
-    (s.profile / name).mkdir(exist_ok=True)
-    with pytest.raises(Refused, match='owner secret'):
-        s.plan(s.real_policy(roots=[str(s.profile)]), home=s.tmp / 'realhome', workdir=daily)
+    # searchable. The root is the secret's own path, so it holds that default secret and no other.
+    root = s.profile / name
+    work = root / 'work'
+    work.mkdir(parents=True)
+    with pytest.raises(Refused, match=re.escape(f'the owner secret {root} lies inside the root {root}')):
+        s.plan(s.real_policy(roots=[str(root)]), home=s.tmp / 'realhome', workdir=work)
+
+
+@pytest.mark.parametrize('where', ['under a second Claude home', 'under ~/.claude'])
+def test_a_root_under_a_closed_path_is_refused(s, where):
+    # Only the root lies under the closed path: the home and the plugin roots are outside it.
+    if where == 'under a second Claude home':
+        closed = s.tmp / 'outer'
+        s.environ['CLAUDE_CONFIG_DIR'] = str(closed)
+        root = closed / 'daily'
+    else:
+        closed = s.profile / '.claude'
+        root = closed / 'work'
+    work = root / 'work'
+    work.mkdir(parents=True)
+    with pytest.raises(Refused, match=re.escape(f'the root {root} lies under the owner secret {closed}')):
+        s.plan(s.real_policy(roots=[str(root)]), home=s.tmp / 'realhome', workdir=work)
 
 
 def test_the_gh_folder_inside_a_root_is_refused(s):
@@ -751,7 +768,13 @@ def test_a_second_claude_home_crossing_the_layout_is_refused(s, where):
     if where == 'inside a root':
         claude = daily / 'claude-home'
     elif where == 'containing a root':
-        claude = s.tmp
+        claude = s.tmp / 'outer'
+        daily = claude / 'daily'
+        daily.mkdir(parents=True)
+        s.environ['CLAUDE_CONFIG_DIR'] = str(claude)
+        with pytest.raises(Refused, match='lies under the owner secret'):
+            s.plan(s.real_policy(roots=[str(daily)]), home=home, workdir=daily)
+        return
     elif where == 'holding the home':
         claude = s.tmp / 'claude-home'
         home = claude / 'home'
@@ -773,6 +796,35 @@ def test_a_hard_link_at_a_rendered_file_is_replaced_and_its_target_kept(s, which
     os.link(target, path)
     s.plan(s.test_policy())
     assert target.read_text(encoding='utf-8') == 'owner content'
+
+
+@pytest.mark.parametrize('rel', ['', 'xdg', 'xdg/config/opencode', 'xdg/state', 'data', 'db'])
+def test_a_link_at_a_rendered_folder_of_the_home_refuses_the_start(s, rel):
+    # A junction at the home or at a folder it renders into must not let a write land in the junction's target.
+    target = s.tmp / 'junction-target'
+    target.mkdir()
+    (target / 'opencode.json').write_text('owner content', encoding='utf-8')
+    link = s.home / rel if rel else s.home
+    link.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True)
+    with pytest.raises(Refused, match='link or a junction'):
+        s.plan(s.test_policy())
+    assert sorted(p.name for p in target.iterdir()) == ['opencode.json']
+    assert (target / 'opencode.json').read_text(encoding='utf-8') == 'owner content'
+
+
+def test_a_file_appearing_between_the_unlink_and_the_write_refuses(s, monkeypatch):
+    found = s.plan(s.test_policy())
+    real_open = open
+
+    def racing(path, mode='r', *args, **kwargs):
+        if 'x' in mode and Path(path) == found.home.rules:
+            Path(path).write_text('raced', encoding='utf-8')
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr('builtins.open', racing)
+    with pytest.raises(Refused, match='appeared'):
+        s.plan(s.test_policy())
 
 
 def test_a_link_at_the_registries_folder_refuses_the_start(s):

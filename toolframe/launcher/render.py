@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from toolframe.launcher import tree
-from toolframe.launcher.policy import INSTALLATION, Policy
+from toolframe.launcher.policy import INSTALLATION, Policy, Refused
 
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
 PACKAGE = BRIDGE / 'opencode'
@@ -158,13 +158,34 @@ class Home:
     def canary(self) -> Path:
         return self.dir / 'canary' / self.run_id
 
+    def folders(self) -> list[Path]:
+        """The folders the home renders into, each made at every start."""
+        return [self.config_dir, self.dir / 'xdg' / 'data', self.service_registration.parent,
+                self.dir / 'xdg' / 'cache', self.db.parent, self.data, self.profile, self.dir / 'roaming',
+                self.dir / 'local', self.git, self.gh, self.run, self.canary]
+
     def create(self) -> Home:
-        for folder in (self.config_dir, self.dir / 'xdg' / 'data', self.dir / 'xdg' / 'state',
-                       self.dir / 'xdg' / 'cache', self.db.parent, self.data, self.profile, self.dir / 'roaming',
-                       self.dir / 'local', self.git, self.gh, self.run, self.canary):
+        """Make the home's folders. Refused when the home or any folder on the way to one it renders into is a link
+        or a junction, so no rendered file lands in the folder a link names."""
+        self.check_links()
+        for folder in self.folders():
             folder.mkdir(parents=True, exist_ok=True)
+        self.check_links()
         self.tmp.mkdir(parents=True, exist_ok=False)
         return self
+
+    def check_links(self) -> None:
+        seen: set[Path] = set()
+        for folder in [*self.folders(), self.tmp, self.registries]:
+            path = self.dir
+            for part in [None, *folder.relative_to(self.dir).parts]:
+                if part is not None:
+                    path = path / part
+                if path in seen:
+                    continue
+                seen.add(path)
+                if path.is_symlink() or path.is_junction():
+                    raise Refused(f'{path} in the home is a link or a junction')
 
 
 @dataclass
@@ -414,10 +435,15 @@ def write_service_settings(home: Home) -> Path:
 
 def write_fresh(path: Path, text: str) -> None:
     """Write `text` to a new file at `path`: whatever was there is unlinked first, so a hard link or a link left in
-    the home by an earlier session is replaced, never written through."""
+    the home by an earlier session is replaced, never written through (the folders above it are checked for links
+    when the home is made). Refused when a file appears between the unlink and the write."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
-    with open(path, 'x', encoding='utf-8', newline='\n') as handle:
+    try:
+        handle = open(path, 'x', encoding='utf-8', newline='\n')
+    except FileExistsError as exc:
+        raise Refused(f'{path} appeared between its removal and its write') from exc
+    with handle:
         handle.write(text)
 
 

@@ -48,7 +48,9 @@ adapter's README and in the section "What the launcher does not hold" below.
    entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file, written empty at every start),
    `xdg/config/opencode/service.json` (opencode's background-service settings, `{"disabled": true}`, with any
    registration an earlier session left in `xdg/state/opencode/service.json` removed), each of the three unlinked
-   before it is written so a link left in the home is replaced, never written through; `registries/` (copies
+   before it is written so a link left in the home is replaced, never written through (a link or junction at the
+   home or at any folder on the way to one it renders into refuses the start, and so does a file that appears
+   between the removal and the write); `registries/` (copies
    of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`; a link or junction at `registries/`,
    or earlier copies that cannot be cleared, refuse the start), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the

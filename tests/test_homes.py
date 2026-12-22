@@ -142,9 +142,27 @@ def test_path_can_carry_node_s_folder_and_refuses_one_holding_a_harness(tmp_path
                                            ('pwsh', 'USERPROFILE')])
 def test_path_refuses_a_git_or_pwsh_folder_under_the_user_s_profile_folders(tmp_path, tool, variable):
     environ = fake_environ(tmp_path)
-    environ[variable] = str(tmp_path / 'tools')
-    with pytest.raises(homes.SetupError, match=variable):
+    environ[variable] = str(tmp_path / 'tools' / tool)
+    with pytest.raises(homes.SetupError, match=f'the {tool} folder .* lies under {variable}'):
         homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ)
+
+
+def test_path_accepts_the_uv_copy_under_the_user_s_profile(tmp_path):
+    environ = fake_environ(tmp_path)
+    profile = tmp_path / 'profile'
+    copy = profile / 'run' / 'uv'
+    copy.mkdir(parents=True)
+    (copy / 'uv.exe').write_bytes(b'MZ')
+    environ['USERPROFILE'] = str(profile)
+    path = homes.harness_path(tmp_path / 'shim', powershell=False, uv=copy, environ=environ)
+    assert str(copy) in path.split(os.pathsep)
+
+
+def test_path_leaves_a_missing_folder_off(tmp_path):
+    environ = fake_environ(tmp_path)  # its Windows folder has no WindowsPowerShell and no Wbem
+    path = homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ).split(os.pathsep)
+    assert not any(not Path(folder).exists() for folder in path[1:]), path
+    assert not any(folder.lower().endswith('wbem') for folder in path)
 
 
 def test_path_refuses_a_folder_it_cannot_list(tmp_path, monkeypatch):
