@@ -32,6 +32,7 @@ import bridge_plan
 import canary
 import datafolder
 import entries
+import guard
 import patch_text
 import paths
 import payload
@@ -151,11 +152,18 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
         refused = protected_refusal(options, operations, folder, real_guard) if guarded else None
         if refused:
             return finish('deny', [refused], [], ['protected-folders'])
+        guarded_refusals = guard.file_refusals(options, operations, folder or None)
+        if guarded_refusals:
+            return finish('deny', [r for _, r in guarded_refusals], [], [n for n, _ in guarded_refusals])
     body = payload.pre_tool_use(envelope, typed=typed, shell=shared.shell_answer(envelope, kind),
                                 adapter=datafolder.read_adapter(data))
     tool_input = event.get('input') if isinstance(event.get('input'), dict) else {}
     if kind == 'shell' and canary.denies(tool_input.get('command'), body.get('cwd')):
         return finish('deny', [canary.REASON], [], ['canary'])
+    guarded_refusals = guard.shell_refusals(options, tool_input.get('command'), body.get('cwd'),
+                                            shared.shell_answer(envelope, kind)) if kind == 'shell' else []
+    if guarded_refusals:
+        return finish('deny', [r for _, r in guarded_refusals], [], [n for n, _ in guarded_refusals])
     if kind is None:
         return finish('none', [], [], [])
     differs = [r for r in plan.refusals if kind in r['types']]
