@@ -251,10 +251,20 @@ class Run:
         return [name for name in spec.types if name in profiles]
 
     def select(self, selected: list[str]) -> None:
+        """Select the entries whose records the run writes. Every other entry a selected entry's corpus drives runs
+        beside them, listed and judged in the run but given no record, so that an entry replayed alone meets the same
+        list and plugin state as in a whole run, and a state entry is judged through its fixture's decisions and
+        outputs; a tool entry the type table does not type is left out of them."""
         self.selected = list(selected)
-        self.rows = candidate_rows(self.plugins.values(), self.selected, self.targets, self.row_types)
-        self.candidate_list.write_text(list_text(self.rows), encoding='utf-8')
-        self.calls = {entry: [] for entry in self.selected}
+        mates = {entry for corpus in self.corpora if any(e in corpus.entries for e in self.selected)
+                 for entry in corpus.entries}
+        self.judged = [entry for entry in self.targets if entry in self.selected or (
+            entry in mates and (self.targets[entry].event not in ('PreToolUse', 'PostToolUse')
+                                or self.row_types(entry)))]
+        rows = candidate_rows(self.plugins.values(), self.judged, self.targets, self.row_types)
+        self.candidate_list.write_text(list_text(rows), encoding='utf-8')
+        self.rows = [row for row in rows if row['entry'] in self.selected]
+        self.calls = {entry: [] for entry in self.judged}
 
     def adapter_wave(self) -> int:
         """2 when the adapter's plan runs an entry of SessionStart, Stop or PostToolBatch from a list of every
@@ -479,7 +489,7 @@ class Run:
         except RunError as error:
             failure, instance, result = str(error), None, None
         tool_kind = self.typed.get(convert.opencode_tool(payload.get('tool_name')))
-        listed = [e for e in self.selected if self.targets[e].event == event_name]
+        listed = [e for e in self.judged if self.targets[e].event == event_name]
         for entry, (code, stdout, stderr) in directs.items():
             if entry not in self.calls:
                 continue
@@ -735,8 +745,11 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
 
 def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, after: str, scrub) -> dict:
     """One record per selected entry: deciding and output entries first, so a state entry reads their verdicts."""
-    order = [e for e in run.targets if e in run.selected and run.targets[e].classes != ('state',)]
-    order += [e for e in run.targets if e in run.selected and run.targets[e].classes == ('state',)]
+    ran = {corpus.name for corpus in run.corpora if corpus.name in run.elapsed}
+    beside = {e for e in run.judged if any(e in c.entries and c.name in ran for c in run.corpora)}
+    chosen = [e for e in run.targets if e in run.selected or e in beside]
+    order = [e for e in chosen if run.targets[e].classes != ('state',)]
+    order += [e for e in chosen if run.targets[e].classes == ('state',)]
     judged: dict[str, str] = {}
     records = {}
     for entry in order:
@@ -777,7 +790,8 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
             record['acceptance_check'] = check
         if problems:
             record['problems'] = [scrub(problem) for problem in problems]
-        records[entry] = record
+        if entry in run.selected:
+            records[entry] = record
     return records
 
 

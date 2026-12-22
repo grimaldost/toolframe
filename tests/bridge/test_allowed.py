@@ -443,7 +443,7 @@ def test_records_that_mix_cache_hits_from_an_earlier_candidate_with_fresh_runs_p
     fixture = with_prompt_row(Fixture(tmp_path))
     hit = fixture.records['alpha--uv_enforce-pre.json']
     hit['run_id'] = 'run-now'
-    hit['cached_from'] = {'record': 'parity-cache/0123.json', 'run': 'run-earlier'}
+    hit['cached_from'] = {'record': 'alpha--uv_enforce-pre.json', 'run': 'run-earlier'}
     for name in ('beta--series_guard-pre.json', 'beta--owner_acts_gate-prompt.json'):
         fixture.records[name]['run_id'] = 'run-now'
     done = check(fixture.write().folder)

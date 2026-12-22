@@ -86,7 +86,7 @@ def test_a_hit_writes_a_fresh_record_with_the_current_fields_and_cached_from(tmp
     assert fresh['craft_collection_sha'] == '2' * 40
     assert fresh['run_id'] == 'run-2'
     assert fresh['counts'] == {'calls': 3} and fresh['verdict'] == 'pass'
-    assert fresh['cached_from'] == {'record': 'parity-cache/k1.json', 'run': 'run-1'}
+    assert fresh['cached_from'] == {'record': 'alpha--x-pre.json', 'run': 'run-1'}
     assert json.loads((tmp_path / 'parity-cache' / 'k1.json').read_text(encoding='utf-8'))['record'] == old
 
 

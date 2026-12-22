@@ -171,7 +171,7 @@ def test_the_cache_hits_on_a_second_run_and_writes_a_fresh_record_naming_the_reu
     assert result['code'] == 0, explain(result)
     for name, record in result['records'].items():
         first = control['records'][name]
-        assert record['cached_from']['record'].startswith('parity-cache/'), name
+        assert record['cached_from']['record'] == name, name
         assert record['cached_from']['run'] == first['run_id'], name
         assert record['run_id'] != first['run_id'], name
         assert record['craft_collection_sha'] != first['craft_collection_sha'], name
@@ -185,6 +185,18 @@ def test_a_run_of_one_entry_reuses_the_record_a_run_of_all_entries_stored(contro
     assert result['code'] == 0, explain(result)
     record = result['records']['parity-gate--hint-prompt.json']
     assert record['cached_from']['run'] == control['records']['parity-gate--hint-prompt.json']['run_id']
+
+
+def test_a_state_entry_replayed_alone_is_judged_through_its_fixture_s_decisions_and_outputs(control, tmp_path):
+    """The entries its corpus drives run beside it and are judged in the run; only its own record is written."""
+    assert control['code'] == 0, explain(control)
+    result = run_parity(FIXTURE, control['adapter'], tmp_path / 'out', control['records_folder'], '--no-cache',
+                        '--entry', 'parity-gate/note-post')
+    assert result['code'] == 0, explain(result)
+    assert sorted(result['records']) == ['parity-gate--note-post.json']
+    record = result['records']['parity-gate--note-post.json']
+    assert record['verdict'] == 'pass' and 'cached_from' not in record
+    assert record['counts'] == control['records']['parity-gate--note-post.json']['counts']
 
 
 def edit_adapter(craft: Path, adapter: Path) -> None:

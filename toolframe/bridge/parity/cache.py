@@ -9,7 +9,7 @@ byte).
 
 The cache lives in `<TOOLFRAME_RECORDS>/parity-cache/`, outside the repository, one file per key. A hit writes a fresh
 record, not the reused one: its fields come from the current run (`craft_collection_sha` and `run_id` among them), and
-`cached_from` names the reused record's file and run. Only a passing record is stored.
+`cached_from` names the reused record's file (its parity record's file name) and run. Only a passing record is stored.
 """
 
 from __future__ import annotations
@@ -69,7 +69,8 @@ class Cache:
             return None
         if entry is not None and data.get('entry') != entry:
             return None
-        return {'record': record, 'run_id': data.get('run_id'), 'file': f'{FOLDER}/{path.name}'}
+        return {'record': record, 'run_id': data.get('run_id'), 'entry': data.get('entry'),
+                'file': f'{FOLDER}/{path.name}'}
 
     def store(self, key_value: str, entry: str, record: dict) -> None:
         if self.folder is None or record.get('verdict') != 'pass':
@@ -84,5 +85,5 @@ def hit_record(found: dict, *, craft_collection_sha: str, run_id: str) -> dict:
     """The fresh record a hit writes."""
     record = {key_value: value for key_value, value in found['record'].items() if key_value != 'cached_from'}
     record.update(craft_collection_sha=craft_collection_sha, run_id=run_id,
-                  cached_from={'record': found['file'], 'run': found['run_id']})
+                  cached_from={'record': str(found['entry']).replace('/', '--') + '.json', 'run': found['run_id']})
     return record

@@ -1,6 +1,7 @@
-"""Replays of part of the corpus, or with one thing of the run changed, that must fail: a result or prompt entry
-replayed with no PreToolUse entry of its plugin, a file written under an ignored path of a plugin folder during the
-run, and a stand-in opencode whose version differs from the one the plugin's plan reports."""
+"""Replays of part of the corpus, or with one thing of the run changed: a result entry replayed alone, judged through
+the decisions its fixture drives, and runs that must fail: a result entry whose fixture's decisions fail, a file
+written under an ignored path of a plugin folder during the run, and a stand-in opencode whose version differs from
+the one the plugin's plan reports."""
 
 from __future__ import annotations
 
@@ -17,13 +18,32 @@ pytestmark = pytest.mark.committed_list
 PLUGINS = ('engineering-discipline', 'session-workflow')
 
 
-def test_a_result_entry_replayed_with_no_pre_tool_use_entry_of_its_plugin_fails(craft, tmp_path):
-    result = run_parity(craft, BRIDGE, tmp_path / 'out', '--entry', 'session-workflow/series_guard-post')
+def test_a_result_entry_replayed_alone_is_judged_through_its_fixture_s_decisions(craft, tmp_path):
+    result = run_parity(craft, BRIDGE, tmp_path / 'out', '--no-cache', '--entry', 'session-workflow/series_guard-post')
+    assert result['code'] == 0, result['stdout'][-3000:]
+    assert sorted(result['records']) == ['session-workflow--series_guard-post.json']
+    assert result['records']['session-workflow--series_guard-post.json']['verdict'] == 'pass'
+
+
+def test_a_result_entry_whose_fixture_decisions_fail_fails(craft, tmp_path):
+    result = run_parity_patched(DENY_ALL, craft, BRIDGE, tmp_path / 'out', '--no-cache',
+                                '--entry', 'session-workflow/series_guard-post')
     assert result['code'] != 0, result['stdout'][-3000:]
     post = result['records']['session-workflow--series_guard-post.json']
     assert post['verdict'] == 'fail'
-    assert any('no PreToolUse record of the plugin judged' in problem for problem in post['problems']), \
-        post['problems']
+    assert any('did not pass' in problem for problem in post['problems']), post['problems']
+
+
+# Every PreToolUse call's opencode side reads as a deny, so the fixture's decisions differ from Claude Code's.
+DENY_ALL = '''
+real_ending = parity.Instance.ending
+def ending(self, event_name, entry, kind, *, call_id=None, lines=None):
+    found, note = real_ending(self, event_name, entry, kind, call_id=call_id, lines=lines)
+    if event_name == 'PreToolUse' and found is not None:
+        found = {**found, 'ending': 'deny', 'reason': 'denied by the test'}
+    return found, note
+parity.Instance.ending = ending
+'''
 
 
 def git(folder: Path, *args: str) -> str:
