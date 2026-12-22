@@ -1,7 +1,8 @@
 // The typed bridge's opencode plugin (promise form, `{id, setup}`). It types each tool call by the bridge's type
-// table and hands the calls of watched types, the completed calls and the root session's prompts to the bridge's
-// runner, which runs the listed Claude Code hook entries as their plugins publish them. README.md beside this file
-// states the install shape, the options and the losses. This file keeps setup, the options, the plan and one
+// table and hands the calls of watched types, the completed calls, the root session's prompts and the session events
+// (a session's start, the end of its turn, each model step's calls) to the bridge's runner, which runs the listed
+// Claude Code hook entries as their plugins publish them. README.md beside this file states the install shape, the
+// options and the losses. This file keeps setup, the options, the plan and one
 // registration of every opencode point the adapter uses, each dispatching to a module: `events/` holds the
 // handlers, `lib/` the runner calls, the root lookup and the launch check, and `content.js` content delivery.
 //
@@ -26,10 +27,11 @@
 // - `execute.before` (`events/pre.js`), `execute.after` (`events/post.js`) and the session's `prompt` hook
 //   (`events/prompt.js`) carry the hook entries; with the guard option `real_guard` true, every call of a typed tool
 //   goes to the runner's `pre` whatever the list watches;
-// - the session's `context` hook (`events/context.js`, then `content.onContext`), `experimental.idle`
-//   (`events/idle.js`), the bus subscription (`events/session.js`), `shell.create.before` (`lib/launch.js`'s
+// - the session's `context` hook (`events/context.js`: the compaction's SessionStart wait and PostToolBatch, then
+//   `content.onContext`), `experimental.idle` (`events/idle.js`: PostToolBatch for the last step, then Stop), the bus
+//   subscription (`events/session.js`: the compaction's SessionStart), `shell.create.before` (`lib/launch.js`'s
 //   `onShellCreate`, then `content.onShellCreate`) and the skill, command, agent and MCP transforms
-//   (`content.register`) are registered where the context offers them; their handlers run nothing yet;
+//   (`content.register`) are registered where the context offers them;
 // - the copied shell rule's inputs are opencode's config key, which a plugin cannot read, and `SHELL` in the plugin
 //   process; when the options hold the launcher's `config_shell` and `env_shell` and `lib/launch.js` accepts the
 //   launch token, those two values are the inputs instead;
@@ -258,7 +260,8 @@ export default {
             await onBusEvent(bridge, event);
           }
         } catch {
-          // A subscription that ends or fails carries no event the adapter runs yet.
+          // A subscription that ends or fails delivers no more compaction events; a compaction after that runs no
+          // SessionStart with the source `compact`.
         }
       })();
     }
