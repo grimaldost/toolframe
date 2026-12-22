@@ -7,8 +7,9 @@
 # tool `execute` runs reaches `execute.before` under its own name. A model call to `bash` runs as `shell` and its
 # event names `shell`, so `bash` is not a tool here.
 #
-# `shell` is read by its command (`command_field`); `write` and `edit` by the one file they name (`path_field`), and
-# `patch` by the files its patch text names (`patch_field`), as the `file.modify` profile's operations.
+# `shell` is read by its command (`command_field`); `write` and `edit` by the one file they name, and `patch` by the
+# files its patch text names, each in the input field its row's `field` names, as the `file.modify` profile's
+# operations.
 schema = 1
 
 [[version]]
@@ -41,12 +42,12 @@ command_field = "command"
 
 [version.typed.write]
 profile = "file.modify"
-path_field = "path"
+field = "path"
 
 [version.typed.edit]
 profile = "file.modify"
-path_field = "path"
+field = "path"
 
 [version.typed.patch]
 profile = "file.modify"
-patch_field = "patchText"
+field = "patchText"

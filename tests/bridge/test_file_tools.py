@@ -88,9 +88,9 @@ def test_the_type_table_types_the_three_file_tools_and_knows_patch_and_execute()
     assert {'patch', 'execute', 'write', 'edit', 'shell'} <= set(row['known'])
     assert row['typed'] == {
         'shell': {'profile': 'shell', 'command_field': 'command'},
-        'write': {'profile': 'file.modify', 'path_field': 'path'},
-        'edit': {'profile': 'file.modify', 'path_field': 'path'},
-        'patch': {'profile': 'file.modify', 'patch_field': 'patchText'},
+        'write': {'profile': 'file.modify', 'field': 'path'},
+        'edit': {'profile': 'file.modify', 'field': 'path'},
+        'patch': {'profile': 'file.modify', 'field': 'patchText'},
     }
     assert 'execute' not in row['typed']
 
@@ -256,6 +256,7 @@ def spellings(folder: Path, tmp_path: Path) -> dict[str, str]:
         'case': str(folder / 'f.txt').swapcase(),
         'short-name': buffer.value + '\\f.txt',
         'junction': str(link / 'f.txt'),
+        'file-url': (folder / 'f.txt').as_uri(),
     }
 
 
@@ -286,6 +287,15 @@ def test_a_move_into_a_protected_folder_is_refused(tmp_path):
     target = bridge.data / 'moved.txt'
     text = f'*** Begin Patch\n*** Update File: a.txt\n*** Move to: {target}\n@@\n-a\n+b\n*** End Patch'
     assert pre(bridge, patch(text))['reasons'] == [PROTECTED]
+
+
+def test_a_file_url_gives_the_operation_the_path_it_names(tmp_path):
+    bridge = watching(tmp_path)
+    target = tmp_path / 'elsewhere' / 'a b.txt'
+    answer = pre(bridge, write(target.as_uri()))
+    assert answer['decision'] == 'none'
+    [payload] = bridge.recorded('files', 'pre_seen')
+    assert payload['payload']['tool_profile']['input']['operations'] == [{'kind': 'write', 'path': str(target)}]
 
 
 def test_a_relative_path_into_the_data_folder_is_refused(tmp_path):

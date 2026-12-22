@@ -120,7 +120,7 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
         if operations is None:
             if not guarded:
                 return finish('none', [], [], [])
-            reason = patch_text.UNREADABLE if 'patch_field' in (typed or {}) else NO_PATH
+            reason = patch_text.UNREADABLE if tool == payload.PATCH_TOOL else NO_PATH
             return finish('deny', [reason], [], ['failure'])
         refused = protected_refusal(options, operations, folder, real_guard) if guarded else None
         if refused:

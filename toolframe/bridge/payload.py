@@ -52,9 +52,10 @@ import posixpath
 
 # A sibling module when the runner imports this one, a package module when the bridge package is imported.
 if __package__:
-    from . import patch_text
+    from . import patch_text, paths
 else:
     import patch_text
+    import paths
 
 HARNESS = 'opencode'
 EXTENSION_FIELDS = ('harness', 'harness_version', 'shell', 'agent', 'native_session_id', 'root_lookup',
@@ -148,22 +149,35 @@ def _tool_fields(envelope: dict, event_name: str, typed: dict | None) -> dict:
 # The operation kind of each file tool that names one file by a path field.
 PATH_KINDS = {'write': 'write', 'edit': 'edit'}
 OPERATION_PATHS = ('path', 'from', 'to')
+PATCH_TOOL = 'patch'
+
+
+def operation_path(folder: str | None, value: str) -> str:
+    """An operation's path made absolute: a `file:` URL is read as the path it names (with backslashes when that is a
+    drive path), and a relative path is joined to the agent folder."""
+    if value[:5].lower() == 'file:':
+        value = paths.from_file_url(value)
+        if ntpath.splitdrive(value)[0][1:] == ':':
+            value = value.replace('/', '\\')
+    return resolve_cwd(folder, value)
 
 
 def file_operations(event: dict, typed: dict | None, agent_folder: object) -> list[dict] | None:
-    """The `file.modify` operations of a file call, with absolute paths; None when they cannot be read."""
+    """The `file.modify` operations of a file call, with absolute paths; None when they cannot be read. The row's
+    `field` names the input field read: the patch text for `patch`, the one file named for `write` and `edit`."""
     tool_input = event.get('input')
     if not typed or typed.get('profile') != 'file.modify' or not isinstance(tool_input, dict):
         return None
-    if 'patch_field' in typed:
-        found = patch_text.operations(tool_input.get(typed['patch_field']))
+    value = tool_input.get(typed.get('field', 'path'))
+    if event.get('tool') == PATCH_TOOL:
+        found = patch_text.operations(value)
     else:
-        path, kind = tool_input.get(typed.get('path_field', 'path')), PATH_KINDS.get(event.get('tool'))
-        found = [{'kind': kind, 'path': path}] if kind and isinstance(path, str) and path else None
+        kind = PATH_KINDS.get(event.get('tool'))
+        found = [{'kind': kind, 'path': value}] if kind and isinstance(value, str) and value else None
     if found is None:
         return None
     folder = agent_folder if isinstance(agent_folder, str) else None
-    return [{key: (resolve_cwd(folder, value) if key in OPERATION_PATHS else value) for key, value in op.items()}
+    return [{key: (operation_path(folder, value) if key in OPERATION_PATHS else value) for key, value in op.items()}
             for op in found]
 
 

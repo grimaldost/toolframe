@@ -184,7 +184,7 @@ def imported_names(path: Path) -> set[str]:
 @pytest.mark.parametrize('name', ['payload.py', 'patch_text.py', 'paths.py'])
 def test_the_module_imports_the_standard_library_and_its_standard_library_siblings_only(name):
     import sys
-    siblings = {'patch_text'}
+    siblings = {'patch_text', 'paths'}
     allowed = set(sys.stdlib_module_names) | {'__future__'}
     bridge = Path(payload_module.__file__).parent
     assert imported_names(bridge / name) <= allowed | siblings

@@ -128,7 +128,8 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
   `tool_input` stay as opencode gave them.
 - Every path is absolute. opencode passes a path as the model wrote it and resolves a relative one against the
   agent's folder, `ctx.location.directory`, never against the git root or a shell's folder, so the runner does the
-  same: an absolute path is kept as given, and a relative one is joined to the agent's folder and normalised.
+  same: an absolute path is kept as given, and a relative one is joined to the agent's folder and normalised. A
+  `file:` URL is read as the path it names.
 - The patch text is read as opencode reads it: trimmed, its heredoc wrapper stripped, each line read without one
   trailing carriage return and trimmed. A file header names its file wherever it stands, indented or not;
   `*** Begin Patch`, `*** End Patch`, `*** End of File`, a line starting `*** Environment ID:` and every line not
