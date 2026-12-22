@@ -1,8 +1,8 @@
 """The baseline's adapter: harness-kit's `kit` at the pinned SHA, driving each session through `kit run`.
 
-`install` stages kit from the pinned clone (`TOOLFRAME_CRAFT_COLLECTION`): the `harness-kit/` source and its uv pack,
-and the engineering-discipline hook folder the pack's checker loads its core from, copied byte for byte (checked
-against the clone's git objects) into the run's folder in the probe root, in the clone's layout, so the checker
+`install` stages kit from the pinned reference checkout (`TOOLFRAME_KIT_REFERENCE`), which still holds harness-kit:
+the `harness-kit/` source and its uv pack, and the engineering-discipline hook folder the pack's checker loads its
+core from, copied byte for byte (checked against the checkout's git objects) into the run's folder in the probe root, in the clone's layout, so the checker
 finds its core where it would in the clone. kit then runs from that copy, and nothing it or its hooks write (their
 bytecode, a breakage's missing file) lands in the clone, which is read and never changed. It writes a base policy
 whose test root is the probe root and builds the run's policy with `kit policy build --pack packs/uv`.
@@ -41,6 +41,15 @@ REASON = (
     'environments, instead of pip/poetry/virtualenv.'
 )
 KIT_TIMEOUT_S = 420
+REFERENCE = 'TOOLFRAME_KIT_REFERENCE'
+
+
+def reference(environ: dict | None = None) -> Path:
+    """The pinned reference checkout that holds harness-kit (`TOOLFRAME_KIT_REFERENCE`); SetupError when unset."""
+    value = (os.environ if environ is None else environ).get(REFERENCE)
+    if not value:
+        raise homes.SetupError(f'unset: {REFERENCE} (the baseline stages harness-kit from the pinned reference)')
+    return Path(value)
 
 
 def stage(clone: Path, dest: Path) -> list[str]:
@@ -146,7 +155,7 @@ class Baseline:
     def install(self, harness: str, root: Path) -> None:
         self.settings = homes.settings()
         self.stage_dir = Path(root) / 'kit-stage'
-        self.copied = stage(self.settings.craft_collection, self.stage_dir)
+        self.copied = stage(reference(), self.stage_dir)
         policy_dir = Path(root) / 'kit-policy'
         policy_dir.mkdir(parents=True, exist_ok=True)
         self.policy = self._build_policy(self.stage_dir, policy_dir / 'policy.toml')
@@ -205,7 +214,7 @@ class Baseline:
             return Breakage(row, False, True, f'the kit shell {entry.name} is removed from the kit home')
         if row == 5:
             stage_dir = session.folder / 'kit-stage'
-            stage(self.settings.craft_collection, stage_dir)
+            stage(reference(), stage_dir)
             policy = self._build_policy(stage_dir, session.folder / 'policy.toml')
             core = stage_dir / 'plugins' / 'engineering-discipline' / 'hooks' / 'uv_enforce.py'
             core.unlink()

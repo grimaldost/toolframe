@@ -226,9 +226,9 @@ def test_kit_reason_is_the_uv_pack_text():
     import os
     import tomllib
 
-    clone = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    clone = os.environ.get('TOOLFRAME_KIT_REFERENCE')
     if not clone:
-        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset')
+        pytest.skip('TOOLFRAME_KIT_REFERENCE is unset: the uv pack is read from the pinned reference')
     pack = tomllib.loads((Path(clone) / 'harness-kit' / 'packs' / 'uv' / 'pack.toml').read_text(encoding='utf-8'))
     assert paths.load('baseline').reason == pack['rule'][0]['reason']
 

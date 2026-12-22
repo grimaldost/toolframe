@@ -12,12 +12,6 @@ import pytest
 
 from probes import stub_model
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get('TOOLFRAME_CRAFT_COLLECTION'),
-    reason='the stub reuses harness-kit\'s payload builders from TOOLFRAME_CRAFT_COLLECTION, which is unset',
-)
-
-
 def post(url: str, path: str, body: dict) -> dict:
     request = urllib.request.Request(
         url + path, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}

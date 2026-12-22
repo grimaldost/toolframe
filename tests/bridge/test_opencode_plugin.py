@@ -1284,9 +1284,9 @@ MARKS = ('carried', 'not carried in this phase', 'changed under C')
 
 
 def contract_loss_ids() -> list[str]:
-    value = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    value = os.environ.get('TOOLFRAME_KIT_REFERENCE')
     if not value:
-        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset: the contract is read from that clone')
+        pytest.skip('TOOLFRAME_KIT_REFERENCE is unset: the contract is read from the pinned reference')
     contract = Path(value) / 'harness-kit' / 'src' / 'harness_kit' / 'contracts' / 'opencode.toml'
     return [loss['id'] for loss in tomllib.loads(contract.read_text(encoding='utf-8'))['loss']]
 

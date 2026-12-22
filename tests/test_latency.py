@@ -365,8 +365,9 @@ def git_repo(folder: Path) -> Path:
     return folder
 
 
-def test_the_watched_set_holds_the_harness_the_probe_plugins_the_bridge_and_the_refusal_paths():
-    assert set(latency.WATCHED) == {'probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/'}
+def test_the_watched_set_holds_the_harness_the_probe_plugins_the_bridge_the_paths_the_launcher_and_the_stub():
+    assert set(latency.WATCHED) == {'probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/',
+                                    'toolframe/launcher/', 'probes/stub_model/'}
 
 
 @pytest.mark.parametrize('rel', ['toolframe/bridge/runner.py', 'probes/paths/typed.py', 'probes/latency.py'])
