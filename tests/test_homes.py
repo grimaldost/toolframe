@@ -374,3 +374,75 @@ def test_run_process_retries_a_process_that_failed_to_initialize(tmp_path):
 def test_python_text_is_the_variable_as_written():
     value = 'C:/Users/me/python/cpython-3.14.3-x/python.exe'
     assert homes.python_text({'TOOLFRAME_PYTHON': value}) == value
+
+
+# ---- the profile variables: inside the home, never the owner's
+
+
+PROFILE_NAMES = ('APPDATA', 'LOCALAPPDATA')
+
+
+@pytest.mark.parametrize('harness', record.HARNESSES)
+def test_appdata_and_localappdata_lie_inside_the_home_with_no_appdata_text(tmp_path, harness):
+    environ = {**fake_environ(tmp_path), 'APPDATA': 'C:/Users/me/AppData/Roaming',
+               'LOCALAPPDATA': 'C:/Users/me/AppData/Local'}
+    home = homes.TestHome(tmp_path / 'home').create()
+    env = homes.harness_env(home, harness=harness, stub_url='http://127.0.0.1:9', path='x', environ=environ)
+    for name in PROFILE_NAMES:
+        assert Path(env[name]).is_relative_to(home.dir), name
+        assert Path(env[name]).is_dir(), name
+        assert 'appdata' not in Path(env[name]).relative_to(home.dir).as_posix().lower(), name
+    assert env['APPDATA'] != env['LOCALAPPDATA']
+
+
+@pytest.mark.parametrize('harness', record.HARNESSES)
+def test_homedrive_joined_with_homepath_names_the_profile_folder(tmp_path, harness):
+    environ = {**fake_environ(tmp_path), 'HOMEDRIVE': 'C:', 'HOMEPATH': '\\Users\\me'}
+    home = homes.TestHome(tmp_path / 'home').create()
+    env = homes.harness_env(home, harness=harness, stub_url='http://127.0.0.1:9', path='x', environ=environ)
+    assert env['HOMEDRIVE'] == home.profile.drive
+    assert not env['HOMEPATH'].startswith(home.profile.drive)
+    assert Path(env['HOMEDRIVE'] + env['HOMEPATH']) == home.profile
+
+
+def test_uv_folders_raise_when_uv_is_not_found(monkeypatch):
+    monkeypatch.setattr(homes, '_which', lambda name, environ=None: None)
+    with pytest.raises(homes.SetupError, match='uv'):
+        homes.uv_folders.__wrapped__()
+
+
+def test_uv_folders_raise_when_uv_cannot_report_a_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(homes, '_which', lambda name, environ=None: tmp_path / 'uv.exe')
+    monkeypatch.setattr(homes.subprocess, 'run',
+                        lambda *a, **k: subprocess.CompletedProcess(a[0], 2, stdout='', stderr='no'))
+    with pytest.raises(homes.SetupError, match='UV_CACHE_DIR'):
+        homes.uv_folders.__wrapped__()
+
+
+def test_the_uv_pins_stay_on_the_folders_uv_reports(tmp_path):
+    environ = fake_environ(tmp_path)
+    home = homes.TestHome(tmp_path / 'home').create()
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path='x', environ=environ)
+    for name, value in homes.uv_folders().items():
+        assert env[name] == value
+    assert set(homes.uv_folders()) == {'UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR'}
+
+
+def test_an_offline_uv_run_in_the_harness_environment_resolves_the_managed_interpreter(tmp_path):
+    python = os.environ.get('TOOLFRAME_PYTHON')
+    if not python:
+        pytest.skip('TOOLFRAME_PYTHON is unset')
+    version = re.search(r'cpython-(\d+\.\d+\.\d+)', python.replace('\\', '/'))
+    assert version, python
+    home = homes.TestHome(tmp_path / 'home').create()
+    uv = homes.copy_uv(tmp_path / 'uv-bin')
+    path = homes.harness_path(tmp_path / 'shim', powershell=False, uv=uv)
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path=path)
+    env.pop('UV_PYTHON')
+    proc = subprocess.run([str(uv / 'uv.exe'), 'run', '--no-project', '--python', version.group(1), '--', 'python',
+                           '-I', '-c', 'import sys; print(sys.executable)'], env=env, cwd=str(tmp_path),
+                          capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    found = Path(proc.stdout.strip().splitlines()[-1])
+    assert os.path.samefile(found, python)
+    assert found.resolve().is_relative_to(Path(env['UV_PYTHON_INSTALL_DIR']).resolve())

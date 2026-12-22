@@ -7,7 +7,11 @@ Windows programs need, PATH built by `harness_path` (the shim folder first, then
 system and a copy of uv's executables made for the run, none holding a real pip, a harness binary or a Python
 launcher), the isolation variables, which put every home, configuration and temporary folder inside the test
 home and every proxy at the stub, and UV_PYTHON at `TOOLFRAME_PYTHON`. Nothing else passes: no provider key, no `GIT_` credential, no CLAUDE_ALLOW_PIP.
-APPDATA and LOCALAPPDATA stay unmoved, since moving them moves uv's interpreters and cache.
+APPDATA and LOCALAPPDATA are folders of the home (`roaming` and `local`), and HOMEDRIVE joined with HOMEPATH names its
+profile folder, so no profile variable carries an owner path. uv keeps finding its interpreters and its cache through
+UV_PYTHON_INSTALL_DIR and UV_CACHE_DIR, pinned to the folders uv reports in the real environment before any home
+(`uv_folders`, which raises SetupError rather than let them move into the home); with UV_PYTHON these are the only
+owner paths a harness environment keeps.
 
 Git Bash prints a path under the user's temporary folder (its `/tmp` mount) as `/tmp/...`, whatever TEMP says, so
 the shim folder of a session lies under the records folder (outside every temporary folder) and the test home under
@@ -276,15 +280,20 @@ def harness_path(
 
 @cache
 def uv_folders() -> dict[str, str]:
-    """UV_CACHE_DIR and UV_PYTHON_INSTALL_DIR as uv reports them in the real environment, before any home."""
+    """UV_CACHE_DIR and UV_PYTHON_INSTALL_DIR as uv reports them in the real environment, before any home.
+
+    SetupError when no uv is found or uv reports no folder for one of them: the pins never move silently into the
+    home, where uv would find no interpreter offline.
+    """
     uv = _which('uv')
     if uv is None:
-        return {}
+        raise SetupError('no uv found on PATH to report UV_CACHE_DIR and UV_PYTHON_INSTALL_DIR')
     out = {}
     for name, args in (('UV_CACHE_DIR', ['cache', 'dir']), ('UV_PYTHON_INSTALL_DIR', ['python', 'dir'])):
         proc = subprocess.run([str(uv), *args], capture_output=True, text=True, timeout=60, check=False)
-        if proc.returncode == 0 and proc.stdout.strip():
-            out[name] = proc.stdout.strip().splitlines()[-1]
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise SetupError(f'uv {" ".join(args)} reported no folder for {name} (exit {proc.returncode})')
+        out[name] = proc.stdout.strip().splitlines()[-1]
     return out
 
 
@@ -314,6 +323,16 @@ class TestHome:
         return self.dir / 'tmp'
 
     @property
+    def roaming(self) -> Path:
+        """APPDATA of the home; its path holds no text `AppData`, which the recorder refuses."""
+        return self.dir / 'roaming'
+
+    @property
+    def local(self) -> Path:
+        """LOCALAPPDATA of the home."""
+        return self.dir / 'local'
+
+    @property
     def xdg(self) -> Path:
         return self.dir / 'xdg'
 
@@ -331,6 +350,8 @@ class TestHome:
             self.opencode_config,
             self.profile,
             self.tmp,
+            self.roaming,
+            self.local,
             *(self.xdg / sub for sub in ('config', 'data', 'state', 'cache')),
         ):
             folder.mkdir(parents=True, exist_ok=True)
@@ -401,6 +422,10 @@ def harness_env(
             'OPENCODE_TEST_HOME': str(home.profile),
             'USERPROFILE': str(home.profile),
             'HOME': str(home.profile),
+            'HOMEDRIVE': home.profile.drive,
+            'HOMEPATH': str(home.profile)[len(home.profile.drive):],
+            'APPDATA': str(home.roaming),
+            'LOCALAPPDATA': str(home.local),
             'TEMP': str(home.tmp),
             'TMP': str(home.tmp),
             'HTTP_PROXY': stub_url,
