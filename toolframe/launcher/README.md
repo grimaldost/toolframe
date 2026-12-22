@@ -108,7 +108,10 @@ adapter's README and in the section "What the launcher does not hold" below.
   that outlives the session on a fixed port (a second home's session then fails on that port) and writes a fresh
   password into `xdg/config/opencode/service.json` mid-session, which the 2 s watch would read as a configuration
   change. The rendered `service.json` turns the service off, so opencode runs in the session's own process, writes
-  nothing there, and the watch stays total over the configuration folder.
+  nothing there, and the watch stays total over the configuration folder. Measured under the setting: `run`,
+  `serve --port 0` and the TUI each left `service.json` unchanged (23 bytes) and wrote no registration in
+  `xdg/state/opencode/service.json`; no `serve --service` process ran (the TUI runs its own `serve --stdio` child,
+  which ends with it). A registration an earlier session left in the state folder is removed at every start.
 
 ## The relay
 
