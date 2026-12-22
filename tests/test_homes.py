@@ -124,6 +124,20 @@ def test_path_starts_with_the_shim_and_can_leave_powershell_out(tmp_path):
     assert str(tmp_path / 'tools' / 'uv') not in homes.harness_path(shim, powershell=True, environ=environ)
 
 
+def test_path_can_carry_node_s_folder_and_refuses_one_holding_a_harness(tmp_path):
+    environ = fake_environ(tmp_path)
+    (tmp_path / 'tools' / 'node').mkdir()
+    (tmp_path / 'tools' / 'node' / 'node.exe').write_bytes(b'MZ')
+    environ['PATH'] += os.pathsep + str(tmp_path / 'tools' / 'node')
+    shim = tmp_path / 'shim'
+    assert str(tmp_path / 'tools' / 'node') not in homes.harness_path(shim, powershell=False, environ=environ)
+    assert str(tmp_path / 'tools' / 'node') in homes.harness_path(shim, powershell=False, node=True,
+                                                                  environ=environ).split(os.pathsep)
+    (tmp_path / 'tools' / 'node' / 'claude.cmd').write_bytes(b'@echo')
+    with pytest.raises(homes.SetupError, match='harness'):
+        homes.harness_path(shim, powershell=False, node=True, environ=environ)
+
+
 def test_path_refuses_a_folder_holding_pip(tmp_path):
     environ = fake_environ(tmp_path)
     (tmp_path / 'tools' / 'git' / 'pip3.exe').write_bytes(b'MZ')

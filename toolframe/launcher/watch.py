@@ -11,11 +11,16 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from toolframe.launcher import tree
 
 POLL_S = 2.0
+# Files are hashed by a few threads: opening a file costs more than hashing it on this machine, so a look over the
+# plugin roots takes a fraction of the time one thread takes.
+HASH_THREADS = 8
 PROJECT_NAMES = ('opencode.json', 'opencode.jsonc', '.opencode')
 
 
@@ -38,19 +43,21 @@ def project_candidates(workdir: Path) -> list[Path]:
 
 def snapshot(folders: list[Path], candidates: list[Path]) -> dict[str, str]:
     state: dict[str, str] = {}
+    files: list[Path] = []
     for folder in folders:
         if folder.exists():
             state[tree.norm(folder)] = 'present'
-            for path in tree.files(folder):
-                state[tree.norm(path)] = _digest(path)
+            files += tree.files(folder)
     for path in candidates:
         if path.exists() or path.is_symlink():
             state[tree.norm(path)] = 'present'
             if path.is_dir() and not path.is_symlink():
-                for inner in tree.files(path):
-                    state[tree.norm(inner)] = _digest(inner)
+                files += tree.files(path)
             else:
-                state[tree.norm(path)] = _digest(path)
+                files.append(path)
+    with ThreadPoolExecutor(HASH_THREADS) as pool:
+        for path, digest in zip(files, pool.map(_digest, files)):
+            state[tree.norm(path)] = digest
     return state
 
 
@@ -87,7 +94,10 @@ class Watch:
         return difference(self.baseline, snapshot(self.folders, self.candidates))
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.poll_s):
+        # Each look starts one period after the previous one started, so the time a look takes is not added.
+        due = time.monotonic() + self.poll_s
+        while not self._stop.wait(max(0.0, due - time.monotonic())):
+            due += self.poll_s
             try:
                 found = self.check()
             except BaseException as error:  # noqa: BLE001 - a watch that cannot look stops the session

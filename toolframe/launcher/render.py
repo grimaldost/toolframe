@@ -506,7 +506,7 @@ def test_base(home: Home, environ: dict, proxy: str) -> dict:
 
     shim = shims.install(home.run / 'shim')
     uv = test_homes.copy_uv(home.dir / 'uv-bin', environ)
-    path = test_homes.harness_path(shim, powershell=False, uv=uv, environ=environ)
+    path = test_homes.harness_path(shim, powershell=False, uv=uv, node=True, environ=environ)
     stand_in = test_homes.TestHome(home.dir / 'test-home')
     stand_in.create()
     env = test_homes.harness_env(stand_in, harness='opencode', stub_url=proxy, path=path, environ=environ)

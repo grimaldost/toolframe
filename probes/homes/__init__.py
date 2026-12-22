@@ -248,10 +248,12 @@ def harness_path(
     *,
     powershell: bool,
     uv: Path | None = None,
+    node: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> str:
     """A session's PATH: the shim folder, then git's, the shells' and the system folders, then `uv`, a folder that
-    holds a copy of uv's executables (`copy_uv`), when one is given.
+    holds a copy of uv's executables (`copy_uv`), when one is given, then, with `node`, the folder of the node found
+    on this process's PATH (skill scripts run under node as under python), when there is one.
 
     With `powershell` false no PowerShell folder is on it, so opencode, which runs `bash` and `shell` calls in one
     shell, the first of pwsh, powershell and Git Bash it finds, runs them in Git Bash. A folder that holds a pip, a
@@ -265,6 +267,10 @@ def harness_path(
     if uv:
         found['uv'] = Path(uv)
         names.append('uv')
+    if node:
+        where = _which('node', environ)
+        found['node'] = where.parent if where else None
+        names.append('node')
     folders = [Path(shim)]
     for name in names:
         folder = found.get(name)

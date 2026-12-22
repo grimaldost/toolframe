@@ -85,6 +85,40 @@ def test_the_watch_polls_every_two_seconds_by_default(tmp_path):
     assert Watch(folders, names).poll_s == 2.0
 
 
+def test_a_slow_snapshot_does_not_stretch_the_poll_period(tmp_path, monkeypatch):
+    # Each look starts one period after the previous one started: the time a look takes is not added to the wait.
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names, poll_s=0.4)
+    starts = []
+
+    def slow():
+        starts.append(time.monotonic())
+        time.sleep(0.3)
+        return None
+
+    monkeypatch.setattr(watch, 'check', slow)
+    watch.start()
+    try:
+        time.sleep(2.3)
+    finally:
+        watch.stop()
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert len(gaps) >= 3
+    assert max(gaps) < 0.55, gaps
+
+
+def test_a_snapshot_hashes_every_file_as_one_by_one_would(tmp_path):
+    from toolframe.launcher import watch as watch_module
+
+    folders, names = layout(tmp_path)
+    for i in range(40):
+        (tmp_path / 'plugins' / 'demo' / f'f{i}.txt').write_text(str(i), encoding='utf-8')
+    state = watch_module.snapshot(folders, names)
+    for i in range(40):
+        path = tmp_path / 'plugins' / 'demo' / f'f{i}.txt'
+        assert state[watch_module.tree.norm(path)] == watch_module._digest(path)
+
+
 def test_an_error_in_the_watch_loop_is_recorded_as_the_change_and_stops_the_session(tmp_path, monkeypatch):
     folders, names = layout(tmp_path)
     watch = Watch(folders, names, poll_s=0.1)

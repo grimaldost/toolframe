@@ -207,6 +207,16 @@ def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
     assert result['ok'] is False and result.get('stopped') is True
 
 
+@pytest.mark.skipif(not __import__('shutil').which('node'), reason='no node on this PATH')
+def test_the_test_session_finds_node_as_the_launcher_does(s):
+    # Skill scripts run under node as under python; the test session's PATH carries node's folder.
+    import shutil
+
+    found = s.plan(s.test_policy())
+    where = shutil.which('node', path=found.env['PATH'])
+    assert where and Path(where).parent == Path(shutil.which('node')).parent
+
+
 def test_a_home_outside_the_test_roots_is_accepted(s):
     # The test roots bound working folders and roots, not the launcher's rendered home.
     found = s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')

@@ -54,15 +54,23 @@ adapter's README and in the section "What the launcher does not hold" below.
    and `owner`.
 9. Starts the relay when the policy names an upstream, checks that the session's environment carries no secret-shaped
    name other than the ones its credential mode sets, then sets the launch token.
-10. Runs the load canary in the same home: opencode with a private stub that asks for two shell calls; the adapter
-    must deny the first with its canary rule, writing a marker, and run the second.
-11. Starts opencode and hashes, every 2 s, the home's opencode configuration folder (the global rules file in it),
-    the project configuration names in the working folder and above it, the system configuration folder, the
-    installation's `toolframe/bridge/` files and every file under the plugin roots, `__pycache__` folders included.
-    Any change stops the session.
+10. Hashes what the watch covers (step 11), then runs the load canary in the same home: opencode with a private
+    stub that asks for two shell calls; every call of the canary goes through the runner (`real_guard` on in the
+    canary's copy of the plugin entry, so the canary rule is reached even when no listed entry watches `shell`); the
+    adapter must deny the first with its canary rule, writing a marker, and run the second. The watch already runs:
+    a change while the canary runs stops the start.
+11. Starts opencode and hashes, every 2 s (each look starts 2 s after the previous one started), the home's opencode
+    configuration folder (the global rules file in it), the project configuration names in the working folder and
+    above it, the system configuration folder, the installation's `toolframe/bridge/` files and every file under the
+    plugin roots, `__pycache__` folders included. Any change stops the session.
 
 ## The session
 
+- In `test`, the session's PATH is the test homes' one (the shim folder, git's, the system folders and a copy of uv)
+  plus the folder of the node the launcher finds, since skill scripts run under node as under python; a folder
+  holding a pip, a harness binary or a Python launcher is refused, never skipped. In `real`, PATH passes as given.
+- opencode 2.2.5 rewrites `NO_PROXY` at start as the distinct entries of `NO_PROXY`, `no_proxy` and
+  `127.0.0.1,localhost,::1`, in that order (read in the binary), so a loopback host the policy names is there once.
 - Code Mode's `execute`, `opencode_worktree_create`, `opencode_session_move` and image generation are switched off,
   and opencode's file watcher is off, so a configuration write does not reload the running process.
 - `OPENCODE_DISABLE_PROJECT_CONFIG`, `OPENCODE_CONFIG_PROJECT_DISABLE`, `OPENCODE_DISABLE_CLAUDE_CODE` and
