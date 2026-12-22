@@ -492,6 +492,22 @@ def test_the_claude_home_folder_passes_external_directory_and_read_reaches_only_
     assert effect(permissions, 'edit', claude / 'feedback-targets.toml') == 'deny'
 
 
+def test_with_another_claude_config_dir_both_claude_homes_keep_the_same_rules(s):
+    (s.profile / '.claude').mkdir()
+    other = s.tmp / 'scratch-claude-home'
+    other.mkdir()
+    s.environ['CLAUDE_CONFIG_DIR'] = str(other)
+    found = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    permissions = found.config['permissions']
+    for folder in (s.profile / '.claude', other):
+        assert effect(permissions, 'external_directory', folder / 'x') == 'allow', folder
+        for name in render.CLAUDE_FILES:
+            assert effect(permissions, 'read', folder / name) == 'allow', folder
+        assert effect(permissions, 'read', folder / 'settings.json') == 'deny', folder
+        assert effect(permissions, 'grep', folder / 'x') == 'deny', folder
+        assert effect(permissions, 'edit', folder / 'feedback-targets.toml') == 'deny', folder
+
+
 @pytest.mark.parametrize('tool', ['grep', 'glob', 'list'])
 def test_grep_glob_and_list_under_the_claude_home_are_denied(rules, s, tool):
     _, permissions = rules

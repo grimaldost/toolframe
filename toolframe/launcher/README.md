@@ -44,8 +44,8 @@ adapter's README and in the section "What the launcher does not hold" below.
    (opencode's background-service settings, `{"disabled": true}`), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
    session's `TEMP`, `TMP` and `TMPDIR`.
-8. Checks every repository the session reaches (the start folder's and every one under the roots, submodule
-   configurations included) under the rendered git configuration: no local key that runs a program or reaches a
+8. Checks every repository the session reaches (the start folder's and, in `real`, every one under the roots;
+   submodule configurations included; in `test`, the start folder's work tree only) under the rendered git configuration: no local key that runs a program or reaches a
    credential (`credential.*`, `include*`, `url.*`, `http.*extraheader`, `core.sshCommand`, `core.fsmonitor`,
    `core.pager`, `core.editor`, `core.askPass`, `sequence.editor`, `filter.*`, `diff.*.textconv`, and a
    `core.hooksPath` other than a relative, tracked, clean folder of the same work tree); in `test`, no remote that can
@@ -178,11 +178,12 @@ Work in a real repository with a push credential waits for the separate-user wav
 1. Owner act: install the opencode 2.2.5 binary, uv and Python 3.14.3.
 2. Owner act: clone the tool repositories for daily use by HTTPS URL into a folder outside `Documents/` and outside
    every forbidden root, with no push credential. Update those clones outside the session (`git pull` from a normal
-   terminal); a private repository does not fetch inside a session, since `none` holds no credential. Also update
-   the launcher and plugin copies (step 6) the same way, outside the session and outside `~/.claude`, and record the
-   policy's hash again (step 8) when the policy changes. Keep nested scratch clones in the session's `TEMP`.
-3. Owner act: list `Documents/`, where the working copies live, among `forbidden_roots`. A daily session then
-   reads none of the repositories or notes kept there: the isolation the daily setup asks for.
+   terminal); a private repository does not fetch inside a session, since `none` holds no credential.
+   Then update the launcher and plugin copies (step 6) the same way, outside the session and outside `~/.claude`,
+   and record the policy's hash again (step 8) when the policy changes. Keep nested scratch clones in the session's
+   `TEMP`.
+3. Owner act: list `Documents/`, where the working copies live, among `forbidden_roots`.
+   A daily session then reads none of the repositories or notes kept there: the isolation the daily setup asks for.
 4. Owner act: keep no unlocked GitHub key in the Windows ssh-agent or Pageant.
 5. Owner act: give the provider key a credit limit at the provider, and keep the key in a file outside the roots
    (`[relay].key_file`). The limit caps spend through that key only.

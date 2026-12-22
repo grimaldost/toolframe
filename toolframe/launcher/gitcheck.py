@@ -146,9 +146,11 @@ def hooks_path_problem(top: Path, value: str, env: dict) -> str | None:
     tracked = git(['ls-files', '--', value], top, env)
     if tracked.returncode != 0 or not tracked.stdout.strip():
         return f'core.hooksPath {value!r} is not a tracked folder'
-    status = git(['status', '--porcelain', '--untracked-files=all', '--', value], top, env)
+    status = git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--', value], top, env)
     if status.returncode != 0 or status.stdout.strip():
-        return f'core.hooksPath {value!r} is not clean against HEAD (a change or an untracked file)'
+        said = (status.stdout.strip() or status.stderr.strip()).splitlines()[:1]
+        return (f'core.hooksPath {value!r} is not clean against HEAD (a change or an untracked file; git status exit '
+                f'{status.returncode}: {said[0] if said else "no output"})')
     return None
 
 
@@ -243,7 +245,8 @@ def check(policy, start: Path, env: dict) -> list[dict]:
     """Every repository check of `policy` for a start in `start`; Refused naming the repository. The repositories
     checked, with their remotes' push capability."""
     top = work_tree_top(start, env)
-    checked = repositories(list(policy.start_roots), top)
+    # The real profile walks every repository under its roots; the test profile checks the start's work tree.
+    checked = repositories(list(policy.start_roots) if policy.real else [], top)
     seen = []
     for repo, gitdir in checked:
         problems = local_problems(repo, gitdir, env)

@@ -114,6 +114,13 @@ def test_a_tracked_hooks_path_with_an_untracked_file_is_refused(tmp_path, env):
         gitcheck.check(load(tmp_path), work, env)
 
 
+def test_a_dirty_hooks_path_refusal_names_what_git_reported(tmp_path, env):
+    work = hooks_repo(tmp_path, env)
+    (work / '.githooks' / 'extra').write_text('x', encoding='utf-8')
+    with pytest.raises(Refused, match=r'git status exit 0: \?\? \.githooks/extra'):
+        gitcheck.check(load(tmp_path), work, env)
+
+
 def test_a_hooks_path_outside_the_work_tree_is_refused(tmp_path, env):
     work = repo(tmp_path / 'daily' / 'r', env, remote=HTTPS)
     git(['config', '--local', 'core.hooksPath', '../elsewhere'], work, env)
@@ -164,6 +171,18 @@ def test_the_test_profile_accepts_a_remote_that_cannot_push(tmp_path, env):
     work = repo(tmp_path / 'daily' / 'r', env, remote=HTTPS)
     git(['remote', 'set-url', '--push', 'origin', 'no_push'], work, env)
     assert gitcheck.check(make_test_load(tmp_path), work, env)
+
+
+def test_in_the_test_profile_only_the_start_folder_s_repository_is_checked(tmp_path, env):
+    # The walk of every repository is the real profile's (its roots); the test profile checks the start's work tree.
+    other = repo(tmp_path / 'daily' / 'pushable', env, remote=HTTPS)
+    assert other.is_dir()
+    work = tmp_path / 'daily' / 'work'
+    work.mkdir(parents=True)
+    assert gitcheck.check(make_test_load(tmp_path), work, env) == []
+    start = repo(tmp_path / 'daily' / 'r', env, remote=HTTPS)
+    with pytest.raises(Refused, match='can push'):
+        gitcheck.check(make_test_load(tmp_path), start, env)
 
 
 def test_the_test_profile_refuses_a_work_tree_outside_the_test_roots(tmp_path, env):

@@ -180,6 +180,18 @@ def owner_facts(environ: dict, git_bash: Path) -> Facts:
                  false_program=false, program_data=program_data)
 
 
+def claude_homes(facts: Facts) -> list[Path]:
+    """The owner's `~/.claude` and, when the session's `CLAUDE_CONFIG_DIR` names another folder, that one too."""
+    found = [facts.owner_profile / '.claude']
+    if tree_norm(facts.claude_home) != tree_norm(found[0]):
+        found.append(facts.claude_home)
+    return found
+
+
+def tree_norm(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
 def owner_secrets(policy: Policy, facts: Facts) -> list[Path]:
     """The paths the read tools are denied: the policy's and the defaults, `~/` read from the owner's profile."""
     home = facts.owner_profile
@@ -227,24 +239,27 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     def forms(folder):
         return under(folder) + relative_forms(folder, folders)
     roots = list(policy.start_roots)
-    claude_files = [facts.claude_home / name for name in CLAUDE_FILES]
+    claude_files = [folder / name for folder in claude_homes(facts) for name in CLAUDE_FILES]
     rules.append(statement('external_directory', '*', 'deny'))
     for folder in [*roots, *policy.plugin_roots, home.tmp]:
         rules += [statement('external_directory', p, 'allow') for p in under(folder)]
     if policy.real:
         # opencode asks external_directory for a file's folder (measured), so the Claude Code home passes it; the
         # read rules below reach only the two registries the plugins read, and grep, glob and list stay denied there.
-        rules += [statement('external_directory', p, 'allow') for p in under(facts.claude_home)]
+        for folder in claude_homes(facts):
+            rules += [statement('external_directory', p, 'allow') for p in under(folder)]
     for folder in policy.plugin_roots:
         rules += [statement('read', p, 'allow') for p in under(folder)]
     denied_writes = [home.dir, home.data, BRIDGE, *policy.plugin_roots]
     if policy.real:
         denied_writes += [*policy.forbidden_roots, *model_forbidden(home, facts), *protected_paths(policy),
-                          *owner_secrets(policy, facts)]
+                          *owner_secrets(policy, facts), *claude_homes(facts)[1:]]
     for folder in denied_writes:
         rules += [statement(WRITE_ACTION, p, 'deny') for p in forms(folder)]
     if policy.real:
-        for folder in [*policy.forbidden_roots, *model_forbidden(home, facts), *owner_secrets(policy, facts)]:
+        # The session's CLAUDE_CONFIG_DIR, when it is not ~/.claude, keeps the same read rules as ~/.claude.
+        for folder in [*policy.forbidden_roots, *model_forbidden(home, facts), *owner_secrets(policy, facts),
+                       *claude_homes(facts)[1:]]:
             for tool in READ_TOOLS:
                 rules += [statement(tool, p, 'deny') for p in forms(folder)]
         for tool in READ_TOOLS:
