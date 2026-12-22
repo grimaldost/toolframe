@@ -57,6 +57,7 @@ adapter's README and in the section "What the launcher does not hold" below.
    push; in `real`, the effective remote and push URLs and every `insteadOf` result HTTPS or HTTP on a loopback
    address in `none` and `token`, no URL with user information, and every remote on a loopback address in `token`
    and `owner`.
+   In `test`, the refusal of a remote that pushes without a credential applies to the start's work tree only; `real` keeps refusing anything outside the `roots`.
 9. Starts the relay when the policy names an upstream, checks that the session's environment carries no secret-shaped
    name other than the ones its credential mode sets, then sets the launch token.
 10. Hashes what the watch covers (step 11), then runs the load canary in the same home: opencode with a private
