@@ -135,7 +135,9 @@ the relay's key file, the opencode binary, the global git file, the installation
 owner secrets, reads under the forbidden roots and the owner secrets (and `.env` files anywhere), `gh pr merge` and a
 `git push` naming `main` or `master` by text. A path inside the session's folder is also rendered in the relative
 form opencode matches it by. Outside the roots, `grep` and `glob` are stopped by `external_directory`. Of the owner's
-`~/.claude`, `external_directory` allows only `feedback-targets.toml` and `model-mirrors.toml`. `APPDATA` and
+`~/.claude`, `external_directory` allows only `feedback-targets.toml` and `model-mirrors.toml`. Measured: opencode asks
+`external_directory` for the folder, so the model's `read` does not reach even those two (neither their file paths
+nor the bare folder path let it through); the plugins' hooks read them as processes, outside opencode's permissions. `APPDATA` and
 `LOCALAPPDATA` are folders of the home (`roaming`, `local`), as in the test profile.
 
 Credential modes:
