@@ -99,3 +99,44 @@ def test_every_listed_seam_exists_in_the_tree_under_test_with_its_signature():
             if found != signature:
                 wrong.append((module_path, seam, signature, found))
     assert not wrong, wrong
+
+
+class _Proc:
+    returncode, stdout, stderr = 0, b'', b''
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.keys: list[tuple] = []
+
+    def twins_for(self, env: dict) -> None:
+        return None
+
+    def replay_call(self, corpus, key, data, env, code, stdout, stderr, cwd=None) -> None:
+        self.keys.append(key)
+
+
+def test_each_fixture_instance_keeps_its_own_plugin_instance_after_an_earlier_one_is_freed():
+    """A fixture freed by its test must not hand its key, and so its plugin instance and state, to a later fixture
+    that happens to reuse its memory."""
+    import gc
+    import types
+
+    class Box:
+        def env(self, mode=None):
+            return {}
+
+        def run(self, flag, payload, mode=None, raw=None):
+            return _Proc()
+
+    def test_many():
+        for _ in range(20):
+            Box().run('--pre', {'hook_event_name': 'PreToolUse'})
+            gc.collect()
+
+    module = types.SimpleNamespace(Box=Box, test_many=test_many)
+    corpus = next(c for c in drivers.CORPORA if c.seam == 'Box.run')
+    recorder = _Recorder()
+    assert drivers.drive_method(recorder, corpus, module) == []
+    assert len(recorder.keys) == 20
+    assert len(set(recorder.keys)) == 20

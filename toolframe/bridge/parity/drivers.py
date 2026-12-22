@@ -232,6 +232,12 @@ def drive_method(run, corpus: Corpus, module) -> list[str]:
     cls_name = corpus.seam.split('.')[0]
     fixture = getattr(module, cls_name)
     real = fixture.run
+    alive: list = []  # every fixture seen stays alive while the module runs, so no later one reuses its id as a key
+
+    def key_of(box) -> tuple:
+        if not any(seen is box for seen in alive):
+            alive.append(box)
+        return ('box', id(box))
 
     def env_of(box, mode=None) -> dict:
         value = box.env(mode) if cls_name == 'Box' else box.env() if callable(getattr(box, 'env')) else box.env
@@ -243,7 +249,7 @@ def drive_method(run, corpus: Corpus, module) -> list[str]:
             run.twins_for(env)
             proc = real(box, flag, payload, mode, raw)
             data = raw if raw is not None else json.dumps(payload).encode('utf-8')
-            run.replay_call(corpus, ('box', id(box)), data, env, proc.returncode, as_bytes(proc.stdout),
+            run.replay_call(corpus, key_of(box), data, env, proc.returncode, as_bytes(proc.stdout),
                             as_bytes(proc.stderr))
             return proc
     elif cls_name == 'Sandbox':
@@ -251,7 +257,7 @@ def drive_method(run, corpus: Corpus, module) -> list[str]:
             env = env_of(box)
             run.twins_for(env)
             proc = real(box, payload, flag)
-            run.replay_call(corpus, ('box', id(box)), payload_bytes(payload), env, proc.returncode,
+            run.replay_call(corpus, key_of(box), payload_bytes(payload), env, proc.returncode,
                             as_bytes(proc.stdout), as_bytes(proc.stderr))
             return proc
     else:
@@ -264,7 +270,7 @@ def drive_method(run, corpus: Corpus, module) -> list[str]:
             run.twins_for(env)
             proc = real(rig, *args, **kwargs)
             if Path(str(bound.arguments.get('script'))).stem == corpus.script:
-                run.replay_call(corpus, ('box', id(rig)), payload_bytes(bound.arguments['payload']), env,
+                run.replay_call(corpus, key_of(rig), payload_bytes(bound.arguments['payload']), env,
                                 proc.returncode, as_bytes(proc.stdout), as_bytes(proc.stderr))
             return proc
 
@@ -273,6 +279,7 @@ def drive_method(run, corpus: Corpus, module) -> list[str]:
         return run_tests(module)
     finally:
         fixture.run = real
+        alive.clear()
 
 
 def drive_helper(run, corpus: Corpus, module) -> list[str]:
