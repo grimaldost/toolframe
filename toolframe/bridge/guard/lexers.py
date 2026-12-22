@@ -1,0 +1,1117 @@
+"""The three shell dialects the guard reads a command in: bash (Git Bash), PowerShell and cmd.
+
+Each lexer turns a command's text into simple commands: a simple command holds its words, the assignments before its
+program, its redirections and where it stands (its pipeline and stage, whether PowerShell parenthesised it, the
+heredoc or here-string it reads). A word keeps its parts (literal text, a variable, a command substitution, a
+PowerShell script block), so the reader can expand it with the variables it knows and say which parts it cannot read.
+
+Nothing here runs a command or touches the filesystem. Text that ends early (an open quote, an unclosed `$(`) is
+read up to the end, and the reader judges what it found.
+
+Standard library only; loaded by the runner as part of the `guard` package.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+ASSIGNMENT = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?=)')
+MAX_TEXT = 200_000
+TRUNCATED = 'the command is longer than the reader reads, so the rest of it cannot be read'
+# PowerShell reads the typographic quotes as it reads ' and "
+PS_SINGLE = "'\u2018\u2019\u201a\u201b"
+PS_DOUBLE = '"\u201c\u201d\u201e'
+
+
+@dataclass
+class Part:
+    kind: str  # 'lit', 'var', 'sub', 'block', 'arith', 'tilde', 'expr'
+    text: str = ''
+    quoted: bool = False
+    op: str | None = None  # a parameter expansion's operator (`:-`, `=`, `#`, ...), or 'other'
+    arg: Word | None = None
+    dialect: str = 'bash'
+
+
+@dataclass
+class Word:
+    parts: list[Part] = field(default_factory=list)
+    raw: str = ''
+
+    @property
+    def quoted(self) -> bool:
+        return any(p.quoted for p in self.parts)
+
+    def literal(self) -> str | None:
+        """The word's text when every part is literal, else None."""
+        if all(p.kind == 'lit' for p in self.parts):
+            return ''.join(p.text for p in self.parts)
+        return None
+
+
+@dataclass
+class Redir:
+    op: str  # '>', '>>', '<', '<<', '<<<', '&>', '>|', '<>', 'dup'
+    fd: str = ''
+    target: Word | None = None
+    body: str | None = None  # a heredoc's text
+    expand: bool = True  # a heredoc whose delimiter is unquoted expands
+
+
+@dataclass
+class Simple:
+    words: list[Word] = field(default_factory=list)
+    assigns: list[tuple[str, str, Word]] = field(default_factory=list)
+    redirs: list[Redir] = field(default_factory=list)
+    pipeline: int = 0
+    stage: int = 0
+    paren: bool = False  # PowerShell: inside `( )` as an expression
+    assigned: str | None = None  # PowerShell: the variable `$x = <this command>` assigns
+    raw: str = ''
+    nonliteral: list[str] = field(default_factory=list)  # names this statement assigns by a non-literal form
+    opens: int = 0  # the subshells `(` opened just before it
+    closes: int = 0  # the subshells `)` closed just after it
+    arith: str | None = None
+    after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
+    background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
+    bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
+    inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
+
+
+@dataclass
+class Script:
+    commands: list[Simple] = field(default_factory=list)
+    dialect: str = 'bash'
+    problems: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------- shared scanning
+
+
+def matching(text: str, i: int, opener: str, closer: str, dialect: str) -> int:
+    """The index just past the `closer` that matches the `opener` at `i` (quotes and nesting kept), or len(text)."""
+    depth = 0
+    n = len(text)
+    k = i
+    while k < n:
+        c = text[k]
+        if dialect == 'bash' and c == '\\':
+            k += 2
+            continue
+        if dialect == 'powershell' and c == '`':
+            k += 2
+            continue
+        if dialect == 'powershell' and c in PS_SINGLE[1:] + PS_DOUBLE[1:]:
+            quotes = PS_SINGLE if c in PS_SINGLE else PS_DOUBLE
+            end = k + 1
+            while end < n and text[end] not in quotes:
+                end += 1
+            k = end + 1
+            continue
+        if c == "'":
+            end = text.find("'", k + 1)
+            if dialect == 'powershell':
+                while end != -1 and end + 1 < n and text[end + 1] == "'":
+                    end = text.find("'", end + 2)
+            k = n if end < 0 else end + 1
+            continue
+        if c == '"':
+            k += 1
+            while k < n and text[k] != '"':
+                if dialect == 'bash' and text[k] == '\\':
+                    k += 2
+                    continue
+                if dialect == 'powershell' and text[k] == '`':
+                    k += 2
+                    continue
+                if text[k] == '$' and k + 1 < n and text[k + 1] == '(':
+                    k = matching(text, k + 1, '(', ')', dialect)
+                    continue
+                k += 1
+            k += 1
+            continue
+        if dialect == 'bash' and c == '`':
+            end = k + 1
+            while end < n and text[end] != '`':
+                end += 2 if text[end] == '\\' else 1
+            k = end + 1
+            continue
+        if c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+    return n
+
+
+# ---------------------------------------------------------------- bash
+
+META = set(' \t\n;&|()<>')
+
+
+class BashLexer:
+    def __init__(self, text: str) -> None:
+        self.text = text[:MAX_TEXT]
+        self.n = len(self.text)
+        self.i = 0
+        self.tokens: list[tuple[str, object]] = []
+        self.pending: list[Redir] = []
+        self.problems: list[str] = [TRUNCATED] if len(text) > MAX_TEXT else []
+
+    # words ---------------------------------------------------------
+
+    def word(self, stop: set[str] | None = None) -> Word:
+        stop = META if stop is None else stop
+        parts: list[Part] = []
+        start = self.i
+        text, n = self.text, self.n
+        buf: list[str] = []
+
+        def flush(quoted: bool = False) -> None:
+            if buf:
+                parts.append(Part('lit', ''.join(buf), quoted))
+                buf.clear()
+
+        first = True
+        while self.i < n:
+            c = text[self.i]
+            if c in stop:
+                break
+            if c == '\\':
+                if self.i + 1 < n:
+                    if text[self.i + 1] == '\n':
+                        self.i += 2
+                        continue
+                    flush()
+                    parts.append(Part('lit', text[self.i + 1], True))
+                    self.i += 2
+                else:
+                    self.i += 1
+                first = False
+                continue
+            if c == "'":
+                flush()
+                end = text.find("'", self.i + 1)
+                end = n if end < 0 else end
+                parts.append(Part('lit', text[self.i + 1:end], True))
+                self.i = end + 1
+                first = False
+                continue
+            if c == '$' and self.i + 1 < n and text[self.i + 1] == "'":
+                flush()
+                k = self.i + 2
+                out = []
+                while k < n and text[k] != "'":
+                    if text[k] == '\\' and k + 1 < n:
+                        out.append({'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', "'": "'", '"': '"',
+                                    'e': '\x1b', 'a': '\a', '0': '\0'}.get(text[k + 1], '\\' + text[k + 1]))
+                        k += 2
+                        continue
+                    out.append(text[k])
+                    k += 1
+                parts.append(Part('lit', ''.join(out), True))
+                self.i = k + 1
+                first = False
+                continue
+            if c == '"':
+                flush()
+                self.i += 1
+                self.double(parts)
+                first = False
+                continue
+            if c == '$':
+                flush()
+                self.dollar(parts, quoted=False)
+                first = False
+                continue
+            if c == '`':
+                flush()
+                parts.append(self.backtick(False))
+                first = False
+                continue
+            if c == '~' and first:
+                k = self.i + 1
+                while k < n and text[k] not in stop and text[k] != '/':
+                    k += 1
+                parts.append(Part('tilde', text[self.i + 1:k]))
+                self.i = k
+                first = False
+                continue
+            if c in '<>' and self.i + 1 < n and text[self.i + 1] == '(' and first:
+                end = matching(text, self.i + 1, '(', ')', 'bash')
+                parts.append(Part('sub', text[self.i + 2:end - 1], dialect='bash', op='process'))
+                self.i = end
+                first = False
+                continue
+            buf.append(c)
+            self.i += 1
+            first = False
+        flush()
+        return Word(parts, text[start:self.i])
+
+    def double(self, parts: list[Part]) -> None:
+        text, n = self.text, self.n
+        buf: list[str] = []
+        had = False
+        while self.i < n and text[self.i] != '"':
+            c = text[self.i]
+            if c == '\\' and self.i + 1 < n and text[self.i + 1] in '"\\$`\n':
+                if text[self.i + 1] != '\n':
+                    buf.append(text[self.i + 1])
+                self.i += 2
+                continue
+            if c == '$' and self.i + 1 < n and (text[self.i + 1] in '({' or NAME.match(text, self.i + 1)
+                                                 or text[self.i + 1] in '@*#?$!-0123456789'):
+                if buf:
+                    parts.append(Part('lit', ''.join(buf), True))
+                    buf.clear()
+                self.dollar(parts, quoted=True)
+                had = True
+                continue
+            if c == '`':
+                if buf:
+                    parts.append(Part('lit', ''.join(buf), True))
+                    buf.clear()
+                parts.append(self.backtick(True))
+                had = True
+                continue
+            buf.append(c)
+            self.i += 1
+        self.i += 1
+        if buf or not had:
+            parts.append(Part('lit', ''.join(buf), True))
+
+    def backtick(self, quoted: bool) -> Part:
+        text, n = self.text, self.n
+        k = self.i + 1
+        out = []
+        while k < n and text[k] != '`':
+            if text[k] == '\\' and k + 1 < n and text[k + 1] in '`\\$':
+                out.append(text[k + 1])
+                k += 2
+                continue
+            out.append(text[k])
+            k += 1
+        raw = text[self.i + 1:k]
+        self.i = k + 1
+        body = ''.join(out)
+        # the text as written rides along when the backslash rule changed it, so a form in it is still judged
+        return Part('sub', body, quoted, op=('raw:' + raw) if raw != body else None, dialect='bash')
+
+    def dollar(self, parts: list[Part], quoted: bool) -> None:
+        text, n = self.text, self.n
+        nxt = text[self.i + 1] if self.i + 1 < n else ''
+        if nxt == '(' and text.startswith('$((', self.i):
+            end = matching(text, self.i + 1, '(', ')', 'bash')
+            parts.append(Part('arith', text[self.i + 3:end - 2], quoted))
+            self.i = end
+            return
+        if nxt == '(':
+            end = matching(text, self.i + 1, '(', ')', 'bash')
+            parts.append(Part('sub', text[self.i + 2:end - 1], quoted, dialect='bash'))
+            self.i = end
+            return
+        if nxt == '{':
+            end = matching(text, self.i + 1, '{', '}', 'bash')
+            parts.append(self.brace(text[self.i + 2:end - 1], quoted))
+            self.i = end
+            return
+        m = NAME.match(text, self.i + 1)
+        if m:
+            parts.append(Part('var', m.group(0), quoted))
+            self.i = m.end()
+            return
+        if nxt and nxt in '@*#?$!-0123456789':
+            parts.append(Part('var', nxt, quoted))
+            self.i += 2
+            return
+        parts.append(Part('lit', '$', quoted))
+        self.i += 1
+
+    def brace(self, inner: str, quoted: bool) -> Part:
+        if inner.startswith('!'):
+            return Part('var', inner[1:], quoted, op='other')
+        if inner.startswith('#') and len(inner) > 1:
+            return Part('var', inner[1:], quoted, op='length')
+        m = NAME.match(inner) or re.match(r'[0-9]+|[@*#?$!-]', inner)
+        if not m:
+            return Part('var', inner, quoted, op='other')
+        name, rest = m.group(0), inner[m.end():]
+        if not rest:
+            return Part('var', name, quoted)
+        if rest.startswith('['):
+            return Part('var', name, quoted, op='other')
+        for op in (':-', ':=', ':+', ':?', '-', '=', '+', '?'):
+            if rest.startswith(op):
+                sub = BashLexer(rest[len(op):])
+                arg = sub.word(stop=set())
+                if quoted:
+                    for p in arg.parts:
+                        p.quoted = True
+                return Part('var', name, quoted, op=op, arg=arg)
+        return Part('var', name, quoted, op='other')
+
+    # tokens --------------------------------------------------------
+
+    def run(self) -> list[tuple[str, object]]:
+        text, n = self.text, self.n
+        while self.i < n:
+            c = text[self.i]
+            if c in ' \t\r':
+                self.i += 1
+                continue
+            if c == '\\' and self.i + 1 < n and text[self.i + 1] == '\n':
+                self.i += 2
+                continue
+            if c == '\n':
+                self.tokens.append(('op', '\n'))
+                self.i += 1
+                if self.pending:
+                    self.heredocs()
+                continue
+            if c == '#' and (not self.tokens or self.tokens[-1][0] == 'op' or text[self.i - 1] in ' \t'):
+                end = text.find('\n', self.i)
+                self.i = n if end < 0 else end
+                continue
+            if text.startswith(('&&', '||', ';;', '|&'), self.i):
+                self.tokens.append(('op', text[self.i:self.i + 2]))
+                self.i += 2
+                continue
+            if c in ';|&()':
+                if c == '(' and text.startswith('((', self.i) and self.command_start():
+                    end = matching(text, self.i, '(', ')', 'bash')
+                    self.tokens.append(('arith', text[self.i + 2:end - 2]))
+                    self.i = end
+                    continue
+                self.tokens.append(('op', c))
+                self.i += 1
+                continue
+            if c in '<>' or (c == '&' and self.i + 1 < n and text[self.i + 1] == '>'):
+                if c in '<>' and self.i + 1 < n and text[self.i + 1] == '(' and self.word_start():
+                    self.tokens.append(('word', self.word()))
+                    continue
+                self.redirection('')
+                continue
+            if c.isdigit():
+                k = self.i
+                while k < n and text[k].isdigit():
+                    k += 1
+                if k < n and text[k] in '<>':
+                    fd = text[self.i:k]
+                    self.i = k
+                    self.redirection(fd)
+                    continue
+            if c == '{' and self.i + 1 < n and text[self.i + 1] not in ' \t\n' and re.match(
+                    r'\{[A-Za-z_][A-Za-z0-9_]*\}[<>]', text[self.i:]):
+                k = text.index('}', self.i) + 1
+                fd = text[self.i:k]
+                self.i = k
+                self.redirection(fd)
+                continue
+            self.tokens.append(('word', self.word()))
+        return self.tokens
+
+    def command_start(self) -> bool:
+        return not self.tokens or self.tokens[-1][0] == 'op' or (
+            self.tokens[-1][0] == 'word' and self.tokens[-1][1].raw in ('do', 'then', 'else', '{', '!'))
+
+    def word_start(self) -> bool:
+        return self.i == 0 or self.text[self.i - 1] in ' \t\n;|&('
+
+    def redirection(self, fd: str) -> None:
+        text, n = self.text, self.n
+        for op in ('<<<', '<<-', '<<', '&>>', '&>', '>>', '>|', '<>', '>&', '<&', '>', '<'):
+            if text.startswith(op, self.i):
+                break
+        self.i += len(op)
+        if op in ('>&', '<&'):
+            k = self.i
+            while k < n and text[k] in ' \t':
+                k += 1
+            m = re.match(r'[0-9]+-?|-', text[k:])
+            if m and (k + m.end() >= n or text[k + m.end()] in META):
+                self.tokens.append(('redir', Redir('dup', fd)))
+                self.i = k + m.end()
+                return
+            op = '&>' if op == '>&' else '<'
+        while self.i < n and text[self.i] in ' \t':
+            self.i += 1
+        if op in ('<<', '<<-'):
+            word = self.word()
+            delimiter = ''.join(p.text for p in word.parts if p.kind == 'lit') if word.parts else word.raw
+            redir = Redir('<<', fd, word, '', expand=not word.quoted)
+            redir.delimiter = delimiter  # type: ignore[attr-defined]
+            redir.dash = op == '<<-'  # type: ignore[attr-defined]
+            self.pending.append(redir)
+            self.tokens.append(('redir', redir))
+            return
+        target = self.word() if self.i < n and text[self.i] not in META else None
+        self.tokens.append(('redir', Redir(op, fd, target)))
+
+    def heredocs(self) -> None:
+        text, n = self.text, self.n
+        for redir in self.pending:
+            lines = []
+            while self.i < n:
+                end = text.find('\n', self.i)
+                end = n if end < 0 else end
+                line = text[self.i:end].rstrip('\r')
+                self.i = end + 1
+                check = line.lstrip('\t') if getattr(redir, 'dash', False) else line
+                if check == getattr(redir, 'delimiter', ''):
+                    break
+                lines.append(line.lstrip('\t') if getattr(redir, 'dash', False) else line)
+            redir.body = '\n'.join(lines) + ('\n' if lines else '')
+        self.pending = []
+
+
+RESERVED_PREFIX = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', 'time', 'coproc'}
+RESERVED_END = {'fi', 'done', 'esac', '}'}
+
+
+def parse_bash(text: str) -> Script:
+    lexer = BashLexer(text)
+    tokens = lexer.run()
+    script = Script(dialect='bash')
+    pipeline = 0
+    stage = 0
+    current = Simple(pipeline=pipeline, stage=stage)
+    in_case = 0
+    skip_to_separator = False
+    pending_scope = 0
+    list_start = 0  # the first command of the and-or list being read
+    groups: list[int] = []  # the list starts saved at each `{` or `(`
+
+    def finish(next_pipeline: bool) -> None:
+        nonlocal current, pipeline, stage, pending_scope
+        if current.words or current.assigns or current.redirs or current.nonliteral or current.arith is not None:
+            current.opens += pending_scope
+            pending_scope = 0
+            script.commands.append(current)
+        if next_pipeline:
+            pipeline += 1
+            stage = 0
+        else:
+            stage += 1
+        current = Simple(pipeline=pipeline, stage=stage)
+
+    k = 0
+    while k < len(tokens):
+        kind, value = tokens[k]
+        k += 1
+        if kind == 'op':
+            if value in ('|', '|&'):
+                finish(False)
+                skip_to_separator = False
+            elif value == '(':
+                if current.words and k < len(tokens) and tokens[k] == ('op', ')'):
+                    # a function definition `name() { ... }`
+                    current = Simple(pipeline=pipeline, stage=stage)
+                    k += 1
+                    continue
+                finish(True)
+                pending_scope += 1
+                groups.append(list_start)
+                list_start = len(script.commands)
+            elif value == ')':
+                if in_case and current.words:
+                    current = Simple(pipeline=pipeline, stage=stage)  # a case pattern
+                    continue
+                finish(True)
+                if script.commands:
+                    script.commands[-1].closes += 1
+                if groups:
+                    list_start = groups.pop()
+            else:
+                finish(True)
+                if value == '&':
+                    # `&` runs the whole and-or list (a group or subshell in it included) in the background
+                    for command in script.commands[list_start:]:
+                        if command.background and not command.inner_bg:
+                            command.inner_bg = command.bg_list  # its own `&` ran inside the group
+                        command.background = True
+                        command.bg_list = list_start + 1
+                if value not in ('&&', '||'):
+                    list_start = len(script.commands)
+                current.after = value if value == '&&' else ''
+                skip_to_separator = False
+            continue
+        if skip_to_separator:
+            continue
+        if kind == 'arith':
+            names = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)', value) + \
+                re.findall(r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)', value)
+            current.arith = value
+            current.nonliteral.extend(names)
+            continue
+        if kind == 'redir':
+            current.redirs.append(value)  # type: ignore[arg-type]
+            continue
+        word: Word = value  # type: ignore[assignment]
+        if not current.words:
+            raw = word.raw
+            if raw in RESERVED_PREFIX and not word.quoted:
+                if raw == '{':
+                    groups.append(list_start)
+                    list_start = len(script.commands)
+                continue
+            if raw in RESERVED_END and not word.quoted:
+                if raw == '}' and groups:
+                    list_start = groups.pop()
+                continue
+            if raw in ('for', 'select') and not word.quoted:
+                if k < len(tokens) and tokens[k][0] == 'word':
+                    current.nonliteral.append(tokens[k][1].raw)  # type: ignore[union-attr]
+                finish(True)
+                skip_to_separator = True
+                continue
+            if raw == 'case' and not word.quoted:
+                in_case += 1
+                current.words.append(word)
+                skip_to_separator = False
+                # `case WORD in`: the word is read; the patterns are skipped by the `)` rule
+                while k < len(tokens) and tokens[k][0] == 'word':
+                    w = tokens[k][1]
+                    k += 1
+                    if w.raw == 'in':  # type: ignore[union-attr]
+                        break
+                current = Simple(pipeline=pipeline, stage=stage)
+                continue
+            if raw == 'esac':
+                in_case = max(0, in_case - 1)
+                continue
+            if raw == 'function' and not word.quoted:
+                if k < len(tokens) and tokens[k][0] == 'word':
+                    k += 1
+                continue
+            if raw == '[[' and not word.quoted:
+                while k < len(tokens) and not (tokens[k][0] == 'word' and tokens[k][1].raw == ']]'):
+                    k += 1
+                k += 1
+                continue
+            m = ASSIGNMENT.match(raw)
+            if m and not word.parts[0].quoted if word.parts else False:
+                name, op = m.group(1), m.group(2)
+                value_word = strip_prefix(word, len(m.group(0)))
+                current.assigns.append((name, op, value_word))
+                continue
+        current.words.append(word)
+    finish(True)
+    script.problems = lexer.problems
+    return script
+
+
+def strip_prefix(word: Word, count: int) -> Word:
+    """The word without its first `count` characters of literal text (an assignment's `NAME=`)."""
+    parts = []
+    left = count
+    for part in word.parts:
+        if left and part.kind == 'lit':
+            if len(part.text) <= left:
+                left -= len(part.text)
+                continue
+            parts.append(Part('lit', part.text[left:], part.quoted))
+            left = 0
+            continue
+        parts.append(part)
+    return Word(parts, word.raw[count:])
+
+
+# ---------------------------------------------------------------- PowerShell
+
+PS_STOP = set(' \t\n;|&(){}<>')
+PS_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '0': '\0', 'a': '\a', 'b': '\b', 'e': '\x1b', 'f': '\f', 'v': '\v'}
+
+
+class PsLexer:
+    def __init__(self, text: str) -> None:
+        self.text = text[:MAX_TEXT]
+        self.n = len(self.text)
+        self.i = 0
+        self.problems: list[str] = [TRUNCATED] if len(text) > MAX_TEXT else []
+
+    def variable(self, parts: list[Part], quoted: bool) -> None:
+        text, n = self.text, self.n
+        k = self.i + 1
+        if k < n and text[k] == '{':
+            end = text.find('}', k)
+            end = n if end < 0 else end
+            parts.append(Part('var', text[k + 1:end], quoted, dialect='powershell'))
+            self.i = end + 1
+            return
+        if k < n and text[k] == '(':
+            end = matching(text, k, '(', ')', 'powershell')
+            parts.append(Part('sub', text[k + 1:end - 1], quoted, dialect='powershell'))
+            self.i = end
+            return
+        m = re.match(r'(?:[A-Za-z]+:(?!:))?[A-Za-z0-9_?]+|[$^_?]', text[k:])
+        if not m:
+            parts.append(Part('lit', '$', quoted))
+            self.i = k
+            return
+        parts.append(Part('var', m.group(0), quoted, dialect='powershell'))
+        self.i = k + m.end()
+
+    def word(self) -> Word:
+        text, n = self.text, self.n
+        start = self.i
+        parts: list[Part] = []
+        buf: list[str] = []
+
+        def flush() -> None:
+            if buf:
+                parts.append(Part('lit', ''.join(buf)))
+                buf.clear()
+
+        while self.i < n:
+            c = text[self.i]
+            if c in PS_STOP:
+                if c == '{' or c == '(':
+                    if c == '(' and buf and not parts:
+                        pass
+                    flush()
+                    end = matching(text, self.i, c, '}' if c == '{' else ')', 'powershell')
+                    kind = 'block' if c == '{' else 'sub'
+                    inner = text[self.i + 1:end - 1]
+                    if kind == 'block' and not inner.strip():
+                        parts.append(Part('lit', '{}'))
+                    else:
+                        parts.append(Part(kind, inner, dialect='powershell', op='paren' if c == '(' else None))
+                    self.i = end
+                    continue
+                break
+            if c == '`':
+                if self.i + 1 < n:
+                    if text[self.i + 1] == '\n':
+                        self.i += 2
+                        continue
+                    flush()
+                    parts.append(Part('lit', text[self.i + 1], True))
+                self.i += 2
+                continue
+            if c in PS_SINGLE:
+                flush()
+                k = self.i + 1
+                out = []
+                while k < n:
+                    if text[k] in PS_SINGLE:
+                        if k + 1 < n and text[k + 1] in PS_SINGLE:
+                            out.append("'")
+                            k += 2
+                            continue
+                        break
+                    out.append(text[k])
+                    k += 1
+                parts.append(Part('lit', ''.join(out), True))
+                self.i = k + 1
+                continue
+            if c in PS_DOUBLE:
+                flush()
+                self.i += 1
+                self.double(parts)
+                continue
+            if c == '@' and self.i + 1 < n and text[self.i + 1] in '\'"' and re.match(
+                    r'[ \t]*\r?\n', text[self.i + 2:]):
+                flush()
+                quote = text[self.i + 1]
+                close = '\n' + quote + '@'
+                body_start = text.index('\n', self.i) + 1
+                end = text.find(close, body_start - 1)
+                end = n if end < 0 else end
+                body = text[body_start:end] if end > body_start else ''
+                if quote == "'":
+                    parts.append(Part('lit', body, True))
+                else:
+                    sub = PsLexer(body)
+                    sub.i = 0
+                    sub.double_text(parts)
+                self.i = min(n, end + len(close))
+                continue
+            if c == '@' and self.i + 1 < n and text[self.i + 1] in '({':
+                flush()
+                closer = ')' if text[self.i + 1] == '(' else '}'
+                end = matching(text, self.i + 1, text[self.i + 1], closer, 'powershell')
+                kind = 'sub' if closer == ')' else 'expr'
+                parts.append(Part(kind, text[self.i + 2:end - 1], dialect='powershell'))
+                self.i = end
+                continue
+            if c == '$':
+                flush()
+                self.variable(parts, False)
+                continue
+            if c == '[' and not buf and not parts:
+                end = matching(text, self.i, '[', ']', 'powershell')
+                k = end
+                m = re.match(r'::[A-Za-z_][A-Za-z0-9_]*', text[k:])
+                if m:
+                    k += m.end()
+                    if k < n and text[k] == '(':
+                        k = matching(text, k, '(', ')', 'powershell')
+                parts.append(Part('expr', text[self.i:k]))
+                self.i = k
+                continue
+            buf.append(c)
+            self.i += 1
+        flush()
+        return Word(parts, text[start:self.i])
+
+    def double(self, parts: list[Part]) -> None:
+        text, n = self.text, self.n
+        buf: list[str] = []
+        had = False
+        while self.i < n:
+            c = text[self.i]
+            if c in PS_DOUBLE:
+                if self.i + 1 < n and text[self.i + 1] in PS_DOUBLE:
+                    buf.append('"')
+                    self.i += 2
+                    continue
+                break
+            if c == '`' and self.i + 1 < n:
+                buf.append(PS_ESCAPES.get(text[self.i + 1], text[self.i + 1]))
+                self.i += 2
+                continue
+            if c == '$' and self.i + 1 < n and re.match(r'[A-Za-z_{(?$^]', text[self.i + 1]):
+                if buf:
+                    parts.append(Part('lit', ''.join(buf), True))
+                    buf.clear()
+                self.variable(parts, True)
+                had = True
+                continue
+            buf.append(c)
+            self.i += 1
+        self.i += 1
+        if buf or not had:
+            parts.append(Part('lit', ''.join(buf), True))
+
+    def double_text(self, parts: list[Part]) -> None:
+        self.text = self.text + '"'
+        self.n = len(self.text)
+        self.double(parts)
+
+
+PS_CALL = {'&', '.'}
+# `$name` or `${name}` (a scope such as `env:` included) right before an assignment operator.
+PS_ASSIGN = re.compile(r'\$(?:\{([^}]+)\}|((?:[A-Za-z]+:)?[A-Za-z_][A-Za-z0-9_]*))(?=\s*[-+*/%]?=(?!=))')
+
+
+def parse_powershell(text: str) -> Script:
+    lexer = PsLexer(text)
+    script = Script(dialect='powershell', problems=list(lexer.problems))
+    t, n = lexer.text, lexer.n
+    pipeline = 0
+    stage = 0
+    current = Simple(pipeline=pipeline, stage=stage)
+
+    def finish(next_pipeline: bool) -> None:
+        nonlocal current, pipeline, stage
+        if current.words or current.assigns or current.redirs or current.assigned:
+            script.commands.append(current)
+        if next_pipeline:
+            pipeline += 1
+            stage = 0
+        else:
+            stage += 1
+        current = Simple(pipeline=pipeline, stage=stage)
+
+    list_start = 0  # the first command of the `&&`/`||` chain being read
+    while lexer.i < n:
+        c = t[lexer.i]
+        if c in ' \t\r':
+            lexer.i += 1
+            continue
+        if c == '`' and lexer.i + 1 < n and t[lexer.i + 1] == '\n':
+            lexer.i += 2
+            continue
+        if c == '#':
+            end = t.find('\n', lexer.i)
+            lexer.i = n if end < 0 else end
+            continue
+        if t.startswith('<#', lexer.i):
+            end = t.find('#>', lexer.i)
+            lexer.i = n if end < 0 else end + 2
+            continue
+        if t.startswith(('&&', '||'), lexer.i):
+            finish(True)
+            current.after = t[lexer.i:lexer.i + 2] if t.startswith('&&', lexer.i) else ''
+            lexer.i += 2
+            continue
+        if c in '\n;':
+            finish(True)
+            list_start = len(script.commands)
+            lexer.i += 1
+            continue
+        if c == '|':
+            finish(False)
+            lexer.i += 1
+            continue
+        if c == '&' and not current.words:
+            current.words.append(Word([Part('lit', '&')], '&'))
+            lexer.i += 1
+            continue
+        if c == '&':
+            finish(True)
+            for command in script.commands[list_start:]:
+                command.background = True  # PowerShell 7's `&` starts the whole chain as a job
+                command.bg_list = list_start + 1
+            list_start = len(script.commands)
+            lexer.i += 1
+            continue
+        if c == '}' or c == ')':
+            lexer.i += 1
+            continue
+        if c == '(' and not current.words:
+            end = matching(t, lexer.i, '(', ')', 'powershell')
+            inner = parse_powershell(t[lexer.i + 1:end - 1])
+            for command in inner.commands:
+                command.paren = True
+                command.pipeline += 10_000 * (pipeline + 1)
+                script.commands.append(command)
+            lexer.i = end
+            # a member access or index after the group (`(...).Delete()`) is part of the expression
+            m = re.match(r'(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?|\[[^\]]*\])*', t[lexer.i:])
+            lexer.i += m.end() if m else 0
+            continue
+        m = re.match(r'(\d|\*)?(>>|>&1|>&2|>)', t[lexer.i:])
+        if m or c == '<':
+            if c == '<':
+                op, fd, length = '<', '', 1
+            else:
+                fd, op, length = m.group(1) or '', m.group(2), m.end()
+            lexer.i += length
+            if op in ('>&1', '>&2'):
+                current.redirs.append(Redir('dup', fd))
+                continue
+            while lexer.i < n and t[lexer.i] in ' \t':
+                lexer.i += 1
+            target = lexer.word() if lexer.i < n and t[lexer.i] not in '\n;|' else None
+            current.redirs.append(Redir(op, fd, target))
+            continue
+        if c == '.' and not current.words and lexer.i + 1 < n and t[lexer.i + 1] in ' \t':
+            current.words.append(Word([Part('lit', '.')], '.'))
+            lexer.i += 1
+            continue
+        if t.startswith('--%', lexer.i) and current.words:
+            # stop-parsing: up to the line's end or a pipe, the text goes to the native program as cmd-style
+            # arguments, `%NAME%` expanded from the environment
+            stop = re.search(r'[\n|]', t[lexer.i:])
+            end = n if stop is None else lexer.i + stop.start()
+            segment = t[lexer.i + 3:end]
+            k = 0
+            while k < len(segment):
+                if segment[k] in ' \t\r':
+                    k += 1
+                    continue
+                piece, after = cmd_word(segment, k)
+                if after == k:
+                    piece, after = Word([Part('lit', segment[k])], segment[k]), k + 1
+                current.words.append(piece)
+                k = after
+            lexer.i = end
+            continue
+        head = PS_ASSIGN.match(t, lexer.i) if not current.words and not current.assigned else None
+        if head:
+            word = Word([Part('var', head.group(1) or head.group(2), dialect='powershell')], head.group(0))
+            lexer.i += len(head.group(0))
+        else:
+            word = lexer.word()
+        if not word.raw:
+            lexer.i += 1
+            continue
+        if not current.words and not current.assigned and len(word.parts) == 1 and word.parts[0].kind == 'var':
+            k = lexer.i
+            while k < n and t[k] in ' \t':
+                k += 1
+            am = re.match(r'([-+*/%]?=)(?!=)', t[k:])
+            if am:
+                name = word.parts[0].text
+                lexer.i = k + am.end()
+                while lexer.i < n and t[lexer.i] in ' \t':
+                    lexer.i += 1
+                rest = PsLexer(t)
+                rest.i = lexer.i
+                save = lexer.i
+                value = rest.word() if lexer.i < n else Word([Part('lit', '')], '')
+                after = rest.i
+                while after < n and t[after] in ' \t':
+                    after += 1
+                simple_value = (after >= n or t[after] in '\n;|}') and am.group(1) == '=' and value.raw
+                if simple_value and all(p.kind in ('lit', 'var') or (p.kind == 'sub' and p.op != 'paren')
+                                        for p in value.parts) and not value.raw.startswith(('[', '(')):
+                    current.assigns.append((name, '=', value))
+                    lexer.i = after
+                    # a variable or a substitution's value may still be read; anything else is not literal
+                    finish(True)
+                    continue
+                current.assigned = name
+                current.nonliteral.append(name)
+                lexer.i = save
+                continue
+        if current.words and len(word.parts) == 1 and word.parts[0].kind == 'expr' \
+                and word.raw.startswith('['):
+            # in argument mode `[Type]::Member` is a bare word, not an expression
+            word = Word([Part('lit', word.raw)], word.raw)
+        current.words.append(word)
+    finish(True)
+    return script
+
+
+# ---------------------------------------------------------------- cmd
+
+CMD_STOP = set(' \t\n&|()<>;')
+
+
+def cmd_word(text: str, i: int) -> tuple[Word, int]:
+    n = len(text)
+    start = i
+    parts: list[Part] = []
+    buf: list[str] = []
+    quoted = False
+
+    def flush() -> None:
+        if buf:
+            parts.append(Part('lit', ''.join(buf), quoted))
+            buf.clear()
+
+    while i < n:
+        c = text[i]
+        if c in CMD_STOP and not quoted:
+            break
+        if c == '^' and not quoted and i + 1 < n:
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if c == '"':
+            flush()
+            quoted = not quoted
+            i += 1
+            continue
+        if c in '%!':
+            m = re.match(r'%%|%~?[0-9*]' if c == '%' else r'(?!)', text[i:])
+            if c == '%' and text.startswith('%%', i):
+                flush()
+                parts.append(Part('var', text[i:i + 3], quoted, op='other', dialect='cmd'))
+                i += 3
+                continue
+            close = text.find(c, i + 1)
+            if close > i + 1 and re.fullmatch(r'[^%!\s"]+', text[i + 1:close]):
+                flush()
+                inner = text[i + 1:close]
+                op = 'other' if ':' in inner else None
+                parts.append(Part('var', inner.split(':', 1)[0], quoted, op=op, dialect='cmd'))
+                i = close + 1
+                continue
+            if c == '%' and m:
+                flush()
+                parts.append(Part('var', text[i:i + m.end()], quoted, op='other', dialect='cmd'))
+                i += m.end()
+                continue
+        buf.append(c)
+        i += 1
+    flush()
+    return Word(parts, text[start:i]), i
+
+
+def parse_cmd(text: str) -> Script:
+    script = Script(dialect='cmd', problems=[TRUNCATED] if len(text) > MAX_TEXT else [])
+    text = text[:MAX_TEXT]
+    n = len(text)
+    i = 0
+    pipeline = 0
+    stage = 0
+    current = Simple(pipeline=pipeline, stage=stage)
+
+    def finish(next_pipeline: bool) -> None:
+        nonlocal current, pipeline, stage
+        if current.words or current.assigns or current.redirs or current.nonliteral:
+            script.commands.append(current)
+        if next_pipeline:
+            pipeline += 1
+            stage = 0
+        else:
+            stage += 1
+        current = Simple(pipeline=pipeline, stage=stage)
+
+    while i < n:
+        c = text[i]
+        if c in ' \t\r;':
+            i += 1
+            continue
+        if c == '@' and not current.words:
+            i += 1
+            continue
+        if text.startswith(('&&', '||'), i):
+            finish(True)
+            current.after = '&&' if text.startswith('&&', i) else ''
+            i += 2
+            continue
+        if c in '\n&()':
+            finish(True)
+            i += 1
+            continue
+        if c == '|':
+            finish(False)
+            i += 1
+            continue
+        m = re.match(r'(\d)?(>>|>&\d|>|<&\d|<)', text[i:])
+        if m:
+            fd, op = m.group(1) or '', m.group(2)
+            i += m.end()
+            if '&' in op:
+                current.redirs.append(Redir('dup', fd))
+                continue
+            while i < n and text[i] in ' \t':
+                i += 1
+            target, i = cmd_word(text, i) if i < n and text[i] not in '\n&|' else (None, i)
+            current.redirs.append(Redir(op, fd, target))
+            continue
+        word, i = cmd_word(text, i)
+        if not word.raw:
+            i += 1
+            continue
+        if not current.words and word.raw.lower() == 'rem':
+            end = text.find('\n', i)
+            i = n if end < 0 else end
+            continue
+        if current.words and current.words[0].raw.lower() == 'set' and len(current.words) == 1:
+            literal = ''.join(p.text for p in word.parts)
+            if literal.startswith('/'):
+                current.words.append(word)
+                continue
+            if '=' in word.raw:
+                name, _, _ = literal.partition('=')
+                value = strip_prefix(Word([Part(p.kind, p.text, p.quoted, p.op, p.arg, p.dialect)
+                                           for p in word.parts], word.raw), len(name) + 1)
+                if current.words[0].raw.lower() == 'set':
+                    current.assigns.append((name.strip(), '=', value))
+                    current.words = []
+                    continue
+        current.words.append(word)
+    finish(True)
+    return script
+
+
+# what a stdin script for pwsh or cmd may hold for the reader to judge it line by line: no continuation, comment,
+# quote or here-string character, and no trailing pipe or list operator
+STDIN_UNSAFE = re.compile('[`^#\'"\u2018\u2019\u201a\u201b\u201c\u201d\u201e]|@[\'"]|<#|#>|(?:\\||&&|\\|\\|)\\s*$')
+
+
+def stdin_lines(text: str) -> list[str] | None:
+    """A stdin script for pwsh or cmd as the lines those shells read (`\\r\\n` and a lone `\\r` end a line), or None
+    when a line holds anything that could join lines or hide one, which the reader does not model."""
+    lines = text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    if any(STDIN_UNSAFE.search(line) for line in lines):
+        return None
+    return [line for line in lines if line.strip()]
+
+
+def parse(text: str, dialect: str) -> Script:
+    if dialect == 'powershell':
+        return parse_powershell(text)
+    if dialect == 'cmd':
+        return parse_cmd(text)
+    return parse_bash(text)

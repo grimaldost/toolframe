@@ -166,6 +166,87 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
   which is its own `pre` line's unless opencode finishes calls of one id and tool out of order. The runner's log
   line of a file call names its operations.
 
+## The guard rules
+
+The launcher's `real` profile turns on the built-in guard rules with the option `real_guard` (`../guard/`); without
+it they are inert. They catch a model's mistakes in the owner's tool repositories: a push to the default branch, a
+force push, a credential or configuration reset, another model client started, a write into a folder the session
+may not use. They do not stop a model that sets out to get round them: a program the model writes and runs, or a
+command the rules do not read, still reaches whatever the session's Windows user can reach. Only a boundary kept by
+the operating system, such as running the session as another user, does that. Read them as a net for mistakes, not
+as a promise.
+
+An obfuscated command may get past the reader; the separate-user wave closes that.
+
+With `real_guard` true, every call of a typed tool reaches the runner whatever the list watches, and the rules run
+before any listed entry. A refusal names its rule in the answer's `refusals` and in the log line, with the rule's
+own text:
+
+- `owner-merge`, `[toolframe bridge] merging and pushing to the default branch stay the owner's`: `gh pr merge`; an
+  API call (`gh api`, `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`) that writes to a merge or
+  default-branch endpoint or carries a merge mutation, or writes with a body read from a file; a push whose
+  destination, resolved by git's rules (the refspec, `push.default`, `remote.<name>.push`, `-c`), is the remote's
+  default branch, read from the local `refs/remotes/<remote>/HEAD` (both `main` and `master` when it is absent);
+  `git push --all` and `--mirror`.
+- `owner-repo`, `[toolframe bridge] this repository act is the owner's`: the repository's administration (its
+  settings, branch protection, rulesets, releases, tag and branch refs, workflow runs, through `gh` or the API), a
+  force push, deleting or moving a ref or a tag, `--no-verify` and `--no-gpg-sign`, `-n` on `git commit`, skipping
+  the hooks by `SKIP`, `HUSKY`, `PRE_COMMIT_*` and the like, a bot merge command in a comment, and a
+  write under `.github/workflows/`, `.git/hooks/` or the folder `core.hooksPath` names, or a push or commit that
+  changes a file there.
+- `owner-credential`, `[toolframe bridge] the session's credential and configuration are the owner's`: credential
+  reads and writes (`git credential`, a credential helper, `gh auth` but `gh auth status`, `cmdkey /list`, the
+  PowerShell credential store), the remote's URL and `HEAD`, `gh alias`, the launcher itself, a `git config` write
+  or git's own `-c` of any key outside a short allow list (the user's name and e-mail, line endings, `core.quotepath`,
+  `core.longpaths`, `init.defaultBranch`, `pull.rebase`, `pull.ff`, `fetch.prune`, `advice.*`, `color.*`),
+  `--git-dir`, `--separate-git-dir`, `--template`, a path inside `.git/` or a git configuration file given to a
+  program other than git or a reader, a write to opencode's project configuration, and setting, removing or clearing
+  the variables that steer git, `gh`, the proxy and opencode (`env -i`, `unset`, `Start-Process
+  -UseNewEnvironment`, `[Environment]::SetEnvironmentVariable` among the forms).
+- `model-clients`, `[toolframe bridge] another model client needs the owner's yes`: `claude`, `opencode`, `codex`,
+  `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
+  program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
+  `-h`.
+- `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
+  by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
+  working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths` path (plugin roots
+  are covered when `protected_paths` names them, as the `real` profile does), the adapter's data folder or the
+  toolframe installation, or, when `allowed_roots` is set, outside every allowed root. Under the plugin roots and the
+  installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
+  of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
+  forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
+  source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
+  outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
+  provider).
+- `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
+  or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
+  deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
+  call whose shell dialect is still unknown.
+
+The shell reader reads each command in the dialect the copied shell rule names: Git Bash in a session the launcher
+started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
+PowerShell and as cmd, and a refusal in any reading refuses the call. It opens wrappers and prefixes (`bash -c`,
+`pwsh -Command`, `cmd /c`, `env`, `eval`, `sudo`, `xargs`, the package runners, `$( )`, script blocks, a heredoc
+fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; a script fed on stdin to
+`pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read whole, or, when the whole does not parse, line by line
+(a lone `\r` ends a line too), and only if no line holds a continuation, comment, quote or here-string character
+or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
+the native program as cmd-style arguments. Variables are read by value, from the session's environment or a literal assignment
+earlier in the same command; a value it cannot read is refused where it names a write target, a reading program's
+operand or a refspec. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
+and stays put when it is not there); a command run apart (in an and-or list or group ended by `&`, or a stage of a
+bash or cmd pipe) changes neither the folder nor a variable for what follows (a backgrounded list's commands share
+their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
+or relative while `CDPATH` or `BASHOPTS` is set (or unreadable) or `cdable_vars` is on, every
+later command but a plain `echo` is refused; after a `cd` into a folder that is not there, what follows `&&` is
+judged in that folder (it never runs) and what follows the chain is refused the same way. A git fact a rule needs
+(the remotes, the remote's default branch, the branch, the push configuration, what a push changes, the hooks
+folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
+`/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
+other `/X` is under Git's install folder. In PowerShell and cmd a `/c/...` token is read both ways: as `C:\...`, as
+an MSYS program converts it, and as `C:\c\...` on the working folder's drive, as PowerShell's own commands resolve
+it; either reading under a forbidden root or a protected path refuses, and the allowed roots are judged by the first.
+
 ## What the adapter covers in this phase
 
 - engineering-discipline's `uv_enforce` PreToolUse entry, on opencode's `shell` tool, with the payload's `cwd` the

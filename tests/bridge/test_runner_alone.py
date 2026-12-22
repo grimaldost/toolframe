@@ -10,7 +10,7 @@ import sys
 from tests.bridge.helpers import BRIDGE, Bridge, make_plugin, recording, rows_for
 
 SIBLINGS = {'runner', 'payload', 'entries', 'shell_rule', 'canary', 'status', 'allowed', 'bridge_plan',
-            'datafolder', 'events', 'patch_text', 'paths', 'content'}
+            'datafolder', 'events', 'guard', 'patch_text', 'paths', 'content'}
 
 
 def imported(path) -> set[str]:
