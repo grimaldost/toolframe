@@ -1,0 +1,456 @@
+"""The rendered home: its folders, opencode's configuration with the adapter's plugin entry and the permissions, the
+git configuration of the credential mode, and the session's environment.
+
+Layout under `<dir>`: `xdg/config/opencode/opencode.json` (the configuration) and `AGENTS.md` (the global rules
+file), `xdg/data`, `xdg/state`, `xdg/cache`; `db/opencode.db` (`OPENCODE_DB`, a folder that holds only the database,
+its `-wal` and `-shm`); `data/` (the adapter's data folder); `profile/` (HOME, USERPROFILE), `roaming/` and `local/`;
+`git/` (the rendered git configuration); `gh/` (`GH_CONFIG_DIR`); `tmp/<run>/` (the session's own temporary
+folder, fresh per start); `canary/<run>/` (the canary's folders); `runs/<run>/` (the launcher's evidence).
+
+opencode 2.2.5 reads its `permissions` in order and the last matching rule wins; `wildcard_match` reads a pattern as
+it does (back slashes as forward ones, `*` any text, `?` one character, a trailing ` *` optional, case ignored).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from toolframe.launcher import tree
+from toolframe.launcher.policy import INSTALLATION, Policy
+
+BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
+PACKAGE = BRIDGE / 'opencode'
+PROVIDER_PACKAGE = '@opencode/ai/providers/openai-compatible'
+FAKE_KEY = 'stub-not-a-key'
+STUB_KEY_ENV = 'STUB_API_KEY'
+CAPABILITY_ENV = 'TOOLFRAME_RELAY_CAPABILITY'
+NONE_MARKER = 'toolframe-none'
+# Tools that run code or move the session outside the typed tools; every home switches them off.
+SWITCHED_OFF = ('execute', 'opencode_worktree_create', 'opencode_session_move', 'experimental_image_generate')
+WATCHER_OFF = ('OPENCODE_DISABLE_FILEWATCHER', 'OPENCODE_FILEWATCHER_DISABLE')
+LAYERS_OFF = ('OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_PROJECT_DISABLE', 'OPENCODE_DISABLE_CLAUDE_CODE',
+              'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS')
+OPENCODE_SWITCHES = ('OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_MODELS_FETCH', 'OPENCODE_DISABLE_FREE_MODELS')
+READ_TOOLS = ('read', 'grep', 'glob', 'list')
+WRITE_ACTION = 'edit'
+CLAUDE_FILES = ('feedback-targets.toml', 'model-mirrors.toml')
+SECRET_NAME = re.compile(r'(^GH_(?!CONFIG_DIR$)|_KEY$|_TOKEN$|_SECRET$|_PASSWORD$)', re.IGNORECASE)
+# Names opencode's environment never carries: an opencode configuration the launcher did not render, the bytecode
+# prefix, and the credential channels `none` closes.
+DROPPED = ('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_PERMISSION',
+           'PYTHONPYCACHEPREFIX', 'TOOLFRAME_CANARY_NONCE', 'SESSION_WORKFLOW_GOVERNED_HOME')
+REAL_ALLOW = ('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT', 'OS', 'NUMBER_OF_PROCESSORS',
+              'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER', 'PROCESSOR_LEVEL', 'PROCESSOR_REVISION', 'PROGRAMDATA',
+              'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)',
+              'COMMONPROGRAMW6432', 'ALLUSERSPROFILE', 'PUBLIC', 'COMPUTERNAME', 'USERDOMAIN', 'USERNAME', 'APPDATA',
+              'LOCALAPPDATA', 'PATH', 'LANG', 'LC_ALL', 'TERM', 'COLORTERM', 'TZ')
+
+
+def statement(action: str, resource: str, effect: str) -> dict:
+    return {'action': action, 'resource': resource, 'effect': effect}
+
+
+def _regex(pattern: str) -> re.Pattern[str]:
+    text = pattern.replace('\\', '/')
+    optional_tail = text.endswith(' *')
+    if optional_tail:
+        text = text[:-2]
+    out = []
+    for ch in text:
+        if ch == '*':
+            out.append('.*')
+        elif ch == '?':
+            out.append('.')
+        else:
+            out.append(re.escape(ch))
+    if optional_tail:
+        out.append('(?: .*)?')
+    return re.compile(''.join(out), re.DOTALL | re.IGNORECASE)
+
+
+def wildcard_match(text: str, pattern: str) -> bool:
+    return _regex(pattern).fullmatch(text.replace('\\', '/')) is not None
+
+
+def decide(permissions: list[dict], action: str, resource: str) -> str | None:
+    """The effect of the last rule matching `action` and `resource`, or None."""
+    found = None
+    for rule in permissions:
+        if wildcard_match(action, rule['action']) and wildcard_match(resource, rule['resource']):
+            found = rule['effect']
+    return found
+
+
+def posix(path: Path | str) -> str:
+    return os.path.abspath(str(path)).replace('\\', '/')
+
+
+def under(path: Path | str) -> list[str]:
+    """The patterns of a folder and everything under it."""
+    p = posix(path).rstrip('/')
+    return [p, p + '/*']
+
+
+@dataclass
+class Home:
+    dir: Path
+    run_id: str
+
+    @property
+    def config_dir(self) -> Path:
+        return self.dir / 'xdg' / 'config' / 'opencode'
+
+    @property
+    def config(self) -> Path:
+        return self.config_dir / 'opencode.json'
+
+    @property
+    def rules(self) -> Path:
+        return self.config_dir / 'AGENTS.md'
+
+    @property
+    def db(self) -> Path:
+        return self.dir / 'db' / 'opencode.db'
+
+    @property
+    def data(self) -> Path:
+        return self.dir / 'data'
+
+    @property
+    def profile(self) -> Path:
+        return self.dir / 'profile'
+
+    @property
+    def tmp(self) -> Path:
+        return self.dir / 'tmp' / self.run_id
+
+    @property
+    def git(self) -> Path:
+        return self.dir / 'git'
+
+    @property
+    def gh(self) -> Path:
+        return self.dir / 'gh'
+
+    @property
+    def run(self) -> Path:
+        return self.dir / 'runs' / self.run_id
+
+    @property
+    def canary(self) -> Path:
+        return self.dir / 'canary' / self.run_id
+
+    def create(self) -> Home:
+        for folder in (self.config_dir, self.dir / 'xdg' / 'data', self.dir / 'xdg' / 'state',
+                       self.dir / 'xdg' / 'cache', self.db.parent, self.data, self.profile, self.dir / 'roaming',
+                       self.dir / 'local', self.git, self.gh, self.run, self.canary):
+            folder.mkdir(parents=True, exist_ok=True)
+        self.tmp.mkdir(parents=True, exist_ok=False)
+        return self
+
+
+@dataclass
+class Facts:
+    """What the render reads from the owner's environment before the home moves it."""
+
+    owner_profile: Path
+    claude_home: Path
+    gh_folder: Path
+    git_bash: Path
+    false_program: Path
+    program_data: Path
+    extra_forbidden: list[Path] = field(default_factory=list)
+
+
+def owner_facts(environ: dict, git_bash: Path) -> Facts:
+    profile = Path(environ.get('USERPROFILE') or environ.get('HOME') or Path.home())
+    appdata = Path(environ.get('APPDATA') or profile / 'AppData' / 'Roaming')
+    claude = Path(environ['CLAUDE_CONFIG_DIR']) if environ.get('CLAUDE_CONFIG_DIR') else profile / '.claude'
+    program_data = Path(next((v for k, v in environ.items() if k.upper() == 'PROGRAMDATA'), r'C:\ProgramData'))
+    false = git_bash.parent.parent / 'usr' / 'bin' / 'false.exe'
+    return Facts(owner_profile=profile, claude_home=claude, gh_folder=appdata / 'GitHub CLI', git_bash=git_bash,
+                 false_program=false, program_data=program_data)
+
+
+def owner_secrets(policy: Policy, facts: Facts) -> list[Path]:
+    """The paths the read tools are denied: the policy's and the defaults, `~/` read from the owner's profile."""
+    home = facts.owner_profile
+    found = [home / '.claude', home / '.claude.json', home / '.ssh', home / '.git-credentials', home / '.docker',
+             facts.gh_folder, *policy.owner_secrets]
+    if policy.token_file:
+        found.append(policy.token_file)
+    if policy.relay.key_file:
+        found.append(policy.relay.key_file)
+    return found
+
+
+def model_forbidden(home: Home, facts: Facts) -> list[Path]:
+    """The forbidden roots of the model in every `real` start: the session's database folder and the owner's real
+    opencode data folder, which keep provider and login secrets in plain text."""
+    return [home.db.parent, facts.owner_profile / '.local' / 'share' / 'opencode']
+
+
+def protected_paths(policy: Policy) -> list[Path]:
+    found = [policy.path, Path(str(policy.path) + '.sha256'), policy.opencode_bin, INSTALLATION, *policy.plugin_roots]
+    for extra in (policy.token_file, policy.relay.key_file, policy.git_global_config):
+        if extra is not None:
+            found.append(extra)
+    return found
+
+
+def permissions(policy: Policy, home: Home, facts: Facts) -> list[dict]:
+    """opencode's `permissions` for this home, in order (the last match wins)."""
+    rules: list[dict] = []
+    roots = list(policy.start_roots)
+    claude_files = [facts.claude_home / name for name in CLAUDE_FILES]
+    rules.append(statement('external_directory', '*', 'deny'))
+    for folder in [*roots, *policy.plugin_roots, home.tmp]:
+        rules += [statement('external_directory', p, 'allow') for p in under(folder)]
+    rules += [statement('external_directory', posix(f), 'allow') for f in claude_files]
+    for folder in policy.plugin_roots:
+        rules += [statement('read', p, 'allow') for p in under(folder)]
+    denied_writes = [home.data, BRIDGE, *policy.plugin_roots]
+    if policy.real:
+        denied_writes += [*policy.forbidden_roots, *model_forbidden(home, facts), *protected_paths(policy)]
+    for folder in denied_writes:
+        rules += [statement(WRITE_ACTION, p, 'deny') for p in under(folder)]
+    if policy.real:
+        for folder in [*policy.forbidden_roots, *model_forbidden(home, facts), *owner_secrets(policy, facts)]:
+            for tool in READ_TOOLS:
+                rules += [statement(tool, p, 'deny') for p in under(folder)]
+        for tool in READ_TOOLS:
+            rules += [statement(tool, '*/.env', 'deny'), statement(tool, '*/.env.*', 'deny')]
+        for f in claude_files:
+            rules.append(statement('read', posix(f), 'allow'))
+        for tool in ('read', WRITE_ACTION):
+            rules += [statement(tool, p, 'allow') for p in under(home.tmp)]
+        for branch in ('main', 'master'):
+            rules += [statement('shell', f'git push *{branch}', 'deny'),
+                      statement('shell', f'git push *{branch} *', 'deny'),
+                      statement('shell', f'git push *:{branch}', 'deny'),
+                      statement('shell', f'git push *:refs/heads/{branch}*', 'deny')]
+        rules.append(statement('shell', 'gh pr merge*', 'deny'))
+    rules += [statement(tool, '*', 'deny') for tool in SWITCHED_OFF]
+    return rules
+
+
+def policies(provider: str, permission_rules: list[dict]) -> list[dict]:
+    out = [
+        statement('plugin.use', '*', 'deny'),
+        statement('plugin.use', posix(PACKAGE), 'allow'),
+        statement('mcp.use', '*', 'deny'),
+        statement('provider.use', '*', 'deny'),
+        statement('provider.use', provider, 'allow'),
+        statement('integration.connect', '*', 'deny'),
+        statement('integration.use', '*', 'deny'),
+        statement('integration.use', provider, 'allow'),
+    ]
+    out += [statement('tool.use', f'{tool}:*', 'deny') for tool in SWITCHED_OFF]
+    out += [statement('tool.use', f'{r["action"]}:{r["resource"]}', 'deny') for r in permission_rules
+            if r['effect'] == 'deny' and r['action'] not in SWITCHED_OFF]
+    return out
+
+
+def plugin_options(policy: Policy, home: Home, facts: Facts, digest: str, *, allowed_extra: list[Path] = ()) -> dict:
+    options = {
+        'plugin_roots': [posix(r) for r in policy.plugin_roots],
+        'data_folder': posix(home.data),
+        'python': posix(policy.python),
+        'allowed_list': posix(policy.allowed_list),
+        'launch_token': digest,
+        'config_shell': '',
+        'env_shell': str(facts.git_bash),
+    }
+    if policy.real:
+        options.update(
+            real_guard=True,
+            forbidden_roots=[posix(p) for p in [*policy.forbidden_roots, *model_forbidden(home, facts)]],
+            allowed_roots=[posix(p) for p in [*policy.roots, home.tmp, *allowed_extra]],
+            protected_paths=[posix(p) for p in protected_paths(policy)],
+            model_clients=list(policy.model_clients),
+        )
+    return options
+
+
+def provider(policy: Policy, url: str) -> tuple[str, dict]:
+    """The provider opencode reaches: the relay (its capability as the key) or, with no relay, the endpoint."""
+    name = 'stub' if policy.relay.upstream is None else 'relay'
+    env = STUB_KEY_ENV if policy.relay.upstream is None else CAPABILITY_ENV
+    return name, {
+        'name': name.capitalize(),
+        'env': [env],
+        'package': PROVIDER_PACKAGE,
+        'settings': {'baseURL': url.rstrip('/') + '/v1'},
+        'models': {policy.relay.model: {'name': policy.relay.model}},
+    }
+
+
+def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options: dict) -> dict:
+    name, entry = provider(policy, url)
+    rules = permissions(policy, home, facts)
+    return {
+        'update': 'disable',
+        'model': f'{name}/{policy.relay.model}',
+        'small_model': f'{name}/{policy.relay.model}',
+        'providers': {name: entry},
+        'plugins': [{'package': posix(PACKAGE), 'options': options}],
+        'policies': policies(name, rules),
+        'permissions': rules,
+        'experimental': {'image_generate': False},
+    }
+
+
+def write_config(path: Path, config: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+
+
+# ---- git
+
+
+def _quote(path: Path | str) -> str:
+    return '"' + posix(path).replace('"', '\\"') + '"'
+
+
+def rendered_global(source: Path, owner_profile: Path) -> str:
+    """The included global file's text with every `~/` path made absolute under the owner's profile, since git
+    reads `~` from the HOME the rendered home moves."""
+    text = Path(source).read_text(encoding='utf-8', errors='replace')
+    base = posix(owner_profile).rstrip('/')
+    return re.sub(r'(?<![\w/])~/', base + '/', text)
+
+
+def write_git(policy: Policy, home: Home, facts: Facts) -> Path:
+    """The global git configuration of the session; its path (`GIT_CONFIG_GLOBAL`)."""
+    lines: list[str] = []
+    if policy.git_global_config is not None:
+        copy = home.git / 'global'
+        copy.write_text(rendered_global(policy.git_global_config, facts.owner_profile), encoding='utf-8')
+        if policy.real and policy.credential == 'owner':
+            return copy
+        lines += ['[include]', f'\tpath = {_quote(copy)}']
+    if policy.real:
+        lines += ['[credential]', '\thelper =']
+        if policy.credential == 'token':
+            lines.append(f'\thelper = {_config_value(token_helper(home, policy.token_file))}')
+        if policy.credential == 'none':
+            lines += ['[core]', f'\tsshCommand = {_quote(facts.false_program)}']
+    path = home.git / 'config'
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return path
+
+
+def token_helper(home: Home, token_file: Path) -> str:
+    """A credential helper that answers `get` with the token the file holds: a script in the home's git folder, and
+    the raw helper value that runs it."""
+    script = home.git / 'token-helper.sh'
+    quoted = posix(token_file).replace("'", "'\\''")
+    script.write_text('#!/bin/sh\ntest "$1" = get || exit 0\necho username=x-access-token\n'
+                      f"printf 'password=%s\\n' \"$(cat '{quoted}')\"\n", encoding='utf-8', newline='\n')
+    return f'!sh "{posix(script)}"'
+
+
+def _config_value(raw: str) -> str:
+    return '"' + raw.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+# ---- the environment
+
+
+def check_secret_names(env: dict, exempt: set[str]) -> None:
+    from toolframe.launcher.policy import Refused
+
+    for name, value in env.items():
+        if name.upper() in exempt or value == FAKE_KEY:
+            continue
+        if SECRET_NAME.search(name):
+            raise Refused(f'the session environment would carry {name}')
+
+
+def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, proxy: str, provider_key: tuple[str, str],
+                git_global: Path) -> tuple[dict, set[str]]:
+    """opencode's environment before the launch token; the names exempt from the secret-name check."""
+    if policy.real:
+        env = {k: v for k, v in environ.items() if k.upper() in REAL_ALLOW}
+    else:
+        env = test_base(home, environ, proxy)
+    for name in list(env):
+        if name.upper() in DROPPED or name.upper().startswith('OPENCODE_CONFIG'):
+            del env[name]
+    xdg = home.dir / 'xdg'
+    env.update({
+        'XDG_CONFIG_HOME': str(xdg / 'config'),
+        'XDG_DATA_HOME': str(xdg / 'data'),
+        'XDG_STATE_HOME': str(xdg / 'state'),
+        'XDG_CACHE_HOME': str(xdg / 'cache'),
+        'OPENCODE_DB': str(home.db),
+        'OPENCODE_TEST_HOME': str(home.profile),
+        'HOME': str(home.profile),
+        'USERPROFILE': str(home.profile),
+        'HOMEDRIVE': home.profile.drive,
+        'HOMEPATH': str(home.profile)[len(home.profile.drive):],
+        'TEMP': str(home.tmp),
+        'TMP': str(home.tmp),
+        'TMPDIR': str(home.tmp),
+        'SHELL': str(facts.git_bash),
+        'PYTHONDONTWRITEBYTECODE': '1',
+        'HTTP_PROXY': proxy,
+        'HTTPS_PROXY': proxy,
+        'ALL_PROXY': proxy,
+        'NO_PROXY': ','.join(['127.0.0.1', 'localhost', '::1', *policy.hosts]),
+        provider_key[0]: provider_key[1],
+        **dict.fromkeys(LAYERS_OFF + WATCHER_OFF + OPENCODE_SWITCHES, '1'),
+    })
+    exempt: set[str] = set()
+    if policy.real:
+        env['CLAUDE_CONFIG_DIR'] = str(facts.claude_home)
+        if policy.feedback_targets_file is not None:
+            env['FEEDBACK_TARGETS_FILE'] = str(policy.feedback_targets_file)
+        env.update({
+            'GIT_CONFIG_GLOBAL': str(git_global),
+            'GIT_TERMINAL_PROMPT': '0',
+            'GCM_INTERACTIVE': 'never',
+            'GIT_ASKPASS': str(facts.false_program),
+            'SSH_ASKPASS': str(facts.false_program),
+            'GH_CONFIG_DIR': str(home.gh),
+        })
+        if policy.credential in ('none', 'token'):
+            env['GIT_CONFIG_NOSYSTEM'] = '1'
+            env.update({'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'credential.helper', 'GIT_CONFIG_VALUE_0': ''})
+        if policy.credential == 'none':
+            env.update({'GH_TOKEN': NONE_MARKER, 'GH_ENTERPRISE_TOKEN': NONE_MARKER,
+                        'GIT_SSH_COMMAND': posix(facts.false_program)})
+            exempt |= {'GH_TOKEN', 'GH_ENTERPRISE_TOKEN'}
+        elif policy.credential == 'token':
+            value = Path(policy.token_file).read_text(encoding='utf-8').strip()
+            env.update({'GH_TOKEN': value, 'GH_ENTERPRISE_TOKEN': value, 'GIT_CONFIG_COUNT': '2',
+                        'GIT_CONFIG_KEY_1': 'credential.helper',
+                        'GIT_CONFIG_VALUE_1': token_helper(home, policy.token_file)})
+            exempt |= {'GH_TOKEN', 'GH_ENTERPRISE_TOKEN'}
+        else:
+            if policy.git_system_config is not None:
+                env['GIT_CONFIG_SYSTEM'] = str(policy.git_system_config)
+        for name in ('GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'GIT_SSH'):
+            env.pop(name, None)
+    return env, exempt
+
+
+def test_base(home: Home, environ: dict, proxy: str) -> dict:
+    """The test profile's base: phase 1's allow-list environment of a test home, for this rendered home."""
+    from probes import homes as test_homes
+    from probes import shims
+
+    shim = shims.install(home.run / 'shim')
+    uv = test_homes.copy_uv(home.dir / 'uv-bin', environ)
+    path = test_homes.harness_path(shim, powershell=False, uv=uv, environ=environ)
+    stand_in = test_homes.TestHome(home.dir / 'test-home')
+    stand_in.create()
+    env = test_homes.harness_env(stand_in, harness='opencode', stub_url=proxy, path=path, environ=environ)
+    env['APPDATA'] = str(home.dir / 'roaming')
+    env['LOCALAPPDATA'] = str(home.dir / 'local')
+    env['GIT_CONFIG_GLOBAL'] = str(home.git / 'config')
+    return env

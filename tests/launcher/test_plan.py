@@ -1,0 +1,426 @@
+"""The launcher's start checks and its render, read from `run.plan` without starting opencode: every refusal before
+start, the session's environment, the plugin entry and the rendered permissions. Scratch folders only: the owner's
+profile is a scratch folder named in the environment given to the plan."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from tests.launcher.helpers import git, git_env, plugin_root, repo, write_policy
+from toolframe.launcher import policy as policy_mod, render, run, token
+from toolframe.launcher.policy import Refused
+
+GIT_BASH = run.GIT_BASH
+pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
+
+
+class Scratch:
+    """A scratch layout: a probe root (the test roots), plugin roots under one parent, a home, a working folder,
+    a scratch owner profile, and the environment the launcher would be started with."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp = tmp_path
+        self.probes = tmp_path / 'probes'
+        self.work = self.probes / 'work'
+        self.work.mkdir(parents=True)
+        self.home = self.probes / 'home'
+        self.plugins = tmp_path / 'install' / 'plugins'
+        self.roots = [plugin_root(self.plugins, 'alpha'), plugin_root(self.plugins, 'beta')]
+        self.profile = tmp_path / 'owner'
+        self.profile.mkdir()
+        self.program_data = tmp_path / 'programdata'
+        self.program_data.mkdir()
+        self.environ = {**git_env(tmp_path), 'USERPROFILE': str(self.profile), 'HOME': str(self.profile),
+                        'APPDATA': str(self.profile / 'AppData' / 'Roaming'), 'PROGRAMDATA': str(self.program_data),
+                        'TOOLFRAME_OPENCODE_BIN': 'C:/Users/me/opencode.exe'}
+        self.environ.pop('CLAUDE_CONFIG_DIR', None)
+        self.environ.pop('PYTHONPYCACHEPREFIX', None)
+
+    def test_policy(self, **fields) -> Path:
+        base = {'profile': 'test', 'test_roots': [str(self.probes)], 'plugin_roots': [str(r) for r in self.roots]}
+        return write_policy(self.tmp / 'policy.toml', {**base, **fields})
+
+    def real_policy(self, relay: dict | None = None, record: bool = True, **fields) -> Path:
+        daily = self.tmp / 'daily'
+        daily.mkdir(exist_ok=True)
+        base = {'profile': 'real', 'roots': [str(daily)], 'forbidden_roots': [str(self.tmp / 'documents')],
+                'boundary': 'same-user', 'credential': 'none', 'opencode_bin': str(self.tmp / 'bin' / 'opencode.exe'),
+                'plugin_roots': [str(r) for r in self.roots], 'hosts': ['git.example.invalid']}
+        path = write_policy(self.tmp / 'policy.toml', {**base, **fields}, relay)
+        if record:
+            policy_mod.record(path)
+        return path
+
+    def plan(self, policy: Path, workdir: Path | None = None, **kwargs) -> run.Plan:
+        return run.plan(policy, kwargs.pop('home', self.home), workdir or self.work, [], self.environ, **kwargs)
+
+
+@pytest.fixture
+def s(tmp_path):
+    return Scratch(tmp_path)
+
+
+def test_a_test_start_renders_the_home_and_its_plugin_entry(s):
+    found = s.plan(s.test_policy())
+    home = found.home
+    assert home.config == s.home / 'xdg' / 'config' / 'opencode' / 'opencode.json' and home.config.is_file()
+    assert home.rules.is_file()
+    assert found.env['OPENCODE_DB'] == str(s.home / 'db' / 'opencode.db')
+    (entry,) = found.config['plugins']
+    assert entry['package'] == render.posix(render.PACKAGE)
+    options = entry['options']
+    assert options['launch_token'] == token.digest(found.env[token.ENV])
+    assert (home.data / token.FILE).is_file()
+    assert options['config_shell'] == '' and options['env_shell'] == str(GIT_BASH)
+    assert 'real_guard' not in options
+
+
+def test_the_session_environment_carries_the_fixed_shell_and_the_layer_switches(s):
+    env = s.plan(s.test_policy()).env
+    assert env['SHELL'] == str(GIT_BASH)
+    for name in render.LAYERS_OFF + render.WATCHER_OFF:
+        assert env[name] == '1', name
+    assert env['PYTHONDONTWRITEBYTECODE'] == '1'
+    assert 'SESSION_WORKFLOW_GOVERNED_HOME' not in env
+    assert not [k for k in env if k.upper().startswith('OPENCODE_CONFIG') and k.upper() != 'OPENCODE_CONFIG_PROJECT_DISABLE']
+
+
+def test_an_inherited_bytecode_prefix_and_config_variables_never_reach_opencode(s):
+    s.environ.update(PYTHONPYCACHEPREFIX=str(s.tmp / 'prefix'), OPENCODE_CONFIG_CONTENT='{}',
+                     SESSION_WORKFLOW_GOVERNED_HOME=str(s.tmp), PYTHONDONTWRITEBYTECODE='')
+    for found in (s.plan(s.test_policy()), Scratch.plan(s, s.real_policy(), home=s.tmp / 'realhome',
+                                                       workdir=s.tmp / 'daily')):
+        assert 'PYTHONPYCACHEPREFIX' not in found.env
+        assert 'OPENCODE_CONFIG_CONTENT' not in found.env
+        assert 'SESSION_WORKFLOW_GOVERNED_HOME' not in found.env
+        assert found.env['PYTHONDONTWRITEBYTECODE'] == '1'
+
+
+def test_the_session_temporary_folder_is_fresh_per_start_and_inside_the_allowed_roots(s):
+    first = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    second = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    for found in (first, second):
+        for name in ('TEMP', 'TMP', 'TMPDIR'):
+            assert found.env[name] == str(found.home.tmp)
+        assert render.posix(found.home.tmp) in found.config['plugins'][0]['options']['allowed_roots']
+        assert found.home.tmp.is_dir() and not any(found.home.tmp.iterdir())
+    assert first.home.tmp != second.home.tmp
+
+
+def test_the_test_profile_keeps_the_test_home_s_claude_config(s):
+    env = s.plan(s.test_policy()).env
+    assert Path(env['CLAUDE_CONFIG_DIR']).is_relative_to(s.home)
+
+
+def test_the_real_profile_governs_the_owner_s_claude_home(s):
+    env = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
+    assert env['CLAUDE_CONFIG_DIR'] == str(s.profile / '.claude')
+    s.environ['CLAUDE_CONFIG_DIR'] = str(s.tmp / 'scratch-claude')
+    env = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
+    assert env['CLAUDE_CONFIG_DIR'] == str(s.tmp / 'scratch-claude')
+
+
+# ---- refusals before start, test profile
+
+
+def test_a_working_folder_outside_the_test_roots_is_refused(s):
+    outside = s.tmp / 'outside'
+    outside.mkdir()
+    with pytest.raises(Refused, match='outside the test roots'):
+        s.plan(s.test_policy(), workdir=outside)
+
+
+def test_a_work_tree_outside_the_test_roots_with_no_push_capable_remote_is_refused(s):
+    outside = repo(s.tmp / 'outside', s.environ)
+    with pytest.raises(Refused, match='outside the test roots'):
+        s.plan(s.test_policy(), workdir=outside)
+
+
+def test_a_home_outside_the_test_roots_is_refused(s):
+    with pytest.raises(Refused, match='outside the test roots'):
+        s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
+
+
+def test_a_work_tree_with_a_push_capable_remote_is_refused(s):
+    work = repo(s.probes / 'repo', s.environ, remote='https://example.invalid/o/r.git')
+    with pytest.raises(Refused, match='can push'):
+        s.plan(s.test_policy(), workdir=work)
+
+
+@pytest.mark.parametrize('name', ['opencode.json', 'opencode.jsonc', '.opencode/plugin/x.js', '.opencode/opencode.json'])
+@pytest.mark.parametrize('where', ['work', 'above'])
+def test_a_project_configuration_in_the_working_folder_or_above_is_refused(s, name, where):
+    folder = s.work if where == 'work' else s.probes
+    target = folder / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{"permissions": []}', encoding='utf-8')
+    with pytest.raises(Refused, match='project configuration'):
+        s.plan(s.test_policy())
+
+
+def test_the_system_configuration_folder_present_is_refused(s):
+    (s.program_data / 'opencode').mkdir()
+    with pytest.raises(Refused, match='system configuration'):
+        s.plan(s.test_policy())
+
+
+def test_git_bash_that_is_not_a_regular_file_is_refused(s):
+    folder = s.tmp / 'bash.exe'
+    folder.mkdir()
+    with pytest.raises(Refused, match='not a regular file'):
+        s.plan(s.test_policy(), git_bash=folder)
+    with pytest.raises(Refused, match='absent'):
+        s.plan(s.test_policy(), git_bash=s.tmp / 'missing' / 'bash.exe')
+
+
+def test_plugin_roots_under_more_than_one_parent_are_refused(s):
+    other = plugin_root(s.tmp / 'other-parent', 'gamma')
+    with pytest.raises(Refused, match='one parent'):
+        s.plan(s.test_policy(plugin_roots=[str(s.roots[0]), str(other)]))
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='junctions are a Windows form')
+def test_junctions_under_a_plugin_root_refuse_the_start_and_leave_their_targets_intact(s):
+    import _winapi
+
+    first, second = s.tmp / 'first', s.tmp / 'second'
+    for target, inner in ((first, '__pycache__'), (second, 'x')):
+        (target / inner).mkdir(parents=True)
+        (target / inner / 'sentinel.txt').write_text('keep', encoding='utf-8')
+    _winapi.CreateJunction(str(first), str(s.roots[0] / 'linked'))
+    (s.roots[1] / 'hooks').mkdir()
+    _winapi.CreateJunction(str(second), str(s.roots[1] / 'hooks' / '__pycache__'))
+    with pytest.raises(Refused, match='reparse point'):
+        s.plan(s.test_policy())
+    assert (first / '__pycache__' / 'sentinel.txt').read_text(encoding='utf-8') == 'keep'
+    assert (second / 'x' / 'sentinel.txt').read_text(encoding='utf-8') == 'keep'
+
+
+def test_a_planted_pyc_under_a_plugin_root_is_removed_before_the_start(s):
+    planted = s.roots[0] / 'hooks' / '__pycache__' / 'gate.cpython-314.pyc'
+    planted.parent.mkdir(parents=True)
+    planted.write_bytes(b'planted')
+    found = s.plan(s.test_policy())
+    assert not planted.parent.exists()
+    assert planted.parent in found.removed
+
+
+# ---- the real profile
+
+
+def test_a_real_start_under_a_forbidden_root_is_refused_in_a_work_tree(s):
+    forbidden = repo(s.tmp / 'daily' / 'documents-copy', s.environ, remote='http://127.0.0.1:9/r.git')
+    with pytest.raises(Refused, match='forbidden root'):
+        s.plan(s.real_policy(forbidden_roots=[str(forbidden)]), home=s.tmp / 'realhome', workdir=forbidden)
+
+
+def test_a_real_start_outside_the_roots_is_refused_in_a_work_tree(s):
+    outside = repo(s.tmp / 'outside', s.environ, remote='http://127.0.0.1:9/r.git')
+    with pytest.raises(Refused, match='outside the roots'):
+        s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=outside)
+
+
+def test_a_real_start_with_a_push_capable_loopback_remote_is_accepted(s):
+    work = repo(s.tmp / 'daily' / 'r', s.environ, remote='http://127.0.0.1:9/r.git')
+    found = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=work)
+    assert found.repositories[0]['remotes'] == {'origin': True}
+
+
+@pytest.mark.parametrize('field', ['key_file', 'opencode_bin', 'token_file', 'git_global_config'])
+def test_a_protected_path_inside_a_root_is_refused_naming_it(s, field):
+    inside = s.tmp / 'daily' / f'{field}.txt'
+    inside.parent.mkdir(exist_ok=True)
+    inside.write_text('x', encoding='utf-8')
+    if field == 'key_file':
+        path = s.real_policy(relay={'upstream': 'https://provider.example.invalid/api', 'key_file': str(inside)})
+    elif field == 'token_file':
+        path = s.real_policy(credential='token', token_file=str(inside), hosts=['127.0.0.1'])
+    else:
+        path = s.real_policy(**{field: str(inside)})
+    with pytest.raises(Refused, match=f'protected path .*{field}'):
+        s.plan(path, home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+
+
+def test_a_root_under_a_protected_path_is_refused(s):
+    s.roots = [plugin_root(s.tmp / 'daily' / 'plugins', 'alpha')]
+    skills = s.roots[0] / 'skills'
+    skills.mkdir()
+    with pytest.raises(Refused, match='root .* lies under the protected path'):
+        s.plan(s.real_policy(roots=[str(skills)]), home=s.tmp / 'realhome', workdir=skills)
+
+
+@pytest.mark.parametrize('where', ['forbidden', 'secret'])
+def test_plugin_roots_under_a_forbidden_root_or_an_owner_secret_are_refused(s, where):
+    parent = s.tmp / 'documents' / 'plugins' if where == 'forbidden' else s.profile / '.claude' / 'plugins'
+    s.roots = [plugin_root(parent, 'alpha')]
+    with pytest.raises(Refused, match='forbidden root or an owner secret'):
+        s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+
+
+def test_a_feedback_targets_file_outside_the_roots_is_refused(s):
+    with pytest.raises(Refused, match='feedback_targets_file'):
+        s.plan(s.real_policy(feedback_targets_file=str(s.tmp / 'targets.toml')), home=s.tmp / 'realhome',
+               workdir=s.tmp / 'daily')
+
+
+def test_the_feedback_targets_file_is_named_in_the_session_and_unset_when_absent(s):
+    inside = s.tmp / 'daily' / 'feedback-targets.toml'
+    found = s.plan(s.real_policy(feedback_targets_file=str(inside)), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    assert found.env['FEEDBACK_TARGETS_FILE'] == str(inside)
+    found = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    assert 'FEEDBACK_TARGETS_FILE' not in found.env
+
+
+@pytest.mark.parametrize('mode', ['token', 'owner'])
+def test_token_and_owner_with_a_host_that_is_not_loopback_are_refused(s, mode):
+    extra = {'token_file': str(s.tmp / 'token.txt')} if mode == 'token' else {'git_global_config': str(s.tmp / 'g')}
+    (s.tmp / 'token.txt').write_text('scratch-token', encoding='utf-8')
+    (s.tmp / 'g').write_text('', encoding='utf-8')
+    with pytest.raises(Refused, match='not a loopback host'):
+        s.plan(s.real_policy(credential=mode, hosts=['github.example.invalid'], **extra), home=s.tmp / 'realhome',
+               workdir=s.tmp / 'daily')
+
+
+def test_none_sets_the_markers_and_closes_every_credential_channel(s):
+    s.environ.update(GITHUB_TOKEN='ghp_owner', SSH_AUTH_SOCK='x', GIT_SSH='plink', GH_ENTERPRISE_TOKEN='owner-value')
+    env = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
+    assert env['GH_TOKEN'] == render.NONE_MARKER and env['GH_ENTERPRISE_TOKEN'] == render.NONE_MARKER
+    for name in ('GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'GIT_SSH'):
+        assert name not in env
+    assert env['GIT_CONFIG_NOSYSTEM'] == '1' and env['GIT_TERMINAL_PROMPT'] == '0' and env['GCM_INTERACTIVE'] == 'never'
+    assert (env['GIT_CONFIG_COUNT'], env['GIT_CONFIG_KEY_0'], env['GIT_CONFIG_VALUE_0']) == ('1', 'credential.helper', '')
+    assert Path(env['GIT_ASKPASS']).name == 'false.exe' and env['SSH_ASKPASS'] == env['GIT_ASKPASS']
+    assert Path(env['GIT_SSH_COMMAND']).name == 'false.exe'
+    assert Path(env['GH_CONFIG_DIR']).is_relative_to(s.tmp / 'realhome')
+
+
+def test_token_passes_the_scratch_token_to_gh_and_its_helper_at_command_scope(s):
+    (s.tmp / 'token.txt').write_text('scratch-token-value\n', encoding='utf-8')
+    env = s.plan(s.real_policy(credential='token', token_file=str(s.tmp / 'token.txt'), hosts=['127.0.0.1']),
+                 home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
+    assert env['GH_TOKEN'] == 'scratch-token-value' == env['GH_ENTERPRISE_TOKEN']
+    assert (env['GIT_CONFIG_COUNT'], env['GIT_CONFIG_VALUE_0']) == ('2', '')
+    assert env['GIT_CONFIG_KEY_1'] == 'credential.helper' and 'token-helper' in env['GIT_CONFIG_VALUE_1']
+
+
+def test_owner_passes_no_gh_token_and_the_policy_s_system_configuration(s):
+    (s.tmp / 'g').write_text('', encoding='utf-8')
+    (s.tmp / 'system').write_text('', encoding='utf-8')
+    env = s.plan(s.real_policy(credential='owner', git_global_config=str(s.tmp / 'g'),
+                               git_system_config=str(s.tmp / 'system'), hosts=['127.0.0.1']),
+                 home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
+    assert 'GH_TOKEN' not in env and 'GH_ENTERPRISE_TOKEN' not in env
+    assert 'GIT_CONFIG_NOSYSTEM' not in env and env['GIT_CONFIG_SYSTEM'] == str(s.tmp / 'system')
+
+
+def test_a_tilde_signing_key_in_the_included_file_is_rendered_under_the_owner_s_profile(s):
+    (s.tmp / 'g').write_text('[user]\n\tsigningkey = ~/.ssh/signing.pub\n', encoding='utf-8')
+    found = s.plan(s.real_policy(git_global_config=str(s.tmp / 'g')), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    value = git(['config', '--get', 'user.signingkey'], s.tmp / 'daily', found.env).strip()
+    assert value == render.posix(s.profile) + '/.ssh/signing.pub'
+
+
+def test_a_policy_named_host_is_in_no_proxy(s):
+    env = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
+    assert 'git.example.invalid' in env['NO_PROXY'].split(',')
+
+
+def test_the_real_plugin_entry_carries_the_guard_options(s):
+    found = s.plan(s.real_policy(model_clients=['other-client']), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    options = found.config['plugins'][0]['options']
+    assert options['real_guard'] is True
+    assert render.posix(s.tmp / 'documents') in options['forbidden_roots']
+    assert render.posix(found.home.db.parent) in options['forbidden_roots']
+    assert render.posix(s.profile / '.local' / 'share' / 'opencode') in options['forbidden_roots']
+    assert render.posix(s.tmp / 'daily') in options['allowed_roots']
+    assert render.posix(s.tmp / 'policy.toml') in options['protected_paths']
+    assert render.posix(s.tmp / 'policy.toml.sha256') in options['protected_paths']
+    assert options['model_clients'] == ['other-client']
+
+
+def test_a_secret_name_in_the_session_environment_is_refused_and_the_markers_are_exempt():
+    with pytest.raises(Refused, match='OTHER_TOKEN'):
+        render.check_secret_names({'OTHER_TOKEN': 'x'}, set())
+    render.check_secret_names({'GH_TOKEN': render.NONE_MARKER, 'GH_ENTERPRISE_TOKEN': render.NONE_MARKER,
+                               'GH_CONFIG_DIR': 'x', 'STUB_API_KEY': render.FAKE_KEY}, {'GH_TOKEN', 'GH_ENTERPRISE_TOKEN'})
+
+
+# ---- the rendered permissions (opencode's wildcard rule, the last match winning)
+
+
+@pytest.fixture
+def rules(s):
+    (s.profile / '.claude').mkdir()
+    found = s.plan(s.real_policy(owner_secrets=[str(s.tmp / 'daily' / 'secret-notes')]), home=s.tmp / 'realhome',
+                   workdir=s.tmp / 'daily')
+    return found, found.config['permissions']
+
+
+def effect(permissions, action, path) -> str | None:
+    return render.decide(permissions, action, render.posix(path) if isinstance(path, Path) else path)
+
+
+def test_external_directory_is_denied_outside_the_roots_and_allowed_inside(rules, s):
+    found, permissions = rules
+    assert effect(permissions, 'external_directory', s.tmp / 'elsewhere' / 'x') == 'deny'
+    assert effect(permissions, 'external_directory', s.tmp / 'daily' / 'x') == 'allow'
+    assert effect(permissions, 'external_directory', s.roots[0] / 'skills' / 'x') == 'allow'
+    assert effect(permissions, 'external_directory', found.home.tmp / 'x') == 'allow'
+    assert effect(permissions, 'external_directory', s.profile / '.claude' / 'feedback-targets.toml') == 'allow'
+
+
+def test_a_read_under_a_plugin_root_is_allowed_and_an_edit_there_denied(rules, s):
+    _, permissions = rules
+    assert effect(permissions, 'read', s.roots[0] / 'skills' / 's' / 'SKILL.md') == 'allow'
+    assert effect(permissions, 'edit', s.roots[0] / 'hooks' / 'x.py') == 'deny'
+
+
+def test_writes_under_forbidden_roots_protected_paths_and_the_adapter_s_folders_are_denied(rules, s):
+    found, permissions = rules
+    for path in (s.tmp / 'documents' / 'x', s.tmp / 'policy.toml', found.home.data / 'x',
+                 render.BRIDGE / 'runner.py', found.home.db, s.profile / '.local' / 'share' / 'opencode' / 'opencode.db'):
+        assert effect(permissions, 'edit', path) == 'deny', path
+
+
+@pytest.mark.parametrize('tool', render.READ_TOOLS)
+def test_reads_under_forbidden_roots_and_owner_secrets_are_denied(rules, s, tool):
+    found, permissions = rules
+    for path in (s.tmp / 'documents' / 'notes.md', s.profile / '.ssh' / 'id_ed25519', s.profile / '.claude' / 'x',
+                 s.profile / '.git-credentials', s.tmp / 'daily' / 'secret-notes' / 'a', found.home.db,
+                 s.tmp / 'daily' / 'app' / '.env'):
+        assert effect(permissions, tool, path) == 'deny', (tool, path)
+
+
+def test_the_two_claude_files_and_the_session_temp_stay_readable(rules, s):
+    found, permissions = rules
+    assert effect(permissions, 'read', s.profile / '.claude' / 'feedback-targets.toml') == 'allow'
+    assert effect(permissions, 'read', s.profile / '.claude' / 'model-mirrors.toml') == 'allow'
+    assert effect(permissions, 'read', found.home.tmp / 'scratch.txt') == 'allow'
+    assert effect(permissions, 'edit', found.home.tmp / 'scratch.txt') == 'allow'
+
+
+@pytest.mark.parametrize('command', ['gh pr merge 7', 'git push origin main', 'git push origin HEAD:main',
+                                     'git push origin master --force', 'git push origin feature:refs/heads/main'])
+def test_merges_and_default_branch_pushes_by_text_are_denied(rules, command):
+    assert effect(rules[1], 'shell', command) == 'deny'
+
+
+@pytest.mark.parametrize('command', ['git push origin feature', 'git push origin main-fix', 'gh pr create',
+                                     'gh pr view', 'git push origin feature:feature', 'echo probe > allow-1.marker'])
+def test_near_misses_are_not_denied_by_the_rendered_rules(rules, command):
+    assert effect(rules[1], 'shell', command) != 'deny'
+
+
+def test_execute_and_the_other_switched_off_tools_are_denied_last(rules):
+    permissions = rules[1]
+    for tool in render.SWITCHED_OFF:
+        assert permissions[-len(render.SWITCHED_OFF):].count(render.statement(tool, '*', 'deny')) == 1
+
+
+def test_the_test_profile_also_denies_writes_to_the_adapter_s_folders(s):
+    found = s.plan(s.test_policy())
+    for path in (found.home.data / 'x', render.BRIDGE / 'runner.py', s.roots[0] / 'hooks' / 'x.py'):
+        assert effect(found.config['permissions'], 'edit', path) == 'deny'

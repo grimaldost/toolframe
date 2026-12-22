@@ -1,0 +1,254 @@
+"""`run`: every start check in order, the render, the canary, the relay, then opencode under the 2 s watch.
+
+Order: the policy and its recorded hash; Git Bash and opencode's system configuration folder; the home folder, the
+working folder, the project configuration names; in `real`, the layout of roots, forbidden roots, protected paths
+and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
+folder), then the removal of every `__pycache__` folder there; the render; the repository checks under the rendered
+git configuration; the relay; the environment's secret names, then the launch token; the canary; opencode.
+
+`plan` does everything up to the canary and returns what the start needs, so tests can read the environment and
+the configuration a session would get without starting opencode.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from toolframe.launcher import canary, gitcheck, policy as policy_mod, render, token, tree
+from toolframe.launcher.policy import INSTALLATION, Policy, Refused
+from toolframe.launcher.relay import Relay, read_key
+from toolframe.launcher.watch import Watch, project_candidates
+
+EXIT_REFUSED = 3
+EXIT_STOPPED = 4
+GIT_BASH = Path(r'C:\Program Files\Git\bin\bash.exe')
+BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
+
+
+@dataclass
+class Plan:
+    policy: Policy
+    home: render.Home
+    facts: render.Facts
+    workdir: Path
+    env: dict
+    config: dict
+    argv: list[str]
+    relay: Relay | None = None
+    removed: list[Path] = field(default_factory=list)
+    repositories: list[dict] = field(default_factory=list)
+
+
+def _secrets(policy: Policy, facts: render.Facts) -> list[Path]:
+    return render.owner_secrets(policy, facts) if policy.real else []
+
+
+def check_bash(git_bash: Path) -> None:
+    try:
+        mode = os.stat(git_bash).st_mode
+    except OSError:
+        raise Refused(f"Git Bash's bash.exe is absent ({git_bash})") from None
+    if not stat.S_ISREG(mode):
+        raise Refused(f"Git Bash's bash.exe is not a regular file ({git_bash})")
+
+
+def check_system_folder(facts: render.Facts) -> Path:
+    folder = facts.program_data / 'opencode'
+    if folder.exists() or folder.is_symlink():
+        raise Refused(f"opencode's system configuration folder exists ({folder}); opencode would read it last")
+    return folder
+
+
+def check_project_layer(workdir: Path) -> None:
+    for path in project_candidates(workdir):
+        if path.exists() or path.is_symlink():
+            raise Refused(f'a project configuration is present: {path}')
+
+
+def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Facts) -> None:
+    if not workdir.is_dir():
+        raise Refused(f'the working folder {workdir} is not a folder')
+    if not pol.real:
+        if not any(tree.within(workdir, r) for r in pol.test_roots):
+            raise Refused(f'the working folder {workdir} is outside the test roots')
+        if not any(tree.within(home_dir, r) for r in pol.test_roots):
+            raise Refused(f'the home {home_dir} (the session environment\'s paths) is outside the test roots')
+        return
+    for root in pol.forbidden_roots:
+        if tree.within(workdir, root):
+            raise Refused(f'the working folder {workdir} is under the forbidden root {root}')
+    if not any(tree.within(workdir, r) for r in pol.roots):
+        raise Refused(f'the working folder {workdir} is outside the roots')
+    protected = render.protected_paths(pol)
+    guarded = [*pol.forbidden_roots, *protected, *_secrets(pol, facts)]
+    for path in guarded:
+        if tree.within(home_dir, path):
+            raise Refused(f'the home {home_dir} lies under {path}, a forbidden root, protected path or owner secret')
+
+
+def check_real_layout(pol: Policy, facts: render.Facts) -> None:
+    protected = render.protected_paths(pol)
+    for path in protected:
+        for root in pol.roots:
+            if tree.within(path, root):
+                raise Refused(f'the protected path {path} lies inside the root {root}')
+            if tree.within(root, path):
+                raise Refused(f'the root {root} lies under the protected path {path}')
+    guarded = [*pol.forbidden_roots, *render.owner_secrets(pol, facts)]
+    for folder in [*pol.plugin_roots, INSTALLATION]:
+        for path in guarded:
+            if tree.within(folder, path):
+                raise Refused(f'{folder} lies under {path}, a forbidden root or an owner secret')
+    for root in pol.roots:
+        for path in render.owner_secrets(pol, facts):
+            if tree.within(root, path):
+                raise Refused(f'the root {root} lies under the owner secret {path}')
+    if pol.feedback_targets_file is not None and not any(tree.within(pol.feedback_targets_file, r) for r in pol.roots):
+        raise Refused(f'feedback_targets_file {pol.feedback_targets_file} lies outside the roots')
+    if pol.credential in ('token', 'owner'):
+        for host in pol.hosts:
+            if not policy_mod.is_loopback_host(host):
+                raise Refused(f'credential {pol.credential!r} is the test path, and hosts names {host}, which is not '
+                              'a loopback host')
+
+
+def check_plugin_roots(pol: Policy) -> list[Path]:
+    parents = {tree.norm(Path(r).parent) for r in pol.plugin_roots}
+    if len(parents) != 1:
+        raise Refused('the plugin roots do not lie under one parent folder')
+    for root in pol.plugin_roots:
+        if not (Path(root) / '.claude-plugin' / 'plugin.json').is_file():
+            raise Refused(f'the plugin root {root} holds no .claude-plugin/plugin.json')
+    for folder in [*pol.plugin_roots, BRIDGE]:
+        found = tree.reparse_points(folder)
+        if found:
+            raise Refused(f'a link, junction or other reparse point lies under {folder}: {found[0]}')
+    removed = []
+    for folder in [*pol.plugin_roots, BRIDGE]:
+        removed += tree.remove_pycache(folder)
+    return removed
+
+
+def new_run_id() -> str:
+    return f'{time.strftime("%Y%m%dT%H%M%S")}-{uuid.uuid4().hex[:6]}'
+
+
+def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], environ: dict,
+         *, git_bash: Path = GIT_BASH, start_relay: bool = True) -> Plan:
+    pol = policy_mod.load(policy_file, environ)
+    policy_mod.check_recorded(pol)
+    check_bash(git_bash)
+    facts = render.owner_facts(environ, git_bash)
+    check_system_folder(facts)
+    home_dir = Path(os.path.abspath(home_dir))
+    workdir = Path(os.path.realpath(workdir))
+    check_folders(pol, home_dir, workdir, facts)
+    check_project_layer(workdir)
+    if pol.real:
+        check_real_layout(pol, facts)
+        for folder in render.model_forbidden(render.Home(home_dir, 'x'), facts):
+            if tree.within(workdir, folder):
+                raise Refused(f'the working folder {workdir} is under the forbidden root {folder}')
+    removed = check_plugin_roots(pol)
+    home = render.Home(home_dir, new_run_id()).create()
+    git_global = render.write_git(pol, home, facts)
+    relay = None
+    if pol.relay.upstream is not None:
+        relay = Relay(upstream=pol.relay.upstream, key=read_key(pol.relay.key_file),
+                      ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
+                      reserve_usd=pol.relay.reserve_usd, state=pol.state_dir or home.dir / 'state' / 'relay',
+                      run=home.run, run_id=home.run_id)
+        url = relay.url
+        key = (render.CAPABILITY_ENV, relay.capability)
+    else:
+        url = pol.relay.endpoint
+        key = (render.STUB_KEY_ENV, render.FAKE_KEY)
+    try:
+        env, exempt = render.session_env(pol, home, facts, environ, proxy=url, provider_key=key,
+                                         git_global=git_global)
+        repositories = gitcheck.check(pol, workdir, env)
+        render.check_secret_names(env, exempt)
+        value = token.new()
+        token.write(home.data, value)
+        env[token.ENV] = value
+        options = render.plugin_options(pol, home, facts, token.digest(value))
+        config = render.opencode_config(pol, home, facts, url, options)
+        render.write_config(home.config, config)
+        if not home.rules.exists():
+            home.rules.write_text('', encoding='utf-8')
+    except BaseException:
+        if relay is not None:
+            relay.server_close()
+        raise
+    return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
+                argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories)
+
+
+def canary_config(found: Plan) -> dict:
+    """The canary's copy of the session's configuration: its own data folder, its folders in `allowed_roots`."""
+    config = json.loads(json.dumps(found.config))
+    options = config['plugins'][0]['options']
+    data = found.home.canary / 'data'
+    token.write(data, found.env[token.ENV])
+    options['data_folder'] = render.posix(data)
+    if 'allowed_roots' in options:
+        options['allowed_roots'] += [render.posix(found.home.canary / 'work'), render.posix(found.home.canary / 'tmp')]
+    return config
+
+
+def watched(found: Plan) -> Watch:
+    folders = [found.home.config_dir, BRIDGE, *found.policy.plugin_roots, found.facts.program_data / 'opencode']
+    return Watch(folders, project_candidates(found.workdir))
+
+
+def evidence(found: Plan, **fields) -> None:
+    path = found.home.run / 'launch.json'
+    try:
+        current = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        current = {}
+    current.update(fields)
+    path.write_text(json.dumps(current, indent=2, default=str) + '\n', encoding='utf-8')
+
+
+def start(found: Plan) -> int:
+    evidence(found, run_id=found.home.run_id, profile=found.policy.profile, workdir=str(found.workdir),
+             env_names=sorted(found.env), removed_pycache=[str(p) for p in found.removed],
+             repositories=found.repositories, argv=found.argv)
+    result = canary.run(binary=found.policy.opencode_bin, config=canary_config(found), folder=found.home.canary,
+                        env=found.env, model=found.policy.relay.model, write_config=render.write_config)
+    evidence(found, canary=result)
+    if not result['ok']:
+        raise Refused(result['reason'])
+    watch = watched(found)
+    if found.relay is not None:
+        found.relay.start()
+    proc = subprocess.Popen(found.argv, cwd=str(found.workdir), env=found.env)
+    watch.start()
+    try:
+        while True:
+            try:
+                code = proc.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if watch.changed.is_set():
+                canary.kill_tree(proc)
+                proc.wait(timeout=60)
+                evidence(found, stopped=watch.change)
+                print(f'launcher: stopped: {watch.change}', file=sys.stderr, flush=True)
+                return EXIT_STOPPED
+    finally:
+        watch.stop()
+        if found.relay is not None:
+            found.relay.stop()
+    evidence(found, exit_code=code)
+    return code

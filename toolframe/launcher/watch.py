@@ -1,0 +1,95 @@
+"""The 2 s watch: what a session must not change, hashed before the start and every 2 s after it.
+
+Watched: the launched home's whole opencode configuration folder (the plugin entry and the global rules file in
+it), the project configuration names (`opencode.json`, `opencode.jsonc`, the `.opencode` folder) in the working
+folder and every folder above it, opencode's system configuration folder, the installation's `toolframe/bridge/`
+files and every file under the plugin roots, `__pycache__` folders included. Any difference (a file added, removed
+or changed, by its SHA-256) stops the session.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+from pathlib import Path
+
+from toolframe.launcher import tree
+
+POLL_S = 2.0
+PROJECT_NAMES = ('opencode.json', 'opencode.jsonc', '.opencode')
+
+
+def _digest(path: Path) -> str:
+    try:
+        if path.is_symlink() or path.is_junction():
+            return 'link'
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return 'unreadable'
+
+
+def project_candidates(workdir: Path) -> list[Path]:
+    folder = Path(workdir)
+    out = []
+    for parent in [folder, *folder.parents]:
+        out += [parent / name for name in PROJECT_NAMES]
+    return out
+
+
+def snapshot(folders: list[Path], candidates: list[Path]) -> dict[str, str]:
+    state: dict[str, str] = {}
+    for folder in folders:
+        if folder.exists():
+            state[tree.norm(folder)] = 'present'
+            for path in tree.files(folder):
+                state[tree.norm(path)] = _digest(path)
+    for path in candidates:
+        if path.exists() or path.is_symlink():
+            state[tree.norm(path)] = 'present'
+            if path.is_dir() and not path.is_symlink():
+                for inner in tree.files(path):
+                    state[tree.norm(inner)] = _digest(inner)
+            else:
+                state[tree.norm(path)] = _digest(path)
+    return state
+
+
+def difference(before: dict[str, str], after: dict[str, str]) -> str | None:
+    for key in sorted(set(before) | set(after)):
+        if key not in after:
+            return f'{key} was removed'
+        if key not in before:
+            return f'{key} appeared'
+        if before[key] != after[key]:
+            return f'{key} changed'
+    return None
+
+
+class Watch:
+    def __init__(self, folders: list[Path], candidates: list[Path], poll_s: float = POLL_S) -> None:
+        self.folders = list(folders)
+        self.candidates = list(candidates)
+        self.poll_s = poll_s
+        self.baseline = snapshot(self.folders, self.candidates)
+        self.change: str | None = None
+        self.changed = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> Watch:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def check(self) -> str | None:
+        return difference(self.baseline, snapshot(self.folders, self.candidates))
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.poll_s):
+            found = self.check()
+            if found:
+                self.change = found
+                self.changed.set()
+                return

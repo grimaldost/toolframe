@@ -1,0 +1,77 @@
+"""The 2 s watch: a change to any watched file, a planted `.pyc`, a project configuration name appearing, or the
+system configuration folder appearing, is found."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from toolframe.launcher.watch import Watch, project_candidates
+
+
+def layout(tmp_path: Path) -> tuple[list[Path], list[Path]]:
+    config = tmp_path / 'home' / 'xdg' / 'config' / 'opencode'
+    config.mkdir(parents=True)
+    (config / 'opencode.json').write_text('{}', encoding='utf-8')
+    (config / 'AGENTS.md').write_text('', encoding='utf-8')
+    plugin = tmp_path / 'plugins' / 'demo' / 'hooks'
+    plugin.mkdir(parents=True)
+    (plugin / 'gate.py').write_text('x', encoding='utf-8')
+    work = tmp_path / 'work'
+    work.mkdir()
+    return [config, tmp_path / 'plugins', tmp_path / 'programdata' / 'opencode'], project_candidates(work)
+
+
+def test_nothing_changed_is_no_difference(tmp_path):
+    folders, names = layout(tmp_path)
+    assert Watch(folders, names).check() is None
+
+
+def test_a_write_to_the_configuration_is_a_change(tmp_path):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    (folders[0] / 'opencode.json').write_text('{"plugins": []}', encoding='utf-8')
+    assert 'opencode.json' in watch.check()
+
+
+def test_a_write_to_the_global_rules_file_is_a_change(tmp_path):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    (folders[0] / 'AGENTS.md').write_text('new rule', encoding='utf-8')
+    assert 'agents.md' in watch.check()
+
+
+def test_a_planted_pyc_under_a_plugin_root_is_a_change(tmp_path):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    planted = tmp_path / 'plugins' / 'demo' / 'hooks' / '__pycache__' / 'gate.cpython-314.pyc'
+    planted.parent.mkdir()
+    planted.write_bytes(b'x')
+    assert 'appeared' in watch.check()
+
+
+def test_a_project_configuration_appearing_above_the_working_folder_is_a_change(tmp_path):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    (tmp_path / 'opencode.json').write_text('{}', encoding='utf-8')
+    assert 'opencode.json' in watch.check()
+
+
+def test_the_system_configuration_folder_appearing_is_a_change(tmp_path):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    (tmp_path / 'programdata' / 'opencode').mkdir(parents=True)
+    assert 'appeared' in watch.check()
+
+
+def test_the_running_watch_sets_its_event_within_two_polls(tmp_path):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names, poll_s=0.2).start()
+    try:
+        (tmp_path / 'plugins' / 'demo' / 'hooks' / 'gate.py').write_text('changed', encoding='utf-8')
+        started = time.monotonic()
+        assert watch.changed.wait(2.0)
+        assert time.monotonic() - started < 1.0
+        assert 'gate.py' in watch.change
+    finally:
+        watch.stop()
