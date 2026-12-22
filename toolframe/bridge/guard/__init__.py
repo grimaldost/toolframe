@@ -14,10 +14,11 @@ get round them, which only an operating-system boundary does.
   `protected_paths` and `allowed_roots` (the PowerShell provider and drive forms refused too), with the repository
   and configuration clauses `owner-repo` and `owner-credential` hold for a file tool's write.
 
-The protected places: the folders `forbidden_roots` names; the paths `protected_paths` names, the plugin roots the
-plan loads, the adapter's data folder, the bridge folder and the toolframe installation the adapter runs from; and,
-when `allowed_roots` is set, everything outside those roots. Under the plugin roots and the installation (outside its
-`toolframe/launcher/` package) a path passes only as a skill script's operand or a reading program's operand.
+The protected places: the folders `forbidden_roots` names; the paths `protected_paths` names (the `real` profile
+names the plugin roots the plan loads there, so they are covered when it does); the adapter's data folder, the bridge
+folder and the toolframe installation the adapter runs from; and, when `allowed_roots` is set, everything outside
+those roots. Under the plugin roots and the installation (outside its `toolframe/launcher/` package) a skill script's
+operand or a reading program's operand passes, whichever of those places it lies in; a write there never does.
 
 Standard library only; loaded by the runner, which puts the bridge folder on its path.
 """
@@ -119,12 +120,13 @@ class Context:
                 self.broken = self.broken or f'the folder {folder!r} cannot be canonicalised'
         return found
 
-    def canon(self, text: str, cwd: str | None, provider: bool = False, drives: dict | None = None) -> dict:
+    def canon(self, text: str, cwd: str | None, provider: bool = False, drives: dict | None = None,
+              resolves_providers: bool = True) -> dict:
         refused = quoted_form(text)
         if refused:
             return {'path': None, 'refused': refused}
         prefix, sep, rest = text.partition('::')
-        if provider and sep and provider_form_ok(prefix):
+        if provider and resolves_providers and sep and provider_form_ok(prefix):
             # the FileSystem provider's form passes when the path it names lies inside an allowed root
             answer = paths.canonical(rest, cwd=cwd or self.cwd or str(HERE), drives=drives or None)
             if answer['path'] and self.allowed and any(paths.inside(answer['path'], r) for r in self.allowed):
@@ -151,7 +153,8 @@ class Context:
         return path in self.global_configs
 
     def repo_top(self, cwd: str | None) -> str | None:
-        return self.repos.top(cwd)
+        top = self.repos.top(cwd)
+        return None if gitread.unread(top) else top
 
     def git_alias(self, folder, sub, configs) -> str | None:
         return self.repos.alias(folder, sub, tuple(configs))
@@ -167,6 +170,8 @@ class Context:
         if folder in self.hooks_cache:
             return self.hooks_cache[folder]
         hooks = self.repos.local_hooks_path(folder)
+        if gitread.unread(hooks):
+            return hooks
         found = paths.canonical(hooks, cwd=folder)['path'] if hooks else None
         self.hooks_cache[folder] = found
         return found
@@ -247,7 +252,8 @@ def file_refusals(options: dict, operations: list[dict], cwd: str | None,
             value = operation.get(key) if isinstance(operation, dict) else None
             if not isinstance(value, str):
                 continue
-            answer = ctx.canon(value, ctx.cwd, provider=True)
+            # a file tool resolves no PowerShell provider, so the provider form is refused as written
+            answer = ctx.canon(value, ctx.cwd, provider=True, resolves_providers=False)
             if answer['refused'] or not answer['path']:
                 why = answer['refused'] or 'no local path'
                 judge.refuse('protected-folders', f'{REASONS["protected-folders"]}: the path {value} is {why}, which '

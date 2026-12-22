@@ -207,26 +207,35 @@ own text:
   `-h`.
 - `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
   by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
-  working folder or a path argument under a `forbidden_roots` folder, under a
-  `protected_paths` path, a plugin root, the adapter's data folder or the toolframe installation, or, when
-  `allowed_roots` is set, outside every allowed root. Under the plugin roots and the installation a path passes only
-  as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand of a reading program (`cat`,
-  `Get-Content`, `rg` and the like) whose output only filters read. The file tools' arm refuses a path under a
-  protected path or outside the allowed roots, and the PowerShell provider and drive forms.
+  working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths` path (plugin roots
+  are covered when `protected_paths` names them, as the `real` profile does), the adapter's data folder or the
+  toolframe installation, or, when `allowed_roots` is set, outside every allowed root. Under the plugin roots and the
+  installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
+  of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
+  forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
+  source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
+  outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
+  provider).
 - `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
   or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
-  deeply, and, in a session the launcher started, a call whose shell dialect is still unknown.
+  deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
+  call whose shell dialect is still unknown.
 
 The shell reader reads each command in the dialect the copied shell rule names: Git Bash in a session the launcher
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
 PowerShell and as cmd, and a refusal in any reading refuses the call. It opens wrappers and prefixes (`bash -c`,
 `pwsh -Command`, `cmd /c`, `env`, `eval`, `sudo`, `xargs`, the package runners, `$( )`, script blocks, a heredoc
-fed to a shell, and the like) and reads their bodies in their own dialect, nested. Variables are read by value, from
+fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; a script fed on stdin to
+`pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read a line at a time, as those shells run it, and PowerShell's
+`--%` hands the rest of the line to the native program as cmd-style arguments. Variables are read by value, from
 the session's environment or a literal assignment earlier in the same command; a value it cannot read is refused
 where it names a write target, a reading program's operand or a refspec. `cd` moves the working folder it judges
-against; after a `cd` it cannot read, every later command but a plain `echo` is refused. Git Bash's mounts are read
-as Git Bash maps them: `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write
-under `$TMPDIR`), any other `/X` is under Git's install folder.
+against (cmd takes the rest of the line as one folder); after a `cd` it cannot read, with more than one operand, or
+into a folder that is not there and that the call does not create, every later command but a plain `echo` is
+refused. A git fact a rule needs (the branch, the push configuration, what a push changes, the hooks folder, the
+staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
+`/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
+other `/X` is under Git's install folder; PowerShell and cmd resolve `/c/...` against the drive root, `C:\c\...`.
 
 ## What the adapter covers in this phase
 

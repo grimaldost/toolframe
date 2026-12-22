@@ -111,6 +111,25 @@ def lit(value: str) -> Arg:
     return Arg(value, value)
 
 
+CD_NAMES = ('cd', 'pushd', 'set-location', 'sl', 'chdir', 'push-location')
+
+
+def cd_operands(args: list[Arg], dialect: str) -> list[Arg]:
+    """The operands of a `cd`: cmd takes the rest of the line as one folder (`cd C:\\My Repo`), the other shells
+    each word as an operand."""
+    operands = [a for a in args if not ((a.value or '').startswith('-') and a.value != '-')
+                and (a.value or '').lower() not in ('/d',)]
+    for k, a in enumerate(args):
+        if (a.value or '').lower() in ('-path', '-literalpath', '-lp') and k + 1 < len(args):
+            operands = [args[k + 1]]
+    if dialect == 'cmd' and len(operands) > 1:
+        values = [a.value for a in operands]
+        value = ' '.join(values) if None not in values else None  # type: ignore[arg-type]
+        operands = [Arg(' '.join(a.raw for a in operands), value, operands[0].var_led, False,
+                        all(a.literal for a in operands), operands[0].unset_led)]
+    return operands
+
+
 @dataclass
 class Inv:
     reading: str
@@ -219,6 +238,7 @@ class Reader:
         self.problems: list[str] = []
         self.counter = 0
         self.nonliteral_names: list[str] = []
+        self.created: set[str] = set()  # folders the call creates before a `cd` into them (`mkdir`, `mktemp -d`)
 
     # ---- expansion
 
@@ -364,7 +384,9 @@ class Reader:
             if temp is None:
                 return None
             self.counter += 1
-            return ntpath.join(temp, f'tmp.guard{self.counter}')
+            made = ntpath.join(temp, f'tmp.guard{self.counter}')
+            self.created.add(ntpath.normcase(ntpath.normpath(made)))
+            return made
         if words in (['pwd'], ['Get-Location'], ['get-location']):
             return st.cwd
         return None
@@ -372,12 +394,19 @@ class Reader:
     # ---- reading
 
     def read(self, text: str, dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
-             stdin: tuple | None = None) -> None:
+             stdin: tuple | None = None, one_parse: bool = True) -> None:
         if depth > MAX_DEPTH:
             self.problems.append('the command nests wrappers too deeply to be read')
             return
         script = lexers.parse(text, dialect)
+        self.problems.extend(script.problems)
         if never_parses(script, dialect):
+            if one_parse:
+                return
+            # pwsh and cmd run a script fed on stdin a line at a time: a line that does not parse fails alone
+            for line in text.splitlines():
+                if line.strip():
+                    self.read(line, dialect, st, depth, via, wrapped)
             return
         pipelines: dict = {}
         scopes: list[State] = []
@@ -560,9 +589,15 @@ class Reader:
                     self.body(inv, body, 'cmd', st, depth, nested_via, wrapped, rest)
                     return
             if kind in ('heredoc', 'herestring', 'literal') and text is not None:
-                self.read(text, 'cmd', st.copy(), depth + 1, nested_via, wrapped)
+                self.read(text, 'cmd', st.copy(), depth + 1, nested_via, wrapped, one_parse=False)
             elif kind in ('file', 'pipe') and not stdin_never_runs(inv):
                 self.problems.append('a script fed to cmd on stdin cannot be read')
+            return
+        if name == 'trap' and dialect == 'bash':
+            operands = [a for a in args if a.value not in ('--', '-p', '-l', '-lp', '-pl')]
+            if operands and operands[0].value != '-':
+                inv.wrapper = 'trap'
+                self.body(inv, operands[0].text(), 'bash', st, depth, nested_via, wrapped, operands[:1])
             return
         if name == 'eval':
             inv.wrapper = 'eval'
@@ -789,6 +824,8 @@ class Reader:
                     self.body(inv, body, 'powershell', st, depth, via, wrapped, rest)
                     return
                 if 'file'.startswith(flag) and flag:
+                    if k + 1 < len(args) and args[k + 1].value == '-':
+                        break  # `-File -` runs the script on stdin, as `-Command -` does
                     return
                 if flag in ('executionpolicy', 'ex', 'ep', 'workingdirectory', 'wd', 'configurationname',
                             'outputformat', 'of', 'inputformat', 'if', 'windowstyle', 'w', 'settingsfile',
@@ -797,6 +834,8 @@ class Reader:
                     continue
                 k += 1
                 continue
+            if v == '-':
+                break  # a positional `-` runs the script on stdin
             # a positional: pwsh reads a script file, powershell a command
             if inv.name == 'pwsh' and low.endswith('.ps1'):
                 return
@@ -808,7 +847,7 @@ class Reader:
             if text is None:
                 self.problems.append('the script fed to PowerShell cannot be read')
                 return
-            self.read(text, 'powershell', st.copy(), depth + 1, via, wrapped + [text])
+            self.read(text, 'powershell', st.copy(), depth + 1, via, wrapped + [text], one_parse=False)
         elif kind in ('file', 'pipe') and not stdin_never_runs(inv):
             self.problems.append('the script fed to PowerShell on stdin cannot be read')
 
@@ -912,6 +951,9 @@ class Reader:
             return
         folder = gitread.repo_folder(st.cwd, parsed.dir_value)
         expansion = self.ctx.git_alias(folder, parsed.sub, parsed.configs)
+        if gitread.unread(expansion):
+            self.problems.append(f'what the git alias {parsed.sub} runs cannot be read')
+            return
         if expansion is None:
             return
         inv.git_alias = True
@@ -929,12 +971,8 @@ class Reader:
 
     def state_effects(self, inv: Inv, name: str, args: list[Arg], dialect: str, st: State) -> None:
         values = [a.value for a in args]
-        if name in ('cd', 'pushd', 'set-location', 'sl', 'chdir', 'push-location'):
-            operands = [a for a in args if not ((a.value or '').startswith('-') and a.value != '-')
-                        and (a.value or '').lower() not in ('/d',)]
-            for k, a in enumerate(args):
-                if (a.value or '').lower() in ('-path', '-literalpath', '-lp') and k + 1 < len(args):
-                    operands = [args[k + 1]]
+        if name in CD_NAMES:
+            operands = cd_operands(args, dialect)
             if name == 'pushd':
                 st.stack.append(st.cwd)
             if not operands:
@@ -944,17 +982,32 @@ class Reader:
                 st.move(target)
                 return
             operand = operands[0]
-            if operand.value is None:
+            if operand.value is None or len(operands) > 1:
+                # more than one operand fails and stays put in bash and PowerShell: where it is, is not known
                 st.move(None)
                 return
             if operand.value == '-' and dialect == 'bash':
                 st.move(st.oldcwd)
                 return
-            st.move(self.ctx.folder_of(operand.value, st.cwd, self.reading, dialect, st.drives,
-                                       cmdlet=is_cmdlet(name) and dialect == 'powershell'))
+            folder = self.ctx.folder_of(operand.value, st.cwd, self.reading, dialect, st.drives,
+                                        cmdlet=is_cmdlet(name) and dialect == 'powershell')
+            if folder is not None and not os.path.isdir(folder) and \
+                    ntpath.normcase(ntpath.normpath(folder)) not in self.created:
+                if dialect == 'cmd':
+                    return  # cmd's `cd` into a folder that is not there fails and stays put (measured)
+                folder = None  # a folder that is not there: the `cd` fails, and where the call is, is not known
+            st.move(folder)
             return
         if name in ('popd', 'pop-location'):
             st.move(st.stack.pop() if st.stack else st.cwd)
+            return
+        if name in ('mkdir', 'md') or (name in ('new-item', 'ni') and any(
+                (v or '').lower() == 'directory' for v in values)):
+            for a in args:
+                if a.value and not a.value.startswith('-') and a.value.lower() != 'directory' and st.cwd:
+                    made = self.ctx.folder_of(a.value, st.cwd, self.reading, dialect, st.drives)
+                    if made:
+                        self.created.add(ntpath.normcase(ntpath.normpath(made)))
             return
         if name in LITERAL_DECLARERS and dialect == 'bash':
             for arg in args:
@@ -1209,11 +1262,8 @@ def slash_token(token: str, reading: str, cwd: str | None, ctx, *, after_cmdlet:
         if further or os.path.exists(mapped):
             return mapped
         return None
+    # PowerShell and cmd resolve `/c/x` against the working folder's drive root (`C:\\c\\x`), as they read it
     mapped = drive_root(cwd) + token[1:].replace('/', '\\')
-    msys = re.match(r'^/([A-Za-z])/(.*)$', token)
-    if msys and not os.path.exists(mapped) and os.path.isdir(msys.group(1) + ':\\'):
-        # an MSYS drive form (`/c/x`) that names nothing at the drive's root reads as the drive path it spells
-        mapped = msys.group(1).upper() + ':\\' + msys.group(2).replace('/', '\\')
     if further or os.path.exists(mapped):
         return mapped
     if reading == 'powershell' and after_cmdlet:

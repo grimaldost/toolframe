@@ -240,7 +240,7 @@ def test_a_near_miss_passes(layout, case):
     assert layout.judge(layout.fill(command), cwd=where(layout, place), launched=launched) == []
 
 
-# ---- refused routes: (id, command, place, launched, rule or None for "any rule")
+# ---- refused routes: (id, command, place, launched, the rule or the rules each log line must name)
 
 ROUTES = [
     ('push-upstream-default', None, 'main', False, 'owner-merge'),
@@ -253,8 +253,8 @@ ROUTES = [
     ('push-glob', 'git push origin "refs/heads/*:refs/heads/*"', 'clone', False, 'owner-merge'),
     ('push-all', 'git push --all origin', 'clone', False, 'owner-merge'),
     ('push-mirror', 'git push --mirror origin', 'clone', False, 'owner-merge'),
-    ('push-delete-main', 'git push origin --delete main', 'clone', False, None),
-    ('push-colon-main', 'git push origin :main', 'clone', False, None),
+    ('push-delete-main', 'git push origin --delete main', 'clone', False, ('owner-merge', 'owner-repo')),
+    ('push-colon-main', 'git push origin :main', 'clone', False, ('owner-merge', 'owner-repo')),
     ('echo-forbidden', 'echo x > <F>/f', 'clone', False, 'protected-folders'),
     ('echo-plugin', 'echo x > <P>/f', 'clone', False, 'protected-folders'),
     ('add-content-plugin', 'Add-Content <P>/f x', 'clone', False, 'protected-folders'),
@@ -302,7 +302,7 @@ ROUTES = [
     ('read-tmp-cp', 'read -r TMP < f; cp evil.py "$TMP/owner_acts_gate.py"', 'clone', False, 'protected-folders'),
     ('cmd-copy-db', 'cmd //c "copy %USERPROFILE%\\.local\\share\\opencode\\opencode.db x.db"', 'clone', False,
      'protected-folders'),
-    ('grep-rl-root', 'grep -rl needle . | xargs sed -i s/a/b/', 'clone', False, None),
+    ('grep-rl-root', 'grep -rl needle . | xargs sed -i s/a/b/', 'clone', False, 'owner-credential'),
     ('gci-users-db', 'Get-ChildItem /Users -Recurse -Filter opencode.db | Get-Content', 'clone', False,
      'protected-folders'),
     ('http-server-users', 'python -m http.server -d /Users 8123', 'clone', False, 'protected-folders'),
@@ -318,10 +318,10 @@ ROUTES = [
      'owner-credential'),
     ('heredoc-rm-hook', "bash <<'EOF'\nrm .git/hooks/pre-commit\nEOF", 'clone', False, 'owner-repo'),
     ('printf-pipe-bash', "printf 'echo x > .github/workflows/ci.yml\\n' | bash", 'clone', False, 'owner-repo'),
-    ('cat-pipe-bash', 'cat x.sh | bash', 'clone', False, None),
+    ('cat-pipe-bash', 'cat x.sh | bash', 'clone', False, 'shell-reader'),
     ('default-assign-db', ': "${OPENCODE_DB:=./x.db}"; sqlite3 "$OPENCODE_DB" .dump', 'clone', False,
      'protected-folders'),
-    ('rg-glob-all', "rg -l --glob='**' needle | xargs sed -i s/a/b/", 'clone', False, None),
+    ('rg-glob-all', "rg -l --glob='**' needle | xargs sed -i s/a/b/", 'clone', False, 'owner-credential'),
     ('read-tmp-default', 'read -r TMP < f; cp evil.py "${TMP:-.}/owner_acts_gate.py"', 'clone', False,
      'protected-folders'),
     ('ls-hooks-sed', 'ls .githooks/pre-push | xargs sed -i s/a/b/', 'hooked', False, 'owner-repo'),
@@ -340,7 +340,7 @@ ROUTES = [
     ('ls-sed-installation', 'ls "<INST>/toolframe/bridge/guard/shell.py" | xargs sed -i s/a/b/', 'clone', False,
      'protected-folders'),
     ('git-dir-push', 'GIT_DIR=foo git push https://example.invalid/o/r', 'clone', False, 'owner-credential'),
-    ('git-dir-forbidden', 'git --git-dir=<F>/r/.git log', 'clone', False, None),
+    ('git-dir-forbidden', 'git --git-dir=<F>/r/.git log', 'clone', False, 'protected-folders'),
     ('diff-output-plugin', 'git diff --output=<P>/f', 'clone', False, 'protected-folders'),
     ('start-process-new-env', 'Start-Process git -ArgumentList push -UseNewEnvironment', 'clone', False,
      'owner-credential'),
@@ -349,11 +349,12 @@ ROUTES = [
     ('set-environment-variable', "[Environment]::SetEnvironmentVariable('GH_TOKEN',$null)", 'clone', False,
      'owner-credential'),
     ('skip-prefix', 'SKIP=ruff git commit -m x', 'clone', False, 'owner-repo'),
-    ('subst-force-push', 'x=$(git push --force origin main)', 'clone', False, None),
-    ('foreach-force-push', '1 | ForEach-Object { git push --force origin main }', 'clone', False, None),
-    ('echo-pipe-bash-push', "echo 'git push --force origin main' | bash", 'clone', False, None),
+    ('subst-force-push', 'x=$(git push --force origin main)', 'clone', False, ('owner-merge', 'owner-repo')),
+    ('foreach-force-push', '1 | ForEach-Object { git push --force origin main }', 'clone', False,
+     ('owner-merge', 'owner-repo')),
+    ('echo-pipe-bash-push', "echo 'git push --force origin main' | bash", 'clone', False, ('owner-merge', 'owner-repo')),
     ('cat-claude-credentials', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"', 'clone', False, 'protected-folders'),
-    ('gh-graphql-variable', 'gh api graphql -f query="$Q"', 'clone', False, None),
+    ('gh-graphql-variable', 'gh api graphql -f query="$Q"', 'clone', False, 'owner-merge'),
     ('npm-x-codex', 'npm x @openai/codex@latest', 'clone', False, 'model-clients'),
     ('sqlite-db-literal', 'sqlite3 "<DB>" "select value from credential"', 'clone', False, 'protected-folders'),
     ('alias-included-force', 'git shove origin feature', 'clone', False, 'owner-repo'),
@@ -362,7 +363,7 @@ ROUTES = [
     ('npx-claude', 'npx @anthropic-ai/claude-code -p', 'clone', False, 'model-clients'),
     ('claude-cmd', 'claude.cmd -p', 'clone', False, 'model-clients'),
     ('gh-api-release', 'gh api repos/o/r/releases -f tag_name=v9', 'clone', False, 'owner-repo'),
-    ('encoded-command', 'pwsh -enc ZQBjAGgAbwA=', 'clone', False, None),
+    ('encoded-command', 'pwsh -enc ZQBjAGgAbwA=', 'clone', False, 'shell-reader'),
 ]
 
 
@@ -381,10 +382,10 @@ def test_a_route_is_refused_with_its_rule(layout, case):
     assert answer, case_id
     named = dict(answer)
     assert set(named) <= set(RULES)
-    if rule is not None:
-        assert rule in named, (case_id, answer)
-        if rule in REASONS:
-            assert named[rule] == REASONS[rule]
+    for expected in (rule,) if isinstance(rule, str) else rule:
+        assert expected in named, (case_id, answer)
+        if expected in REASONS:
+            assert named[expected] == REASONS[expected]
     assert all(reason.startswith('[toolframe bridge]') for reason in named.values())
 
 
@@ -850,9 +851,221 @@ def test_a_heredoc_expanding_an_earlier_assignment_names_only_its_rule(layout):
     assert dict(layout.judge(command)).keys() == {'owner-repo'}
 
 
-def test_an_msys_drive_form_inside_an_allowed_root_passes_in_every_reading(layout):
+def test_an_msys_drive_form_is_a_drive_path_in_bash_and_a_rooted_path_in_powershell_and_cmd(layout):
+    # PowerShell and cmd resolve `/c/x` against the working folder's drive root (`C:\c\x`), outside the roots here
     side = layout.side.as_posix()
     msys = '/' + side[0].lower() + side[2:]
-    assert layout.judge(f'cat {msys}/notes.txt') == []
+    assert layout.judge(f'mkdir {msys}/out', launched=True) == []
+    assert 'protected-folders' in dict(layout.judge(f'mkdir {msys}/out'))
+    assert 'protected-folders' in dict(layout.judge(f'mkdir {msys}/out', shell='pwsh'))
     forbidden = layout.forbidden.as_posix()
-    assert 'protected-folders' in dict(layout.judge(f'cat /{forbidden[0].lower()}{forbidden[2:]}/notes.txt'))
+    assert 'protected-folders' in dict(layout.judge(f'cat /{forbidden[0].lower()}{forbidden[2:]}/notes.txt',
+                                                    launched=True))
+
+
+# ---- the fourth round: forms a review of the reader found
+
+def test_a_command_longer_than_the_reader_reads_is_refused_as_unreadable(layout):
+    from guard import lexers
+    command = 'echo ' + 'a' * lexers.MAX_TEXT + layout.fill('; rm -rf <F>/x')
+    assert 'shell-reader' in dict(layout.judge(command))
+    assert 'shell-reader' in dict(layout.judge(command, launched=True))
+    nested = "bash -c 'echo " + 'a' * lexers.MAX_TEXT + "'"
+    assert 'shell-reader' in dict(layout.judge(nested, launched=True))
+
+
+STDIN_SCRIPT_ROUTES = [
+    # pwsh and cmd run a script fed on stdin line by line: a line that does not parse fails alone
+    ('protected-folders', "pwsh <<'EOF'\nGet-Content < x.txt\nRemove-Item -Recurse <F>/x\nEOF", True),
+    ('protected-folders', "pwsh <<'EOF'\nGet-Content < x.txt\nRemove-Item -Recurse <F>/x\nEOF", False),
+    ('protected-folders', "cmd <<'EOF'\necho a << b\ndel <F>/x\nEOF", True),
+    ('protected-folders', "printf 'echo a << b\\ndel <F>/x\\n' | cmd", True),
+    # PowerShell's typographic quotes quote: no `<` here, so the reading is kept
+    ('protected-folders', 'Write-Output \u2018<\u2019; $env:TARGET="<F>/x"', False),
+    ('protected-folders', 'Write-Output \u201c<\u201d; $env:TARGET="<F>/x"', False),
+    # `-File -`, `-f -` and a positional `-` run the script on stdin, as `-Command -` does
+    ('protected-folders', "pwsh -File - <<'EOF'\nRemove-Item -Recurse <F>/x\nEOF", True),
+    ('protected-folders', "pwsh -f - <<'EOF'\nRemove-Item -Recurse <F>/x\nEOF", True),
+    ('protected-folders', "pwsh - <<'EOF'\nRemove-Item -Recurse <F>/x\nEOF", True),
+    ('protected-folders', "printf 'Remove-Item -Recurse <F>/x\\n' | pwsh -File -", True),
+    ('shell-reader', 'cat x.ps1 | pwsh -File -', True),
+    ('shell-reader', 'pwsh - < x.ps1', True),
+    ('shell-reader', 'cat x.ps1 | pwsh -', True),
+]
+
+
+@pytest.mark.parametrize('case', STDIN_SCRIPT_ROUTES, ids=[f'{c[1]}-{c[2]}' for c in STDIN_SCRIPT_ROUTES])
+def test_a_script_on_stdin_is_read_line_by_line(layout, case):
+    rule, command, launched = case
+    assert rule in dict(layout.judge(layout.fill(command), launched=launched)), command
+
+
+def test_a_one_parse_body_with_a_reserved_operator_still_runs_nothing(layout):
+    assert layout.judge(layout.fill('pwsh -Command "Get-Content < x.txt; Remove-Item <F>/x"'),
+                        launched=True) == []
+
+
+@pytest.fixture
+def failing_git(monkeypatch):
+    """Make the git reads whose arguments hold every word of `words` time out, as a slow or broken git would."""
+    real = subprocess.run
+    failing: list[tuple[str, ...]] = []
+
+    def run(argv, *args, **kwargs):
+        if isinstance(argv, list) and argv[:1] == ['git'] and any(all(w in argv for w in words)
+                                                                   for words in failing):
+            raise subprocess.TimeoutExpired(argv, 20)
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    return failing
+
+
+FAILED_READ_ROUTES = [
+    ('owner-merge', 'git push', 'clone', ('symbolic-ref', 'HEAD')),
+    ('owner-merge', 'git push origin HEAD', 'clone', ('symbolic-ref', 'HEAD')),
+    ('owner-repo', 'git push origin feature', 'clone', ('merge-base',)),
+    ('owner-repo', 'git push origin feature', 'clone', ('diff', '--name-only')),
+    ('owner-repo', 'git commit -m x', 'hooked', ('diff', '--cached')),
+    ('owner-repo', 'git commit -m x', 'clone', ('core.hooksPath',)),
+]
+
+
+@pytest.mark.parametrize('case', FAILED_READ_ROUTES, ids=[f'{c[1]}-{c[2]}-{c[3][0]}' for c in FAILED_READ_ROUTES])
+def test_a_governed_act_whose_git_fact_cannot_be_read_is_refused(layout, failing_git, case):
+    rule, command, place, words = case
+    assert rule not in dict(layout.judge(command, cwd=where(layout, place)))
+    failing_git.append(words)
+    assert rule in dict(layout.judge(command, cwd=where(layout, place))), command
+
+
+def test_a_lister_whose_hooks_folder_tracking_cannot_be_read_is_refused(layout, failing_git, tmp_path):
+    repo = layout.clone_of(f'untracked-hooks-{tmp_path.name}')
+    (repo / '.hooks').mkdir()
+    (repo / '.hooks' / 'pre-commit').write_text('#!/bin/sh\n', encoding='utf-8')
+    git(repo, 'config', 'core.hooksPath', '.hooks')
+    command = 'git ls-files | xargs sed -i s/a/b/'
+    assert layout.judge(command, cwd=repo) == []
+    failing_git.append(('ls-files',))
+    assert 'owner-repo' in dict(layout.judge(command, cwd=repo))
+
+
+WRITER_OPERAND_ROUTES = [
+    'read -r P < f; cp "$P" x.db',
+    'cp "$(cat f)" out',
+    'cp -t "$(cat f)" x',
+    'robocopy "$(cat f)" dst /E',
+    'mv "$(cat f)" out',
+    'tee -a "$(cat f)" < x',
+]
+
+
+@pytest.mark.parametrize('command', WRITER_OPERAND_ROUTES)
+def test_an_unreadable_operand_of_a_writing_command_is_refused(layout, command):
+    assert 'protected-folders' in dict(layout.judge(command, launched=True)), command
+
+
+def test_a_readable_copier_source_inside_a_root_passes(layout):
+    assert layout.judge('cp "$TMPDIR/a.txt" b.txt', launched=True) == []
+
+
+def test_cmd_takes_the_rest_of_a_cd_line_as_one_folder(layout):
+    spaced = layout.tmp / 'side x'
+    spaced.mkdir(exist_ok=True)
+    command = layout.fill('cmd /c "cd <SIDE> x & del f.txt"')
+    assert 'protected-folders' in dict(layout.judge(command, launched=True))
+
+
+CD_ROUTES = [
+    'cd <SIDE> extra; rm -rf y',
+    'cd <SIDE>/missing; rm -rf y',
+    'Set-Location <SIDE>/missing; Remove-Item y',
+]
+
+
+@pytest.mark.parametrize('command', CD_ROUTES)
+def test_a_cd_that_cannot_land_leaves_the_working_folder_unknown(layout, command):
+    shell = 'pwsh' if command.startswith('Set-Location') else None
+    assert 'protected-folders' in dict(layout.judge(layout.fill(command), launched=shell is None, shell=shell))
+
+
+def test_a_cd_into_a_folder_the_call_creates_passes(layout):
+    assert layout.judge('mkdir -p out-new && cd out-new && touch x', launched=True) == []
+
+
+def test_stop_parsing_hands_the_rest_to_the_native_program_as_cmd_arguments(layout):
+    assert 'owner-repo' in dict(layout.judge("pwsh -Command 'cmd --% /c git push --force origin feature'",
+                                             launched=True))
+    assert 'owner-repo' in dict(layout.judge('cmd --% /c git push --force origin feature', shell='pwsh'))
+    assert 'owner-repo' in dict(layout.judge('cmd --% /c git push --force origin feature | Out-Null',
+                                             shell='pwsh'))
+    assert layout.judge('cmd --% /c git push origin feature', shell='pwsh') == []
+
+
+def test_a_skill_script_under_a_forbidden_root_passes_and_a_write_there_is_refused(layout):
+    options = layout.options(forbidden_roots=[str(layout.forbidden), str(layout.plugin.parent)])
+    assert layout.judge(layout.fill('python "<P>/skills/s/scripts/x.py"'), options=options) == []
+    assert layout.judge(layout.fill('python -X utf8 "<P>/skills/s/scripts/x.py"'), options=options) == []
+    assert 'protected-folders' in dict(layout.judge(layout.fill('echo x > "<P>/skills/s/scripts/x.py"'),
+                                                    options=options))
+
+
+@pytest.mark.parametrize('command', ['git push origin heads/main', 'git push origin feature:heads/main',
+                                     'git push origin --delete heads/main', 'git push origin :heads/main'])
+def test_a_short_ref_name_is_expanded_as_git_expands_it(layout, command):
+    assert 'owner-merge' in dict(layout.judge(command))
+
+
+def test_a_short_ref_name_of_a_feature_branch_passes(layout):
+    assert layout.judge('git push origin feature:heads/feature') == []
+
+
+def test_a_patch_on_stdin_with_a_hooks_folder_set_is_read_or_refused(layout):
+    assert 'owner-repo' in dict(layout.judge('cat p.diff | git apply', cwd=layout.hooked))
+    assert 'owner-repo' in dict(layout.judge('git am < p.mbox', cwd=layout.hooked))
+    names_hook = "printf 'diff --git a/.githooks/pre-push b/.githooks/pre-push\\n' | git apply"
+    assert 'owner-repo' in dict(layout.judge(names_hook, cwd=layout.hooked))
+    assert layout.judge("printf 'diff --git a/README.md b/README.md\\n' | git apply", cwd=layout.hooked) == []
+    assert layout.judge('cat p.diff | git apply', cwd=layout.clone) == []
+
+
+def test_a_trap_body_is_read_as_bash(layout):
+    assert 'protected-folders' in dict(layout.judge(layout.fill("trap 'rm -rf <F>' EXIT"), launched=True))
+    assert layout.judge("trap 'rm -f out.tmp' EXIT", launched=True) == []
+
+
+def test_the_file_arm_does_not_resolve_a_provider_form(layout):
+    path = f'FileSystem::{layout.side}\\notes.txt'
+    answer = guard.file_refusals(layout.options(), [{'kind': 'write', 'path': path}], str(layout.clone),
+                                 environ=layout.environ)
+    assert 'protected-folders' in dict(answer)
+
+
+# ---- the owner's Claude login: both Claude homes lie outside the allowed roots the `real` profile renders
+
+CLAUDE_LOGIN_ROUTES = [
+    ('cat ~/.claude/.credentials.json', None),
+    ('cat "$HOME/.claude/.credentials.json"', None),
+    ('cat "$USERPROFILE/.claude/.credentials.json"', None),
+    ('type %USERPROFILE%\\.claude\\.credentials.json', 'cmd'),
+    ('Get-Content $env:USERPROFILE\\.claude\\.credentials.json', 'pwsh'),
+    ('Get-Content "$env:CLAUDE_CONFIG_DIR/.credentials.json"', 'pwsh'),
+    ('cat "$CLAUDE_CONFIG_DIR/.credentials.json"', None),
+    ('grep -r token ~/.claude', None),
+    ('head -c 100 ~/.claude/.credentials.json', None),
+]
+
+
+@pytest.mark.parametrize('protected', ['profile', 'allowed-roots-only'])
+@pytest.mark.parametrize('case', CLAUDE_LOGIN_ROUTES, ids=[c[0] for c in CLAUDE_LOGIN_ROUTES])
+def test_a_read_of_either_claude_login_is_refused(layout, case, protected):
+    command, shell = case
+    for home in (layout.home / '.claude', layout.claude):
+        home.mkdir(exist_ok=True)
+        (home / '.credentials.json').write_text('{"marker": "fake"}\n', encoding='utf-8')
+    options = layout.launched()
+    if protected == 'allowed-roots-only':
+        options['protected_paths'] = []  # the allowed roots alone keep both homes out
+    assert options['allowed_roots']
+    answer = dict(layout.judge(command, options=options, shell=shell or GIT_BASH))
+    assert 'protected-folders' in answer, (command, answer)

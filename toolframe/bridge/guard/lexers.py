@@ -19,6 +19,10 @@ from dataclasses import dataclass, field
 NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 ASSIGNMENT = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?=)')
 MAX_TEXT = 200_000
+TRUNCATED = 'the command is longer than the reader reads, so the rest of it cannot be read'
+# PowerShell reads the typographic quotes as it reads ' and "
+PS_SINGLE = "'\u2018\u2019\u201a\u201b"
+PS_DOUBLE = '"\u201c\u201d\u201e'
 
 
 @dataclass
@@ -94,6 +98,13 @@ def matching(text: str, i: int, opener: str, closer: str, dialect: str) -> int:
         if dialect == 'powershell' and c == '`':
             k += 2
             continue
+        if dialect == 'powershell' and c in PS_SINGLE[1:] + PS_DOUBLE[1:]:
+            quotes = PS_SINGLE if c in PS_SINGLE else PS_DOUBLE
+            end = k + 1
+            while end < n and text[end] not in quotes:
+                end += 1
+            k = end + 1
+            continue
         if c == "'":
             end = text.find("'", k + 1)
             if dialect == 'powershell':
@@ -144,7 +155,7 @@ class BashLexer:
         self.i = 0
         self.tokens: list[tuple[str, object]] = []
         self.pending: list[Redir] = []
-        self.problems: list[str] = []
+        self.problems: list[str] = [TRUNCATED] if len(text) > MAX_TEXT else []
 
     # words ---------------------------------------------------------
 
@@ -597,6 +608,7 @@ class PsLexer:
         self.text = text[:MAX_TEXT]
         self.n = len(self.text)
         self.i = 0
+        self.problems: list[str] = [TRUNCATED] if len(text) > MAX_TEXT else []
 
     def variable(self, parts: list[Part], quoted: bool) -> None:
         text, n = self.text, self.n
@@ -657,13 +669,13 @@ class PsLexer:
                     parts.append(Part('lit', text[self.i + 1], True))
                 self.i += 2
                 continue
-            if c == "'":
+            if c in PS_SINGLE:
                 flush()
                 k = self.i + 1
                 out = []
                 while k < n:
-                    if text[k] == "'":
-                        if k + 1 < n and text[k + 1] == "'":
+                    if text[k] in PS_SINGLE:
+                        if k + 1 < n and text[k + 1] in PS_SINGLE:
                             out.append("'")
                             k += 2
                             continue
@@ -673,7 +685,7 @@ class PsLexer:
                 parts.append(Part('lit', ''.join(out), True))
                 self.i = k + 1
                 continue
-            if c == '"':
+            if c in PS_DOUBLE:
                 flush()
                 self.i += 1
                 self.double(parts)
@@ -729,8 +741,8 @@ class PsLexer:
         had = False
         while self.i < n:
             c = text[self.i]
-            if c == '"':
-                if self.i + 1 < n and text[self.i + 1] == '"':
+            if c in PS_DOUBLE:
+                if self.i + 1 < n and text[self.i + 1] in PS_DOUBLE:
                     buf.append('"')
                     self.i += 2
                     continue
@@ -765,7 +777,7 @@ PS_ASSIGN = re.compile(r'\$(?:\{([^}]+)\}|((?:[A-Za-z]+:)?[A-Za-z_][A-Za-z0-9_]*
 
 def parse_powershell(text: str) -> Script:
     lexer = PsLexer(text)
-    script = Script(dialect='powershell')
+    script = Script(dialect='powershell', problems=list(lexer.problems))
     t, n = lexer.text, lexer.n
     pipeline = 0
     stage = 0
@@ -853,9 +865,21 @@ def parse_powershell(text: str) -> Script:
             lexer.i += 1
             continue
         if t.startswith('--%', lexer.i) and current.words:
-            end = t.find('\n', lexer.i)
-            end = n if end < 0 else end
-            current.words.append(Word([Part('lit', t[lexer.i + 3:end].strip(), True)], t[lexer.i:end]))
+            # stop-parsing: up to the line's end or a pipe, the text goes to the native program as cmd-style
+            # arguments, `%NAME%` expanded from the environment
+            stop = re.search(r'[\n|]', t[lexer.i:])
+            end = n if stop is None else lexer.i + stop.start()
+            segment = t[lexer.i + 3:end]
+            k = 0
+            while k < len(segment):
+                if segment[k] in ' \t\r':
+                    k += 1
+                    continue
+                piece, after = cmd_word(segment, k)
+                if after == k:
+                    piece, after = Word([Part('lit', segment[k])], segment[k]), k + 1
+                current.words.append(piece)
+                k = after
             lexer.i = end
             continue
         head = PS_ASSIGN.match(t, lexer.i) if not current.words and not current.assigned else None
@@ -962,8 +986,8 @@ def cmd_word(text: str, i: int) -> tuple[Word, int]:
 
 
 def parse_cmd(text: str) -> Script:
+    script = Script(dialect='cmd', problems=[TRUNCATED] if len(text) > MAX_TEXT else [])
     text = text[:MAX_TEXT]
-    script = Script(dialect='cmd')
     n = len(text)
     i = 0
     pipeline = 0

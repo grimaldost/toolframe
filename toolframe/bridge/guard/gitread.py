@@ -221,14 +221,35 @@ def repo_folder(cwd: str | None, dir_value: str | None) -> str | None:
     return ntpath.normpath(ntpath.join(cwd, dir_value))
 
 
+class Unread(str):
+    """The answer of a git read that failed or timed out: distinct from "not set", so a rule that needs the fact
+    refuses the act."""
+
+    def __bool__(self) -> bool:
+        return True
+
+
+UNREAD = Unread('')
+# git's words for a folder that holds no repository or no work tree: "not there", not a failure
+NO_REPOSITORY = ('not a git repository', 'must be run in a work tree')
+
+
+def unread(value) -> bool:
+    return value is UNREAD
+
+
 class Repos:
-    """The local facts of the repositories a call names, read through git and cached."""
+    """The local facts of the repositories a call names, read through git and cached. A read that fails or times out
+    answers `UNREAD`; an exit code a command gives for "not there" (`absent`) answers None."""
 
     def __init__(self, environ: dict) -> None:
         self.environ = dict(environ)
+        # git's messages in English, so its "not a git repository" reads as such whatever the owner's locale
+        self.environ.pop('LC_ALL', None)
+        self.environ.update(LC_MESSAGES='C', LANGUAGE='C')
         self.cache: dict = {}
 
-    def git(self, folder: str, *args: str, configs: tuple = ()) -> str | None:
+    def git(self, folder: str, *args: str, configs: tuple = (), absent: tuple = ()) -> str | None:
         key = (folder, configs, args)
         if key in self.cache:
             return self.cache[key]
@@ -239,9 +260,15 @@ class Repos:
         try:
             done = subprocess.run(argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
                                   env=self.environ, timeout=20, stdin=subprocess.DEVNULL)
-            answer = done.stdout if done.returncode == 0 else None
+            if done.returncode == 0:
+                answer: str | None = done.stdout
+            elif done.returncode in absent or done.returncode == 128 and any(
+                    text in (done.stderr or '') for text in NO_REPOSITORY):
+                answer = None
+            else:
+                answer = UNREAD
         except (OSError, subprocess.SubprocessError):
-            answer = None
+            answer = UNREAD
         self.cache[key] = answer
         return answer
 
@@ -252,6 +279,8 @@ class Repos:
         if not self.exists(folder):
             return None
         out = self.git(folder, 'rev-parse', '--show-toplevel')
+        if unread(out):
+            return UNREAD
         return out.strip().replace('/', '\\') if out else None
 
     def config(self, folder: str | None, configs: tuple = ()) -> dict[str, list[str]]:
@@ -259,6 +288,8 @@ class Repos:
             return {}
         out = self.git(folder, 'config', '--list', '-z', configs=configs)
         found: dict[str, list[str]] = {}
+        if unread(out):
+            return UNREAD  # type: ignore[return-value]
         if out is None:
             return found
         for item in out.split('\0'):
@@ -269,7 +300,10 @@ class Repos:
         return found
 
     def get(self, folder, key: str, configs: tuple = ()) -> str | None:
-        values = self.config(folder, configs).get(key.lower())
+        found = self.config(folder, configs)
+        if unread(found):
+            return UNREAD
+        values = found.get(key.lower())
         return values[-1] if values else None
 
     def local_hooks_path(self, folder: str | None) -> str | None:
@@ -277,7 +311,11 @@ class Repos:
         top = self.top(folder)
         if top is None:
             return None
-        out = self.git(top, 'config', '--local', '--get', 'core.hooksPath')
+        if unread(top):
+            return UNREAD
+        out = self.git(top, 'config', '--local', '--get', 'core.hooksPath', absent=(1,))
+        if unread(out):
+            return UNREAD
         if not out or not out.strip():
             return None
         value = out.strip()
@@ -286,7 +324,12 @@ class Repos:
         return ntpath.normpath(ntpath.join(top, value))
 
     def branch(self, folder) -> str | None:
-        out = self.git(folder, 'symbolic-ref', '--quiet', '--short', 'HEAD') if self.exists(folder) else None
+        """The checked-out branch; None when HEAD is detached or the folder holds no repository."""
+        if not self.exists(folder):
+            return None
+        out = self.git(folder, 'symbolic-ref', '--quiet', '--short', 'HEAD', absent=(1,))
+        if unread(out):
+            return UNREAD
         return out.strip() if out else None
 
     def remotes(self, folder) -> list[str]:
@@ -298,8 +341,8 @@ class Repos:
         found: set[str] = set()
         names = [remote] if remote else (self.remotes(folder) or ['origin'])
         for name in names:
-            out = self.git(folder, 'symbolic-ref', '--quiet', f'refs/remotes/{name}/HEAD') if self.exists(folder) \
-                else None
+            out = self.git(folder, 'symbolic-ref', '--quiet', f'refs/remotes/{name}/HEAD', absent=(1,)) \
+                if self.exists(folder) else None
             target = out.strip() if out else ''
             prefix = f'refs/remotes/{name}/'
             if target.startswith(prefix):
@@ -309,47 +352,66 @@ class Repos:
         return found or {'main', 'master'}
 
     def rev(self, folder, name: str) -> str | None:
-        out = self.git(folder, 'rev-parse', '--verify', '--quiet', name + '^{commit}') if self.exists(folder) \
-            else None
+        if not self.exists(folder):
+            return None
+        out = self.git(folder, 'rev-parse', '--verify', '--quiet', name + '^{commit}', absent=(1,))
+        if unread(out):
+            return UNREAD
         return out.strip() if out else None
 
     def is_tag(self, folder, name: str) -> bool:
+        """Whether the name is a local tag; true too when that cannot be read."""
         if not self.exists(folder):
             return False
-        out = self.git(folder, 'show-ref', '--verify', '--quiet', f'refs/tags/{name}')
+        out = self.git(folder, 'show-ref', '--verify', '--quiet', f'refs/tags/{name}', absent=(1,))
         return out is not None
 
     def changed(self, folder, commit: str, remote: str, dst: str, defaults: set[str]) -> list[str] | None:
         """The files changed between the pushed commit and its remote-tracking ref, else its merge base with the
         default branch."""
         head = self.rev(folder, commit)
-        if head is None:
-            return None
+        if head is None or unread(head):
+            return head
         base = self.rev(folder, f'refs/remotes/{remote}/{dst}')
+        if unread(base):
+            return UNREAD
         if base is None:
             for name in sorted(defaults):
                 tracking = self.rev(folder, f'refs/remotes/{remote}/{name}')
+                if unread(tracking):
+                    return UNREAD
                 if tracking:
-                    out = self.git(folder, 'merge-base', head, tracking)
+                    out = self.git(folder, 'merge-base', head, tracking, absent=(1,))
+                    if unread(out):
+                        return UNREAD
                     base = out.strip() if out else None
                     if base:
                         break
         if base is None:
             out = self.git(folder, 'ls-tree', '-r', '--name-only', head)
-            return out.splitlines() if out is not None else None
+            return UNREAD if out is None or unread(out) else out.splitlines()
         out = self.git(folder, 'diff', '--name-only', base, head)
-        return out.splitlines() if out is not None else None
+        return UNREAD if out is None or unread(out) else out.splitlines()
 
     def tracks(self, top: str, folder: str) -> bool:
-        """Whether the repository at `top` tracks any file under `folder`."""
+        """Whether the repository at `top` tracks any file under `folder`; true too when that cannot be read."""
         out = self.git(top, 'ls-files', '--', folder) if self.exists(top) else None
+        if unread(out):
+            return True
         return bool(out and out.strip())
 
     def staged(self, folder, everything: bool = False) -> list[str]:
-        out = self.git(folder, 'diff', '--cached', '--name-only') if self.exists(folder) else None
+        """The files a commit would take; `UNREAD` when git cannot say."""
+        if not self.exists(folder):
+            return []
+        out = self.git(folder, 'diff', '--cached', '--name-only')
+        if unread(out):
+            return UNREAD  # type: ignore[return-value]
         files = out.splitlines() if out else []
         if everything:
             more = self.git(folder, 'diff', '--name-only')
+            if unread(more):
+                return UNREAD  # type: ignore[return-value]
             files += more.splitlines() if more else []
         return files
 

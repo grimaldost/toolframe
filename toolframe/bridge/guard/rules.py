@@ -5,7 +5,8 @@ Each rule answers whether an invocation is one of the acts it refuses. A call is
 invocation in any reading; the answer names every rule that refused, each with its own text. What the reader could
 not read is refused on the deny side, under the rule whose act it could be, or as `shell-reader` when no rule's act
 can be told apart (an unreadable script fed to a shell, an encoded PowerShell command, a program word that cannot be
-read, wrappers nested too deeply, or a real session whose dialect is unknown).
+read, wrappers nested too deeply, a text longer than the reader reads, or a real session whose dialect is
+unknown).
 
 Standard library only; loaded by the runner as part of the `guard` package.
 """
@@ -20,11 +21,14 @@ import re
 import paths
 
 from . import gitread
+from .gitread import unread
 from .shell import (
+    CD_NAMES,
     NON_PATHS,
     PS_SHELLS,
     Arg,
     Inv,
+    cd_operands,
     is_cmdlet,
     msys_convert,
     program_name,
@@ -433,12 +437,19 @@ class Judge:
         repos = self.ctx.repos
         top = repos.top(folder)
         hooks = repos.local_hooks_path(folder)
+        if unread(top) or unread(hooks):
+            self.refuse('owner-repo')
+            return
         if not top or not hooks:
             return
         rel = relative(hooks, top)
         if rel is None:
             return
-        for name in repos.staged(top, everything):
+        staged = repos.staged(top, everything)
+        if unread(staged):
+            self.refuse('owner-repo')
+            return
+        for name in staged:
             if under_rel(name, rel):
                 self.refuse('owner-repo')
                 return
@@ -450,13 +461,24 @@ class Judge:
         if sub == 'update-index' and not names & {'--cacheinfo', '--index-info'}:
             return
         hooks = self.ctx.repos.local_hooks_path(folder)
+        if unread(hooks):
+            self.refuse('owner-repo')
+            return
         if not hooks or inv.cwd is None:
             return
         hooks_c = self.ctx.canon(hooks, inv.cwd)['path']
         if not hooks_c:
             return
         top = self.ctx.repos.top(folder)
+        if unread(top):
+            self.refuse('owner-repo')
+            return
         operands = list(operands)
+        if sub in ('apply', 'am') and (not operands or '-' in operands) and inv.stdin is not None:
+            # the patch comes on stdin: judged by its text when it can be read, else refused
+            operands = [v for v in operands if v != '-']
+            if inv.stdin_text is None or self.patch_text_names(inv.stdin_text, hooks, top):
+                self.refuse('owner-repo')
         if sub == 'update-index' and '--index-info' in names and inv.stdin is not None:
             # the index lines on stdin each end in a tab and the path they stage
             if inv.stdin_text is None:
@@ -488,6 +510,11 @@ class Judge:
                 text = handle.read(2_000_000)
         except OSError:
             return True
+        return self.patch_text_names(text, hooks, top)
+
+    def patch_text_names(self, text: str, hooks: str, top: str | None) -> bool:
+        """Whether a patch's file headers name a path under the hooks folder."""
+        text = text.replace('\\n', '\n')
         rel = relative(hooks, top) if top else None
         if rel is None:
             return False
@@ -526,8 +553,15 @@ class Judge:
                 self.refuse('owner-repo')
                 refspecs[k + 1] = f'refs/tags/{refspecs[k + 1]}' if refspecs[k + 1] else None
         refspecs = [r for r in refspecs if r != 'tag']
+        if unread(repos.config(folder, configs)):
+            # the push configuration cannot be read, so where the push lands cannot be told
+            self.refuse('owner-merge')
+            return
         remotes = repos.remotes(folder)
         current = repos.branch(folder)
+        current_unread = unread(current)
+        if current_unread:
+            current = None
         remote = None
         if repo_arg is None:
             remote = repos.get(folder, f'branch.{current}.pushremote', configs) or repos.get(
@@ -544,6 +578,9 @@ class Judge:
             configured = repos.config(folder, configs).get(f'remote.{remote}.push') if remote else None
             if configured:
                 refspecs = list(configured)
+            elif current_unread:
+                self.refuse('owner-merge')  # the branch a refspec-less push sends cannot be read
+                return
             else:
                 mode = (repos.get(folder, 'push.default', configs) or 'simple').lower()
                 dsts = []
@@ -568,7 +605,7 @@ class Judge:
                 self.refuse('owner-repo')
                 text = text[1:]
             if deleting:
-                dst = re.sub(r'^refs/heads/', '', text)
+                dst = branch_name(text)
                 if dst in defaults or '*' in dst:
                     self.refuse('owner-merge')
                 continue
@@ -578,28 +615,32 @@ class Judge:
                 src, dst = text, None
             if src == '':
                 self.refuse('owner-repo')
-                d = re.sub(r'^refs/heads/', '', dst or '')
+                d = branch_name(dst or '')
                 if d in defaults or '*' in d or d in ('HEAD', '@'):
                     self.refuse('owner-merge')
                 continue
-            if src.startswith('refs/tags/') or (dst is None and repos.is_tag(folder, src)):
+            full_src = full_ref(src)
+            if full_src.startswith('refs/tags/') or (dst is None and repos.is_tag(folder, src)):
                 self.refuse('owner-repo')
                 continue
             if dst is None:
                 if src in ('HEAD', '@'):
+                    if current_unread:
+                        self.refuse('owner-merge')
+                        continue
                     dst = current
                     if dst is None:
                         continue
-                elif src.startswith('refs/heads/'):
-                    dst = src[len('refs/heads/'):]
-                elif src.startswith('refs/remotes/'):
-                    dst = src.split('/', 3)[-1]
+                elif full_src.startswith('refs/heads/'):
+                    dst = full_src[len('refs/heads/'):]
+                elif full_src.startswith('refs/remotes/'):
+                    dst = full_src.split('/', 3)[-1]
                 else:
                     dst = src
-            if dst.startswith('refs/tags/'):
+            if full_ref(dst).startswith('refs/tags/'):
                 self.refuse('owner-repo')
                 continue
-            dst = re.sub(r'^refs/heads/', '', dst)
+            dst = branch_name(dst)
             if dst in ('HEAD', '@') or '*' in dst or dst in defaults:
                 self.refuse('owner-merge')
             commit = current if src in ('HEAD', '@') else src
@@ -609,10 +650,16 @@ class Judge:
     def push_files(self, folder, commit, remote, dst, defaults) -> None:
         repos = self.ctx.repos
         files = repos.changed(folder, commit, remote, dst, defaults)
+        if unread(files):
+            self.refuse('owner-repo')  # what the push changes cannot be read, a workflow among it perhaps
+            return
         if not files:
             return
         top = repos.top(folder)
         hooks = repos.local_hooks_path(folder)
+        if unread(top) or unread(hooks):
+            self.refuse('owner-repo')
+            return
         rel_hooks = relative(hooks, top) if hooks and top else None
         for name in files:
             low = name.replace('\\', '/').lower()
@@ -897,8 +944,13 @@ class Judge:
             return
         cmdlet_elsewhere = inv.dialect != 'powershell' and inv.name is not None and is_cmdlet(inv.name) and \
             '-' in inv.name
-        if arg.unset_led and (writes or role in ('read', 'redirect-read')) and not cmdlet_elsewhere:
+        writer = inv.name in WRITERS and not cmdlet_elsewhere
+        if arg.unset_led and (writes or writer or role in ('read', 'redirect-read')) and not cmdlet_elsewhere:
             # led by a variable nothing sets, the path cannot be read
+            self.refuse('protected-folders')
+            return
+        if arg.value is None and writer:
+            # any operand or option value of a writing command (a copier's source, `cp -t`'s folder) must be read
             self.refuse('protected-folders')
             return
         if arg.value is None:
@@ -926,11 +978,13 @@ class Judge:
             if ctx.under_forbidden(path) or ctx.under_protected(path):
                 self.refuse('protected-folders')
             return
-        if ctx.under_forbidden(path):
-            self.refuse('protected-folders')
-            return
+        # the exception under the plugin roots and the installation stands over the forbidden roots, the protected
+        # paths and the allowed roots alike; a write there is never excepted
         if role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(path) and qualifies(inv, role, path,
                                                                                                ctx):
+            return
+        if ctx.under_forbidden(path):
+            self.refuse('protected-folders')
             return
         if ctx.under_protected(path):
             self.refuse('protected-folders')
@@ -951,7 +1005,7 @@ class Judge:
             if ('.git', 'hooks') in zip(segs, segs[1:]):
                 self.refuse('owner-repo')
             hooks = self.ctx.hooks_folder_of(path)
-            if hooks and inside(path, hooks):
+            if unread(hooks) or hooks and inside(path, hooks):
                 self.refuse('owner-repo')
             if ('.git', 'packed-refs') in zip(segs, segs[1:]) or any(
                     segs[i:i + 3] == ['.git', 'refs', 'remotes'] for i in range(len(segs))):
@@ -1019,6 +1073,9 @@ class Judge:
             return
         folder = ntpath.normpath(ntpath.join(producer.cwd, operand))
         top = ctx.repos.top(folder if os.path.isdir(folder) else ntpath.dirname(folder))
+        if unread(top):
+            self.refuse('protected-folders')
+            return
         if top is None:
             return
         canon_op = ctx.canon(folder, producer.cwd)['path']
@@ -1029,6 +1086,9 @@ class Judge:
         if inside(git_folder, canon_op) and not excludes.get('.git'):
             self.path(inv, Arg(git_folder + '\\config', git_folder + '\\config'), 'write', False)
         hooks = ctx.repos.local_hooks_path(top)
+        if unread(hooks):
+            self.refuse('owner-repo')
+            return
         if hooks:
             canon_hooks = ctx.canon(hooks, producer.cwd)['path']
             name = ntpath.basename(hooks).lower()
@@ -1060,6 +1120,22 @@ def relative(path: str | None, top: str | None) -> str | None:
     if a.startswith(b.rstrip('\\') + '\\'):
         return a[len(b.rstrip('\\')) + 1:].replace('\\', '/')
     return None
+
+
+def full_ref(name: str) -> str:
+    """A ref name as git's matching reads `refs/%s` first: `heads/main` is `refs/heads/main`, `tags/v1` is
+    `refs/tags/v1`; a bare name stays as written."""
+    if name.startswith('refs/'):
+        return name
+    if name.startswith(('heads/', 'tags/', 'remotes/')):
+        return 'refs/' + name
+    return name
+
+
+def branch_name(name: str) -> str:
+    """The branch a push destination names: `refs/heads/main` and `heads/main` are `main`."""
+    full = full_ref(name)
+    return full[len('refs/heads/'):] if full.startswith('refs/heads/') else full
 
 
 def under_rel(name: str, rel: str) -> bool:
@@ -1454,6 +1530,15 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
     if inv.dialect == 'cmd' and inv.program.raw.startswith('$'):
         return found  # cmd finds no program by a PowerShell variable's name, so nothing receives the arguments
     cmdlet = ps and is_cmdlet(name)
+    if name in CD_NAMES:
+        operands = cd_operands(args, inv.dialect)
+        if inv.dialect == 'cmd' and len(cd_operands(args, 'bash')) > 1 and operands[0].value is not None:
+            # cmd takes the rest of the line as the folder (`cd C:\\x; ls` names `x; ls`); one that is not there is
+            # never entered, since the `cd` fails and stays put
+            folder = ctx.folder_of(operands[0].value, inv.cwd, inv.reading, 'cmd', inv.drives)
+            if folder and not os.path.isdir(folder):
+                return found
+        return found + ([(operands[0], 'cd', cmdlet)] if operands else [])
     values = [a.value for a in args]
     roles = operand_roles(inv, name, values)
     skip: set[int] = set()
