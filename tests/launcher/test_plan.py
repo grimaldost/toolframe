@@ -35,7 +35,8 @@ class Scratch:
         self.program_data = tmp_path / 'programdata'
         self.program_data.mkdir()
         self.environ = {**git_env(tmp_path), 'USERPROFILE': str(self.profile), 'HOME': str(self.profile),
-                        'APPDATA': str(self.profile / 'AppData' / 'Roaming'), 'PROGRAMDATA': str(self.program_data),
+                        'APPDATA': str(self.profile / 'AppData' / 'Roaming'),
+                        'LOCALAPPDATA': str(self.profile / 'AppData' / 'Local'), 'PROGRAMDATA': str(self.program_data),
                         'TOOLFRAME_OPENCODE_BIN': 'C:/Users/me/opencode.exe'}
         self.environ.pop('CLAUDE_CONFIG_DIR', None)
         self.environ.pop('PYTHONPYCACHEPREFIX', None)
@@ -236,7 +237,8 @@ def test_a_protected_path_inside_a_root_is_refused_naming_it(s, field):
     inside.parent.mkdir(exist_ok=True)
     inside.write_text('x', encoding='utf-8')
     if field == 'key_file':
-        path = s.real_policy(relay={'upstream': 'https://provider.example.invalid/api', 'key_file': str(inside)})
+        path = s.real_policy(relay={'upstream': 'https://provider.example.invalid/api', 'key_file': str(inside),
+                                        'prices': {'stub-model': {'input_usd_per_mtok': 1.0, 'output_usd_per_mtok': 2.0}}})
     elif field == 'token_file':
         path = s.real_policy(credential='token', token_file=str(inside), hosts=['127.0.0.1'])
     else:
@@ -277,7 +279,8 @@ def test_the_feedback_targets_file_is_named_in_the_session_and_unset_when_absent
 
 @pytest.mark.parametrize('mode', ['token', 'owner'])
 def test_token_and_owner_with_a_host_that_is_not_loopback_are_refused(s, mode):
-    extra = {'token_file': str(s.tmp / 'token.txt')} if mode == 'token' else {'git_global_config': str(s.tmp / 'g')}
+    extra = ({'token_file': str(s.tmp / 'token.txt')} if mode == 'token'
+             else {'git_global_config': str(s.tmp / 'g'), 'git_system_config': str(s.tmp / 'g')})
     (s.tmp / 'token.txt').write_text('scratch-token', encoding='utf-8')
     (s.tmp / 'g').write_text('', encoding='utf-8')
     with pytest.raises(Refused, match='not a loopback host'):
@@ -360,7 +363,7 @@ def test_a_secret_name_in_the_session_environment_is_refused_and_the_markers_are
 @pytest.fixture
 def rules(s):
     (s.profile / '.claude').mkdir()
-    found = s.plan(s.real_policy(owner_secrets=[str(s.tmp / 'daily' / 'secret-notes')]), home=s.tmp / 'realhome',
+    found = s.plan(s.real_policy(owner_secrets=[str(s.tmp / 'elsewhere' / 'secret-notes')]), home=s.tmp / 'realhome',
                    workdir=s.tmp / 'daily')
     return found, found.config['permissions']
 
@@ -395,7 +398,7 @@ def test_writes_under_forbidden_roots_protected_paths_and_the_adapter_s_folders_
 def test_reads_under_forbidden_roots_and_owner_secrets_are_denied(rules, s, tool):
     found, permissions = rules
     for path in (s.tmp / 'documents' / 'notes.md', s.profile / '.ssh' / 'id_ed25519', s.profile / '.claude' / 'x',
-                 s.profile / '.git-credentials', s.tmp / 'daily' / 'secret-notes' / 'a', found.home.db,
+                 s.profile / '.git-credentials', s.tmp / 'elsewhere' / 'secret-notes' / 'a', found.home.db,
                  s.tmp / 'daily' / 'app' / '.env'):
         assert effect(permissions, tool, path) == 'deny', (tool, path)
 
@@ -445,19 +448,94 @@ def test_the_policy_statements_carry_no_path_rule(rules):
             assert item['resource'] in {f'{t}:*' for t in render.SWITCHED_OFF}, item
 
 
-def test_a_secret_inside_the_session_folder_is_denied_by_its_relative_form(s):
-    (s.profile / '.claude').mkdir()
+def test_a_path_inside_the_session_folder_is_rendered_in_its_relative_form(s):
     work = s.tmp / 'daily'
-    found = s.plan(s.real_policy(owner_secrets=[str(work / 'secret-notes')]), home=s.tmp / 'realhome', workdir=work)
-    for tool in render.READ_TOOLS:
-        assert effect(found.config['permissions'], tool, 'secret-notes/a.txt') == 'deny', tool
-        assert effect(found.config['permissions'], tool, 'secret-notes') == 'deny', tool
-    assert effect(found.config['permissions'], 'read', 'notes/a.txt') != 'deny'
+    forms = render.relative_forms(work / 'secret-notes', [work])
+    assert forms == ['secret-notes', 'secret-notes/*']
+    rules = [render.statement('read', p, 'deny') for p in render.under(work / 'secret-notes') + forms]
+    assert effect(rules, 'read', 'secret-notes/a.txt') == 'deny' and effect(rules, 'read', 'secret-notes') == 'deny'
+    assert effect(rules, 'read', 'notes/a.txt') is None
+    assert render.relative_forms(s.tmp / 'elsewhere', [work]) == []
 
 
-def test_the_claude_home_is_reachable_as_an_external_folder_and_never_writable(rules, s):
+def test_the_claude_home_is_reachable_only_for_the_two_registries(rules, s):
     _, permissions = rules
-    assert effect(permissions, 'external_directory', s.profile / '.claude' / '*') == 'allow'
-    assert effect(permissions, 'edit', s.profile / '.claude' / 'settings.json') == 'deny'
+    claude = s.profile / '.claude'
+    for name in render.CLAUDE_FILES:
+        assert effect(permissions, 'external_directory', claude / name) == 'allow'
+    assert effect(permissions, 'external_directory', claude / 'settings.json') == 'deny'
+    assert effect(permissions, 'external_directory', claude / '*') == 'deny'
+    assert effect(permissions, 'external_directory', claude / 'projects' / 'x') == 'deny'
+    assert effect(permissions, 'edit', claude / 'settings.json') == 'deny'
     assert effect(permissions, 'edit', s.profile / '.claude' / 'feedback-targets.toml') == 'deny'
     assert effect(permissions, 'read', s.profile / '.claude' / 'settings.json') == 'deny'
+
+
+@pytest.mark.parametrize('tool', ['grep', 'glob', 'list'])
+def test_grep_glob_and_list_under_the_claude_home_are_denied(rules, s, tool):
+    _, permissions = rules
+    assert effect(permissions, tool, s.profile / '.claude' / 'x') == 'deny'
+    assert effect(permissions, 'external_directory', s.profile / '.claude' / 'x') == 'deny'
+
+
+# ---- review round: credentials, profile folders, layout
+
+
+def helpers_of(env: dict, cwd: Path) -> list[str]:
+    done = subprocess.run(['git', 'config', '--get-all', 'credential.helper'], cwd=str(cwd), env=env,
+                          capture_output=True, text=True, timeout=30)
+    return [line for line in done.stdout.splitlines()]
+
+
+def test_an_owner_policy_without_git_system_config_is_refused_by_the_plan(s):
+    (s.tmp / 'g').write_text('', encoding='utf-8')
+    with pytest.raises(Refused, match='git_system_config'):
+        s.plan(s.real_policy(credential='owner', git_global_config=str(s.tmp / 'g'), hosts=['127.0.0.1']),
+               home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+
+
+def test_owner_mode_clears_helpers_read_before_the_owner_s_global_file(s):
+    (s.tmp / 'g').write_text('[credential]\n\thelper = owner-global-helper\n', encoding='utf-8')
+    (s.tmp / 'system').write_text('[credential]\n\thelper = fakemanager\n', encoding='utf-8')
+    env = s.plan(s.real_policy(credential='owner', git_global_config=str(s.tmp / 'g'),
+                               git_system_config=str(s.tmp / 'system'), hosts=['127.0.0.1']),
+                 home=s.tmp / 'realhome', workdir=s.tmp / 'daily').env
+    assert env['GCM_INTERACTIVE'] == 'never'
+    found = helpers_of(env, s.tmp / 'daily')
+    last_reset = len(found) - 1 - found[::-1].index('')
+    assert found.index('fakemanager') < last_reset
+    assert found[last_reset + 1:] == ['owner-global-helper']
+
+
+def test_the_test_profile_closes_credential_helpers_in_its_global_file(s):
+    found = s.plan(s.test_policy())
+    assert found.env['GCM_INTERACTIVE'] == 'never'
+    assert '[credential]' in found.home.git.joinpath('config').read_text(encoding='utf-8')
+    assert not any(k.startswith('GIT_CONFIG_COUNT') for k in found.env)
+    assert helpers_of(found.env, s.work) == ['']
+
+
+def test_the_real_profile_moves_appdata_and_localappdata_into_the_home(s):
+    found = s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+    assert found.env['APPDATA'] == str(found.home.dir / 'roaming')
+    assert found.env['LOCALAPPDATA'] == str(found.home.dir / 'local')
+    assert Path(found.env['APPDATA']).is_dir() and Path(found.env['LOCALAPPDATA']).is_dir()
+    assert found.facts.gh_folder == s.profile / 'AppData' / 'Roaming' / 'GitHub CLI'
+
+
+def test_a_home_inside_a_root_is_refused(s):
+    with pytest.raises(Refused, match='home .* inside the root'):
+        s.plan(s.real_policy(), home=s.tmp / 'daily' / 'home', workdir=s.tmp / 'daily')
+
+
+@pytest.mark.parametrize('field', ['forbidden_roots', 'owner_secrets'])
+def test_a_forbidden_root_or_owner_secret_inside_a_root_is_refused(s, field):
+    with pytest.raises(Refused, match='inside the root'):
+        s.plan(s.real_policy(**{field: [str(s.tmp / 'daily' / 'inner')]}), home=s.tmp / 'realhome',
+               workdir=s.tmp / 'daily')
+
+
+def test_a_state_folder_inside_a_root_is_refused(s):
+    with pytest.raises(Refused, match='state'):
+        s.plan(s.real_policy(state_dir=str(s.tmp / 'daily' / 'state')), home=s.tmp / 'realhome',
+               workdir=s.tmp / 'daily')

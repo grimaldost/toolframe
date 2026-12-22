@@ -82,3 +82,27 @@ def test_the_removal_never_descends_a_junction_and_removes_a_linked_pycache_as_a
                                                 ('C:/a/../b', 'C:/a', False)])
 def test_within_compares_normalised_text(path, base, inside):
     assert tree.within(path, base) is inside
+
+
+class FakeEntry:
+    """A directory entry whose attributes say reparse point while it is neither a link nor a junction."""
+
+    def __init__(self, attributes: int) -> None:
+        self.attributes = attributes
+
+    def is_symlink(self) -> bool:
+        return False
+
+    def is_junction(self) -> bool:
+        return False
+
+    def stat(self, follow_symlinks=True):
+        class Stat:
+            st_file_attributes = self.attributes
+
+        return Stat()
+
+
+def test_a_reparse_point_that_is_neither_a_link_nor_a_junction_is_found():
+    assert tree._is_reparse(FakeEntry(tree.REPARSE | 0x10)) is True
+    assert tree._is_reparse(FakeEntry(0x10)) is False

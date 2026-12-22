@@ -228,8 +228,8 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     for folder in [*roots, *policy.plugin_roots, home.tmp]:
         rules += [statement('external_directory', p, 'allow') for p in under(folder)]
     if policy.real:
-        # The two registries the plugins read: opencode asks external_directory for their folder.
-        rules += [statement('external_directory', p, 'allow') for p in under(facts.claude_home)]
+        # The two registries the plugins read, and nothing else of the owner's Claude Code home.
+        rules += [statement('external_directory', posix(f), 'allow') for f in claude_files]
     for folder in policy.plugin_roots:
         rules += [statement('read', p, 'allow') for p in under(folder)]
     denied_writes = [home.dir, home.data, BRIDGE, *policy.plugin_roots]
@@ -349,14 +349,17 @@ def rendered_global(source: Path, owner_profile: Path) -> str:
 def write_git(policy: Policy, home: Home, facts: Facts) -> Path:
     """The global git configuration of the session; its path (`GIT_CONFIG_GLOBAL`)."""
     lines: list[str] = []
+    owner = policy.real and policy.credential == 'owner'
+    if owner:
+        # Clear every helper read before this file (the system file's) before the owner's own global file.
+        lines += ['[credential]', '\thelper =']
     if policy.git_global_config is not None:
         copy = home.git / 'global'
         copy.write_text(rendered_global(policy.git_global_config, facts.owner_profile), encoding='utf-8')
-        if policy.real and policy.credential == 'owner':
-            return copy
         lines += ['[include]', f'\tpath = {_quote(copy)}']
-    if policy.real:
+    if not owner:
         lines += ['[credential]', '\thelper =']
+    if policy.real:
         if policy.credential == 'token':
             lines.append(f'\thelper = {_config_value(token_helper(home, policy.token_file))}')
         if policy.credential == 'none':
@@ -429,6 +432,8 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
     })
     exempt: set[str] = set()
     if policy.real:
+        env['APPDATA'] = str(home.dir / 'roaming')
+        env['LOCALAPPDATA'] = str(home.dir / 'local')
         env['CLAUDE_CONFIG_DIR'] = str(facts.claude_home)
         if policy.feedback_targets_file is not None:
             env['FEEDBACK_TARGETS_FILE'] = str(policy.feedback_targets_file)
@@ -475,4 +480,5 @@ def test_base(home: Home, environ: dict, proxy: str) -> dict:
     env['APPDATA'] = str(home.dir / 'roaming')
     env['LOCALAPPDATA'] = str(home.dir / 'local')
     env['GIT_CONFIG_GLOBAL'] = str(home.git / 'config')
+    env['GCM_INTERACTIVE'] = 'never'
     return env

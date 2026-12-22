@@ -87,6 +87,9 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
             raise Refused(f'the working folder {workdir} is under the forbidden root {root}')
     if not any(tree.within(workdir, r) for r in pol.roots):
         raise Refused(f'the working folder {workdir} is outside the roots')
+    for root in pol.roots:
+        if tree.within(home_dir, root):
+            raise Refused(f'the home {home_dir} lies inside the root {root}, where the session could change it')
     protected = render.protected_paths(pol)
     guarded = [*pol.forbidden_roots, *protected, *_secrets(pol, facts)]
     for path in guarded:
@@ -102,6 +105,13 @@ def check_real_layout(pol: Policy, facts: render.Facts) -> None:
                 raise Refused(f'the protected path {path} lies inside the root {root}')
             if tree.within(root, path):
                 raise Refused(f'the root {root} lies under the protected path {path}')
+    for root in pol.roots:
+        for path in [*pol.forbidden_roots, *render.owner_secrets(pol, facts)]:
+            if tree.within(path, root):
+                raise Refused(f'the forbidden root or owner secret {path} lies inside the root {root}, where grep '
+                              'and glob are not denied by folder')
+        if pol.state_dir is not None and tree.within(pol.state_dir, root):
+            raise Refused(f'the relay state folder {pol.state_dir} lies inside the root {root}')
     guarded = [*pol.forbidden_roots, *render.owner_secrets(pol, facts)]
     for folder in [*pol.plugin_roots, INSTALLATION]:
         for path in guarded:
@@ -164,7 +174,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     if pol.relay.upstream is not None:
         relay = Relay(upstream=pol.relay.upstream, key=read_key(pol.relay.key_file),
                       ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
-                      reserve_usd=pol.relay.reserve_usd, state=pol.state_dir or home.dir / 'state' / 'relay',
+                      prices=pol.relay.prices, max_output_tokens=pol.relay.max_output_tokens, state=pol.state_dir,
                       run=home.run, run_id=home.run_id)
         url = relay.url
         key = (render.CAPABILITY_ENV, relay.capability)
@@ -188,7 +198,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
             home.rules.write_text('', encoding='utf-8')
     except BaseException:
         if relay is not None:
-            relay.server_close()
+            relay.stop()
         raise
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories)
@@ -229,6 +239,8 @@ def start(found: Plan) -> int:
                         env=found.env, model=found.policy.relay.model, write_config=render.write_config)
     evidence(found, canary=result)
     if not result['ok']:
+        if found.relay is not None:
+            found.relay.stop()
         raise Refused(result['reason'])
     watch = watched(found)
     if found.relay is not None:

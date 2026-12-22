@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -168,3 +170,40 @@ def test_the_test_profile_refuses_a_work_tree_outside_the_test_roots(tmp_path, e
     work = repo(tmp_path / 'elsewhere' / 'r', env)
     with pytest.raises(Refused, match='outside the test roots'):
         gitcheck.check(make_test_load(tmp_path), work, env)
+
+
+# ---- review round
+
+
+def test_the_test_git_environment_closes_credential_helpers(tmp_path, env):
+    assert env['GCM_INTERACTIVE'] == 'never'
+    work = repo(tmp_path / 'daily' / 'r', env)
+    done = subprocess.run(['git', 'config', '--get-all', 'credential.helper'], cwd=str(work), env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert done.stdout.splitlines() == ['']
+
+
+def test_a_malformed_git_file_under_a_root_is_refused(tmp_path, env):
+    work = repo(tmp_path / 'daily' / 'r', env, remote=HTTPS)
+    odd = tmp_path / 'daily' / 'odd'
+    odd.mkdir()
+    (odd / '.git').write_text('not a gitdir line\n', encoding='utf-8')
+    with pytest.raises(Refused, match='odd'):
+        gitcheck.check(load(tmp_path), work, env)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='junctions are a Windows form')
+def test_a_reparse_point_under_a_root_is_refused(tmp_path, env):
+    import _winapi
+
+    work = repo(tmp_path / 'daily' / 'r', env, remote=HTTPS)
+    (tmp_path / 'target').mkdir()
+    _winapi.CreateJunction(str(tmp_path / 'target'), str(tmp_path / 'daily' / 'linked'))
+    with pytest.raises(Refused, match='reparse point'):
+        gitcheck.check(load(tmp_path), work, env)
+
+
+def test_a_configuration_listing_that_fails_is_refused(tmp_path, env):
+    work = repo(tmp_path / 'daily' / 'r', env)
+    with pytest.raises(Refused, match='exit'):
+        gitcheck.effective_values(work, env, '(', 'credential.helper')

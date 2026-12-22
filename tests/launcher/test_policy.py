@@ -70,7 +70,8 @@ def test_a_test_relay_whose_upstream_is_not_the_loopback_stub_is_refused(tmp_pat
 def test_a_test_relay_pointed_at_the_loopback_stub_loads(tmp_path):
     path = write_policy(tmp_path / 'policy.toml', {'profile': 'test', 'test_roots': [str(tmp_path)],
                                                    'plugin_roots': roots(tmp_path)},
-                        {'upstream': 'http://127.0.0.1:7', 'key_file': str(tmp_path / 'key')})
+                        {'upstream': 'http://127.0.0.1:7', 'key_file': str(tmp_path / 'key'),
+                         'prices': {'stub-model': {'input_usd_per_mtok': 1.0, 'output_usd_per_mtok': 2.0}}})
     assert policy.load(path, ENV).relay.upstream == 'http://127.0.0.1:7'
 
 
@@ -162,3 +163,52 @@ def test_without_plugin_roots_the_craft_collection_plugins_are_the_default(tmp_p
                                            ('http://u:p@127.0.0.1:9', False), (None, False)])
 def test_loopback_http(url, loopback):
     assert policy.is_loopback_http(url) is loopback
+
+
+# ---- review round: owner mode, unknown keys, prices, the state folder
+
+
+def test_owner_mode_without_git_system_config_is_refused(tmp_path):
+    with pytest.raises(Refused, match='git_system_config'):
+        policy.load(real_policy(tmp_path, credential='owner', git_global_config=str(tmp_path / 'g')), ENV)
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_an_unknown_top_level_key_is_refused_in_each_profile(tmp_path, profile):
+    path = (make_test_policy if profile == 'test' else real_policy)(tmp_path, credentail='none')
+    with pytest.raises(Refused, match='credentail'):
+        policy.load(path, ENV)
+
+
+def test_a_real_only_key_in_a_test_policy_is_refused(tmp_path):
+    with pytest.raises(Refused, match='forbidden_roots'):
+        policy.load(make_test_policy(tmp_path, forbidden_roots=[str(tmp_path / 'docs')]), ENV)
+
+
+def test_an_unknown_relay_key_is_refused(tmp_path):
+    with pytest.raises(Refused, match='relay.reserve'):
+        policy.load(write_policy(
+            tmp_path / 'policy.toml', {'profile': 'test', 'test_roots': [str(tmp_path / 'probes')],
+                                       'plugin_roots': roots(tmp_path)}, {'reserve': 0.1}), ENV)
+
+
+def test_an_upstream_whose_model_has_no_price_is_refused(tmp_path):
+    relay = {'upstream': 'http://127.0.0.1:9', 'endpoint': None, 'key_file': str(tmp_path / 'k')}
+    with pytest.raises(Refused, match='price'):
+        policy.load(write_policy(
+            tmp_path / 'policy.toml', {'profile': 'test', 'test_roots': [str(tmp_path / 'probes')],
+                                       'plugin_roots': roots(tmp_path)}, relay), ENV)
+
+
+def test_prices_and_the_output_cap_load(tmp_path):
+    relay = {'upstream': 'http://127.0.0.1:9', 'endpoint': None, 'key_file': str(tmp_path / 'k'),
+             'max_output_tokens': 1000,
+             'prices': {'stub-model': {'input_usd_per_mtok': 3.0, 'output_usd_per_mtok': 15.0}}}
+    found = policy.load(write_policy(tmp_path / 'policy.toml', {'profile': 'test', 'test_roots': [str(tmp_path / 'p')],
+                                                                'plugin_roots': roots(tmp_path)}, relay), ENV)
+    assert found.relay.prices == {'stub-model': (3.0, 15.0)} and found.relay.max_output_tokens == 1000
+
+
+def test_the_state_folder_defaults_beside_the_policy(tmp_path):
+    found = policy.load(make_test_policy(tmp_path), ENV)
+    assert found.state_dir == tmp_path / 'policy.relay-state'

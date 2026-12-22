@@ -357,7 +357,7 @@ class TestHome:
             *(self.xdg / sub for sub in ('config', 'data', 'state', 'cache')),
         ):
             folder.mkdir(parents=True, exist_ok=True)
-        self.gitconfig.write_bytes(b'')
+        self.gitconfig.write_text('[credential]\n\thelper =\n', encoding='utf-8', newline='\n')
         return self
 
 
@@ -448,6 +448,7 @@ def harness_env(
             'GIT_CONFIG_GLOBAL': str(home.gitconfig),
             'GIT_CONFIG_NOSYSTEM': '1',
             'GIT_TERMINAL_PROMPT': '0',
+            'GCM_INTERACTIVE': 'never',
         }
     )
     if harness == 'claude':

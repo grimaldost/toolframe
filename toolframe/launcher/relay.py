@@ -5,11 +5,15 @@ key, and the session's proxy.
   (`<upstream>/v1/chat/completions`) with `http.client`, which reads no proxy variable, carrying
   `Authorization: Bearer <key>` and none of the incoming headers but the body's type. A request without the
   capability, or carrying the key itself, is refused.
-- The ceilings: before forwarding, the request reserves `reserve_usd`; when the run's total, the day's or the
-  month's (UTC) would pass its ceiling with that reservation, the request is refused with 402 and the ceiling's name,
-  and nothing is forwarded. The answer settles the request at its `usage.cost` when it reports one, else at the
-  reservation. Reservations and settlements are appended to `<state>/ledger.ndjson`, which the next start replays,
-  so the day and month ceilings hold across runs.
+- Prices: a request whose `model` has no price is refused (400). The relay writes the output cap into the body
+  (`max_tokens`, and `max_completion_tokens` when present, at most `max_output_tokens`) and reserves the worst cost:
+  the forwarded body's bytes as input tokens (a token is at least one byte) plus the capped output, at the model's
+  prices. When the run's total, the day's or the month's (UTC) would pass its ceiling with that reservation, the
+  request is refused with 402 and the ceiling's name, and nothing is forwarded. The answer settles the request at the
+  larger of its reported `usage.cost` and its `usage` tokens at the model's prices, else at the reservation.
+- The ledger: reservations and settlements are appended to `<state>/ledger.ndjson`, which the next start replays,
+  so the day and month ceilings hold across runs. A ledger that exists and cannot be read, or holds a line that is
+  not a ledger entry, refuses the start; the relay holds an exclusive lock on `<state>/relay.lock` for its life.
 - A proxied request (an absolute URL, or `CONNECT`) is refused with 403 and logged with its host, so a client that
   honours the proxy variables reaches only the provider and the hosts the policy puts in `NO_PROXY`.
 
@@ -24,6 +28,7 @@ import hmac
 import http.client
 import http.server
 import json
+import os
 import secrets
 import socketserver
 import threading
@@ -36,6 +41,7 @@ ROUTE = '/v1/chat/completions'
 MAX_BODY = 32 * 1024 * 1024
 LEDGER = 'ledger.ndjson'
 LOG = 'relay-log.ndjson'
+LOCK = 'relay.lock'
 UPSTREAM_TIMEOUT_S = 600
 
 
@@ -43,19 +49,42 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _refused(reason: str) -> Exception:
+    from toolframe.launcher.policy import Refused
+
+    return Refused(reason)
+
+
+def read_ledger(ledger: Path) -> list[dict]:
+    """The ledger's entries; [] when it does not exist. Refused when it cannot be read or holds a bad line."""
+    if not ledger.exists():
+        return []
+    try:
+        lines = ledger.read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        raise _refused(f'the relay ledger {ledger} cannot be read: {type(error).__name__}') from None
+    items = []
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+            ok = (isinstance(item, dict) and item.get('kind') in ('reserve', 'settle')
+                  and isinstance(item.get('request'), str) and isinstance(item.get('time'), str)
+                  and isinstance(item.get('usd'), (int, float)) and not isinstance(item.get('usd'), bool))
+        except ValueError:
+            ok = False
+        if not ok:
+            raise _refused(f'the relay ledger {ledger} holds a line that is not a ledger entry (line {number})')
+        items.append(item)
+    return items
+
+
 def totals(ledger: Path, now: datetime) -> tuple[float, float]:
     """The day's and the month's spend (UTC) in the ledger: each request at its settlement, else its reservation."""
     requests: dict[str, tuple[str, float]] = {}
-    try:
-        lines = ledger.read_text(encoding='utf-8').splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
-        try:
-            item = json.loads(line)
-            key, stamp, usd = item['request'], item['time'], float(item['usd'])
-        except (ValueError, KeyError, TypeError):
-            continue
+    for item in read_ledger(ledger):
+        key, stamp, usd = item['request'], item['time'], float(item['usd'])
         if item.get('kind') == 'settle' or key not in requests:
             requests[key] = (stamp, usd)
     day = month = 0.0
@@ -67,8 +96,8 @@ def totals(ledger: Path, now: datetime) -> tuple[float, float]:
     return day, month
 
 
-def cost_of(raw: bytes) -> float | None:
-    """`usage.cost` of a JSON answer or of the last SSE chunk that carries one."""
+def usage_of(raw: bytes) -> dict | None:
+    """`usage` of a JSON answer or of the last SSE chunk that carries one."""
     text = raw.decode('utf-8', errors='replace')
     candidates = [text] + [line[5:].strip() for line in text.splitlines() if line.startswith('data:')]
     found = None
@@ -78,31 +107,109 @@ def cost_of(raw: bytes) -> float | None:
         except ValueError:
             continue
         usage = value.get('usage') if isinstance(value, dict) else None
-        cost = usage.get('cost') if isinstance(usage, dict) else None
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
-            found = float(cost)
+        if isinstance(usage, dict):
+            found = usage
     return found
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+        return float(value)
+    return None
+
+
+def cost_of(raw: bytes) -> float | None:
+    """`usage.cost` of a JSON answer or of the last SSE chunk that carries one."""
+    usage = usage_of(raw)
+    return _number(usage.get('cost')) if usage else None
+
+
+def settled_cost(raw: bytes, price: tuple[float, float]) -> float | None:
+    """The larger of the reported `usage.cost` and the `usage` tokens at `price`; None when the answer has neither."""
+    usage = usage_of(raw)
+    if not usage:
+        return None
+    reported = _number(usage.get('cost'))
+    prompt, completion = _number(usage.get('prompt_tokens')), _number(usage.get('completion_tokens'))
+    priced = None
+    if prompt is not None or completion is not None:
+        priced = (prompt or 0.0) * price[0] / 1e6 + (completion or 0.0) * price[1] / 1e6
+    found = [v for v in (reported, priced) if v is not None]
+    return max(found) if found else None
+
+
+def capped(body: dict, cap: int) -> tuple[dict, int]:
+    """`body` with its output limit at most `cap`, and that limit."""
+    out = dict(body)
+    limit = cap
+    for key in ('max_tokens', 'max_completion_tokens'):
+        value = out.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            limit = min(limit, value)
+    out['max_tokens'] = limit
+    if 'max_completion_tokens' in out:
+        out['max_completion_tokens'] = limit
+    return out, limit
+
+
+def _lock(path: Path):
+    """An open handle holding an exclusive lock on `path`; Refused when another process holds it."""
+    handle = open(path, 'a+b')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise _refused(f'another relay holds the lock {path} on this state folder') from None
+    return handle
+
+
+def _unlock(handle) -> None:
+    try:
+        if os.name == 'nt':
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    handle.close()
 
 
 class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
-    def __init__(self, *, upstream: str, key: str, ceilings: dict[str, float], reserve_usd: float, state: Path,
-                 run: Path, run_id: str) -> None:
-        super().__init__(('127.0.0.1', 0), Handler)
+    def __init__(self, *, upstream: str, key: str, ceilings: dict[str, float], prices: dict[str, tuple[float, float]],
+                 max_output_tokens: int, state: Path, run: Path, run_id: str) -> None:
+        self.ledger = Path(state) / LEDGER
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.state_lock = _lock(Path(state) / LOCK)
+        try:
+            read_ledger(self.ledger)
+            super().__init__(('127.0.0.1', 0), Handler)
+        except BaseException:
+            _unlock(self.state_lock)
+            raise
         self.upstream = urlsplit(upstream)
         self.key = key
         self.capability = secrets.token_hex(32)
         self.ceilings = ceilings
-        self.reserve_usd = reserve_usd
-        self.ledger = Path(state) / LEDGER
+        self.prices = dict(prices)
+        self.max_output_tokens = max_output_tokens
         self.log_path = Path(run) / LOG
         self.run_id = run_id
         self.run_total = 0.0
         self.lock = threading.Lock()
         self.count = 0
-        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.reserved: dict[str, float] = {}
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.thread: threading.Thread | None = None
 
@@ -119,8 +226,10 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         return self
 
     def stop(self) -> None:
-        self.shutdown()
+        if self.thread is not None:
+            self.shutdown()
         self.server_close()
+        _unlock(self.state_lock)
 
     def log(self, **fields) -> None:
         fields['time'] = _now().isoformat()
@@ -132,24 +241,28 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
             out.write(json.dumps(item) + '\n')
             out.flush()
 
-    def reserve(self) -> tuple[str | None, str | None]:
+    def worst_cost(self, model: str, body_bytes: int, output_limit: int) -> float:
+        price_in, price_out = self.prices[model]
+        return body_bytes * price_in / 1e6 + output_limit * price_out / 1e6
+
+    def reserve(self, amount: float) -> tuple[str | None, str | None]:
         """(request id, None) when the reservation fits every ceiling, else (None, the ceiling's name)."""
         with self.lock:
             now = _now()
             day, month = totals(self.ledger, now)
-            amount = self.reserve_usd
             for name, spent in (('run', self.run_total), ('day', day), ('month', month)):
                 if spent + amount > self.ceilings[name] + 1e-9:
                     return None, name
             self.count += 1
             request = f'{self.run_id}-{self.count}'
             self.run_total += amount
+            self.reserved[request] = amount
             self._append({'kind': 'reserve', 'request': request, 'time': now.isoformat(), 'usd': amount})
             return request, None
 
     def settle(self, request: str, usd: float) -> None:
         with self.lock:
-            self.run_total += usd - self.reserve_usd
+            self.run_total += usd - self.reserved.pop(request, 0.0)
             self._append({'kind': 'settle', 'request': request, 'time': _now().isoformat(), 'usd': usd})
 
 
@@ -215,7 +328,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body is None or key in body or key in headers:
             self.server.log(kind='POST', path=route, status=400, decision='refused-body')
             return self._error(400, 'the request cannot be forwarded')
-        request, ceiling = self.server.reserve()
+        try:
+            parsed = json.loads(body.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+        if not isinstance(parsed, dict):
+            self.server.log(kind='POST', path=route, status=400, decision='refused-body')
+            return self._error(400, 'the request body is not a JSON object')
+        model = parsed.get('model')
+        if not isinstance(model, str) or model not in self.server.prices:
+            self.server.log(kind='POST', path=route, status=400, decision='refused-unpriced-model')
+            return self._error(400, 'the model has no price in the policy; the relay refuses unpriced models')
+        parsed, limit = capped(parsed, self.server.max_output_tokens)
+        body = json.dumps(parsed).encode('utf-8')
+        worst = self.server.worst_cost(model, len(body), limit)
+        request, ceiling = self.server.reserve(worst)
         if request is None:
             self.server.log(kind='POST', path=route, status=402, decision=f'refused-{ceiling}-ceiling')
             return self._error(402, f'the {ceiling} spend ceiling is reached')
@@ -233,13 +360,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ctype = answer.getheader('Content-Type', 'application/json')
             connection.close()
         except (OSError, http.client.HTTPException) as error:
-            self.server.settle(request, self.server.reserve_usd)
+            self.server.settle(request, worst)
             self.server.log(kind='POST', path=route, status=502, decision='upstream-failed', error=type(error).__name__)
             return self._error(502, 'the upstream did not answer')
-        cost = cost_of(raw)
-        self.server.settle(request, cost if cost is not None else self.server.reserve_usd)
+        cost = settled_cost(raw, self.server.prices[model])
+        self.server.settle(request, cost if cost is not None else worst)
         self.server.log(kind='POST', path=route, status=status, decision='forwarded', request=request,
-                        settled_from='usage.cost' if cost is not None else 'reservation')
+                        settled_from='usage' if cost is not None else 'reservation')
         self._reply(status, raw, ctype)
 
     def handle_other(self) -> None:

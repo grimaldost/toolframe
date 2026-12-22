@@ -3,8 +3,11 @@
 Both profiles carry a `[relay]` table: `upstream` (a URL, or `"none"`), `run_usd`, `day_usd` and `month_usd` (the
 spend ceilings, positive numbers), `endpoint` (the model endpoint opencode reaches directly when `upstream` is
 `"none"`; it must then be the stub on a loopback address) and `key_file` (the provider key's file, read by the relay
-only; required unless `upstream` is `"none"`); optionally `model` (the model id, `stub-model` by default) and
-`reserve_usd` (what each request reserves against the ceilings before it is forwarded, 0.05 by default).
+only; required unless `upstream` is `"none"`); optionally `model` (the model id, `stub-model` by default),
+`max_output_tokens` (the output cap the relay writes into every forwarded request, 4096 by default) and `prices` (per
+model, `input_usd_per_mtok` and `output_usd_per_mtok`; with an upstream, the relay model must be priced). Any other key,
+in the profile's fields or the relay table, is refused. `state_dir` (the relay's ledger) defaults to
+`<policy name>.relay-state` beside the policy file.
 
 - `profile = "test"`: `test_roots`, the folders a session may start in; its relay's upstream and endpoint must be the
   stub on a loopback address.
@@ -36,7 +39,16 @@ PROFILES = ('test', 'real')
 CREDENTIALS = ('none', 'token', 'owner')
 BOUNDARY = 'same-user'
 DEFAULT_MODEL = 'stub-model'
-DEFAULT_RESERVE_USD = 0.05
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay')
+PROFILE_KEYS = {
+    'test': COMMON_KEYS + ('test_roots',),
+    'real': COMMON_KEYS + ('roots', 'forbidden_roots', 'boundary', 'owner_secrets', 'credential', 'token_file',
+                           'git_global_config', 'git_system_config', 'hosts', 'model_clients', 'feedback_targets_file'),
+}
+RELAY_KEYS = ('upstream', 'endpoint', 'key_file', 'run_usd', 'day_usd', 'month_usd', 'model', 'max_output_tokens',
+              'prices')
+PRICE_KEYS = ('input_usd_per_mtok', 'output_usd_per_mtok')
 INSTALLATION = Path(__file__).resolve().parents[2]
 COMMITTED_LIST = INSTALLATION / 'toolframe' / 'bridge' / 'allowed' / 'opencode.toml'
 
@@ -54,7 +66,9 @@ class Relay:
     endpoint: str | None
     key_file: Path | None
     model: str = DEFAULT_MODEL
-    reserve_usd: float = DEFAULT_RESERVE_USD
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    # model id -> (USD per million input tokens, USD per million output tokens)
+    prices: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -149,6 +163,9 @@ def _relay(raw: dict, base: Path, profile: str) -> Relay:
     table = raw.get('relay')
     if not isinstance(table, dict):
         raise Refused('the policy has no [relay] table')
+    unknown = sorted(set(table) - set(RELAY_KEYS))
+    if unknown:
+        raise Refused(f'the policy field relay.{unknown[0]} is not a relay field ({", ".join(RELAY_KEYS)})')
     upstream = table.get('upstream')
     if not isinstance(upstream, str) or not upstream:
         raise Refused('the policy field relay.upstream is not a URL or "none"')
@@ -176,9 +193,12 @@ def _relay(raw: dict, base: Path, profile: str) -> Relay:
     model = table.get('model', DEFAULT_MODEL)
     if not isinstance(model, str) or not model:
         raise Refused('the policy field relay.model is not a model id')
-    reserve = table.get('reserve_usd', DEFAULT_RESERVE_USD)
-    if isinstance(reserve, bool) or not isinstance(reserve, (int, float)) or not reserve > 0:
-        raise Refused('the policy field relay.reserve_usd is not a positive number')
+    cap = table.get('max_output_tokens', DEFAULT_MAX_OUTPUT_TOKENS)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        raise Refused('the policy field relay.max_output_tokens is not a positive integer')
+    prices = _prices(table.get('prices', {}))
+    if not none and model not in prices:
+        raise Refused(f'the relay model {model!r} has no price in relay.prices; the relay refuses unpriced models')
     return Relay(
         upstream=None if none else upstream.rstrip('/'),
         run_usd=_usd(table, 'run_usd'),
@@ -187,8 +207,26 @@ def _relay(raw: dict, base: Path, profile: str) -> Relay:
         endpoint=endpoint.rstrip('/') if isinstance(endpoint, str) else None,
         key_file=_path(key_file, 'relay.key_file', base) if key_file is not None else None,
         model=model,
-        reserve_usd=float(reserve),
+        max_output_tokens=cap,
+        prices=prices,
     )
+
+
+def _prices(table: object) -> dict:
+    if not isinstance(table, dict):
+        raise Refused('the policy field relay.prices is not a table of model prices')
+    found = {}
+    for model, entry in table.items():
+        if not isinstance(entry, dict) or set(entry) != set(PRICE_KEYS):
+            raise Refused(f'the price of {model!r} in relay.prices needs exactly {" and ".join(PRICE_KEYS)}')
+        values = []
+        for key in PRICE_KEYS:
+            value = entry[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise Refused(f'relay.prices.{model}.{key} is not a number of at least 0')
+            values.append(float(value))
+        found[model] = tuple(values)
+    return found
 
 
 def default_plugin_roots(environ: dict) -> tuple[Path, ...]:
@@ -224,6 +262,9 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
     profile = raw.get('profile')
     if profile not in PROFILES:
         raise Refused(f'the policy field profile is {profile!r}, not "test" or "real"')
+    unknown = sorted(set(raw) - set(PROFILE_KEYS[profile]))
+    if unknown:
+        raise Refused(f'the policy field {unknown[0]} is not a field of the {profile} profile')
     relay = _relay(raw, base, profile)
     plugin_roots = _paths(raw, 'plugin_roots', base) or default_plugin_roots(environ)
     allowed = raw.get('allowed_list')
@@ -236,7 +277,8 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         plugin_roots=plugin_roots,
         allowed_list=_path(allowed, 'allowed_list', base) if allowed is not None else COMMITTED_LIST,
         python=_path(str(python), 'python', base),
-        state_dir=_path(raw['state_dir'], 'state_dir', base) if 'state_dir' in raw else None,
+        state_dir=(_path(raw['state_dir'], 'state_dir', base) if 'state_dir' in raw
+                   else path.parent / f'{path.stem}.relay-state'),
         raw=raw,
     )
     if profile == 'test':
@@ -266,6 +308,9 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         raise Refused('credential is "token" and the policy has no token_file')
     if credential == 'owner' and raw.get('git_global_config') is None:
         raise Refused('credential is "owner" and the policy has no git_global_config')
+    if credential == 'owner' and raw.get('git_system_config') is None:
+        raise Refused('credential is "owner" (the loopback-only test path) and the policy has no git_system_config, '
+                      "so git would read this machine's system configuration and its credential helper")
 
     def optional(key: str) -> Path | None:
         return _path(raw[key], key, base) if raw.get(key) is not None else None

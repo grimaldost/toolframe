@@ -45,6 +45,14 @@ def git(args: list[str], cwd: Path, env: dict) -> subprocess.CompletedProcess:
         raise Refused(f'git could not run in {cwd}: {type(error).__name__}') from None
 
 
+def listing(args: list[str], cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    """A `git config` listing: exit 0 (found) or 1 (nothing found); any other exit is refused."""
+    proc = git(args, cwd, env)
+    if proc.returncode not in (0, 1):
+        raise Refused(f'git {" ".join(args[:2])} in {cwd} failed with exit {proc.returncode}')
+    return proc
+
+
 def work_tree_top(folder: Path, env: dict) -> Path | None:
     proc = git(['rev-parse', '--show-toplevel'], folder, env)
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -52,16 +60,17 @@ def work_tree_top(folder: Path, env: dict) -> Path | None:
     return Path(os.path.abspath(proc.stdout.strip()))
 
 
-def _git_dir_of(entry: Path) -> Path | None:
-    """The git folder a `.git` entry names: itself when a folder, the `gitdir:` target when a file."""
+def _git_dir_of(entry: Path) -> Path:
+    """The git folder a `.git` entry names: itself when a folder, the `gitdir:` target when a file. Refused for a
+    file that cannot be read or holds no `gitdir:` line, since git might still read it."""
     if entry.is_dir():
         return entry
     try:
-        text = entry.read_text(encoding='utf-8', errors='replace').strip()
-    except OSError:
-        return None
-    if not text.startswith('gitdir:'):
-        return None
+        text = entry.read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise Refused(f'the git file {entry} cannot be read: {type(error).__name__}') from None
+    if not text.startswith('gitdir:') or not text[len('gitdir:'):].strip():
+        raise Refused(f'the git file {entry} is malformed (no gitdir: line)')
     target = Path(text[len('gitdir:'):].strip())
     return target if target.is_absolute() else (entry.parent / target).resolve()
 
@@ -71,9 +80,7 @@ def repositories(roots: list[Path], start: Path | None) -> list[tuple[Path, Path
     found: dict[str, tuple[Path, Path]] = {}
 
     def add(top: Path, entry: Path) -> None:
-        gitdir = _git_dir_of(entry)
-        if gitdir is not None:
-            found.setdefault(tree.norm(top), (top, gitdir))
+        found.setdefault(tree.norm(top), (top, _git_dir_of(entry)))
 
     if start is not None and (start / '.git').exists():
         add(start, start / '.git')
@@ -87,7 +94,7 @@ def repositories(roots: list[Path], start: Path | None) -> list[tuple[Path, Path
                 continue
             for item in entries:
                 if tree._is_reparse(item):
-                    continue
+                    raise Refused(f'a reparse point (link or junction) lies under the root {root}: {item.path}')
                 if item.name == '.git':
                     add(folder, Path(item.path))
                 elif item.is_dir(follow_symlinks=False):
@@ -182,7 +189,7 @@ def effective_urls(top: Path, env: dict) -> dict[str, dict[str, list[str]]]:
 
 def rewrites(top: Path, env: dict) -> list[str]:
     """The URL bases every `insteadOf` and `pushInsteadOf` rewrites to, includes followed."""
-    proc = git(['config', '--get-regexp', r'^url\..*\.(insteadof|pushinsteadof)$'], top, env)
+    proc = listing(['config', '--get-regexp', r'^url\..*\.(insteadof|pushinsteadof)$'], top, env)
     out = []
     for line in proc.stdout.splitlines():
         key = line.split(' ', 1)[0]
@@ -217,7 +224,7 @@ def effective_values(top: Path, env: dict, pattern: str, plain: str) -> list[str
     """The keys matching `pattern` that stay set, read in git's order (includes and the command scope followed): an
     empty value of the plain key `plain` clears every value before it, an empty value of a URL-scoped key clears
     that key's."""
-    proc = git(['config', '--get-regexp', pattern], top, env)
+    proc = listing(['config', '--get-regexp', pattern], top, env)
     values: dict[str, list[str]] = {}
     for line in proc.stdout.splitlines():
         key, _, value = line.partition(' ')

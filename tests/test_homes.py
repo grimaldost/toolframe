@@ -526,3 +526,10 @@ def test_a_stand_in_child_of_the_launcher_s_test_profile_gets_the_allow_list_and
     assert owner_paths(received, [tmp_path, Path(os.environ.get('TOOLFRAME_RECORDS', tmp_path))]) == []
     for name in ('APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOME', 'TEMP'):
         assert Path(received[name]).is_relative_to(probes / 'home'), name
+
+
+def test_a_test_home_resets_credential_helpers_and_keeps_the_credential_manager_quiet(tmp_path):
+    home = homes.TestHome(tmp_path / 'home').create()
+    assert home.gitconfig.read_text(encoding='utf-8') == '[credential]\n\thelper =\n'
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path='x')
+    assert env['GCM_INTERACTIVE'] == 'never'

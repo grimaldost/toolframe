@@ -88,7 +88,10 @@ class Watch:
 
     def _loop(self) -> None:
         while not self._stop.wait(self.poll_s):
-            found = self.check()
+            try:
+                found = self.check()
+            except BaseException as error:  # noqa: BLE001 - a watch that cannot look stops the session
+                found = f'the watch failed: {type(error).__name__}: {error}'
             if found:
                 self.change = found
                 self.changed.set()

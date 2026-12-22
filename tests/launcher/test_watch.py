@@ -83,3 +83,19 @@ def test_the_watch_polls_every_two_seconds_by_default(tmp_path):
     folders, names = layout(tmp_path)
     assert watch_module.POLL_S == 2.0
     assert Watch(folders, names).poll_s == 2.0
+
+
+def test_an_error_in_the_watch_loop_is_recorded_as_the_change_and_stops_the_session(tmp_path, monkeypatch):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names, poll_s=0.1)
+
+    def broken():
+        raise PermissionError('scratch failure')
+
+    monkeypatch.setattr(watch, 'check', broken)
+    watch.start()
+    try:
+        assert watch.changed.wait(2.0)
+        assert 'PermissionError' in watch.change and 'scratch failure' in watch.change
+    finally:
+        watch.stop()

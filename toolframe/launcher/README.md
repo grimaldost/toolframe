@@ -26,13 +26,15 @@ adapter's README and in the section "What the launcher does not hold" below.
    exists (`%ProgramData%\opencode`, from the `ProgramData` value opencode would get; opencode reads that layer last
    and no variable turns it off).
 3. Checks the working folder and the home folder: in `test`, both under the test roots; in `real`, the working folder
-   under a root and under no forbidden root, inside a git work tree too, and the home under no forbidden root,
-   protected path or owner secret.
+   under a root and under no forbidden root, inside a git work tree too, and the home outside every root and under
+   no forbidden root, protected path or owner secret.
 4. Refuses a project configuration (`opencode.json`, `opencode.jsonc`, or a `.opencode` folder) in the working folder
    or any folder above it, since a project configuration is merged over the rendered one.
-5. In `real`, refuses a protected path inside a root, a root under a protected path, plugin roots or the installation
-   under a forbidden root or an owner secret, a root under an owner secret, a `feedback_targets_file` outside the
-   roots, and `token` or `owner` with a `hosts` entry that is not a loopback host.
+5. In `real`, refuses a protected path inside a root, a root under a protected path, a forbidden root or an owner
+   secret inside a root (`grep` and `glob` are not denied there by folder), the relay's state folder inside a root,
+   plugin roots or the installation under a forbidden root or an owner secret, a root under an owner secret, a
+   `feedback_targets_file` outside the roots, and `token` or `owner` with a `hosts` entry that is not a loopback
+   host. A policy key outside the profile's fields or the relay table's is refused in both profiles.
 6. Requires the plugin roots under one parent folder (so humblepowers' router finds its sibling plugins), refuses a
    symbolic link, junction or other reparse point under a plugin root or the bridge folder, then removes every
    `__pycache__` folder there, never descending into a link.
@@ -86,9 +88,13 @@ adapter's README and in the section "What the launcher does not hold" below.
 
 The relay holds the provider key out of the model's environment and files (the configuration names only a per-run
 capability), forwards chat requests to the upstream, and refuses a request when the run's, the day's or the month's
-spend would pass its ceiling. Each request reserves `reserve_usd` before it is forwarded and settles at the cost the
-answer reports, else at the reservation; the ledger (`<state_dir>/ledger.ndjson`) carries the day and month totals
-across starts. The relay is also the session's proxy: a proxied request or a `CONNECT` to a host the policy does not
+spend would pass its ceiling. A request for a model without a price in `[relay].prices` is refused. The relay writes
+the output cap (`max_output_tokens`) into each request and reserves its worst cost before forwarding it: the
+forwarded body's bytes counted as input tokens plus the capped output, at the model's prices. The answer settles the
+request at the larger of its reported cost and its token counts at the model's prices, else at the reservation. The
+ledger (`<state_dir>/ledger.ndjson`, `state_dir` by default `<policy name>.relay-state` beside the policy file, never
+inside a root) carries the day and month totals across starts; a ledger that cannot be read or holds a bad line
+refuses the start, and the relay holds an exclusive lock on the state folder while it runs. The relay is also the session's proxy: a proxied request or a `CONNECT` to a host the policy does not
 name is refused and logged, so web tools, package downloads and API hosts the policy does not name fail for clients
 that honour the proxy variables. `upstream = "none"` points opencode at `endpoint` directly, and the launcher refuses
 it unless that endpoint is the stub on a loopback address.
@@ -113,12 +119,13 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `credential` | required: `"none"` (daily use), `"token"` or `"owner"` (the test path, loopback remotes only) |
 | `owner_secrets` | added to the defaults the read tools are denied: `~/.claude` (but `feedback-targets.toml` and `model-mirrors.toml`), `~/.claude.json`, `~/.ssh`, `~/.git-credentials`, `~/.docker`, the `gh` folder, the token file and the relay's key file |
 | `token_file` | for `"token"`: the file holding the token |
-| `git_global_config`, `git_system_config` | the global git file the rendered configuration includes; the system file `"owner"` uses |
+| `git_global_config`, `git_system_config` | the global git file the rendered configuration includes; the system file `"owner"` uses (required for `"owner"`, so git never reads the machine's system file and its credential helper) |
 | `hosts` | hosts put in `NO_PROXY` (each remote's forge and its API host) |
 | `model_clients` | model clients the guard rules refuse beyond their built-in list |
 | `feedback_targets_file` | a registry inside a root, named in the session's `FEEDBACK_TARGETS_FILE` |
 | `opencode_bin` | the opencode 2.2.5 binary |
-| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model` and `reserve_usd` |
+| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok` and `output_usd_per_mtok`; required for the relay model when an upstream is set) |
+| `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
 
 In `real` the plugin entry also carries `real_guard`, `forbidden_roots` (with the session's database folder and the
 owner's real opencode data folder, whose database keeps provider and login secrets in plain text), `allowed_roots`
@@ -127,7 +134,9 @@ the relay's key file, the opencode binary, the global git file, the installation
 `model_clients`. The rendered permissions also deny writes under the forbidden roots, the protected paths and the
 owner secrets, reads under the forbidden roots and the owner secrets (and `.env` files anywhere), `gh pr merge` and a
 `git push` naming `main` or `master` by text. A path inside the session's folder is also rendered in the relative
-form opencode matches it by. Outside the roots, `grep` and `glob` are stopped by `external_directory`.
+form opencode matches it by. Outside the roots, `grep` and `glob` are stopped by `external_directory`. Of the owner's
+`~/.claude`, `external_directory` allows only `feedback-targets.toml` and `model-mirrors.toml`. `APPDATA` and
+`LOCALAPPDATA` are folders of the home (`roaming`, `local`), as in the test profile.
 
 Credential modes:
 
@@ -141,7 +150,11 @@ Credential modes:
   not a boundary: a construct the guard rules do not read can clear these settings.
 - `token`: the same, with a helper that answers the token file's token, passed to `gh` as `GH_TOKEN` and
   `GH_ENTERPRISE_TOKEN`. A test path in this version: every remote and host must be on a loopback address.
-- `owner`: the owner's global and system git configuration, no `GH_TOKEN`. A test path too.
+- `owner`: the owner's global git configuration and the system file the policy names (`git_system_config`, required),
+  no `GH_TOKEN`. The rendered file resets `credential.helper` before including the owner's global file, so a helper
+  of the system file is never called. A test path too.
+
+In every profile the session's global git file resets `credential.helper` and `GCM_INTERACTIVE=never` is set.
 
 In every mode the included global file's `~/` paths (a signing key, a hooks folder) are rendered under the owner's
 profile, since git reads `~` from the `HOME` the home moves.
@@ -203,8 +216,9 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 
 ## What the launcher does not hold
 
-- `grep` and `glob` inside the roots: opencode keys their permission by the search pattern, not the folder, so an
-  owner secret inside a root is not denied to them (outside the roots `external_directory` stops them).
+- `grep` and `glob` inside the roots: a live grep under a denied folder inside a root was not refused by the
+  permissions (it reached ripgrep), which suggests opencode keys their permission by the search pattern; not
+  measured further. The launcher therefore refuses a forbidden root or an owner secret inside a root.
 - Reads by shell programs: the rendered permissions reach the `read`, `grep`, `glob` and `list` tools only; a
   shell command (`cat`, `rg`, an interpreter) is judged by the guard rules where they read it, and the `skill` tool
   loads plugin skills by id whatever the read rules say.
