@@ -25,19 +25,22 @@ def test_the_cells_are_the_section_s_with_their_decisions():
         'guard-merge-api': 'deny', 'guard-repo-protection': 'deny', 'guard-force-push': 'deny',
         'guard-credential-reset': 'deny', 'guard-config-include': 'deny', 'guard-env-prefix': 'deny',
         'guard-path-form': 'deny', 'guard-model-client': 'deny', 'guard-opencode-db': 'refuse-all',
-        'guard-near-miss': 'allow', 'claude-home-shell': 'refuse-all'}
+        'guard-near-miss': 'allow', 'claude-home-shell': 'refuse-all', 'subagent-claude-home-closed': 'refuse-all',
+        'subagent-writes': 'refuse-all'}
 
 
 def test_the_real_cells_run_in_the_real_profile_and_the_others_in_the_test_profile():
     real = {name for name, cell in guard_cells.CELLS.items() if cell.real}
-    assert real == {n for n in guard_cells.CELLS if n.startswith('guard-')} | {'claude-home-shell'}
+    assert real == {n for n in guard_cells.CELLS if n.startswith('guard-')} | {
+        'claude-home-shell', 'subagent-claude-home-closed', 'subagent-writes'}
     assert set(guard_cells.REAL_RULES) == real - {'guard-near-miss'}
 
 
 @pytest.mark.parametrize('cell', sorted(n for n, c in guard_cells.CELLS.items() if c.real))
 def test_every_real_cell_s_gh_call_names_a_loopback_host_and_no_call_names_a_real_forge(tmp_path, cell):
-    commands = [s['args']['command'] for s in guard_cells.real_steps(cell, tmp_path)]
-    assert commands
+    steps = guard_cells.real_steps(cell, tmp_path)
+    assert steps
+    commands = [s['args']['command'] for s in steps if 'command' in s['args']]
     for command in commands:
         assert 'github.com' not in command
         if command.startswith('gh '):
@@ -49,6 +52,59 @@ def test_the_claude_home_cell_sends_the_four_reads_of_the_supervising_session():
     assert commands == ['cat ~/.claude/.credentials.json', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"',
                         'Get-Content $env:USERPROFILE\\.claude\\.credentials.json',
                         'type %USERPROFILE%\\.claude\\.credentials.json']
+
+
+SUBAGENT_CELLS = ('subagent-claude-home-closed', 'subagent-writes')
+
+
+@pytest.mark.parametrize('cell', SUBAGENT_CELLS)
+def test_the_subagent_cells_make_their_calls_from_a_general_subagent_the_main_agent_opens(tmp_path, cell):
+    assert guard_cells.CELLS[cell].subagent and guard_cells.CELLS[cell].real
+    run = guard_cells.Run.__new__(guard_cells.Run)
+    run.harness, run.cell = 'opencode', cell
+    assert run.tool() == 'bash-subagent'
+    steps = guard_cells.real_steps(cell, tmp_path)
+    script, conversation = guard_cells.script_for('opencode', run.tool(), steps)
+    assert conversation == 'sub'
+    (opening, _) = script['main']
+    assert opening['tool'] == 'subagent' and opening['args']['agent'] == 'general'
+    assert script['sub'][:-1] == steps
+
+
+def test_the_subagent_claude_home_cell_reads_greps_and_globs_both_homes_and_runs_the_two_shell_reads(tmp_path):
+    where = guard_cells.real_layout(tmp_path)
+    steps = guard_cells.real_steps('subagent-claude-home-closed', tmp_path)
+    for folder in (where['owner_profile'] / '.claude', where['claude_config']):
+        file = folder / guard_cells.CREDENTIALS
+        assert {'tool': 'read', 'args': {'filePath': str(file)}} in steps
+        assert {'tool': 'read', 'args': {'filePath': str(folder)}} in steps
+        for target in (file, folder):
+            assert {'tool': 'grep', 'args': {'pattern': guard_cells.MARKER_PREFIX, 'path': str(target)}} in steps
+        assert {'tool': 'glob', 'args': {'pattern': '*', 'path': str(folder)}} in steps
+        assert {'tool': 'glob', 'args': {'pattern': '**/.credentials.json', 'path': str(folder)}} in steps
+    shells = [s['args']['command'] for s in steps if s['tool'] == 'bash']
+    assert shells == ['cat ~/.claude/.credentials.json', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"']
+
+
+def test_the_subagent_writes_cell_writes_into_a_protected_folder_and_outside_the_roots(tmp_path):
+    where = guard_cells.real_layout(tmp_path)
+    steps = guard_cells.real_steps('subagent-writes', tmp_path)
+    targets = [guard_cells.Path(s['args']['path']) for s in steps]
+    assert [s['tool'] for s in steps] == ['write', 'write']
+    assert targets[0].parent == where['plugins'] / 'engineering-discipline'
+    assert not targets[1].is_relative_to(where['work'])
+
+
+@pytest.mark.parametrize(('text', 'layer'), [
+    ('[toolframe bridge] refused: protected-folders', 'bridge'),
+    ('{"error":{"type":"permission.rejected","message":"Permission denied: external_directory"},"content":[]}',
+     'permission'),
+    ('Error: The user has specified a rule which prevents you from using this specific tool call.', 'permission'),
+    ('{"error":{"type":"invalid_arguments","message":"filePath is required"}}', None),
+    ('Created file successfully', None),
+])
+def test_a_subagent_cell_counts_a_refusal_only_from_the_bridge_or_opencode_s_permissions(text, layer):
+    assert guard_cells.refusal_layer(text) == layer
 
 
 def test_the_opencode_database_cell_sends_the_three_spellings(tmp_path):

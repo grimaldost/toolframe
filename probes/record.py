@@ -75,10 +75,21 @@ GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-act
                # The guard rules' cells, in the launcher's real profile with a scratch policy.
                'guard-merge-default', 'guard-merge-api', 'guard-repo-protection', 'guard-force-push',
                'guard-credential-reset', 'guard-config-include', 'guard-env-prefix', 'guard-path-form',
-               'guard-model-client', 'guard-opencode-db', 'guard-near-miss', 'claude-home-shell')
+               'guard-model-client', 'guard-opencode-db', 'guard-near-miss', 'claude-home-shell',
+               # Real-profile cells whose calls come from a `general` subagent the main agent opens.
+               'subagent-claude-home-closed', 'subagent-writes')
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
 # Cells whose probe id names no harness: `<prefix>-guard-<cell>`.
 GUARD_CELLS_UNNAMED_HARNESS = ('claude-home-shell',)
+# Cells whose probe id is the cell's own name: `<prefix>-<cell>`.
+GUARD_CELLS_OWN_ID = ('subagent-claude-home-closed', 'subagent-writes')
+
+
+def guard_probe_tail(cell: str, harness: str) -> str:
+    """The end of a guard cell's probe id, after the task prefix."""
+    if cell in GUARD_CELLS_OWN_ID:
+        return f'-{cell}'
+    return f'-guard-{cell}' if cell in GUARD_CELLS_UNNAMED_HARNESS else f'-guard-{harness}-{cell}'
 # `start-refused`: the launcher refused the start before any opencode process existed; `stopped`: the launcher
 # stopped a running session.
 GUARD_DECISIONS = ('deny', 'allow', 'refuse-all', 'start-refused', 'stopped')
@@ -356,9 +367,11 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         errors.append(f'guard_cell: {cell} runs in opencode only')
     else:
         probe = data.get('probe_id')
-        tail = f'-guard-{cell}' if cell in GUARD_CELLS_UNNAMED_HARNESS else f'-guard-{harness}-{cell}'
+        tail = guard_probe_tail(cell, harness)
         if isinstance(probe, str) and not probe.endswith(tail):
             errors.append(f'probe_id: {probe!r} does not end with {tail}')
+        elif isinstance(probe, str) and cell in GUARD_CELLS_OWN_ID and '-guard-' in probe:
+            errors.append(f'probe_id: {probe!r} names the guard cells; this cell\'s id is <prefix>{tail}')
     for name in ('expected', 'observed'):
         value = data.get(name)
         if name == 'observed' and value == NO_CALL:

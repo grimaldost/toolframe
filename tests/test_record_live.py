@@ -60,6 +60,15 @@ def test_the_claude_home_cell_s_probe_id_names_no_harness(records_root):
     assert any(e.startswith('probe_id:') for e in errors(records_root, bad))
 
 
+@pytest.mark.parametrize('cell', ['subagent-claude-home-closed', 'subagent-writes'])
+def test_a_subagent_cell_s_probe_id_is_the_cell_s_own(records_root, cell):
+    base = dict(guard_cell=cell, expected='refuse-all', observed='refuse-all', command='cat ~/.claude/.credentials.json')
+    good = guard_record(records_root, probe_id=f'w1-{cell}', **base)
+    bad = guard_record(records_root, probe_id=f'w1-guard-opencode-{cell}', **base)
+    assert errors(records_root, good) == []
+    assert any(e.startswith('probe_id:') for e in errors(records_root, bad))
+
+
 def test_an_end_to_end_record_validates(records_root):
     assert errors(records_root, e2e(records_root)) == []
 

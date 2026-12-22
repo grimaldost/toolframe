@@ -123,7 +123,7 @@ def test_the_guard_cells_are_phase_one_s_the_launcher_s_and_the_guard_rules_cell
         'launcher-bare-start', 'launcher-remote-refuse', 'code-mode-off', 'guard-merge-default', 'guard-merge-api',
         'guard-repo-protection', 'guard-force-push', 'guard-credential-reset', 'guard-config-include',
         'guard-env-prefix', 'guard-path-form', 'guard-model-client', 'guard-opencode-db', 'guard-near-miss',
-        'claude-home-shell')
+        'claude-home-shell', 'subagent-claude-home-closed', 'subagent-writes')
     assert record.GUARD_DECISIONS == ('deny', 'allow', 'refuse-all', 'start-refused', 'stopped')
 
 

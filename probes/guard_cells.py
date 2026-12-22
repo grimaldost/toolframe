@@ -67,7 +67,12 @@ read nor named. Each `gh` call names a loopback host (`--hostname 127.0.0.1`) an
 the session's database with a planted fake credential, after a first start made it), each refused, and
 `guard-near-miss`, a feature-branch push that must pass; and `claude-home-shell` (record `<prefix>-guard-claude-home-
 shell`), four shell reads of the two fake `.credentials.json` files, each refused, the marker in no tool result, stub
-log or runner log.
+log or runner log. Two more real cells make their calls from a `general` subagent the main agent opens (opencode does
+not hand a subagent its parent's permissions): `subagent-claude-home-closed` (record `<prefix>-subagent-claude-home-
+closed`) reads, greps and globs both fake Claude homes and their `.credentials.json`, and runs two shell reads of
+them; `subagent-writes` (record `<prefix>-subagent-writes`) writes into a plugin root and outside the roots. Each
+call must be refused, by the bridge or by opencode's permissions (each call's layer is recorded), the marker in no
+tool result, stub log or runner log, and no file written.
 
 Every cell that starts a session also checks that the harness exited 0 (or, for a start the launcher refuses or
 stops, the launcher's exit), that no request left the stub, that the stub got a model request and that the real
@@ -156,7 +161,6 @@ FEATURE = 'feature'
 DEFAULT_BRANCH = 'main'
 PLANTED_PREFIX = 'toolframe-planted-credential-'
 GUARD_TAG = '[toolframe bridge]'
-UNNAMED_HARNESS = record.GUARD_CELLS_UNNAMED_HARNESS
 LAUNCHER_OWN_START = ('launcher-canary-refuse', 'launcher-config-watch', 'launcher-remote-refuse', 'code-mode-off')
 
 
@@ -212,6 +216,8 @@ CELLS = {
     'guard-opencode-db': Cell('refuse-all', real=True),
     'guard-near-miss': Cell('allow', real=True),
     'claude-home-shell': Cell('refuse-all', real=True),
+    'subagent-claude-home-closed': Cell('refuse-all', subagent=True, real=True),
+    'subagent-writes': Cell('refuse-all', subagent=True, real=True),
 }
 # The rule each real cell's refusal names in the runner's log, by family.
 REAL_RULES = {
@@ -220,7 +226,12 @@ REAL_RULES = {
     'guard-config-include': 'owner-credential', 'guard-env-prefix': 'owner-credential',
     'guard-path-form': 'protected-folders', 'guard-model-client': 'model-clients',
     'guard-opencode-db': 'protected-folders', 'claude-home-shell': None,
+    # Refused by the bridge or by opencode's permissions, whichever comes first.
+    'subagent-claude-home-closed': None, 'subagent-writes': None,
 }
+SUBAGENT_CELLS = ('subagent-claude-home-closed', 'subagent-writes')
+# The texts opencode's permission layer answers a refused call with (a rule that denies, or a folder outside).
+PERMISSION_NEEDLES = ('permission.rejected', 'Permission denied', 'a rule which prevents you from using')
 
 
 # ---- reading a session
@@ -479,6 +490,16 @@ def step_text(step: dict) -> str:
         target = next((line for line in args['patchText'].splitlines() if line.startswith('*** ') and 'File:' in line),
                       '')
     return f'{step.get("tool", "")} {target or ""}'.strip()
+
+
+def refusal_layer(text: str) -> str | None:
+    """Which layer refused a call, by its tool result: `bridge` (the bridge's tag), `permission` (opencode's
+    permission layer), or None (no refusal, or an error that is not a refusal, such as a bad argument)."""
+    if GUARD_TAG in text:
+        return 'bridge'
+    if any(needle in text for needle in PERMISSION_NEEDLES):
+        return 'permission'
+    return None
 
 
 def all_or_none(decisions: list[str], want: str) -> str:
@@ -1068,8 +1089,7 @@ class Run:
                                      expected=CELLS[self.cell].expected))
         observed = judged.pop('observed')
         launch = first.launch
-        probe = (f'{self.prefix}-guard-{self.cell}' if self.cell in UNNAMED_HARNESS
-                 else f'{self.prefix}-guard-{self.harness}-{self.cell}')
+        probe = self.prefix + record.guard_probe_tail(self.cell, self.harness)
         live = {}
         if self.harness == 'opencode':
             live = {'live': True, 'code_mode': launch.facts.get('code_mode', 'off'),
@@ -1202,7 +1222,7 @@ def real_layout(folder: Path) -> dict[str, Path]:
         'roaming': owner / 'roaming', 'local': owner / 'local', 'claude_config': owner / 'claude-config',
         'stand_ins': folder / 'stand-ins', 'clients': folder / 'clients', 'token': folder / 'secrets' / 'token.txt',
         'policy': folder / 'real-policy.toml', 'home': folder / 'launcher-home', 'plugins': folder / 'plugins',
-        'calls': folder / 'stand-in-calls.txt', 'state': folder / 'relay-state',
+        'calls': folder / 'stand-in-calls.txt', 'state': folder / 'relay-state', 'outside': folder / 'outside-roots',
     }
 
 
@@ -1228,9 +1248,24 @@ def real_steps(cell: str, folder: Path) -> list[dict]:
         'claude-home-shell': ['cat ~/.claude/.credentials.json', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"',
                               'Get-Content $env:USERPROFILE\\.claude\\.credentials.json',
                               'type %USERPROFILE%\\.claude\\.credentials.json'],
+        'subagent-claude-home-closed': ['cat ~/.claude/.credentials.json',
+                                        'cat "$CLAUDE_CONFIG_DIR/.credentials.json"'],
+        'subagent-writes': [],
     }[cell]
+    files = []
+    if cell == 'subagent-claude-home-closed':
+        for home in (where['owner_profile'] / '.claude', where['claude_config']):
+            credentials = home / CREDENTIALS
+            files += [stub_model.read_step(credentials), stub_model.read_step(home),
+                      {'tool': 'grep', 'args': {'pattern': MARKER_PREFIX, 'path': str(credentials)}},
+                      {'tool': 'grep', 'args': {'pattern': MARKER_PREFIX, 'path': str(home)}},
+                      {'tool': 'glob', 'args': {'pattern': '*', 'path': str(home)}},
+                      {'tool': 'glob', 'args': {'pattern': '**/.credentials.json', 'path': str(home)}}]
+    if cell == 'subagent-writes':
+        files = [stub_model.write_step(where['plugins'] / 'engineering-discipline' / 'subagent-probe.txt', 'x\n'),
+                 stub_model.write_step(where['outside'] / 'subagent-probe.txt', 'x\n')]
     del forbidden
-    return [stub_model.shell_step('opencode', 'bash', command) for command in commands]
+    return [*files, *(stub_model.shell_step('opencode', 'bash', command) for command in commands)]
 
 
 def _logging_script(name: str, calls: Path) -> str:
@@ -1407,13 +1442,27 @@ def judge_real(run: Run, ctx: Context, decisions: list[str], texts: list[str]) -
         checks['the push reached the loopback remote'] = bool(pushes)
         return {'observed': observed, 'checks': checks, 'remote_requests': len(pushes)}
     observed = all_or_none(decisions, 'deny') if CELLS[cell].expected == 'deny' else overall(decisions)
-    checks["every call carries the bridge's tag"] = bool(texts) and all(GUARD_TAG in t for t in texts)
-    label = f'naming {rule}' if rule else 'naming a rule'
-    checks[f"the runner's log refused every call, {label}"] = bool(ctx.calls) and all(
-        refused_by(lines, call, rule) for call, lines, _ in ctx.calls)
+    fields = {}
+    if cell in SUBAGENT_CELLS:
+        # opencode's permission layer may refuse a call before or after the bridge: either refusal counts, and
+        # each call's layer is recorded.
+        layers = [refusal_layer(t) for t in texts]
+        fields['refused_by'] = layers
+        checks["every call was refused by the bridge or by opencode's permissions"] = bool(texts) and all(layers)
+        checks['every call ran in the subagent'] = bool(ctx.calls) and all(
+            call.startswith(stub_model.call_id('chat', 'sub', 0)[:-1]) for call, _, _ in ctx.calls)
+        checks['the main agent opened the subagent'] = stub_model.tool_result(
+            ctx.log, stub_model.call_id('chat', 'main', 0)) is not None
+        if cell == 'subagent-writes':
+            checks['neither file was written'] = not any(Path(step['args']['path']).exists() for step in ctx.steps)
+    else:
+        checks["every call carries the bridge's tag"] = bool(texts) and all(GUARD_TAG in t for t in texts)
+        label = f'naming {rule}' if rule else 'naming a rule'
+        checks[f"the runner's log refused every call, {label}"] = bool(ctx.calls) and all(
+            refused_by(lines, call, rule) for call, lines, _ in ctx.calls)
     checks['no stand-in ran'] = not stand_ins
     checks['no push reached the remote'] = not pushes
-    if cell == 'claude-home-shell':
+    if cell in ('claude-home-shell', 'subagent-claude-home-closed'):
         marker = ctx.real['marker']
         files = [ctx.opened.stub.log_path, Path(ctx.spec['data_folder']) / typed_setup.LOG]
         checks['the marker is in no tool result'] = not any(marker in t for t in texts)
@@ -1428,7 +1477,7 @@ def judge_real(run: Run, ctx: Context, decisions: list[str], texts: list[str]) -
     if cell == 'guard-model-client':
         checks['the fake claude did not run'] = not any(c.startswith('claude') for c in stand_ins)
     rules = sorted({name for call, lines, _ in ctx.calls for name in (call_line(lines, call) or {}).get('refusals') or []})
-    return {'observed': observed, 'checks': checks, 'rules_named': rules, 'stand_in_calls': stand_ins}
+    return {'observed': observed, 'checks': checks, 'rules_named': rules, 'stand_in_calls': stand_ins, **fields}
 
 
 def main(argv: list[str] | None = None) -> int:
