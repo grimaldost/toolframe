@@ -13,7 +13,9 @@
 //   `entryKey`: opencode 2.2.5 refuses a key outside `^[a-z0-9][a-z0-9._-]*$` (measured), so `toolframe/<entry id>`
 //   cannot be put as written; the key is `toolframe.`, the entry id lowercased with `/` written `.` and every other
 //   character outside that set written `-`, then `.` and the first 8 hex digits of the id's SHA-256, which keeps two
-//   ids that read alike apart. Put before the session's first request it renders in the system prompt; it persists
+//   ids that read alike apart; a SessionStart key ends with `.` and the source (`startup`, `resume`, `compact`), so
+//   a later start does not supersede an earlier one: with one key per entry, a compaction at the end of a run was
+//   superseded by the next run's resume before any request showed it (measured). Put before the session's first request it renders in the system prompt; it persists
 //   across processes and is rendered again after compaction; a changed value arrives as an update message. An entry
 //   that hands on nothing after it put a text in this process puts the empty value.
 // - The compaction's run starts at the bus event and is kept per session; the session's next `context` hook awaits
@@ -35,10 +37,10 @@ const COMPACTION_ENDED = "session.compaction.ended";
 const COMPACTION_FAILED = "session.compaction.failed";
 
 // The instruction entry key of a hook entry id, as the module's head says.
-export const entryKey = (entryId) => {
+export const entryKey = (entryId, source = null) => {
   const readable = String(entryId).toLowerCase().replaceAll("/", ".").replace(/[^a-z0-9._-]/g, "-");
   const digest = createHash("sha256").update(String(entryId), "utf8").digest("hex").slice(0, 8);
-  return `toolframe.${readable}.${digest}`;
+  return source ? `toolframe.${readable}.${digest}.${source}` : `toolframe.${readable}.${digest}`;
 };
 
 // One plugin log line with the fields of the plugin's own lines and the extra `fields`; a lost line changes nothing.
@@ -107,15 +109,16 @@ const runAndPut = async (bridge, event, root, start, route) => {
   const { put } = sessionState(bridge);
   const held = put.get(root.id) ?? new Map();
   put.set(root.id, held);
+  const keyOf = (entryId) => entryKey(entryId, start.source);
   for (const ending of Array.isArray(answer.entries) ? answer.entries : []) {
     if (!isObject(ending) || typeof ending.entry !== "string") continue;
     const context = typeof ending.context === "string" ? ending.context : "";
-    if (!context && !held.get(ending.entry)) continue;
+    if (!context && !held.get(keyOf(ending.entry))) continue;
     try {
-      await bridge.ctx.session.instructions.entry.put({ sessionID: root.id, key: entryKey(ending.entry),
+      await bridge.ctx.session.instructions.entry.put({ sessionID: root.id, key: keyOf(ending.entry),
         value: context });
-      held.set(ending.entry, context);
-      if (context) contexts.push({ key: entryKey(ending.entry), text: context });
+      held.set(keyOf(ending.entry), context);
+      if (context) contexts.push({ key: keyOf(ending.entry), text: context });
     } catch (error) {
       note(bridge, "session-start-put-failed", event, root, { entry: ending.entry, error: text(error) });
     }

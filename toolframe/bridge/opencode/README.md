@@ -323,7 +323,10 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   opencode 2.2.5 refuses an instruction key that does not match `^[a-z0-9][a-z0-9._-]*$` (measured), so the key
   is not `toolframe/<entry id>` but `toolframe.` and the entry id lowercased,
   `/` written `.` and any other character outside the set written `-`, then `.` and the first 8 hex digits of the
-  id's SHA-256. An entry that hands on nothing after it put a text in the same process puts the empty value.
+  id's SHA-256, then `.` and the source (`startup`, `resume` or `compact`). One key per source keeps an earlier
+  start's context: with one key per entry, a compaction at the end of a run was superseded by the next run's resume
+  before any request showed it (measured). An entry that hands on nothing after it put a text under the same key in
+  the same process puts the empty value.
 - The prompt route: each UserPromptSubmit context is appended to the prompt's text, after a blank line, as
   `<hook-context entry="<entry id>">` text `</hook-context>`, so it is part of that user message.
 - The prompt's origin: before each prompt the plugin sends (`sendPrompt`, which content delivery uses to run a

@@ -167,7 +167,8 @@ def test_a_new_session_s_first_prompt_runs_session_start_as_startup_and_puts_the
     (got,) = start_home.recorded('starter')
     assert got['payload']['source'] == 'startup'
     assert got['payload']['toolframe']['session_start_detail'] == 'new'
-    assert out['puts'] == [{'sessionID': 'ses_root', 'key': f'toolframe.events.starter-session-start.{KEY_DIGEST}',
+    key = f'toolframe.events.starter-session-start.{KEY_DIGEST}.startup'
+    assert out['puts'] == [{'sessionID': 'ses_root', 'key': key,
                             'value': 'START-MARK'}]
     # The SessionStart entries ran before the prompt's entries.
     (prompted,) = start_home.recorded('prompter')
@@ -232,11 +233,21 @@ def test_the_compaction_s_context_is_also_a_system_part_of_the_first_request_aft
                           {'parallel': [{'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}},
                                         {'bus': ended, 'delay_ms': 300, 'wait_ms': 5}]},
                           {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
-    key = f'toolframe.events.starter-session-start.{KEY_DIGEST}'
+    key = f'toolframe.events.starter-session-start.{KEY_DIGEST}.compact'
     assert out['results'][2][0]['event']['system'] == [
         {'type': 'text', 'text': f'<context key="{key}">\nSTART-MARK\n</context>'}]
     # Only that request: the next one has the instruction entry itself.
     assert out['results'][3]['event']['system'] == []
+
+
+def test_each_source_puts_its_own_key_so_a_later_start_does_not_supersede_an_earlier_one(start_home):
+    # Measured on opencode 2.2.5: with one key per entry, a compaction at the end of a run was superseded by the next
+    # run's resume before any request showed it; each entry's key per source keeps both.
+    ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
+    out = start_home.run([prompt_step('one'), {'bus': ended, 'wait_ms': 5},
+                          {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
+    base = f'toolframe.events.starter-session-start.{KEY_DIGEST}'
+    assert [put['key'] for put in out['puts']] == [f'{base}.startup', f'{base}.compact']
 
 
 def test_a_failed_compaction_does_not_hold_the_next_context_hook(start_home):
