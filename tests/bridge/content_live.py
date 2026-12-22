@@ -103,9 +103,10 @@ def read_owner_folders() -> dict[str, dict]:
     return found
 
 
-def capture_runs() -> list[tuple[datetime, datetime | None, bool]] | None:
-    """The owner's capture runs: start, exit (None when not logged) and whether the run sampled ccusage; None when
-    the log cannot be read."""
+def capture_runs() -> list[tuple[datetime, datetime | None, bool, bool]] | None:
+    """The owner's capture runs: start, exit (None when not logged), whether the run sampled ccusage, and whether it
+    is still running (the last run, with no exit line; a run followed by another start without its exit line ended
+    unlogged); None when the log cannot be read."""
     if CAPTURE_LOG is None:
         return None
     try:
@@ -113,8 +114,9 @@ def capture_runs() -> list[tuple[datetime, datetime | None, bool]] | None:
     except OSError:
         return None
     runs: list[list] = []
-    # Stamped lines open with `[dd/mm/yyyy HH:MM:SS.ff]`; the command-sample lines carry no stamp.
-    stamp = re.compile(r'^\[(\d{2})/(\d{2})/(\d{4}) (\d{2}):(\d{2}):(\d{2})(?:[.,](\d+))?\]')
+    # Stamped lines open with `[dd/mm/yyyy HH:MM:SS.ff]`, an hour before ten written ` H`; the command-sample lines
+    # carry no stamp.
+    stamp = re.compile(r'^\[(\d{2})/(\d{2})/(\d{4}) +(\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d+))?\]')
     for line in text.splitlines():
         if runs and line.startswith('capture: command ccusage-'):
             runs[-1][2] = True
@@ -129,7 +131,8 @@ def capture_runs() -> list[tuple[datetime, datetime | None, bool]] | None:
             runs.append([when, None, False])
         elif runs and 'capture exit=' in line:
             runs[-1][1] = when
-    return [tuple(run) for run in runs]
+    return [(start, end, sampled, end is None and index == len(runs) - 1)
+            for index, (start, end, sampled) in enumerate(runs)]
 
 
 SHM = 'opencode.db-shm'
@@ -178,18 +181,22 @@ def shm_verdict(mtimes: list[int]) -> tuple[list[str], list[str]]:
         runs = capture_runs()
         times = [datetime.fromtimestamp(m / 1e9) for m in mtimes]
         open_run = runs is not None and any(
-            end is None and any(start - slack <= when for when in times) for start, end, _ in runs)
+            running and any(start - slack <= when for when in times) for start, _, _, running in runs)
         if not open_run or time.monotonic() > deadline:
             break
         time.sleep(15)
     failing, recorded = [], []
     for when in times:
         inside = runs is not None and any(
-            sampled and end is not None and start - slack <= when <= end + slack for start, end, sampled in runs)
+            sampled and end is not None and start - slack <= when <= end + slack for start, end, sampled, _ in runs)
         if inside:
             recorded.append(f'data/{SHM} changed at {when.isoformat()}, inside a capture run that sampled ccusage')
         else:
-            reason = 'a capture run still had no exit line' if open_run else 'outside any capture run sampling ccusage'
+            latest = [run for run in runs or [] if run[0] - slack <= when][-1:]
+            unlogged = bool(latest) and latest[0][1] is None and not latest[0][3]
+            reason = ('a capture run still had no exit line' if open_run
+                      else 'after a capture start whose run logged no exit line' if unlogged
+                      else 'outside any capture run sampling ccusage')
             failing.append(f'data/{SHM} changed at {when.isoformat()}, {reason}')
     return failing, recorded
 
