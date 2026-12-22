@@ -172,12 +172,35 @@ def test_the_docstring_names_each_extension_field_and_its_source_on_a_line_of_it
     assert not label.search(doc)
 
 
-def test_the_module_imports_the_standard_library_only():
-    import sys
-    tree = ast.parse(Path(payload_module.__file__).read_text(encoding='utf-8'))
+def imported_names(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding='utf-8'))
     names = {a.name.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     names |= {n.module.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
-    assert names <= set(sys.stdlib_module_names) | {'__future__'}
+    names |= {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.level and not n.module
+              for a in n.names}
+    return names
+
+
+@pytest.mark.parametrize('name', ['payload.py', 'patch_text.py', 'paths.py'])
+def test_the_module_imports_the_standard_library_and_its_standard_library_siblings_only(name):
+    import sys
+    siblings = {'patch_text'}
+    allowed = set(sys.stdlib_module_names) | {'__future__'}
+    bridge = Path(payload_module.__file__).parent
+    assert imported_names(bridge / name) <= allowed | siblings
+    for sibling in siblings:
+        assert imported_names(bridge / f'{sibling}.py') <= allowed
+
+
+def test_the_payload_module_imports_as_a_package_module_and_as_the_runner_s_sibling():
+    import subprocess
+    import sys
+    bridge = Path(payload_module.__file__).parent
+    assert payload_module.patch_text.__name__ == 'toolframe.bridge.patch_text'
+    code = 'import sys; sys.path.insert(0, sys.argv[1]); import payload; print(payload.patch_text.__name__)'
+    done = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(bridge)], capture_output=True, text=True,
+                          check=True)
+    assert done.stdout.strip() == 'patch_text'
 
 
 @pytest.mark.parametrize('agent, workdir, expected', [

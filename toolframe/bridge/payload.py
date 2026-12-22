@@ -50,7 +50,11 @@ from __future__ import annotations
 import ntpath
 import posixpath
 
-import patch_text
+# A sibling module when the runner imports this one, a package module when the bridge package is imported.
+if __package__:
+    from . import patch_text
+else:
+    import patch_text
 
 HARNESS = 'opencode'
 EXTENSION_FIELDS = ('harness', 'harness_version', 'shell', 'agent', 'native_session_id', 'root_lookup',
