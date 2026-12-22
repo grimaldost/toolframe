@@ -1298,3 +1298,49 @@ def test_a_set_bashopts_leaves_a_relative_cd_unknown(layout, cd_layout):
     answer = layout.judge('BASHOPTS=checkwinsize; cd b; rm -rf x', cwd=layout.side, options=cd_layout,
                           shell=GIT_BASH)
     assert 'protected-folders' in dict(answer)
+
+
+# ---- the seventh round: a nested part of a backgrounded list leaves its folder unknown; `-c` bundled with `-o`
+
+NESTED_IN_BACKGROUND_ROUTES = [
+    '(cd b; true) && rm -rf a/keep/x &',
+    'cd b | cat && rm -rf a/keep/x &',
+    '{ cd b & rm -rf a/keep/x; } &',
+]
+
+
+@pytest.mark.parametrize('command', NESTED_IN_BACKGROUND_ROUTES)
+def test_a_cd_in_a_nested_part_of_a_backgrounded_list_leaves_the_folder_unknown(layout, cd_layout, command):
+    answer = layout.judge(command, cwd=layout.side, options=cd_layout, shell=GIT_BASH)
+    assert 'protected-folders' in dict(answer), (command, answer)
+
+
+def test_an_assignment_in_a_nested_part_of_a_backgrounded_list_leaves_the_variable_unknown(layout):
+    command = layout.fill('D=<F>/x; (D=<SIDE>/ok; true) && rm -rf "$D" &')
+    assert 'protected-folders' in dict(layout.judge(command, launched=True)), command
+
+
+def test_a_plain_backgrounded_list_is_still_judged_in_its_folder(layout, cd_layout):
+    assert layout.judge('cd a && npm run dev &', cwd=layout.side, options=cd_layout, shell=GIT_BASH) == []
+    assert 'protected-folders' in dict(layout.judge('cd a && rm -rf keep/x &', cwd=layout.side, options=cd_layout,
+                                                    shell=GIT_BASH))
+
+
+@pytest.mark.parametrize('command', ['(cd b); rm -rf a/keep/x', '(cd b) && rm -rf a/keep/x'])
+def test_a_subshell_cd_moves_nothing_after_it(layout, cd_layout, command):
+    answer = layout.judge(command, cwd=layout.side, options=cd_layout, shell=GIT_BASH)
+    assert 'protected-folders' in dict(answer), (command, answer)
+
+
+@pytest.mark.parametrize('command', [
+    "bash -oc pipefail 'git push origin main'",
+    "bash -co pipefail 'git push origin main'",
+    "sh -ceuo pipefail 'git push origin main'",
+    "bash -cO cdable_vars 'git push origin main'",
+])
+def test_a_shell_option_word_bundling_c_with_o_is_refused(layout, command):
+    assert 'shell-reader' in dict(layout.judge(command, launched=True)), command
+
+
+def test_a_shell_option_word_with_c_alone_still_passes(layout):
+    assert layout.judge("bash -ec 'git status'", launched=True) == []

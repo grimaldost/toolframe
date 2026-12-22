@@ -233,6 +233,45 @@ class State:
         self.failing = failing
 
 
+def nesting(commands: list, piped: set) -> list[frozenset]:
+    """For each command, the parts it is nested in: its subshells, its pipe, an inner list ended by `&`."""
+    out: list[frozenset] = []
+    open_ids: list[int] = []
+    counter = 0
+    for simple in commands:
+        for _ in range(simple.opens):
+            counter += 1
+            open_ids.append(counter)
+        marks = {('subshell', n) for n in open_ids}
+        if simple.pipeline in piped:
+            marks.add(('pipe', simple.pipeline))
+        if simple.inner_bg:
+            marks.add(('background', simple.inner_bg))
+        out.append(frozenset(marks))
+        for _ in range(simple.closes):
+            if open_ids:
+                open_ids.pop()
+    return out
+
+
+def changes(inner: frozenset, before: tuple, st: State) -> tuple | None:
+    """What a command in a nested part changed: the folder, and the names it set, or None."""
+    cwd, shell, env, ps = before
+    names = [(table, name) for table, old, new in (('shell', shell, st.shell), ('env', env, st.env), ('ps', ps, st.ps))
+             for name in new if name not in old or old[name] != new[name]]
+    if st.cwd == cwd and not names:
+        return None
+    return inner, st.cwd != cwd, names
+
+
+def forget(st: State, change: tuple) -> None:
+    _, moved, names = change
+    if moved:
+        st.move(None)
+    for table, name in names:
+        getattr(st, table)[name] = None
+
+
 class Reader:
     def __init__(self, ctx, reading: str, unknown: bool) -> None:
         self.ctx = ctx
@@ -421,34 +460,51 @@ class Reader:
         scopes: list[State] = []
         piped = {c.pipeline for c in script.commands if c.stage > 0}
         saved = self.detached
-        apart: tuple[int, State] | None = None  # the backgrounded list being read and its own state
-        for simple in script.commands:
+        nests = nesting(script.commands, piped if dialect != 'powershell' else set())
+        common: dict[int, frozenset] = {}
+        for simple, marks in zip(script.commands, nests):
+            if simple.background:
+                common[simple.bg_list] = common[simple.bg_list] & marks if simple.bg_list in common else marks
+        # the backgrounded list being read, its own state, and the changes its nested parts made
+        apart: tuple[int, State, list] | None = None
+        for simple, marks in zip(script.commands, nests):
+            for _ in range(simple.opens):
+                scopes.append(st)
+                st = st.copy()
             # bash and cmd run each stage of a pipe apart; bash and PowerShell run a list ended by `&` apart, its
             # commands sharing one state that nothing after the list sees
             self.detached = simple.background or (simple.pipeline in piped and dialect != 'powershell')
+            inner: frozenset = frozenset()
             if simple.background:
                 if apart is None or apart[0] != simple.bg_list:
-                    apart = (simple.bg_list, st.copy())
+                    apart = (simple.bg_list, st.copy(), [])
                 active = apart[1]
+                inner = marks - common[simple.bg_list]
+                for change in list(apart[2]):
+                    if not change[0] <= marks:
+                        # past a nested part (a subshell, a pipe stage, an inner `&`) that moved the folder or set a
+                        # variable: what it changed is not known for the rest of the list
+                        forget(active, change)
+                        apart[2].remove(change)
             else:
                 apart = None
                 active = st.copy() if self.detached else st
             if active.failing and simple.after != '&&' and simple.stage == 0:
                 # the failed `cd`'s `&&` chain has ended: what follows runs where the call was, which is not known
                 active.move(None)
-            if simple.scope > 0:
-                for _ in range(simple.scope):
-                    scopes.append(st)
-                    st = st.copy()
             key = (id(script), simple.pipeline)
             line = pipelines.setdefault(key, [])
+            before = (active.cwd, dict(active.shell), dict(active.env), dict(active.ps))
             # a command run apart changes no state the rest of the call is judged with
             self.simple(simple, dialect, active, depth, via, wrapped, line, key,
                         stdin if simple.stage == 0 else None)
-            if simple.scope < 0:
-                for _ in range(-simple.scope):
-                    if scopes:
-                        st = scopes.pop()
+            if inner and apart is not None:
+                change = changes(inner, before, active)
+                if change is not None:
+                    apart[2].append(change)
+            for _ in range(simple.closes):
+                if scopes:
+                    st = scopes.pop()
         self.detached = saved
 
     def simple(self, simple: lexers.Simple, dialect: str, st: State, depth: int, via: list[str],
@@ -808,6 +864,10 @@ class Reader:
             if k in skip:
                 continue  # the value of `-O`/`-o`, not a script operand
             v = arg.value or ''
+            if re.fullmatch(r'[-+][A-Za-z]*', v) and 'c' in v and ('o' in v or 'O' in v):
+                # `-oc pipefail 'script'`: which word is the script is not read
+                self.problems.append('a shell option word bundles -c with an option that takes a value')
+                return
             if not arg.quoted and re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', v):
                 rest = [a for a in args[k + 1:]]
                 body = rest[0] if rest else None

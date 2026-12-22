@@ -236,7 +236,7 @@ earlier in the same command; a value it cannot read is refused where it names a 
 operand or a refspec. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
 and stays put when it is not there); a command run apart (in an and-or list or group ended by `&`, or a stage of a
 bash or cmd pipe) changes neither the folder nor a variable for what follows (a backgrounded list's commands share
-their own); after a `cd` it cannot read, with more than one operand,
+their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
 or relative while `CDPATH` or `BASHOPTS` is set (or unreadable) or `cdable_vars` is on, every
 later command but a plain `echo` is refused; after a `cd` into a folder that is not there, what follows `&&` is
 judged in that folder (it never runs) and what follows the chain is refused the same way. A git fact a rule needs

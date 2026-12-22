@@ -71,11 +71,13 @@ class Simple:
     assigned: str | None = None  # PowerShell: the variable `$x = <this command>` assigns
     raw: str = ''
     nonliteral: list[str] = field(default_factory=list)  # names this statement assigns by a non-literal form
-    scope: int = 0  # +1 opens a subshell before it, -1 closes one after it
+    opens: int = 0  # the subshells `(` opened just before it
+    closes: int = 0  # the subshells `)` closed just after it
     arith: str | None = None
     after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
     background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
     bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
+    inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
 
 
 @dataclass
@@ -487,7 +489,7 @@ def parse_bash(text: str) -> Script:
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage, pending_scope
         if current.words or current.assigns or current.redirs or current.nonliteral or current.arith is not None:
-            current.scope += pending_scope
+            current.opens += pending_scope
             pending_scope = 0
             script.commands.append(current)
         if next_pipeline:
@@ -521,7 +523,7 @@ def parse_bash(text: str) -> Script:
                     continue
                 finish(True)
                 if script.commands:
-                    script.commands[-1].scope -= 1
+                    script.commands[-1].closes += 1
                 if groups:
                     list_start = groups.pop()
             else:
@@ -529,6 +531,8 @@ def parse_bash(text: str) -> Script:
                 if value == '&':
                     # `&` runs the whole and-or list (a group or subshell in it included) in the background
                     for command in script.commands[list_start:]:
+                        if command.background and not command.inner_bg:
+                            command.inner_bg = command.bg_list  # its own `&` ran inside the group
                         command.background = True
                         command.bg_list = list_start + 1
                 if value not in ('&&', '||'):
