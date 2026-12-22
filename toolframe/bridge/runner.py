@@ -45,13 +45,14 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import bridge_plan  # noqa: E402
+import content  # noqa: E402
 import datafolder  # noqa: E402
 import entries  # noqa: E402
 import status  # noqa: E402
 from events import batch, post, pre, prompt, session_start, shared, stop  # noqa: E402
 
 TAG = datafolder.TAG
-COMMANDS = ('plan', 'pre', 'post', 'prompt', 'session-start', 'stop', 'batch', 'status')
+COMMANDS = ('plan', 'pre', 'post', 'prompt', 'session-start', 'stop', 'batch', 'content', 'status')
 
 
 def run_plan(options: dict, envelope: dict, data: Path) -> dict:
@@ -65,6 +66,7 @@ def run_plan(options: dict, envelope: dict, data: Path) -> dict:
 
 HANDLERS = {'plan': run_plan, 'pre': pre.run, 'post': post.run, 'prompt': prompt.run,
             'session-start': session_start.run, 'stop': stop.run, 'batch': batch.run}
+HANDLERS['content'] = content.run
 
 NO_ENTRIES = {'entries': [], 'clean': False}
 FAILED_ANSWERS = {
@@ -78,6 +80,7 @@ FAILED_ANSWERS = {
     'session-start': lambda error: dict(NO_ENTRIES),
     'stop': lambda error: dict(NO_ENTRIES),
     'batch': lambda error: dict(NO_ENTRIES),
+    'content': lambda error: {'ok': False, 'error': error, 'plugins': []},
 }
 
 
