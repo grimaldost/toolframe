@@ -140,3 +140,45 @@ def test_each_fixture_instance_keeps_its_own_plugin_instance_after_an_earlier_on
     assert drivers.drive_method(recorder, corpus, module) == []
     assert len(recorder.keys) == 20
     assert len(set(recorder.keys)) == 20
+
+
+# ---- the agreement with craft-collection's own table
+
+
+ROW = ('plugins/p/hooks/test_x.py', 'Box.run', '(self, flag, payload)', 'call')
+
+
+def test_rows_craft_lists_with_the_same_signature_and_kind_agree():
+    assert drivers.seam_problems([ROW], [ROW, ('plugins/p/hooks/test_y.py', 'Rig', '(self, root)', 'new')]) == []
+
+
+@pytest.mark.parametrize(('craft', 'word'), [
+    ([], 'absent'),
+    ([(ROW[0], ROW[1], '(self, flag)', 'call')], 'signature'),
+    ([(ROW[0], ROW[1], ROW[2], 'value')], 'kind'),
+])
+def test_a_row_craft_does_not_list_alike_is_a_problem(craft, word):
+    problems = drivers.seam_problems([ROW], craft)
+    assert len(problems) == 1 and word in problems[0] and ROW[1] in problems[0], problems
+
+
+def craft_script(root: Path) -> Path:
+    return Path(root) / 'scripts' / 'test_parity_seams.py'
+
+
+def test_the_drivers_rows_are_a_subset_of_craft_s_table_and_craft_s_check_passes():
+    root = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    if not root:
+        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is not set: craft-collection\'s table is read from that tree')
+    script = craft_script(root)
+    spec = importlib.util.spec_from_file_location('_craft_parity_seams', script)
+    module = importlib.util.module_from_spec(spec)
+    with importing(script.parent):
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    assert drivers.seam_problems(drivers.SEAMS, module.SEAMS) == []
+    import subprocess
+
+    done = subprocess.run([sys.executable, '-B', str(script)], capture_output=True, text=True, encoding='utf-8',
+                          errors='replace', cwd=root, timeout=600)
+    assert done.returncode == 0 and done.stdout.startswith('ok:'), (done.returncode, done.stdout, done.stderr)

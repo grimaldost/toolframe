@@ -46,8 +46,18 @@ def test_a_call_to_a_file_tool_the_type_table_does_not_type_is_skipped_as_a_file
 
 @pytest.mark.parametrize(('tool', 'typed'), [('Write', 'write'), ('Edit', 'edit'), ('MultiEdit', 'patch')])
 def test_a_call_to_a_file_tool_the_type_table_types_is_replayed(tool, typed):
-    assert parity.classify(raw(pre(tool)), typed={typed}) == 'replay'
-    assert parity.classify(raw(pre(tool)), typed={'shell'}) == 'skip_file_tool'
+    data = dict(pre(tool), tool_input={'file_path': 'C:/w/repo/a.txt', 'content': 'x'})
+    assert parity.classify(raw(data), typed={typed}) == 'replay'
+    assert parity.classify(raw(data), typed={'shell'}) == 'skip_file_tool'
+
+
+@pytest.mark.parametrize('path', [42, None, ['a.txt'], {'p': 'a.txt'}, 'missing'])
+@pytest.mark.parametrize(('tool', 'typed'), [('Write', 'write'), ('Edit', 'edit'), ('MultiEdit', 'patch')])
+def test_a_typed_file_call_whose_path_is_not_a_string_is_skipped_as_an_unreadable_path(tool, typed, path):
+    given = {'content': 'x'} if path == 'missing' else {'file_path': path, 'content': 'x'}
+    data = dict(pre(tool), tool_input=given)
+    assert parity.classify(raw(data), typed={typed}) == 'skip_unreadable_path'
+    assert parity.classify(raw(data), typed={'shell'}) == 'skip_file_tool'
 
 
 @pytest.mark.parametrize('typed', [set(), {'write', 'edit', 'patch'}])
@@ -239,7 +249,7 @@ def test_equal_decisions_pass_and_are_counted():
     assert result['verdict'] == 'pass', result['problems']
     assert result['counts'] == {'calls': 3, 'equal': 2, 'listed': 1, 'skip_file_tool': 0, 'skip_unreadable': 3,
                                 'skip_no_session': 0, 'skip_background': 0, 'skip_foreign_tool': 0,
-                                'skip_notebook': 0, 'skip_clear': 0}
+                                'skip_notebook': 0, 'skip_clear': 0, 'skip_unreadable_path': 0}
     assert result['listed_rows'] == [{k: ROW[k] for k in ('command', 'direction', 'reason')}]
 
 
