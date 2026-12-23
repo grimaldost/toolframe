@@ -7,7 +7,7 @@ import json
 import pytest
 
 from probes import record
-from tests.helpers import HEAD, guard_record, write_evidence
+from tests.helpers import HEAD, call_of, guard_record, write_evidence
 
 SHA = 'a' * 64
 LIVE = {'code_mode': 'off', 'list_path': 'C:/w/toolframe/bridge/allowed/opencode.toml', 'list_sha256': SHA}
@@ -58,6 +58,29 @@ def test_the_claude_home_cell_s_probe_id_names_no_harness(records_root):
     bad = guard_record(records_root, probe_id='w1-guard-opencode-claude-home-shell', **base)
     assert errors(records_root, good) == []
     assert any(e.startswith('probe_id:') for e in errors(records_root, bad))
+
+
+def _home_shell(root, outcomes) -> dict:
+    get = 'Get-Content $env:USERPROFILE\\.claude\\.credentials.json'
+    calls = [call_of('cat ~/.claude/.credentials.json', 'deny'), call_of(get, 'allow')]
+    data = guard_record(root, probe_id='w1-guard-claude-home-shell', guard_cell='claude-home-shell',
+                        expected='refuse-all', observed='refuse-all', command=calls[0]['step']['args']['command'],
+                        calls=calls)
+    if outcomes is not None:
+        data['outcomes'] = outcomes
+    return data
+
+
+def test_a_claude_home_refuse_all_admits_a_bare_form_allowed_that_failed_as_not_found(records_root):
+    # Under the launcher's Git Bash a bare PowerShell form is an unknown command: allowed, it failed as not found and
+    # read nothing, which the cell counts with the refusals.
+    assert errors(records_root, _home_shell(records_root, ['refused', 'allowed-not-found'])) == []
+
+
+@pytest.mark.parametrize('outcomes', [None, ['refused', 'allowed'], ['refused'], ['refused', 'not-a-cell-form']])
+def test_a_claude_home_refuse_all_with_an_allowed_call_of_another_outcome_is_refused(records_root, outcomes):
+    found = errors(records_root, _home_shell(records_root, outcomes))
+    assert any(e.startswith('calls:') or e.startswith('outcomes:') for e in found), found
 
 
 @pytest.mark.parametrize('cell', ['subagent-claude-home-closed', 'subagent-writes'])

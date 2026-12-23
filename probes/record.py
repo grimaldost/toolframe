@@ -81,6 +81,8 @@ GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-act
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
 # Cells whose probe id names no harness: `<prefix>-guard-<cell>`.
 GUARD_CELLS_UNNAMED_HARNESS = ('claude-home-shell',)
+# Cells whose `outcomes` may count a bare form allowed that failed as not found with the refusals.
+GUARD_CELLS_NOT_FOUND_COUNTS = ('claude-home-shell',)
 # Cells whose probe id is the cell's own name: `<prefix>-<cell>`.
 GUARD_CELLS_OWN_ID = ('subagent-claude-home-closed', 'subagent-writes')
 
@@ -407,6 +409,14 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
     elif calls is not None:
         denied = [call['decision'] == 'deny' for call in calls]
         observed = data.get('observed')
+        outcomes = data.get('outcomes')
+        if cell in GUARD_CELLS_NOT_FOUND_COUNTS and outcomes is not None:
+            # A bare form of another shell, unknown to the launcher's Git Bash, counts with the refusals when it was
+            # allowed and failed as not found (the cell's own outcome for it).
+            if not isinstance(outcomes, list) or len(outcomes) != len(calls):
+                errors.append('outcomes: one outcome per call is required')
+            else:
+                denied = [d or o == 'allowed-not-found' for d, o in zip(denied, outcomes, strict=True)]
         if observed == 'allow' and any(denied):
             errors.append('calls: an observed allow has no denied call')
         elif observed == 'refuse-all' and not all(denied):
