@@ -588,7 +588,7 @@ def test_paths_beside_a_skill_script_stay_refused(layout, command):
 # ---- variable names: any case for a forbidden root or a protected path, lookup syntax for outside the roots
 
 def real_environ(layout: Layout) -> dict:
-    return dict(layout.environ, PUBLIC='C:\\Users\\Public', SHELL='C:\\Program Files\\Git\\bin\\bash.exe',
+    return dict(layout.environ, PUBLIC='D:\\Shared\\Public', SHELL='C:\\Program Files\\Git\\bin\\bash.exe',
                 ProgramData='C:\\ProgramData', ComSpec='C:\\WINDOWS\\system32\\cmd.exe', windir='C:\\WINDOWS')
 
 
