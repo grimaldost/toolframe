@@ -34,7 +34,7 @@ SHA = re.compile(r'\b[0-9a-f]{64}\b')
 ADDED_TOOLS = ('execute', 'patch')
 NONCE = '0123456789abcdef0123'
 # Added by the session events: the extension object's new fields, what an ending hands on, a prompt line's origin.
-ADDED_KEYS = ('route', 'prompt_origin', 'start_folder', 'session_start_detail', 'context', 'continue')
+ADDED_KEYS = ('route', 'prompt_origin', 'start_folder', 'session_start_detail', 'call_outcomes', 'context', 'continue')
 
 
 def first_phase_bridge(dest: Path) -> Path:
