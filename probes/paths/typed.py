@@ -158,7 +158,7 @@ class Typed:
         roots = [typed_setup.copy_plugin(self.settings.craft_collection, name, folder / 'plugins' / name)
                  for name in names]
         for root in roots:
-            why = typed_setup.unlisted(root)
+            why = typed_setup.home_refusal(root)
             if why is not None:
                 raise homes.SetupError(f'the session copy {root} of the craft-collection tree is not on the list: {why}')
         return roots

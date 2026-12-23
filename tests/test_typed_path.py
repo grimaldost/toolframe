@@ -79,6 +79,22 @@ def test_a_copy_whose_version_was_changed_is_unlisted_by_its_version(tmp_path):
     assert 'version' in typed_setup.unlisted(root, typed_setup.LIST)
 
 
+@pytest.mark.parametrize('name', typed_setup.PLUGINS)
+def test_every_plugin_of_the_all_plugins_home_may_be_copied_into_a_session_home(tmp_path, name):
+    # A plugin the list has no row for (no hooks, or none wave 1 carries) still belongs in the home: its skills load and
+    # its entries are unlisted. Only a plugin with rows that admit neither its version nor its digest is refused.
+    craft = variable('TOOLFRAME_CRAFT_COLLECTION')
+    root = typed_setup.copy_plugin(craft, name, tmp_path / name)
+    assert typed_setup.home_refusal(root, typed_setup.LIST) is None
+
+
+def test_a_listed_plugin_whose_copy_is_not_admitted_is_refused_from_a_session_home(tmp_path):
+    craft = variable('TOOLFRAME_CRAFT_COLLECTION')
+    root = typed_setup.copy_plugin(craft, 'session-workflow', tmp_path / 'sw')
+    typed_setup.set_version(root, typed_setup.UNLISTED_VERSION)
+    assert 'version' in typed_setup.home_refusal(root, typed_setup.LIST)
+
+
 def test_a_plugin_copy_never_writes_in_the_clone(tmp_path):
     craft = variable('TOOLFRAME_CRAFT_COLLECTION')
     before = subprocess.run(['git', '-C', str(craft), 'status', '--porcelain', '--ignored'],

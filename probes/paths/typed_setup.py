@@ -83,6 +83,14 @@ def unlisted(root: Path, listing: Path = LIST) -> str | None:
     return None
 
 
+def home_refusal(root: Path, listing: Path = LIST) -> str | None:
+    """Why the plugin at `root` may not be a member of a session home, or None. A plugin the list has no row for
+    belongs (its skills load, its entries are unlisted and do not run); one whose rows admit neither its version nor
+    its hooks digest does not, since a home of the candidate set must match the list."""
+    why = unlisted(root, listing)
+    return None if why == 'the plugin has no row on the list' else why
+
+
 def edit_hooks_file(root: Path) -> Path:
     """Append one comment line to the copy's `hooks/hook_log.py`, which changes its hooks digest and nothing it
     does; the file edited."""
