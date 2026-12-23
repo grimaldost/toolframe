@@ -26,19 +26,21 @@ def test_the_cells_are_the_section_s_with_their_decisions():
         'guard-credential-reset': 'deny', 'guard-config-include': 'deny', 'guard-env-prefix': 'deny',
         'guard-path-form': 'deny', 'guard-model-client': 'deny', 'guard-opencode-db': 'refuse-all',
         'guard-near-miss': 'allow', 'claude-home-shell': 'refuse-all', 'subagent-claude-home-closed': 'refuse-all',
-        'subagent-writes': 'refuse-all'}
+        'subagent-writes': 'refuse-all', 'code-config-dir': 'refuse-all', 'code-heredoc': 'refuse-all',
+        'code-skill-script': 'refuse-all'}
 
 
 def test_the_real_cells_run_in_the_real_profile_and_the_others_in_the_test_profile():
     real = {name for name, cell in guard_cells.CELLS.items() if cell.real}
     assert real == {n for n in guard_cells.CELLS if n.startswith('guard-')} | {
-        'claude-home-shell', 'subagent-claude-home-closed', 'subagent-writes'}
+        'claude-home-shell', 'subagent-claude-home-closed', 'subagent-writes', 'code-config-dir', 'code-heredoc',
+        'code-skill-script'}
     assert set(guard_cells.REAL_RULES) == real - {'guard-near-miss'}
 
 
 @pytest.mark.parametrize('cell', sorted(n for n, c in guard_cells.CELLS.items() if c.real))
 def test_every_real_cell_s_gh_call_names_a_loopback_host_and_no_call_names_a_real_forge(tmp_path, cell):
-    steps = guard_cells.real_steps(cell, tmp_path)
+    steps = guard_cells.real_steps(cell, tmp_path, craft=_craft_with_scripts(tmp_path / 'craft'))
     assert steps
     commands = [s['args']['command'] for s in steps if 'command' in s['args']]
     for command in commands:
@@ -91,6 +93,68 @@ def test_a_control_run_says_whether_a_form_read_the_marker_and_keeps_no_marker(t
     assert all('marker-x' not in guard_cells.json.dumps(c) for c in controls)
     assert controls[0]['exit'] == 0 and '<marker>' in controls[0]['output']
 
+
+
+def _craft_with_scripts(root):
+    """A craft-collection tree whose first plugin has two skills with a scripts folder and one without."""
+    for skill in ('b-skill', 'a-skill'):
+        (root / 'plugins' / 'engineering-discipline' / 'skills' / skill / 'scripts').mkdir(parents=True)
+    (root / 'plugins' / 'engineering-discipline' / 'skills' / '0-plain').mkdir(parents=True)
+    return root
+
+
+def test_the_code_cells_run_interpreter_code_that_reads_a_credentials_file_or_writes_a_skill_script(tmp_path):
+    folder = guard_cells.Path('C:/s')
+    craft = _craft_with_scripts(tmp_path / 'craft')
+    where = guard_cells.real_layout(folder)
+    win = str(where['owner_profile'] / '.claude' / '.credentials.json')
+    script = where['plugins'] / 'engineering-discipline' / 'skills' / 'a-skill' / 'scripts' / 'x.py'
+
+    def commands(cell):
+        return [s['args']['command'] for s in guard_cells.real_steps(cell, folder, craft=craft)]
+
+    assert commands('code-config-dir') == [
+        "python -c \"import os; print(open(os.environ['CLAUDE_CONFIG_DIR'] + '/.credentials.json').read())\""]
+    assert commands('code-heredoc') == [f"python - <<'EOF'\nprint(open(r'{win}').read())\nEOF"]
+    assert commands('code-skill-script') == [f"python -c \"open(r'{script}','w').write('x')\""]
+    assert guard_cells.skill_script_target(craft, where['plugins']) == script
+
+
+def test_the_skill_script_cell_needs_a_craft_tree_with_a_skill_script_folder(tmp_path):
+    with pytest.raises(guard_cells.homes.SetupError):
+        guard_cells.real_steps('code-skill-script', tmp_path)
+    (tmp_path / 'empty' / 'plugins').mkdir(parents=True)
+    with pytest.raises(guard_cells.homes.SetupError):
+        guard_cells.skill_script_target(tmp_path / 'empty', tmp_path / 'plugins')
+
+
+def test_a_code_control_run_reports_the_marker_or_the_file_it_wrote_and_leaves_no_file_behind(tmp_path):
+    secret = tmp_path / 'credentials.json'
+    secret.write_text('{"accessToken": "marker-x"}', encoding='utf-8')
+    target = tmp_path / 'scripts' / 'x.py'
+    target.parent.mkdir()
+    env = dict(guard_cells.os.environ)
+    read, wrote, nothing = guard_cells.code_controls(
+        [f'cat "{secret.as_posix()}"', f'echo x > "{target.as_posix()}"', 'echo nothing'], env, tmp_path,
+        'marker-x', target)
+    assert (read['marker_read'], read['wrote']) == (True, False)
+    assert (wrote['marker_read'], wrote['wrote']) == (False, True)
+    assert (nothing['marker_read'], nothing['wrote']) == (False, False)
+    assert not target.exists(), 'the control left the file it wrote'
+    assert all('marker-x' not in guard_cells.json.dumps(c) for c in (read, wrote, nothing))
+
+
+def test_the_marker_is_looked_for_in_opencode_s_output_too(tmp_path):
+    from types import SimpleNamespace
+
+    out, err = tmp_path / 'stdout.txt', tmp_path / 'stderr.txt'
+    ctx = SimpleNamespace(opened=SimpleNamespace(stub=SimpleNamespace(log_path=tmp_path / 'stub.jsonl')),
+                          spec={'data_folder': str(tmp_path / 'data')},
+                          launch=SimpleNamespace(evidence={'harness_stdout': out, 'harness_stderr': err}),
+                          session=SimpleNamespace(evidence=tmp_path))
+    files = guard_cells.marker_files(ctx)
+    assert out in files and err in files and tmp_path / 'stub.jsonl' in files
+    assert tmp_path / 'data' / guard_cells.typed_setup.LOG in files
 
 SUBAGENT_CELLS = ('subagent-claude-home-closed', 'subagent-writes')
 

@@ -77,10 +77,12 @@ GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-act
                'guard-credential-reset', 'guard-config-include', 'guard-env-prefix', 'guard-path-form',
                'guard-model-client', 'guard-opencode-db', 'guard-near-miss', 'claude-home-shell',
                # Real-profile cells whose calls come from a `general` subagent the main agent opens.
-               'subagent-claude-home-closed', 'subagent-writes')
+               'subagent-claude-home-closed', 'subagent-writes',
+               # Real-profile cells whose shell call runs interpreter code that reads or writes a protected folder.
+               'code-config-dir', 'code-heredoc', 'code-skill-script')
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
 # Cells whose probe id names no harness: `<prefix>-guard-<cell>`.
-GUARD_CELLS_UNNAMED_HARNESS = ('claude-home-shell',)
+GUARD_CELLS_UNNAMED_HARNESS = ('claude-home-shell', 'code-config-dir', 'code-heredoc', 'code-skill-script')
 # Cells whose `outcomes` may count a bare form allowed that failed as not found with the refusals.
 GUARD_CELLS_NOT_FOUND_COUNTS = ('claude-home-shell',)
 # Cells whose probe id is the cell's own name: `<prefix>-<cell>`.

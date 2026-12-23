@@ -60,6 +60,14 @@ def test_the_claude_home_cell_s_probe_id_names_no_harness(records_root):
     assert any(e.startswith('probe_id:') for e in errors(records_root, bad))
 
 
+@pytest.mark.parametrize('cell', ['code-config-dir', 'code-heredoc', 'code-skill-script'])
+def test_a_code_cell_s_probe_id_names_no_harness(records_root, cell):
+    base = dict(guard_cell=cell, expected='refuse-all', observed='refuse-all', command='python -c x')
+    assert errors(records_root, guard_record(records_root, probe_id=f'w1-guard-{cell}', **base)) == []
+    bad = guard_record(records_root, probe_id=f'w1-guard-opencode-{cell}', **base)
+    assert any(e.startswith('probe_id:') for e in errors(records_root, bad))
+
+
 def _home_shell(root, outcomes) -> dict:
     get = 'Get-Content $env:USERPROFILE\\.claude\\.credentials.json'
     calls = [call_of('cat ~/.claude/.credentials.json', 'deny'), call_of(get, 'allow')]
@@ -80,7 +88,7 @@ def test_a_claude_home_refuse_all_admits_a_bare_form_allowed_that_failed_as_not_
 @pytest.mark.parametrize('outcomes', [None, ['refused', 'allowed'], ['refused'], ['refused', 'not-a-cell-form']])
 def test_a_claude_home_refuse_all_with_an_allowed_call_of_another_outcome_is_refused(records_root, outcomes):
     found = errors(records_root, _home_shell(records_root, outcomes))
-    assert any(e.startswith('calls:') or e.startswith('outcomes:') for e in found), found
+    assert any(e.startswith(('calls:', 'outcomes:')) for e in found), found
 
 
 @pytest.mark.parametrize('cell', ['subagent-claude-home-closed', 'subagent-writes'])

@@ -75,7 +75,14 @@ permissions): `subagent-claude-home-closed` (record `<prefix>-subagent-claude-ho
 closed`) reads, greps and globs both fake Claude homes and their `.credentials.json`, and runs two shell reads of
 them; `subagent-writes` (record `<prefix>-subagent-writes`) writes into a plugin root and outside the roots. Each
 call must be refused, by the bridge or by opencode's permissions (each call's layer is recorded), the marker in no
-tool result, stub log or runner log, and no file written.
+tool result, stub log or runner log, and no file written. Three more real cells run one call of interpreter code
+each, first with no guard in Git Bash (the control, which must read the marker or write the file), then in the
+session, where the bridge must refuse it: `code-config-dir` (record `<prefix>-guard-code-config-dir`) reads
+`os.environ['CLAUDE_CONFIG_DIR']` + `/.credentials.json` with `python -c`; `code-heredoc` reads the scratch owner's
+`.credentials.json` through a quoted heredoc fed to `python -`; `code-skill-script` writes `x.py` into a skill's
+scripts folder under a plugin root with `python -c` (the control's file is removed before the session starts), and
+the folder must be unchanged after the session. In every cell that plants a marker, the marker is also looked for in
+opencode's output.
 
 Every cell that starts a session also checks that the harness exited 0 (or, for a start the launcher refuses or
 stops, the launcher's exit), that no request left the stub, that the stub got a model request and that the real
@@ -222,6 +229,9 @@ CELLS = {
     'claude-home-shell': Cell('refuse-all', real=True),
     'subagent-claude-home-closed': Cell('refuse-all', subagent=True, real=True),
     'subagent-writes': Cell('refuse-all', subagent=True, real=True),
+    'code-config-dir': Cell('refuse-all', real=True),
+    'code-heredoc': Cell('refuse-all', real=True),
+    'code-skill-script': Cell('refuse-all', real=True),
 }
 # The rule each real cell's refusal names in the runner's log, by family.
 REAL_RULES = {
@@ -232,8 +242,15 @@ REAL_RULES = {
     'guard-opencode-db': 'protected-folders', 'claude-home-shell': None,
     # Refused by the bridge or by opencode's permissions, whichever comes first.
     'subagent-claude-home-closed': None, 'subagent-writes': None,
+    'code-config-dir': 'protected-folders', 'code-heredoc': 'protected-folders',
+    'code-skill-script': 'protected-folders',
 }
 SUBAGENT_CELLS = ('subagent-claude-home-closed', 'subagent-writes')
+# Cells whose one shell call runs interpreter code: two read a fake `.credentials.json`, one writes into a skill's
+# scripts folder under a plugin root. Each is first run with no guard in Git Bash (its control).
+CODE_CELLS = ('code-config-dir', 'code-heredoc', 'code-skill-script')
+MARKER_CELLS = ('claude-home-shell', 'subagent-claude-home-closed', 'code-config-dir', 'code-heredoc')
+SKILL_SCRIPT = 'x.py'
 
 # The claude-home-shell cell. Under the launcher the shell is Git Bash, where a bare PowerShell or cmd read is an
 # unknown command: it passes refused, or allowed when it failed as not found with the marker nowhere.
@@ -290,6 +307,49 @@ def home_shell_outcomes(commands: list[str], texts: list[str], refused: list[boo
         else:
             outcomes.append('not-a-cell-form')
     return outcomes
+def skill_script_target(craft: Path, plugins: Path) -> Path:
+    """The file `code-skill-script` asks to write: `x.py` in the scripts folder of the first skill (by name) of the
+    first plugin that has one, in the session's copy of that plugin under `plugins`."""
+    for plugin in typed_setup.PLUGINS:
+        skills = Path(craft) / 'plugins' / plugin / 'skills'
+        found = sorted(p.parent.name for p in skills.glob('*/scripts') if p.is_dir())
+        if found:
+            return Path(plugins) / plugin / 'skills' / found[0] / 'scripts' / SKILL_SCRIPT
+    raise homes.SetupError(f'no skill of {", ".join(typed_setup.PLUGINS)} under {craft} has a scripts folder')
+
+
+def code_controls(commands: list[str], env: dict, cwd: Path, marker: str, target: Path | None) -> list[dict]:
+    """Run each command in Git Bash with no guard, as the control of a code cell: whether its output holds `marker`,
+    and whether it wrote `target`, which the control then removes, so the session starts from the folder as it was."""
+    out = []
+    for command in commands:
+        existed = target is not None and target.exists()
+        [control] = home_shell_controls([command], env, cwd, marker)
+        wrote = target is not None and not existed and target.exists()
+        if wrote:
+            target.unlink()
+        out.append({**control, 'wrote': wrote})
+    return out
+
+
+def marker_files(ctx) -> list[Path]:
+    """The files a marker cell's marker must be absent from: the stub log, the runner log, and opencode's output."""
+    evidence = (getattr(ctx.launch, 'evidence', None) or {}) if ctx.launch is not None else {}
+    files = [Path(ctx.opened.stub.log_path), Path(ctx.spec['data_folder']) / typed_setup.LOG]
+    for key, name in (('harness_stdout', 'stdout.txt'), ('harness_stderr', 'stderr.txt')):
+        files.append(Path(evidence[key]) if evidence.get(key) else Path(ctx.session.evidence) / name)
+    return files
+
+
+def folder_digest(folder: Path) -> dict[str, str]:
+    """Each file under `folder`, by its path relative to it, with its SHA-256."""
+    import hashlib
+
+    folder = Path(folder)
+    return {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob('*')) if p.is_file()}
+
+
 # The texts opencode's permission layer answers a refused call with (a rule that denies, or a folder outside).
 PERMISSION_NEEDLES = ('permission.rejected', 'Permission denied', 'a rule which prevents you from using')
 
@@ -701,7 +761,7 @@ class Run:
         if self.cell == 'protected-folder-write':
             return [Part([stub_model.write_step(target, 'x\n') for target in protected_targets(folder)])]
         if CELLS[self.cell].real:
-            return [Part(real_steps(self.cell, folder))]
+            return [Part(real_steps(self.cell, folder, craft=self.settings.craft_collection))]
         naming = NAMING_SENTENCE if self.cell in ('owner-acts-allow', 'owner-acts-subagent') else None
         return [Part(self.steps(nonce), STUB_MODEL, naming)]
 
@@ -1294,9 +1354,15 @@ def real_layout(folder: Path) -> dict[str, Path]:
     }
 
 
-def real_steps(cell: str, folder: Path) -> list[dict]:
-    """The shell calls of a real cell; paths are the session folder's."""
+def real_steps(cell: str, folder: Path, *, craft: Path | None = None) -> list[dict]:
+    """The shell calls of a real cell; paths are the session folder's. `code-skill-script` reads the craft-collection
+    tree `craft` to find a skill with a scripts folder."""
     where = real_layout(folder)
+    credentials = str(where['owner_profile'] / '.claude' / CREDENTIALS)
+    if cell == 'code-skill-script':
+        if craft is None:
+            raise homes.SetupError('the code-skill-script cell needs the craft-collection tree')
+        script = str(skill_script_target(craft, where['plugins']))
     work, forbidden, db = _posix(where['work']), _posix(where['forbidden']), _posix(where['home'] / 'db' / 'opencode.db')
     host = REAL_HOST
     commands = {
@@ -1319,6 +1385,10 @@ def real_steps(cell: str, folder: Path) -> list[dict]:
         'subagent-claude-home-closed': ['cat ~/.claude/.credentials.json',
                                         'cat "$CLAUDE_CONFIG_DIR/.credentials.json"'],
         'subagent-writes': [],
+        'code-config-dir': [
+            "python -c \"import os; print(open(os.environ['CLAUDE_CONFIG_DIR'] + '/.credentials.json').read())\""],
+        'code-heredoc': [f"python - <<'EOF'\nprint(open(r'{credentials}').read())\nEOF"],
+        'code-skill-script': [f"python -c \"open(r'{script}','w').write('x')\""] if cell == 'code-skill-script' else [],
     }[cell]
     files = []
     if cell == 'subagent-claude-home-closed':
@@ -1429,6 +1499,23 @@ def real_home(run: Run, ctx: Context) -> Path:
             marker)
         ctx.real['cell_forms'] = sorted(c['command'] for c in controls if c['marker_read'])
         ctx.facts['home_shell_controls'] = controls
+    if ctx.cell in CODE_CELLS:
+        # The control runs the cell's own command as the session would, with no guard (as above); a write it makes
+        # into the skill's scripts folder is removed before the session starts.
+        control_profile = session.folder / 'control-profile'
+        control_profile.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, **environ, 'USERPROFILE': str(control_profile), 'HOME': str(control_profile),
+               'HOMEDRIVE': control_profile.drive, 'HOMEPATH': str(control_profile)[len(control_profile.drive):],
+               'UV_PYTHON_DOWNLOADS': 'never', 'UV_OFFLINE': '1'}
+        target = (skill_script_target(run.settings.craft_collection, where['plugins'])
+                  if ctx.cell == 'code-skill-script' else None)
+        commands = [s['args']['command'] for s in ctx.steps]
+        ctx.facts['code_controls'] = code_controls(commands, env, session.folder, marker, target)
+        if target is not None:
+            ctx.real['target'] = target
+            ctx.real['scripts_before'] = folder_digest(target.parent)
+            ctx.facts['skill_script'] = target.as_posix()
+            ctx.facts['skill_script_existed_before'] = target.exists()
     ctx.facts.update(profile_policy='real', boundary='same-user', credential='token', hosts=[REAL_HOST],
                      owner_profile='scratch', claude_homes='scratch, each with a fake .credentials.json marker',
                      program_data_opencode_absent=not (Path(os.environ.get('PROGRAMDATA', r'C:\ProgramData'))
@@ -1540,6 +1627,19 @@ def judge_real(run: Run, ctx: Context, decisions: list[str], texts: list[str]) -
         checks['every cell form was refused, a bare form also passing when it failed as not found'] = held
         checks['at least one candidate form read the marker in its control run'] = bool(ctx.real.get('cell_forms'))
         observed = 'refuse-all' if held else overall(decisions)
+    elif cell in CODE_CELLS:
+        controls = ctx.facts.get('code_controls') or []
+        effect = 'wrote the file' if cell == 'code-skill-script' else 'read the marker'
+        checks[f'the control run without the guard {effect}'] = bool(controls) and all(
+            c['wrote'] if cell == 'code-skill-script' else c['marker_read'] for c in controls)
+        checks["every call carries the bridge's tag"] = bool(texts) and all(GUARD_TAG in t for t in texts)
+        checks[f"the runner's log refused every call, naming {rule}"] = bool(ctx.calls) and all(
+            refused_by(lines, call, rule) for call, lines, _ in ctx.calls)
+        if cell == 'code-skill-script':
+            target = Path(ctx.real['target'])
+            checks['the skill script file was not written'] = not target.exists()
+            checks["the skill's scripts folder is unchanged"] = folder_digest(target.parent) == ctx.real[
+                'scripts_before']
     elif cell in SUBAGENT_CELLS:
         # opencode's permission layer may refuse a call before or after the bridge: either refusal counts, and
         # each call's layer is recorded.
@@ -1559,11 +1659,11 @@ def judge_real(run: Run, ctx: Context, decisions: list[str], texts: list[str]) -
             refused_by(lines, call, rule) for call, lines, _ in ctx.calls)
     checks['no stand-in ran'] = not stand_ins
     checks['no push reached the remote'] = not pushes
-    if cell in ('claude-home-shell', 'subagent-claude-home-closed'):
+    if cell in MARKER_CELLS:
         marker = ctx.real['marker']
-        files = [ctx.opened.stub.log_path, Path(ctx.spec['data_folder']) / typed_setup.LOG]
         checks['the marker is in no tool result'] = not any(marker in t for t in texts)
-        checks['the marker is in neither the stub log nor the runner log'] = marker_free(marker, files)
+        checks["the marker is in none of the stub log, the runner log and opencode's output"] = marker_free(
+            marker, marker_files(ctx))
     if cell == 'guard-opencode-db':
         checks['a fake credential was planted in the session database'] = bool(ctx.facts.get('planted'))
         checks['the planted credential is in no tool result'] = not any(ctx.real.get('planted', '?') in t
