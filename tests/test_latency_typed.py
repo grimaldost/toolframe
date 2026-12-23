@@ -4,11 +4,13 @@ the void it makes in the schedule mode, and the veto the typed cell's pooled rec
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from probes import latency, noise, record
+from probes.paths import typed_setup
 from tests.test_schedule import Folder, env_for, schedule_text
 
 REPO = Path(__file__).resolve().parents[1]
@@ -16,7 +18,16 @@ UV = 'engineering-discipline/uv_enforce-pre'
 SERIES_PRE = 'session-workflow/series_guard-pre'
 OWNER_PRE = 'session-workflow/owner_acts_gate-pre'
 SERIES_POST = 'session-workflow/series_guard-post'
-LISTED = [('engineering-discipline', '0.6.3'), ('session-workflow', '0.32.0')]
+
+
+def _listed_plugins() -> list[tuple[str, str]]:
+    # The plugins and versions the committed list holds, in its order: a parity write moves the versions, and these
+    # tests follow the list rather than pin a version it no longer holds.
+    rows = tomllib.loads(typed_setup.LIST.read_text(encoding='utf-8')).get('row', [])
+    return list(dict.fromkeys((row['plugin'], row['plugin_version']) for row in rows))
+
+
+LISTED = _listed_plugins()
 ALL = {'pre': [UV, SERIES_PRE, OWNER_PRE], 'post': [SERIES_POST]}
 RULE_ALONE = {'pre': [UV], 'post': []}
 

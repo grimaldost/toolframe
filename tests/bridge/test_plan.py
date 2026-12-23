@@ -190,9 +190,9 @@ def test_the_committed_list_has_its_schema_and_each_row_its_fields_and_parity_re
     data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
     assert data['schema'] == 1 and data['harness'] == 'opencode'
     fields = {'entry', 'plugin', 'plugin_version', 'hooks_digest', 'event', 'matcher', 'command', 'args', 'types',
-              'parity_record'}
+              'parity_record', 'parity_classes', 'marks_session'}
     for row in data.get('row', []):
-        assert set(row) == fields, row
+        assert set(row) - {'acceptance_check'} == fields, row
         assert row['parity_record'] == row['entry'].replace('/', '--') + '.json'
         assert (BRIDGE / 'allowed' / 'parity' / row['parity_record']).is_file(), row['parity_record']
 
