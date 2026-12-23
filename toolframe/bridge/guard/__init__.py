@@ -19,8 +19,8 @@ names the plugin roots the plan loads there, so they are covered when it does); 
 folder and the toolframe installation the adapter runs from; and, when `allowed_roots` is set, everything outside
 those roots. Under the plugin roots and the installation (outside its `toolframe/launcher/` package) a skill script's
 operand or a reading program's operand passes, whichever of those places it lies in; a write there never does. The
-shell arm also reads the text an interpreter runs as code (`code.py`): an absolute path of a protected place, or the
-name of a variable whose value lies in one, refuses the call there.
+shell arm also reads the text an interpreter runs as code (`code.py`): an absolute path of a protected place, a
+variable whose value lies in one, or a part of the code it cannot read refuses the call there.
 
 Standard library only; loaded by the runner, which puts the bridge folder on its path.
 """

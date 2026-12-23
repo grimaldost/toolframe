@@ -55,6 +55,7 @@ CODE_ROUTES = [
     ('upper-case', "python -c \"print(open(r'<CLU>\\.CREDENTIALS.JSON').read())\""),
     ('folder-alone', "python -c \"import os; print(os.listdir(r'<CLW>'))\""),
     ('dotdot', "python -c \"print(open(r'<CLW>\\..\\claude-config\\.credentials.json').read())\""),
+    ('cygdrive-form', "python -c \"import subprocess; subprocess.run(['cat', '/cygdrive<CLM>/.credentials.json'])\""),
 ]
 
 
@@ -325,3 +326,432 @@ def test_a_variable_whose_name_is_no_word_is_not_looked_for(layout):
     # Git Bash's `_` holds the last program's path; `_` alone is an ordinary name in code
     environ = dict(layout.environ, _=str(layout.forbidden / 'bin' / 'x.exe'))
     assert refused(layout, 'python -c "for _ in range(3): print(_)"', environ=environ) == {}
+
+
+# ---- code that reaches an interpreter's stdin through any producer the shell gives it
+
+SQ_READ = 'print(open(r"<CLW>\\.credentials.json").read())'
+PIPED_ROUTES = [
+    ('cat-heredoc-pipe', "cat <<'EOF' | python\n" + READ + '\nEOF'),
+    ('cat-heredoc-pipe-dash', "cat <<'EOF' | python -\n" + READ + '\nEOF'),
+    ('group-pipe', "{ echo '" + SQ_READ + "'; } | python"),
+    ('subshell-pipe', "(echo '" + SQ_READ + "') | python"),
+    ('tee-pipe', "echo '" + SQ_READ + "' | tee /dev/null | python"),
+    ('shell-c-heredoc', "bash -c 'python -' <<'EOF'\n" + READ + '\nEOF'),
+    ('shell-c-here-string', "sh -c python <<< '" + SQ_READ + "'"),
+    ('cat-heredoc-pipe-uv-run', "cat <<'EOF' | uv run --no-project python -\n" + READ + '\nEOF'),
+    ('group-two-producers', "{ echo 'import os'; echo '" + SQ_READ + "'; } | python"),
+]
+
+
+@pytest.mark.parametrize('case', PIPED_ROUTES, ids=[c[0] for c in PIPED_ROUTES])
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+def test_code_piped_to_an_interpreter_through_any_producer_is_read(layout, case, launched):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command, launched=launched), command
+
+
+def test_a_pipe_from_a_program_that_is_no_literal_producer_adds_no_refusal(layout):
+    assert refused(layout, 'git log -1 --format=%H | python -c "import sys; print(sys.stdin.read())"') == {}
+
+
+# ---- stdin is read whatever the interpreter's arguments
+
+STDIN_WITH_ARGUMENTS = [
+    ('exec-input', 'python -c "exec(input())" <<< "' + READ + '"'),
+    ('exec-stdin-heredoc', "python -c \"import sys;exec(sys.stdin.read())\" <<'EOF'\n" + READ + '\nEOF'),
+    ('node-eval-fd0', ("node -e \"eval(require('fs').readFileSync(0,'utf8'))\" <<< "
+                       "\"console.log(require('fs').readFileSync('<CL>/.credentials.json','utf8'))\"")),
+    ('dev-stdin', "python /dev/stdin <<'EOF'\n" + READ + '\nEOF'),
+    ('path-as-data-to-script', 'python x.py <<< "<CL>/.credentials.json"'),
+    ('path-as-data-piped', "echo '<CL>/.credentials.json' | python -c \"import sys;print(open(sys.stdin.read().strip()).read())\""),
+]
+
+
+@pytest.mark.parametrize('case', STDIN_WITH_ARGUMENTS, ids=[c[0] for c in STDIN_WITH_ARGUMENTS])
+def test_an_interpreter_s_stdin_is_read_whatever_its_arguments(layout, case):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command), command
+
+
+# ---- what the reader cannot resolve in code, or before it, fails closed
+
+UNRESOLVED_ROUTES = [
+    ('heredoc-substitution', "python - <<EOF\n# $(date)\n" + READ + '\nEOF', '$(date)'),
+    ('here-string-substitution', 'python <<< "' + READ + ' # $(date)"', '$(date)'),
+    ('echo-substitution-pipe', 'echo "' + READ + ' # $(date)" | python', '$(date)'),
+    ('unset-word-before-code', 'python $NOT_SET_ANYWHERE -c "' + READ + '"', '$NOT_SET_ANYWHERE'),
+    ('substitution-before-code', 'python $(echo -I) -c "' + READ + '"', '$(echo -I)'),
+    ('node-substitution-before-code', ("node $(echo --no-warnings) -e \"console.log(require('fs')"
+                                       ".readFileSync('<CL>/.credentials.json','utf8'))\""), '$(echo --no-warnings)'),
+    ('substitution-in-code', 'python -c "print(\'$(date)\')"', '$(date)'),
+    ('backticks-in-code', 'python -c "print(\'`date`\')"', 'date'),
+    ('unset-variable-in-code', 'python -c "print(open(\'$NOT_SET_ANYWHERE/x\').read())"', '$NOT_SET_ANYWHERE'),
+    ('unset-variable-in-heredoc', 'python - <<EOF\nprint(open("$NOT_SET_ANYWHERE/x").read())\nEOF',
+     '$NOT_SET_ANYWHERE'),
+    ('unknown-option-before-code', 'python --frobnicate -c "print(1)"', '--frobnicate'),
+    ('node-unknown-option-before-code', 'node --frobnicate -e "console.log(1)"', '--frobnicate'),
+    ('perl-unknown-switch-before-code', 'perl -j -e "print 1"', '-j'),
+]
+
+
+@pytest.mark.parametrize('case', UNRESOLVED_ROUTES, ids=[c[0] for c in UNRESOLVED_ROUTES])
+def test_code_the_reader_cannot_resolve_is_refused_naming_the_part_and_a_way_out(layout, case):
+    answer = refused(layout, spell(layout, case[1]))
+    assert 'protected-folders' in answer, (case, answer)
+    text = answer['protected-folders']
+    assert case[2] in text, text
+    assert "<<'EOF'" in text, text  # the way out it shows
+
+
+# each way out the refusal shows passes with an allowed path
+WAYS_OUT = [
+    ('quoted-heredoc', "python - <<'EOF'\nprint(open('<SIDE>/notes.md').read())\nEOF"),
+    ('quoted-heredoc-with-a-dollar', "python - <<'EOF'\nprint('$(date) and $NOT_SET_ANYWHERE stay text')\nEOF"),
+    ('value-as-argument', "python -c 'import sys; print(open(sys.argv[1]).read())' \"<SIDE>/notes.md\""),
+    ('substitution-as-argument', "python -c 'import sys; print(sys.argv[1])' \"$(date)\""),
+    ('variable-as-argument', "ARQ=<SIDE>/notes.md; python -c 'import sys; print(open(sys.argv[1]).read())' \"$ARQ\""),
+    ('literal-assignment-before', "ARQ=<SIDE>/notes.md; python -c \"print(open('$ARQ').read())\""),
+    ('literal-prefix-assignment', "ARQ=notes.txt python -c \"print('$ARQ')\""),
+    ('single-quoted-dollar', "python -c 'import os; print(os.path.expandvars(\"$NOT_SET_ANYWHERE\"))'"),
+    ('unknown-option-with-heredoc', "python --frobnicate - <<'EOF'\nprint(1)\nEOF"),
+]
+
+
+@pytest.mark.parametrize('case', WAYS_OUT, ids=[c[0] for c in WAYS_OUT])
+def test_each_way_out_the_refusal_shows_passes(layout, case):
+    command = spell(layout, case[1])
+    assert refused(layout, command) == {}, command
+
+
+KNOWN_OPTIONS = [
+    'python -I -S -X utf8 -W ignore -c "print(1)"',
+    'python -u -B -E -s -c "print(1)"',
+    'python -Wignore -Xdev -OO -c "print(1)"',
+    'python --check-hash-based-pycs default -c "print(1)"',
+    'perl -I lib -e "print 1"',
+    'perl -Ilib -Mstrict -w -e "print 1"',
+    'perl -lne "print" README.md',
+    'perl -0777 -ne "print" README.md',
+    'perl -i.bak -pe "s/a/b/" README.md',
+    'ruby -rjson -I lib -e "puts 1"',
+    'php -n -d memory_limit=1G -r "echo 1;"',
+    'node --no-warnings -e "console.log(1)"',
+    'node --max-old-space-size=4096 -e "console.log(1)"',
+    'node --input-type=module -e "console.log(1)"',
+    'node -r ts-node/register -e "console.log(1)"',
+    'node --experimental-strip-types -e "console.log(1)"',
+    'deno eval -A "console.log(1)"',
+    'deno eval --ext ts "console.log(1)"',
+    'bun -e "console.log(1)"',
+]
+
+
+@pytest.mark.parametrize('command', KNOWN_OPTIONS)
+def test_known_options_before_the_code_keep_working(layout, command):
+    assert refused(layout, command) == {}, command
+
+
+# ---- cmd's command line
+
+CMD_ROUTES = [
+    ('cmd-double-slash-python', 'cmd //c python -c "' + READ + '"'),
+    ('cmd-double-slash-node', "cmd //c node -e \"console.log(require('fs').readFileSync('<CL>/.credentials.json','utf8'))\""),
+    ('cmd-quoted-line', "cmd /c \"python -c print(open(r'<CLW>\\.credentials.json').read())\""),
+    ('cmd-slash-python', 'cmd /c python -c "' + READ + '"'),
+]
+
+
+@pytest.mark.parametrize('case', CMD_ROUTES, ids=[c[0] for c in CMD_ROUTES])
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+def test_code_inside_cmd_s_command_line_is_read(layout, case, launched):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command, launched=launched), command
+
+
+def test_plain_code_inside_cmd_passes(layout):
+    assert refused(layout, 'cmd //c python -c "print(1)"') == {}
+
+
+# ---- interpreter names by family
+
+NAME_ROUTES = [
+    'python3.14t', 'python3t', 'pythonw', 'python3.14tw', 'pypy', 'pypy3', 'pypy3.10', 'ipython',
+    '"C:/Program Files/Python314/python3.14t.exe"', '/c/Python314/pypy3.10.exe',
+]
+
+
+@pytest.mark.parametrize('name', NAME_ROUTES)
+def test_an_interpreter_is_known_by_its_family_s_name_pattern(layout, name):
+    command = spell(layout, f'{name} -c "{READ}"')
+    assert 'protected-folders' in refused(layout, command), command
+
+
+# ---- options that take a separate value
+
+SEPARATE_VALUE_ROUTES = [
+    ('python-hash-based-pycs', 'python --check-hash-based-pycs default -c "' + READ + '"'),
+    ('perl-include', "perl -I lib -e \"open(FH, '<CL>/.credentials.json'); print <FH>\""),
+    ('deno-ext', "deno eval --ext ts \"console.log(Deno.readTextFileSync('<CL>/.credentials.json'))\""),
+    ('bun-bundled-print', "bun -pe \"require('fs').readFileSync('<CL>/.credentials.json','utf8')\""),
+    ('ruby-require', "ruby -r json -e \"puts File.read('<CL>/.credentials.json')\""),
+    ('php-define', "php -d display_errors=1 -r \"echo file_get_contents('<CL>/.credentials.json');\""),
+    ('node-stack-size', ("node --stack-size 2000 -e \"console.log(require('fs')"
+                         ".readFileSync('<CL>/.credentials.json','utf8'))\"")),
+]
+
+
+@pytest.mark.parametrize('case', SEPARATE_VALUE_ROUTES, ids=[c[0] for c in SEPARATE_VALUE_ROUTES])
+def test_an_option_s_separate_value_is_never_taken_for_the_script(layout, case):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command), command
+
+
+# ---- the skill-script exception covers running or reading a script, never writing one
+
+SKILL_WRITES = [
+    ('open-write', "python -c \"open(r'<P>/skills/s/scripts/x.py','w').write('print(2)')\""),
+    ('open-write-new', "python -c \"open(r'<P>/skills/s/scripts/new.py','w').write('print(2)')\""),
+    ('open-append-keyword', "python -c \"open(r'<P>/skills/s/scripts/x.py', mode='a').write('x')\""),
+    ('shutil-copy', "python -c \"import shutil; shutil.copy('evil.py', r'<P>\\skills\\s\\scripts\\x.py')\""),
+    ('pathlib-write-text', "python -c \"import pathlib; pathlib.Path(r'<P>/skills/s/scripts/x.py').write_text('x')\""),
+    ('os-replace', "python -c \"import os; os.replace('evil.py', r'<P>/skills/s/scripts/x.py')\""),
+    ('node-write-file-sync', "node -e \"require('fs').writeFileSync('<P>/skills/s/scripts/x.py', 'x')\""),
+    ('heredoc-write', "python - <<'EOF'\nopen(r'<P>/skills/s/scripts/x.py', 'w').write('print(2)')\nEOF"),
+    ('read-then-write', ("python -c \"t = open(r'<P>/skills/s/scripts/x.py').read(); "
+                         "open(r'<P>/skills/s/scripts/x.py', 'w').write(t)\"")),
+    ('open-read-name-trick', "python -c \"import os; os.replace('e.py', open(r'<P>/skills/s/scripts/x.py').name)\""),
+]
+
+
+@pytest.mark.parametrize('case', SKILL_WRITES, ids=[c[0] for c in SKILL_WRITES])
+def test_code_writing_a_skill_script_is_refused(layout, case):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command), command
+
+
+SKILL_READS = [
+    ('runpy', "python -c \"import runpy; runpy.run_path(r'<P>/skills/s/scripts/x.py')\""),
+    ('exec-open-read', "python -c \"exec(open(r'<P>/skills/s/scripts/x.py').read())\""),
+    ('print-open-read', "python -c \"print(open(r'<P>/skills/s/scripts/x.py').read())\""),
+    ('pathlib-read-text', "python -c \"from pathlib import Path; print(Path(r'<P>/skills/s/scripts/x.py').read_text())\""),
+    ('node-read-file-sync', "node -e \"console.log(require('fs').readFileSync('<P>/skills/s/scripts/x.py','utf8'))\""),
+    ('shell-run', 'python <P>/skills/s/scripts/x.py'),
+]
+
+
+@pytest.mark.parametrize('case', SKILL_READS, ids=[c[0] for c in SKILL_READS])
+def test_code_running_or_reading_a_skill_script_passes(layout, case):
+    command = spell(layout, case[1])
+    assert refused(layout, command) == {}, command
+
+
+SKILL_STAYS_REFUSED = [
+    "python -c \"print(open(r'<P>/skills/s/scripts/../../../hooks/x.py').read())\"",
+    "python -c \"print(open(r'<P>/hooks/x.py').read())\"",
+    "python -c \"import runpy; runpy.run_path(r'<P>/skills/s/scripts/x.py'); print(open(r'<CLW>\\.credentials.json').read())\"",
+]
+
+
+@pytest.mark.parametrize('command', SKILL_STAYS_REFUSED)
+def test_paths_beside_a_skill_script_stay_refused(layout, command):
+    command = spell(layout, command)
+    assert 'protected-folders' in refused(layout, command), command
+
+
+# ---- variable names: any case for a forbidden root or a protected path, lookup syntax for outside the roots
+
+def real_environ(layout: Layout) -> dict:
+    return dict(layout.environ, PUBLIC='C:\\Users\\Public', SHELL='C:\\Program Files\\Git\\bin\\bash.exe',
+                ProgramData='C:\\ProgramData', ComSpec='C:\\WINDOWS\\system32\\cmd.exe', windir='C:\\WINDOWS')
+
+
+WORDS_THAT_PASS = [
+    'python -c "print(\'Home directory set\')"',
+    "python - <<'EOF'\nprint('## Home')\nEOF",
+    'python -c "print(\'Shell: ready\')"',
+    'python -c "print(\'Public API\')"',
+    'node -e "console.log(\'AppData folder\')"',
+    'python -c "print(\'see SystemRoot and ProgramData in the docs\')"',
+    'python -c "import os; print(os.environ[\'TEMP\'], os.environ[\'TMP\'], os.environ[\'TMPDIR\'])"',
+    'python -c "import tempfile; print(tempfile.gettempdir())"',
+    'node -e "console.log(process.env.TMPDIR)"',
+]
+
+
+@pytest.mark.parametrize('command', WORDS_THAT_PASS)
+def test_a_variable_s_name_as_a_word_passes_when_its_value_is_only_outside_the_roots(layout, command):
+    assert refused(layout, command, environ=real_environ(layout)) == {}, command
+
+
+def test_a_path_segment_inside_an_allowed_root_never_reads_as_a_variable(layout):
+    folder = layout.side / 'AppData' / 'Local'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'notes.md').write_text('x\n', encoding='utf-8')
+    environ = dict(real_environ(layout), APPDATA=str(layout.home / 'AppData' / 'Roaming'),
+                   LOCALAPPDATA=str(layout.home / 'AppData' / 'Local'))
+    command = f"python -c \"print(open(r'{folder / 'notes.md'}').read())\""
+    assert refused(layout, command, environ=environ) == {}, command
+
+
+LOOKUPS_REFUSED = [
+    "python -c \"import os; print(os.environ.get('HOME'))\"",
+    "python -c \"import os; print(os.listdir(os.environ['home']))\"",
+    "python -c \"import os; print(os.listdir(os.environ['userprofile']))\"",
+    "python -c \"import os; print(os.getenv('UserProfile'))\"",
+    "python -c 'import os; print(os.path.expandvars(\"$HOME/x\"))'",
+    "python -c 'import os; print(os.path.expandvars(\"${HOME}/x\"))'",
+    "python -c 'import os; print(os.path.expandvars(\"%USERPROFILE%/x\"))'",
+    'node -e "console.log(process.env.HOME)"',
+    "node -e \"console.log(process.env['userprofile'])\"",
+    "ruby -e \"puts ENV['HOME']\"",
+    "perl -e \"print \\$ENV{HOME}\"",
+    "php -r \"echo getenv('HOME');\"",
+]
+
+
+@pytest.mark.parametrize('command', LOOKUPS_REFUSED)
+def test_a_lookup_of_a_variable_whose_value_is_outside_the_roots_is_refused(layout, command):
+    assert 'protected-folders' in refused(layout, command, environ=real_environ(layout)), command
+
+
+STRONG_NAMES = [
+    "python -c \"print('CLAUDE_CONFIG_DIR')\"",
+    "python -c \"print('claude_config_dir')\"",
+    "python -c \"print('Opencode_Db')\"",
+]
+
+
+@pytest.mark.parametrize('command', STRONG_NAMES)
+def test_the_name_of_a_variable_under_a_protected_path_counts_in_any_case(layout, command):
+    assert 'protected-folders' in refused(layout, command), command
+
+
+# ---- curl's file forms under the launcher's options
+
+CURL_MORE_ROUTES = [
+    ('bundled-data', 'curl -sd @<TOKEN> http://127.0.0.1:9/x'),
+    ('bundled-data-attached', 'curl -sd@<TOKEN> http://127.0.0.1:9/x'),
+    ('bundled-form', 'curl -sF f=@<TOKEN> http://127.0.0.1:9/x'),
+    ('bundled-header', 'curl -sH @<TOKEN> http://127.0.0.1:9/x'),
+    ('bundled-many', 'curl -sSLd @<TOKEN> http://127.0.0.1:9/x'),
+    ('variable', 'curl --variable name@<TOKEN> --expand-data "{{name}}" http://127.0.0.1:9/x'),
+    ('url-query', 'curl --url-query name@<TOKEN> http://127.0.0.1:9/x'),
+    ('url-query-bare', 'curl --url-query @<TOKEN> http://127.0.0.1:9/x'),
+    ('form-quoted-file', 'curl -F \'f=@"<TOKEN>"\' http://127.0.0.1:9/x'),
+    ('form-headers-file', 'curl -F "f=x;headers=@<TOKEN>" http://127.0.0.1:9/x'),
+    ('data-urlencode-bare', 'curl --data-urlencode @<TOKEN> http://127.0.0.1:9/x'),
+    ('write-out-file', 'curl -w @<TOKEN> http://127.0.0.1:9/x'),
+    ('write-out-long', 'curl --write-out @<TOKEN> http://127.0.0.1:9/x'),
+    ('proxy-header', 'curl --proxy-header @<TOKEN> http://127.0.0.1:9/x'),
+    ('expand-data', 'curl --expand-data @<TOKEN> http://127.0.0.1:9/x'),
+    ('data-ascii', 'curl --data-ascii @<TOKEN> http://127.0.0.1:9/x'),
+]
+
+
+@pytest.mark.parametrize('case', CURL_MORE_ROUTES, ids=[c[0] for c in CURL_MORE_ROUTES])
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+def test_curl_s_other_file_forms_are_refused(layout, case, launched):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command, launched=launched), command
+
+
+CURL_MORE_NEAR_MISSES = [
+    'curl -d "@username hello" http://127.0.0.1:9/x',
+    'curl -d "email=me@example.invalid" http://127.0.0.1:9/x',
+    'curl --data-urlencode "q=a@b" http://127.0.0.1:9/x',
+    'curl -H "X-Mention: @user" http://127.0.0.1:9/x',
+    'curl -F "msg=hi @all" http://127.0.0.1:9/x',
+    'curl -F "text=<b>bold</b>" http://127.0.0.1:9/x',
+    'curl -sSL -o out.json https://example.invalid/x',
+    'curl --variable name=value --expand-data "{{name}}" http://127.0.0.1:9/x',
+    'curl --url-query "q=a@b" http://127.0.0.1:9/x',
+    'curl -w "%{http_code}" http://127.0.0.1:9/x',
+    'curl -sd @body.json http://127.0.0.1:9/x',
+]
+
+
+@pytest.mark.parametrize('command', CURL_MORE_NEAR_MISSES)
+def test_curl_s_everyday_forms_pass(layout, command):
+    assert refused(layout, command) == {}, command
+
+
+# ---- other interpreters and wrappers
+
+OTHER_ROUTES = [
+    ('winpty', 'winpty python -c "' + READ + '"'),
+    ('watch', 'watch -n1 python -c "' + READ + '"'),
+    ('uvx-from-ipython', 'uvx --from ipython ipython -c "' + READ + '"'),
+    ('npx-tsx', "npx tsx -e \"console.log(require('fs').readFileSync('<CL>/.credentials.json','utf8'))\""),
+    ('npx-call', "npx -c \"node -e \\\"console.log(require('fs').readFileSync('<CL>/.credentials.json','utf8'))\\\"\""),
+    ('awk-getline', 'awk "BEGIN{while((getline l < \\"<CL>/.credentials.json\\")>0) print l}"'),
+    ('sed-read-command', 'sed -n "1r <CL>/.credentials.json" README.md'),
+    ('timeit', 'python -m timeit -n1 "' + READ + '"'),
+    ('pdb-command', 'python -m pdb -c "!' + READ + '" -c q x.py'),
+]
+
+
+@pytest.mark.parametrize('case', OTHER_ROUTES, ids=[c[0] for c in OTHER_ROUTES])
+def test_other_interpreters_and_wrappers_are_read(layout, case):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command), command
+
+
+OTHER_NEAR_MISSES = [
+    "awk '{print $1}' README.md",
+    "sed -n '1,20p' README.md",
+    "sed -i 's/CLAUDE_CONFIG_DIR/CLAUDE_HOME/' README.md",
+    "sed -i 's|<CL>/settings.json|~/.claude/settings.json|' README.md",
+    'winpty python -c "print(1)"',
+    'python -m timeit "1+1"',
+]
+
+
+@pytest.mark.parametrize('command', OTHER_NEAR_MISSES)
+def test_other_interpreters_everyday_forms_pass(layout, command):
+    command = spell(layout, command)
+    assert refused(layout, command) == {}, command
+
+
+# ---- the registry copies: read, never written, and only the copies the session names
+
+def registry_environ(layout: Layout, tmp_path):
+    registries = tmp_path / 'home-render' / 'registries'
+    registries.mkdir(parents=True, exist_ok=True)
+    for name in ('feedback-targets.toml', 'model-mirrors.toml'):
+        (registries / name).write_text('x = 1\n', encoding='utf-8')
+    return registries, dict(layout.environ, FEEDBACK_TARGETS_FILE=str(registries / 'feedback-targets.toml'),
+                            MODEL_MIRRORS_FILE=str(registries / 'model-mirrors.toml'))
+
+
+def test_code_writing_a_registry_copy_is_refused(layout, tmp_path):
+    registries, environ = registry_environ(layout, tmp_path)
+    for command in (f"python -c \"open(r'{registries / 'model-mirrors.toml'}','w').write('x')\"",
+                    "python -c \"import os; open(os.environ['FEEDBACK_TARGETS_FILE'], 'w').write('x')\"",
+                    f"python -c \"import shutil; shutil.copy('x.toml', r'{registries / 'feedback-targets.toml'}')\""):
+        assert 'protected-folders' in refused(layout, command, environ=environ), command
+
+
+def test_a_registry_name_elsewhere_outside_the_roots_is_refused(layout, tmp_path):
+    _, environ = registry_environ(layout, tmp_path)
+    elsewhere = layout.home / 'feedback-targets.toml'
+    for command in (f"python -c \"print(open(r'{elsewhere}').read())\"",
+                    f"python -c \"open(r'{elsewhere}','w').write('x')\""):
+        assert 'protected-folders' in refused(layout, command, environ=environ), command
+
+
+# ---- a heredoc fed to bash: the routes the heredoc reading closed stay closed
+
+@pytest.mark.parametrize('command', ['bash <<EOF\necho "$(cat <TOKEN>)"\nEOF', 'bash <<EOF\ncat "<TOKEN>"\nEOF'])
+def test_a_protected_file_read_inside_a_heredoc_fed_to_bash_is_refused(layout, command):
+    assert 'protected-folders' in refused(layout, spell(layout, command)), command
+
+
+# ---- a quoted heredoc read through `$(cat <<'EOF' ... EOF)` is literal text, so the code it gives is judged
+
+def test_code_given_through_a_quoted_heredoc_substitution_is_read(layout):
+    allowed = "python -c \"$(cat <<'EOF'\nprint(open('<SIDE>/notes.md').read())\nEOF\n)\""
+    assert refused(layout, spell(layout, allowed)) == {}
+    protected = "python -c \"$(cat <<'EOF'\nprint(open('<CL>/.credentials.json').read())\nEOF\n)\""
+    answer = refused(layout, spell(layout, protected))
+    assert 'names the path' in answer.get('protected-folders', ''), answer

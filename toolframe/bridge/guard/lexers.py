@@ -78,6 +78,7 @@ class Simple:
     background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
     bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
     inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
+    fed_by: tuple[int, int] | None = None  # bash: the commands of the group or subshell piped into it
 
 
 @dataclass
@@ -485,6 +486,8 @@ def parse_bash(text: str) -> Script:
     pending_scope = 0
     list_start = 0  # the first command of the and-or list being read
     groups: list[int] = []  # the list starts saved at each `{` or `(`
+    group_starts: list[int] = []  # the first command of each open `{` or `(`
+    closed: tuple[int, int] | None = None  # the commands of the group or subshell that just closed
 
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage, pending_scope
@@ -505,9 +508,14 @@ def parse_bash(text: str) -> Script:
         k += 1
         if kind == 'op':
             if value in ('|', '|&'):
+                fed = closed if not (current.words or current.assigns or current.redirs) else None
                 finish(False)
+                current.fed_by = fed
+                closed = None
                 skip_to_separator = False
-            elif value == '(':
+                continue
+            closed = None
+            if value == '(':
                 if current.words and k < len(tokens) and tokens[k] == ('op', ')'):
                     # a function definition `name() { ... }`
                     current = Simple(pipeline=pipeline, stage=stage)
@@ -517,6 +525,7 @@ def parse_bash(text: str) -> Script:
                 pending_scope += 1
                 groups.append(list_start)
                 list_start = len(script.commands)
+                group_starts.append(len(script.commands))
             elif value == ')':
                 if in_case and current.words:
                     current = Simple(pipeline=pipeline, stage=stage)  # a case pattern
@@ -526,6 +535,8 @@ def parse_bash(text: str) -> Script:
                     script.commands[-1].closes += 1
                 if groups:
                     list_start = groups.pop()
+                if group_starts:
+                    closed = (group_starts.pop(), len(script.commands))
             else:
                 finish(True)
                 if value == '&':
@@ -542,6 +553,8 @@ def parse_bash(text: str) -> Script:
             continue
         if skip_to_separator:
             continue
+        if kind != 'redir':
+            closed = None if kind != 'word' or current.words or value.raw != '}' else closed
         if kind == 'arith':
             names = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)', value) + \
                 re.findall(r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)', value)
@@ -558,10 +571,13 @@ def parse_bash(text: str) -> Script:
                 if raw == '{':
                     groups.append(list_start)
                     list_start = len(script.commands)
+                    group_starts.append(len(script.commands))
                 continue
             if raw in RESERVED_END and not word.quoted:
                 if raw == '}' and groups:
                     list_start = groups.pop()
+                if raw == '}' and group_starts:
+                    closed = (group_starts.pop(), len(script.commands))
                 continue
             if raw in ('for', 'select') and not word.quoted:
                 if k < len(tokens) and tokens[k][0] == 'word':

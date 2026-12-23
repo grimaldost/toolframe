@@ -164,10 +164,10 @@ class Judge:
 
     def code(self, inv: Inv, reader) -> None:
         """`protected-folders` over the text an interpreter runs as code (`code.py`)."""
-        texts = code.code_texts(inv, reader)
-        if not texts:
+        found = code.reading(inv, reader)
+        if found is None:
             return
-        for reason in code.refusals(self.ctx, inv, texts, TAG, qualifies):
+        for reason in code.refusals(self.ctx, inv, found, TAG, qualifies):
             self.refuse('protected-folders', reason)
 
     # ---------------------------------------------------------------- wrappers, clients, the launcher
@@ -1542,7 +1542,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
     if inv.wrapper in ('shell-c', 'pwsh-command', 'cmd', 'eval', 'start-process', 'start', 'wsl', 'package',
                        'env', 'sudo', 'timeout', 'nohup', 'time', 'command', 'exec', 'nice', 'xargs', 'doas',
                        'setsid', 'stdbuf', 'ionice', 'builtin', 'call', 'encoded', '&', '.', 'iex',
-                       'invoke-expression', 'exec-c', 'find', 'shell-stdin'):
+                       'invoke-expression', 'exec-c', 'find', 'shell-stdin', 'winpty', 'watch'):
         if inv.wrapper == 'find':
             return found + find_paths(inv, ps)
         if inv.wrapper == 'shell-c':
@@ -1609,44 +1609,91 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
     return found
 
 
-CURL_DATA = ('-d', '--data', '--data-binary', '--data-urlencode', '--data-ascii', '--json', '-H', '--header')
-CURL_FORM = ('-F', '--form')
+# curl 8's short options that take a value, bundled or not (`-sd @f`): the rest of the word, or the next word
+CURL_VALUE_SHORT = 'AbcCdDeEFhHKmoPQrtTuUwxXyYz'
+CURL_SHORT_LONG = {'d': 'data', 'H': 'header', 'F': 'form', 'w': 'write-out'}
+# a file an option names in a bundle's attached value (`-sK<file>`, `-so<file>`), which no word of its own holds
+CURL_SHORT_FILES = {'T': 'arg', 'K': 'arg', 'E': 'arg', 'o': 'write', 'D': 'write', 'c': 'write'}
+# the options whose value reads a file as `@file`, as `name@file`, or in a form part
+CURL_AT_FILE = {'data', 'data-ascii', 'data-binary', 'json', 'header', 'proxy-header', 'write-out'}
+CURL_NAMED_AT = {'data-urlencode', 'url-query', 'variable'}
 
 
 def curl_files(values: list) -> list[tuple[Arg, str, bool]]:
-    """The files curl reads for a request's body, form or headers: `@file` after a data, JSON or header option
-    (`--data-urlencode name@file` too), and `name=@file` or `name=<file` in a form."""
+    """The files curl reads for a request through its `@` forms, under every spelling of the option (bundled short
+    letters, `--expand-` variants): `@file` after a data, JSON, header or write-out option, `name@file` after
+    `--data-urlencode`, `--url-query` and `--variable`, and `name=@file`, `name=<file` and `headers=@file` in a form
+    part, a quoted file name included; and a file a bundled letter names in its attached value."""
     out: list[tuple[Arg, str, bool]] = []
+
+    def add(target: str, role: str = 'arg') -> None:
+        target = target.strip()
+        if len(target) >= 2 and target[0] == target[-1] == '"':
+            target = target[1:-1]
+        if target and target != '-':
+            out.append((Arg(target, target), role, False))
 
     def take(option: str, value: str | None) -> None:
         if value is None:
             return
-        if option in CURL_FORM:
-            m = re.match(r'^[^=]*=[@<]([^;]*)', value)
-            target = m.group(1) if m else None
-        elif option == '--data-urlencode':
-            target = value.split('@', 1)[1] if '@' in value and '=' not in value.split('@', 1)[0] else None
-        else:
-            target = value[1:] if value.startswith('@') else None
-        if target and target != '-':
-            out.append((Arg(target, target), 'arg', False))
+        option = option.removeprefix('expand-')
+        if option in CURL_AT_FILE:
+            if value.startswith('@'):
+                add(value[1:])
+        elif option in CURL_NAMED_AT:
+            head, at, tail = (value.lstrip('+') if option == 'url-query' else value).partition('@')
+            if at and '=' not in head and not head.startswith('%'):
+                add(tail)
+        elif option == 'form':
+            for target in form_files(value):
+                add(target)
+
     k = 0
     while k < len(values):
         v = values[k]
         if v is None:
             k += 1
             continue
-        name, eq, rest = v.partition('=')
-        if v in CURL_DATA + CURL_FORM and k + 1 < len(values):
-            take(v, values[k + 1])
-            k += 2
+        if v.startswith('--'):
+            name, eq, rest = v[2:].partition('=')
+            if name.removeprefix('expand-') in CURL_AT_FILE | CURL_NAMED_AT | {'form'}:
+                take(name, rest if eq else values[k + 1] if k + 1 < len(values) else None)
+                k += 1 if eq else 2
+                continue
+            k += 1
             continue
-        if eq and name in CURL_DATA + CURL_FORM and name.startswith('--'):
-            take(name, rest)
-        elif not v.startswith('--') and len(v) > 2 and v[:2] in ('-d', '-F', '-H'):
-            take(v[:2], v[2:])
+        if v.startswith('-') and len(v) > 1:
+            letters = v[1:]
+            step = 1
+            for j, ch in enumerate(letters):
+                if ch in CURL_VALUE_SHORT:
+                    rest = letters[j + 1:]
+                    if not rest:
+                        step = 2
+                    value = rest or (values[k + 1] if k + 1 < len(values) else None)
+                    if ch in CURL_SHORT_LONG:
+                        take(CURL_SHORT_LONG[ch], value)
+                    elif ch in CURL_SHORT_FILES and rest and len(letters) > 1:
+                        add(rest, CURL_SHORT_FILES[ch])
+                    break
+            k += step
+            continue
         k += 1
     return out
+
+
+def form_files(value: str) -> list[str]:
+    """The files a curl form part reads: its content after `@` or `<` (a quoted name may hold `;`), and a
+    `headers=@file` or `headers=<file` parameter."""
+    _, eq, content = value.partition('=')
+    if not eq:
+        return []
+    found = []
+    m = re.match(r'^[@<]("(?:[^"\\]|\\.)*"|[^;]*)', content)
+    if m:
+        found += [part for part in m.group(1).split(',')] if not m.group(1).startswith('"') else [m.group(1)]
+    found += [h for h in re.findall(r';\s*headers\s*=\s*[@<]("(?:[^"\\]|\\.)*"|[^;]*)', content)]
+    return found
 
 
 def standalone_exported(name: str, inv: Inv, ctx) -> bool:

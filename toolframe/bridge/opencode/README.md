@@ -217,22 +217,40 @@ own text:
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
   source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
   outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
-  provider). curl's `@file` values (`-d @file`, `--data-binary @file`, `--json @file`, `-H @file`,
-  `--data-urlencode name@file`, `-F name=@file` and `-F name=<file`) are path arguments too.
+  provider). curl's file forms are path arguments too, under any spelling of the option (bundled short letters
+  such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
+  `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
+  `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
+  (`-sK<file>`, `-so<file>`).
 
-  The shell arm also reads the text an interpreter runs as code: a code argument (`python -c`, `py -c`, `node -e`,
-  `-p`, `--eval` and `--print`, `perl -e` and `-E`, `ruby -e`, `php -r`, `deno eval`, `bun -e`), and code reaching
-  an interpreter on stdin when no script is named (a heredoc, a here-string, text piped in by `echo` or `printf`),
-  behind the wrappers the reader opens (`uv run`, `env`, `timeout`, `npx` and the rest). In that text it refuses the
-  absolute path of a protected place in any spelling (`/`, `\`, a code string's `\\`, the MSYS `/c/` form, any
-  case), and the name of an environment variable whose value is a path in a protected place, the set read from the
-  session's environment (in the `real` profile `CLAUDE_CONFIG_DIR`, which names the owner's Claude home, and
-  `OPENCODE_DB` among them). A name without `_` spelt all in lower case (`home`) is taken for an ordinary word. The
-  refusal names the path or the variable and says it lies in a protected folder. A skill script under a plugin root
-  and the copies of `feedback-targets.toml` and `model-mirrors.toml` outside the Claude homes stay allowed. Other
-  programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern or an `echo`
-  that only cites a protected path passes. Text assembled at run time, an obfuscated text, a relative path in code,
-  and a program written to a file and then run are not read: a written loss.
+  The shell arm also reads the text an interpreter runs as code. Interpreters are known by family, by a name
+  pattern at any path: python (`python3.14t`, `pythonw`, `pypy3.10`, `py`), `ipython`, node with `tsx` and
+  `ts-node`, bun, deno's `eval`, perl, ruby, php, awk and sed. Each family's option table finds the code argument
+  (`python -c`, `node -e` and `-p`, `perl -e`, `ruby -e`, `php -r`, the program of `deno eval` and awk, a sed
+  script, `python -m timeit` and `-m pdb`), so a value such as `perl -I lib` or `python --check-hash-based-pycs
+  default` is never taken for the script. The literal text that reaches an interpreter's stdin is read whatever its
+  arguments: a heredoc, a here-string, or the output of `echo`, `printf`, `cat` or `tee`, and of a group or subshell
+  made of them, piped in directly or through the wrappers and shells the reader opens (`uv run`, `env`, `timeout`,
+  `npx`, `winpty`, `watch`, `bash -c` with a heredoc, `cmd /c`). The text of the cmd command line an interpreter runs
+  in is read with it. In that text the rule refuses the absolute path of a protected place in any spelling (`/`, `\`,
+  a code string's `\\`, the MSYS `/c/` and `/cygdrive/c/` forms, any case). It refuses the name of an environment
+  variable whose value lies under a forbidden root or a protected path, as a word in any case (in the `real` profile
+  `CLAUDE_CONFIG_DIR`, which names the owner's Claude home, and `OPENCODE_DB`), and a variable whose value lies only
+  outside the allowed roots (`HOME`, `APPDATA`, `SHELL`) only in its lookup syntax (`os.environ[...]`,
+  `os.getenv(...)`, `process.env.X`, `ENV[...]`, `$ENV{...}`, `$X`, `${X}`, `%X%`, `$env:X`), so `print('Home')` or a
+  path segment `AppData` inside a root passes. A part of the code the guard cannot read (a substitution, backticks,
+  an unset variable, an unquoted heredoc that expands one), or a word before the code that cannot be read or is an
+  option the table does not know, refuses the call: the refusal names the part and a form that passes, a quoted
+  heredoc (`<<'EOF'`) or the value as an argument. A variable the same command gives a literal value is read, and a
+  `$X` in single quotes is text. The refusal names the path, the variable or the part. A skill script under a plugin
+  root passes when the code runs or reads it (`runpy.run_path(...)`, `open(...).read()`, `Path(...).read_text()`,
+  `readFileSync(...)`), never when it writes it; the session's copies of `feedback-targets.toml` and
+  `model-mirrors.toml` (the values of `FEEDBACK_TARGETS_FILE` and `MODEL_MIRRORS_FILE`) pass when read, never when
+  written. Other programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern
+  or an `echo` that only cites a protected path passes. Text assembled at run time, an obfuscated text, a relative
+  path in code, `~` in code (which names the rendered profile in the `real` profile), a rare spelling the tables do
+  not hold (another interpreter's name, another option), and a program written to a file and then run are not read:
+  a written loss.
 - `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
   or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
   deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
