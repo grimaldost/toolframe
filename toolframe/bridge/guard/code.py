@@ -40,6 +40,9 @@ STOPS = set('\'"`\n\r\t;|&<>(){}[],*?')
 # by a name, so that a regular expression such as `/c/g` is not read as a drive
 MSYS = re.compile(r'(?<![^\s\'"`=])/([A-Za-z])/(?=[\w.$~-]{2,})')
 
+# a variable name looked for in code: two characters at least, a letter after the first, so `_` or `x` is none
+WORD_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_()]*[A-Za-z][A-Za-z0-9_()]*')
+
 NODE_VALUES = {'-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--env-file',
                '--title', '--input-type'}
 NODE_CODE = {'-e', '--eval', '-p', '--print'}
@@ -300,6 +303,8 @@ def protected_variables(ctx, inv, skill_script) -> dict[str, tuple[str, str]]:
     for key, value in ctx.environ.items():
         if not isinstance(value, str) or ';' in value or not re.match(r'^(?:[A-Za-z]:[\\/]|\\\\\?\\[A-Za-z]:)', value):
             continue
+        if not WORD_NAME.fullmatch(key):
+            continue  # `_` and the like are ordinary names in code, not a variable's name
         answer = ctx.canon(value, ctx.cwd)
         path = answer['path']
         if not path or excepted(ctx, inv, path, skill_script):

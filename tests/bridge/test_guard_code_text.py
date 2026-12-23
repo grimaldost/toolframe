@@ -319,3 +319,9 @@ def test_an_unquoted_heredoc_keeps_a_backslash_before_a_double_quote(layout):
     ctx = guard.Context(layout.launched(), str(layout.clone), GIT_BASH, layout.environ)
     readers = guard.shell.read('cat <<EOF\na \\"b\\" \\$HOME "c"\nEOF', ctx)
     assert readers[0].invs[0].stdin_text == 'a \\"b\\" $HOME "c"\n'
+
+
+def test_a_variable_whose_name_is_no_word_is_not_looked_for(layout):
+    # Git Bash's `_` holds the last program's path; `_` alone is an ordinary name in code
+    environ = dict(layout.environ, _=str(layout.forbidden / 'bin' / 'x.exe'))
+    assert refused(layout, 'python -c "for _ in range(3): print(_)"', environ=environ) == {}
