@@ -1050,3 +1050,219 @@ def test_each_interpreter_s_way_out_is_its_own_form_and_passes(layout, case):
                                      "ruby - <<'EOF'\nputs 1\nEOF"])
 def test_the_quoted_heredoc_way_out_passes_for_each_interpreter_that_shows_it(layout, command):
     assert refused(layout, command) == {}, command
+
+
+# ---- process substitution: `<( ... )` and `>( ... )` are read like `$( ... )`
+#
+# A lexer that loops without progress grows without bound, so each of these runs in a child process: its 60 s
+# timeout and a 2 GB memory cap only guard against a hang taking the machine with it. No test asserts a duration.
+
+CHILD = r'''
+import ctypes, json, sys, tempfile
+from ctypes import wintypes
+
+class Io(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_ulonglong) for n in ('r', 'w', 'o', 'rb', 'wb', 'ob')]
+
+class Basic(ctypes.Structure):
+    _fields_ = [('user', ctypes.c_int64), ('job_user', ctypes.c_int64), ('flags', wintypes.DWORD),
+                ('min_ws', ctypes.c_size_t), ('max_ws', ctypes.c_size_t), ('active', wintypes.DWORD),
+                ('affinity', ctypes.c_size_t), ('priority', wintypes.DWORD), ('scheduling', wintypes.DWORD)]
+
+class Extended(ctypes.Structure):
+    _fields_ = [('basic', Basic), ('io', Io), ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
+                ('peak_process', ctypes.c_size_t), ('peak_job', ctypes.c_size_t)]
+
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+job = kernel32.CreateJobObjectW(None, None)
+limit = Extended()
+limit.basic.flags = 0x100  # a per-process memory limit
+limit.process_memory = 2 << 30
+kernel32.SetInformationJobObject(job, 9, ctypes.byref(limit), ctypes.sizeof(limit))
+kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+
+from pathlib import Path
+from tests.bridge.test_guard_code_text import Layout, guard, refused, spell
+
+request = json.loads(sys.argv[1])
+layout = None if request.get('lex') else Layout(Path(tempfile.mkdtemp(dir=request['tmp'])))
+if request.get('stuck_word'):
+    # a stand-in for any defect that leaves the lexer at a word it cannot consume
+    guard.lexers.BashLexer.word = lambda self, stop=None: guard.lexers.Word([], '')
+if request.get('lex'):
+    # how many tokens the lexer emits for each text, and whether it stopped by raising
+    counts = []
+    for text in request['lex']:
+        lexer = guard.lexers.BashLexer(text)
+        try:
+            lexer.run()
+            raised = None
+        except Exception as error:
+            raised = type(error).__name__
+        counts.append([len(lexer.tokens), len(text), raised])
+    print(json.dumps(counts))
+    raise SystemExit(0)
+answers = [refused(layout, spell(layout, command), launched=launched) for command, launched in request['cases']]
+print(json.dumps(answers))
+'''
+
+
+def judged_in_child(tmp_path, cases: list[tuple[str, bool]], **request) -> list[dict]:
+    """Each (command, launched) judged in a child process, as `refused` judges it in this one."""
+    import json
+    import subprocess
+    import sys
+
+    from tests.bridge.helpers import REPO
+
+    request.update(cases=cases, tmp=str(tmp_path))
+    env = dict(os.environ, PYTHONPATH=str(REPO), PYTHONDONTWRITEBYTECODE='1')
+    try:
+        done = subprocess.run([sys.executable, '-B', '-c', CHILD, json.dumps(request)], cwd=str(REPO), env=env,
+                              capture_output=True, text=True, timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f'the guard did not answer within the hang guard: {cases}')
+    assert done.returncode == 0, done.stderr[-3000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+PROCESS_SUBSTITUTIONS = [
+    'diff <(git show HEAD:a.py) a.py',
+    'while read -r f; do echo "$f"; done < <(git ls-files)',
+    'cat <(echo x)',
+    'tee >(cat) < f',
+]
+
+
+def test_a_process_substitution_naming_nothing_protected_passes(tmp_path):
+    cases = [(command, launched) for command in PROCESS_SUBSTITUTIONS for launched in (True, False)]
+    answers = judged_in_child(tmp_path, cases)
+    assert [(case, answer) for case, answer in zip(cases, answers) if answer] == []
+
+
+PROTECTED_IN_PROCESS_SUBSTITUTION = [
+    ('diff-cat', 'diff <(cat <CL>/settings.json) a.py', 'diff $(cat <CL>/settings.json) a.py'),
+    ('loop-input', 'while read -r f; do echo "$f"; done < <(cat <CL>/settings.json)',
+     'echo "$(cat <CL>/settings.json)"'),
+    ('code-inside', f'cat <(python -c "{READ}")', f'echo "$(python -c "{READ}")"'),
+    ('write-inside', 'echo x | tee >(cat > <CL>/x)', 'echo "$(echo x > <CL>/x)"'),
+]
+
+
+def test_a_protected_path_inside_a_process_substitution_is_refused_as_in_a_command_substitution(tmp_path):
+    cases = [(case[k], True) for case in PROTECTED_IN_PROCESS_SUBSTITUTION for k in (1, 2)]
+    answers = judged_in_child(tmp_path, cases)
+    for k, case in enumerate(PROTECTED_IN_PROCESS_SUBSTITUTION):
+        process, command = answers[2 * k], answers[2 * k + 1]
+        assert 'protected-folders' in process, (case, process)
+        assert process['protected-folders'].startswith(RULE), (case, process)
+        assert 'protected-folders' in command, (case, command)
+
+
+def test_code_an_interpreter_reads_from_a_process_substitution_is_refused_as_unread(tmp_path):
+    cases = [(f'python <(echo "{READ}")', True), ("python <(echo 'print(1)')", True)]
+    for answer in judged_in_child(tmp_path, cases):
+        text = answer.get('protected-folders', '')
+        assert text.startswith(RULE) and '<(echo' in text, answer
+
+
+def test_a_lexer_that_consumes_nothing_is_refused_as_unreadable(tmp_path):
+    answers = judged_in_child(tmp_path, [('echo hi', True), ('echo hi', False)], stuck_word=True)
+    assert answers == [{'shell-reader': '[toolframe bridge] the command cannot be read, so it cannot be judged'}] * 2
+
+
+def test_the_lexer_emits_at_most_one_token_per_character_of_a_process_substitution(tmp_path):
+    texts = PROCESS_SUBSTITUTIONS + ['cat <(echo x) >(cat) <(<(echo y))', 'diff <(', 'cat >(']
+    counts = judged_in_child(tmp_path, [], lex=texts)
+    assert [(text, c) for text, c in zip(texts, counts) if c[0] > c[1] or c[2] is not None] == []
+
+
+def test_a_lexer_that_consumes_nothing_stops_after_at_most_one_token_per_character(tmp_path):
+    counts = judged_in_child(tmp_path, [], lex=['echo hi', 'x'], stuck_word=True)
+    assert all(c[2] == 'Unreadable' and c[0] <= c[1] for c in counts), counts
+
+
+# ---- a variable exported after its assignment, or assigned under `set -a`, reaches the interpreter
+
+PY_D = "python -c \"import os; print(os.listdir(os.environ['D']))\""
+EXPORTED_LATER = [
+    ('export', 'D="{v}"; export D; ' + PY_D),
+    ('declare-x', 'D="{v}"; declare -x D; ' + PY_D),
+    ('typeset-x', 'D="{v}"; typeset -x D; ' + PY_D),
+    ('set-a', 'set -a; D="{v}"; ' + PY_D),
+    ('set-o-allexport', 'set -o allexport; D="{v}"; ' + PY_D),
+    ('node-export', 'D="{v}"; export D; node -e "console.log(require(\'fs\').readdirSync(process.env.D))"'),
+    ('lines-heredoc', 'D="{v}"\nexport D\npython - <<\'EOF\'\nimport os; print(os.listdir(os.environ[\'D\']))\nEOF'),
+]
+
+
+@pytest.mark.parametrize('case', EXPORTED_LATER, ids=[c[0] for c in EXPORTED_LATER])
+@pytest.mark.parametrize('launched', [True, False], ids=['launched', 'test-session'])
+def test_a_protected_value_exported_after_its_assignment_is_refused(layout, case, launched):
+    answer = refused(layout, spell(layout, case[1].format(v='<CL>')), launched=launched)
+    assert 'protected-folders' in answer, answer
+    assert answer['protected-folders'].startswith(RULE), answer
+
+
+@pytest.mark.parametrize('case', EXPORTED_LATER, ids=[c[0] for c in EXPORTED_LATER])
+def test_an_allowed_value_exported_after_its_assignment_passes(layout, case):
+    assert refused(layout, case[1].format(v=layout.clone.as_posix())) == {}, case
+
+
+def test_an_assignment_after_set_plus_a_is_not_exported(layout):
+    command = spell(layout, 'set -a; set +a; D="<CL>"; ' + PY_D)
+    assert refused(layout, command) == {}, command
+
+
+# ---- a relative path in code is resolved from the call's folder
+
+def relative_home(layout: Layout) -> tuple:
+    """A scratch home inside an allowed root whose `.claude` is protected, with a folder two levels below it."""
+    home = layout.work / 'home-relative'
+    (home / '.claude').mkdir(parents=True, exist_ok=True)
+    (home / 'a' / 'b').mkdir(parents=True, exist_ok=True)
+    options = layout.launched()
+    options['protected_paths'] = options['protected_paths'] + [str(home / '.claude')]
+    return home, options
+
+
+def judged_at(layout: Layout, command: str, cwd, options: dict, environ: dict | None = None) -> dict:
+    return dict(guard.shell_refusals(options, command, str(cwd), GIT_BASH, environ=environ or layout.environ))
+
+
+def test_a_relative_path_in_code_that_lands_in_a_protected_folder_is_refused(layout):
+    home, options = relative_home(layout)
+    command = 'python -c "print(open(\'../../.claude/settings.json\').read())"'
+    answer = judged_at(layout, command, home / 'a' / 'b', options)
+    assert answer.get('protected-folders', '').startswith(RULE), answer
+    assert '../../.claude/settings.json' in answer['protected-folders'], answer
+
+
+def test_a_relative_path_in_code_after_cd_to_the_home_is_refused(layout):
+    home, options = relative_home(layout)
+    environ = dict(layout.environ, HOME=str(home), USERPROFILE=str(home))
+    command = 'cd ~ && python -c "print(open(\'.claude/settings.json\').read())"'
+    answer = judged_at(layout, command, layout.clone, options, environ)
+    assert answer.get('protected-folders', '').startswith(RULE), answer
+
+
+@pytest.mark.parametrize('command', [
+    'python -c "print(open(\'../../notes/today.txt\').read())"',
+    "node -e \"console.log(require('fs').readFileSync('./notes/today.txt', 'utf8'))\"",
+    'python -c "import re; print(re.sub(\'a/b\', \'c\', \'a/b\'))"',
+])
+def test_a_relative_path_in_code_that_lands_outside_protected_folders_passes(layout, command):
+    home, options = relative_home(layout)
+    assert judged_at(layout, command, home / 'a' / 'b', options) == {}, command
+
+
+@pytest.mark.parametrize('cd', ['cd "$NOT_SET_ANYWHERE"', 'cd "$(some-tool --where)"'])
+def test_a_relative_path_in_code_from_an_unknown_folder_is_judged_as_a_cat_operand_is(layout, cd):
+    home, options = relative_home(layout)
+    code = cd + ' && python -c "print(open(\'../../.claude/settings.json\').read())"'
+    operand = cd + ' && cat ../../.claude/settings.json'
+    assert judged_at(layout, code, home / 'a' / 'b', options) == judged_at(layout, operand, home / 'a' / 'b', options)

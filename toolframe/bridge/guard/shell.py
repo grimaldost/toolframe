@@ -33,6 +33,7 @@ from .lexers import Part, Word
 
 MAX_DEPTH = 8
 UNREADABLE = None
+PIPE_NAME = '/dev/fd/63'  # what bash puts in place of a process substitution
 NON_PATHS = {'/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty', 'nul', '$null', '/dev/stdin'}
 POSIX_SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 PS_SHELLS = {'pwsh', 'powershell'}
@@ -104,6 +105,7 @@ class Arg:
     unread: tuple = ()  # the parts it holds that cannot be resolved: a substitution, an unset variable
     # an unquoted expansion in it whose value is not known: the shell may drop the word or split it into several
     fields_unknown: bool = False
+    piped: bool = False  # a process substitution: its value names a pipe, whose text is not known
 
     def text(self) -> str:
         return self.value if self.value is not None else self.raw
@@ -147,6 +149,7 @@ class Inv:
     assigns: list[tuple[str, Arg, str]] = field(default_factory=list)
     cwd: str | None = None
     env: dict = field(default_factory=dict)
+    exported: dict = field(default_factory=dict)  # the variables the call itself exported to it: NAME -> value
     stage: int = 0
     pipeline: object = None
     feeders: list[Inv] = field(default_factory=list)
@@ -188,13 +191,14 @@ class State:
         self.fresh = 0
         self.failing = False  # a `cd` into a folder that is not there: only what follows `&&` stays in it
         self.cdable = False  # `shopt -s cdable_vars` ran in the call
+        self.allexport = False  # bash's `set -a`: every later assignment is exported
 
     def copy(self) -> State:
         other = State(self.ctx, self.reading, self.cwd)
         other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
         other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
-        other.cdable = self.cdable
+        other.cdable, other.allexport = self.cdable, self.allexport
         return other
 
     def environ(self, name: str) -> tuple[bool, str | None]:
@@ -323,14 +327,17 @@ class Reader:
                 unread.append(shown(part, dialect))
             else:
                 out.append(value)
+                if process_substitution(part):
+                    unread.append(shown(part, dialect))  # its value names a pipe, whose text is not known
                 if part.kind == 'var' and part.text not in self.assigning and self.unset(part, st, dialect):
                     unread.append(shown(part, dialect))
                     unset = True
             pieces.append((part, value, unset))
         var_led = first in ('var', 'sub', 'arith', 'expr', 'block', 'tilde')
         unset_led = first == 'var' and self.unset(word.parts[0], st, dialect)
+        piped = any(process_substitution(part) for part in word.parts)
         return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal, unset_led,
-                   tuple(unread)), pieces
+                   tuple(unread), piped=piped), pieces
 
     def fields(self, word: Word, st: State, dialect: str, subs: list) -> list[Arg]:
         """The words a command word becomes. Bash splits an unquoted expansion's value on blanks (the default IFS)
@@ -375,7 +382,7 @@ class Reader:
                 held = True
         if held:
             words.append(current)
-        return [Arg(arg.raw, w, arg.var_led, arg.quoted, False, False, arg.unread) for w in words]
+        return [Arg(arg.raw, w, arg.var_led, arg.quoted, False, False, arg.unread, piped=arg.piped) for w in words]
 
     def unset(self, part: Part, st: State, dialect: str) -> bool:
         """Whether a plain variable reference names a variable that nothing sets: not the session's environment, not
@@ -403,6 +410,9 @@ class Reader:
             return st.lookup('HOME', 'bash')[1]
         if part.kind == 'sub':
             subs.append((part.text, part.dialect))
+            if process_substitution(part):
+                # bash runs the command and hands the program a pipe's name in place of the word
+                return PIPE_NAME
             if part.op and part.op.startswith('raw:'):
                 subs.append((part.op[4:], part.dialect))
             return self.substitution(part.text, part.dialect, st)
@@ -685,9 +695,10 @@ class Reader:
                       unknown_cwd=st.cwd is None)
             for name, arg in assigns:
                 form = 'standalone'
-                exported = name.upper() in st.exported or st.environ(name)[0]
+                allexport = st.allexport and dialect == 'bash'
+                exported = name.upper() in st.exported or st.environ(name)[0] or allexport
                 inv.assigns.append((name, arg, 'standalone-exported' if exported else form))
-                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd')
+                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd' or allexport)
             for name in nonliteral:
                 inv.assigns.append((name, Arg('', None), 'nonliteral'))
                 st.set_shell(name, None, dialect)
@@ -753,6 +764,7 @@ class Reader:
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
                   unknown_cwd=st.cwd is None)
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
+        inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
         kind, text, unread, partial = stdin if stdin else (None, None, (), None)
         inv.stdin = kind
         inv.stdin_text = text
@@ -1281,6 +1293,18 @@ class Reader:
                     if var in st.shell:
                         st.env[var.upper()] = st.shell[var]
             return
+        if name == 'set' and dialect == 'bash':
+            # `set -a` or `set -o allexport` exports every later assignment; `set +a` or `set +o allexport` stops it
+            for k, v in enumerate(values):
+                if v is None or v == '--' or not v.startswith(('-', '+')) or v in ('-', '+'):
+                    break
+                if v in ('-o', '+o'):
+                    if k + 1 < len(values) and values[k + 1] == 'allexport':
+                        st.allexport = v == '-o'
+                    continue
+                if 'a' in v[1:] and v[1] != '-':
+                    st.allexport = v[0] == '-'
+            return
         if name == 'set' and dialect == 'cmd':
             return
         if name in NONLITERAL_ASSIGNERS and dialect == 'bash':
@@ -1512,6 +1536,8 @@ def shown(part: Part, dialect: str) -> str:
             text = '${' + part.text + '...}'
         else:
             text = '$' + part.text
+    elif process_substitution(part):
+        text = f'{part.op[-1]}({part.text})'
     elif part.kind == 'sub':
         text = f'$({part.text})'
     elif part.kind == 'arith':
@@ -1523,6 +1549,11 @@ def shown(part: Part, dialect: str) -> str:
     else:
         text = part.text
     return text if len(text) <= 60 else text[:57] + '...'
+
+
+def process_substitution(part: Part) -> bool:
+    """Whether a part is bash's `<( ... )` or `>( ... )`."""
+    return part.kind == 'sub' and bool(part.op) and part.op.startswith('process:')
 
 
 def expression(simple, argv: list[Arg], via: list[str]) -> bool:

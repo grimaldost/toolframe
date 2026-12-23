@@ -168,15 +168,16 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
 
 ## The guard rules
 
+The guard catches mistakes, not intent. The barrier against a model that sets out to get round it is the separate
+Windows user the session runs as in the separate-user wave, a boundary the operating system keeps; until then a
+program the model writes and runs, an obfuscated command, or a command the rules do not read still reaches whatever
+the session's Windows user can reach. Read the rules below as a net for mistakes, not
+as a promise.
+
 The launcher's `real` profile turns on the built-in guard rules with the option `real_guard` (`../guard/`); without
 it they are inert. They catch a model's mistakes in the owner's tool repositories: a push to the default branch, a
 force push, a credential or configuration reset, another model client started, a write into a folder the session
-may not use. They do not stop a model that sets out to get round them: a program the model writes and runs, or a
-command the rules do not read, still reaches whatever the session's Windows user can reach. Only a boundary kept by
-the operating system, such as running the session as another user, does that. Read them as a net for mistakes, not
-as a promise.
-
-An obfuscated command may get past the reader; the separate-user wave closes that.
+may not use.
 
 With `real_guard` true, every call of a typed tool reaches the runner whatever the list watches, and the rules run
 before any listed entry. A refusal names its rule in the answer's `refusals` and in the log line, with the rule's
@@ -241,7 +242,13 @@ own text:
   `process.env.X`, `ENV[...]`, `$ENV{...}`, and `$X`, `${X}` or `%X%` handed to `os.path.expandvars`), so
   `print('Home')`, `"$PUBLIC"` in Python or JavaScript text, or a path segment `AppData` inside a root passes. A
   lookup of `HOME` or `USERPROFILE` passes unless its value lies under a forbidden root or a protected path, as
-  `expanduser('~')` does. A part of the code the guard cannot read (a substitution, backticks, an unset variable, an
+  `expanduser('~')` does. The variables read are the session's, with what the command itself exported laid over
+  them: `export D=...`, `D=... python ...`, and a literal assignment the command exports later (`D=...; export D`,
+  `declare -x D`, `typeset -x D`) or makes while `set -a` (`set -o allexport`) is in effect, until `set +a`. A name
+  of one letter, such as `D`, counts only in lookup syntax. A relative path in a string literal of the code
+  (`open('../../.claude/settings.json')`, `'.claude/settings.json'` after `cd ~`) is resolved from the folder the
+  command runs in and refused when it lands in a protected place; from a folder the reader cannot tell, it is judged
+  as a relative operand of `cat` is. A part of the code the guard cannot read (a substitution, backticks, an unset variable, an
   unquoted heredoc that expands one), or a word before the code that cannot be read or is an option the table does
   not know, refuses the call: the refusal names the part and the forms that pass for that interpreter, a quoted
   heredoc (`python - <<'EOF'`, `node -`, `perl -`, `ruby -`) or the value as an argument (`python -c '...'
@@ -259,15 +266,15 @@ own text:
   or removes it; the session's copies of `feedback-targets.toml` and
   `model-mirrors.toml` (the values of `FEEDBACK_TARGETS_FILE` and `MODEL_MIRRORS_FILE`) pass when read, never when
   written. Other programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern
-  or an `echo` that only cites a protected path passes. Text assembled at run time, an obfuscated text, a relative
-  path in code, `~` in code (which names the rendered profile in the `real` profile), a rare spelling the tables do
+  or an `echo` that only cites a protected path passes. Text assembled at run time, an obfuscated text, `~` in code (which names the rendered profile in the `real` profile), a rare spelling the tables do
   not hold (another interpreter's name, another option), and a program written to a file and then run are not read:
   a written loss. So are two stdin routes: a subshell on the consuming side of a pipe or a compound producer (`echo
   '...' | (python)`, `if ...; then echo '...'; fi | python`, `for ...; do echo '...'; done | python`), which the
   reader does not link to the stage it feeds; and code that reaches an interpreter through `xargs` (`echo '...' |
   xargs -0 python -c`) or through cmd's own pipe inside `cmd /c "echo ... | python"`.
-- `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
-  or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
+- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash lexer cannot move past
+  (every pass of its loop must consume a character, so no input makes it loop without end), a script fed to a shell
+  from a file or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
   deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
   call whose shell dialect is still unknown.
 
@@ -275,7 +282,11 @@ The shell reader reads each command in the dialect the copied shell rule names: 
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
 PowerShell and as cmd, and a refusal in any reading refuses the call. It opens wrappers and prefixes (`bash -c`,
 `pwsh -Command`, `cmd /c`, `env`, `eval`, `sudo`, `xargs`, the package runners, `$( )`, script blocks, a heredoc
-fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; a script fed on stdin to
+fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; bash's process
+substitution `<( ... )` and `>( ... )` is read as `$( ... )` is, and the word takes the name of a pipe
+(`/dev/fd/63`), so `diff <(git show HEAD:a.py) a.py` or `done < <(git ls-files)` passes while a protected path
+inside the substitution is refused, and an interpreter reading its program from one (`python <(...)`) is refused as
+code the guard cannot read; a script fed on stdin to
 `pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read whole, or, when the whole does not parse, line by line
 (a lone `\r` ends a line too), and only if no line holds a continuation, comment, quote or here-string character
 or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to

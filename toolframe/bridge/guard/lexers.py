@@ -20,9 +20,14 @@ NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 ASSIGNMENT = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?=)')
 MAX_TEXT = 200_000
 TRUNCATED = 'the command is longer than the reader reads, so the rest of it cannot be read'
+UNREADABLE = 'the command cannot be read'
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
 PS_DOUBLE = '"\u201c\u201d\u201e'
+
+
+class Unreadable(Exception):
+    """The lexer met text it cannot move past: a pass of its loop consumed nothing."""
 
 
 @dataclass
@@ -181,6 +186,13 @@ class BashLexer:
         first = True
         while self.i < n:
             c = text[self.i]
+            if c in '<>' and first and self.i + 1 < n and text[self.i + 1] == '(' and stop is META:
+                # `<( ... )` and `>( ... )`: a process substitution, whose command is read like `$( ... )`
+                end = matching(text, self.i + 1, '(', ')', 'bash')
+                parts.append(Part('sub', text[self.i + 2:end - 1], dialect='bash', op='process:' + c))
+                self.i = end
+                first = False
+                continue
             if c in stop:
                 break
             if c == '\\':
@@ -241,12 +253,6 @@ class BashLexer:
                     k += 1
                 parts.append(Part('tilde', text[self.i + 1:k]))
                 self.i = k
-                first = False
-                continue
-            if c in '<>' and self.i + 1 < n and text[self.i + 1] == '(' and first:
-                end = matching(text, self.i + 1, '(', ')', 'bash')
-                parts.append(Part('sub', text[self.i + 2:end - 1], dialect='bash', op='process'))
-                self.i = end
                 first = False
                 continue
             buf.append(c)
@@ -361,7 +367,12 @@ class BashLexer:
 
     def run(self) -> list[tuple[str, object]]:
         text, n = self.text, self.n
+        last = -1
         while self.i < n:
+            if self.i == last:
+                # every pass consumes at least one character, so no input can make the loop run without end
+                raise Unreadable(f'the lexer cannot move past character {self.i}')
+            last = self.i
             c = text[self.i]
             if c in ' \t\r':
                 self.i += 1
@@ -451,7 +462,8 @@ class BashLexer:
             self.pending.append(redir)
             self.tokens.append(('redir', redir))
             return
-        target = self.word() if self.i < n and text[self.i] not in META else None
+        substitution = text.startswith(('<(', '>('), self.i) and op in ('<', '>', '>>', '&>', '&>>', '>|', '<>')
+        target = self.word() if self.i < n and (text[self.i] not in META or substitution) else None
         self.tokens.append(('redir', Redir(op, fd, target)))
 
     def heredocs(self) -> None:
@@ -477,7 +489,10 @@ RESERVED_END = {'fi', 'done', 'esac', '}'}
 
 def parse_bash(text: str) -> Script:
     lexer = BashLexer(text)
-    tokens = lexer.run()
+    try:
+        tokens = lexer.run()
+    except Unreadable:
+        return Script(dialect='bash', problems=lexer.problems + [UNREADABLE])
     script = Script(dialect='bash')
     pipeline = 0
     stage = 0

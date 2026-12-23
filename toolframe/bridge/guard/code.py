@@ -8,11 +8,12 @@ made of them, piped in directly or through the wrappers and shells the reader op
 an interpreter runs in is read with it, since cmd hands the interpreter the line as it stands. A part of that text the
 reader cannot resolve (a substitution, an unset variable, an unquoted heredoc that expands one), or a word before the
 code argument that cannot be read or is an option the table does not know, leaves the code unjudged, and the reading
-names it.
+names it, and so does a program read from a process substitution (`python <(...)`).
 
 `refusals(ctx, inv, reading, tag, skill_script)` answers the reasons the reading gives the rule: the absolute path of
 a protected place in any spelling (`/`, `\\`, a code string's doubled backslash, the MSYS `/c/` and `/cygdrive/c/`
-forms of a drive that exists, any case), the name of an environment variable whose value lies under a forbidden root
+forms of a drive that exists, any case), a relative path in a string literal resolved from the call's folder (left
+unjudged when that folder is not known, as a relative path operand is), the name of an environment variable whose value lies under a forbidden root
 or a protected path in any case, the lookup of one whose value lies only outside the allowed roots in the language's
 own syntax (`os.environ[...]`, `getenv(...)`, `process.env.X`, `ENV[...]`, `$ENV{...}`, and `$X`, `${X}` or `%X%`
 handed to `os.path.expandvars`; `HOME` and `USERPROFILE` pass there), and each part it could not read, with the forms
@@ -24,8 +25,12 @@ skill script under a plugin root that the code runs or reads (`runpy.run_path(..
 writes; and the session's copies of the Claude Code registries (the values of `FEEDBACK_TARGETS_FILE` and
 `MODEL_MIRRORS_FILE`), read and never written.
 
-What the text does not spell out is not read: a path assembled at run time, an obfuscated text, a relative path, or a
-program written to a file and then run.
+The variables are the session's environment with the call's own exported state laid over it: an assignment exported
+when it is made, one a later `export`, `declare -x` or `typeset -x` exports, and one made under `set -a`. A name of
+one letter counts only in lookup syntax.
+
+What the text does not spell out is not read: a path assembled at run time, an obfuscated text, `~`, or a program
+written to a file and then run.
 
 Standard library only; loaded by the runner as part of the `guard` package.
 """
@@ -281,6 +286,11 @@ def scan_options(args: list, table: Table) -> Scan:
     n = len(args)
     while k < n:
         arg = args[k]
+        if arg.piped and not scan.codes and not table.code_operand:
+            # the program read from a process substitution (`python <(...)`): its text is not known
+            scan.murky = ('part', arg.unread[0] if arg.unread else arg.raw)
+            scan.murky_before_code = True
+            return scan
         problem = word_problem(arg)
         if problem is not None:
             return murky(scan, problem, args[k + 1:], table)
@@ -496,6 +506,15 @@ def drive_spans(flat: str) -> list[tuple[int, int, str]]:
     return found
 
 
+# a string literal that spells a relative path: two segments at least, joined by `/` in the slash-normalised text
+RELATIVE = re.compile(r'''(?<![\w])(?:[rRbBuUfF]{1,2})?(['"`])([\w.-]+(?:/[\w.-]+)+/?)\1''')
+
+
+def relative_spans(flat: str) -> list[tuple[int, int, str]]:
+    """Each relative path a string literal of the slash-normalised text spells: (start, end, spelling)."""
+    return [(m.start(2), m.end(2), m.group(2)) for m in RELATIVE.finditer(flat)]
+
+
 def where(ctx, path: str) -> str | None:
     """Which protected place a canonical path lies in, in words; None when it lies in none. A drive's root alone
     names no file outside the roots."""
@@ -578,26 +597,35 @@ def excepted(ctx, inv, path: str, flat: str, start: int, end: int, skill_script)
     return path in registry_copies(ctx) and in_context(flat, start, end, READ_FORMS, quoted=True)
 
 
-def protected_variables(ctx) -> dict[str, tuple[str, bool]]:
-    """The session's variables whose value is one absolute path lying in a protected place: name -> (where, strong),
-    strong when the place is a forbidden root or a protected path rather than only outside the allowed roots."""
-    cached = getattr(ctx, 'protected_variables', None)
-    if cached is not None:
-        return cached
-    found: dict[str, tuple[str, bool]] = {}
-    for key, value in ctx.environ.items():
-        if not isinstance(value, str) or ';' in value or not re.match(r'^(?:[A-Za-z]:[\\/]|\\\\\?\\[A-Za-z]:)', value):
-            continue
-        if not WORD_NAME.fullmatch(key):
-            continue  # `_` and the like are ordinary names in code, not a variable's name
-        path = ctx.canon(value, ctx.cwd)['path']
-        if not path:
-            continue
-        place = where(ctx, path)
-        if place:
-            found[key] = (place, place != 'outside the allowed roots')
-    ctx.protected_variables = found
-    return found
+def protected_variables(ctx, inv=None) -> dict[str, tuple[str, bool]]:
+    """The variables the interpreter's environment holds whose value is one absolute path lying in a protected
+    place: name -> (where, strong), strong when the place is a forbidden root or a protected path rather than only
+    outside the allowed roots. They are the session's, with what the call itself exported laid over them (`export D`
+    after `D=...`, `declare -x D`, an assignment under `set -a`)."""
+    session = getattr(ctx, 'protected_variables', None)
+    if session is None:
+        session = {key: found for key, value in ctx.environ.items()
+                   if (found := protected_value(ctx, key, value)) is not None}
+        ctx.protected_variables = session
+    exported = getattr(inv, 'exported', None) or {}
+    if not exported:
+        return session
+    merged = {key: found for key, found in session.items() if key.upper() not in exported}
+    for key, value in exported.items():
+        found = protected_value(ctx, key, normalised(value) if isinstance(value, str) else value)
+        if found is not None:
+            merged[key] = found
+    return merged
+
+
+def protected_value(ctx, key: str, value) -> tuple[str, bool] | None:
+    if not isinstance(value, str) or ';' in value or not re.match(r'^(?:[A-Za-z]:[\\/]|\\\\\?\\[A-Za-z]:)', value):
+        return None
+    path = ctx.canon(value, ctx.cwd)['path']
+    if not path:
+        return None
+    place = where(ctx, path)
+    return (place, place != 'outside the allowed roots') if place else None
 
 
 def lookups(key: str, shell_style: bool) -> re.Pattern:
@@ -673,12 +701,24 @@ def refusals(ctx, inv, found: Reading, tag: str, skill_script) -> list[str]:
                                f'folder ({place}): the model may neither read nor write there')
         if mode == 'sed':
             continue
+        # a relative path in a string literal is resolved from the call's folder; from a folder the reader cannot
+        # tell it is left unjudged, as a relative operand of `cat` is
+        for start, end, spelt in relative_spans(flat) if inv.cwd is not None else ():
+            path = ctx.canon(spelt.replace('/', '\\'), inv.cwd)['path']
+            if not path or excepted(ctx, inv, path, flat, start, end, skill_script):
+                continue
+            place = where(ctx, path)
+            if place:
+                reasons.append(f'{tag} the code {program} runs names the relative path {spelt}, which from the '
+                               f'folder {inv.cwd} lies in a protected folder ({place}): the model may neither read '
+                               f'nor write there')
         shell_style = found.family in ('python', 'ipython') and 'expandvars' in flat
-        for key, (place, strong) in protected_variables(ctx).items():
+        for key, (place, strong) in protected_variables(ctx, inv).items():
             if not strong and key.upper() in HOME_VARIABLES:
                 continue  # the home a session runs in, as `expanduser('~')` gives it
             registry = key.upper() in REGISTRY_VARIABLES and any(v == key for v in copies.values())
-            for start, end in variable_hits(flat, key, strong, shell_style):
+            # a short name such as `D` or `_` is an ordinary word in code: only its lookup counts
+            for start, end in variable_hits(flat, key, strong and bool(WORD_NAME.fullmatch(key)), shell_style):
                 if registry and in_context(flat, start, end, READ_FORMS, quoted=False):
                     continue
                 reasons.append(f'{tag} the code {program} runs names the variable {key}, whose value lies in a '
