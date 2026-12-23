@@ -20,7 +20,7 @@ from tests.parity.conftest import BRIDGE, run_parity
 
 pytestmark = pytest.mark.committed_list
 
-POST_CALL = 'await runRunner("post", envelope(event, root), budgetMs("PostToolUse", profile));'
+POST_CALL = 'await runRunner("post", { ...envelope(event, root), call_seq: seq }, budgetMs("PostToolUse", profile));'
 DENY_THROW = 'if (answer.decision === "deny" && reasons !== null) {'
 NO_SESSION = 'if (typeof sessionID !== "string" || !sessionID) return failed("the event names no session");'
 # Each break: the plugin module that holds the line, the line, and what replaces it.

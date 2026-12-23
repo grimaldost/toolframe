@@ -19,11 +19,11 @@ import pytest
 from tests.bridge import helpers
 from tests.parity.conftest import BRIDGE, RECORD_NAMES
 from toolframe.bridge import allowed, parity
+from toolframe.bridge.parity import classes, convert
 
 pytestmark = pytest.mark.committed_list
 
-COUNT_KEYS = {'calls', 'equal', 'listed', 'skip_file_tool', 'skip_unreadable', 'skip_no_session', 'skip_background',
-              'skip_foreign_tool'}
+COUNT_KEYS = {'calls', 'equal', 'listed', *convert.SKIPS}
 PLUGIN_OF = {name: name.split('--')[0] for name in RECORD_NAMES}
 
 
@@ -90,7 +90,8 @@ def test_every_listed_row_of_an_entry_still_differs_and_the_uv_rule_lists_none(r
 
 
 def without_time(record: dict) -> dict:
-    return {key: value for key, value in record.items() if key != 'elapsed_s'}
+    # A run's own id and duration differ from run to run; everything else is the replay's result.
+    return {key: value for key, value in record.items() if key not in ('elapsed_s', 'run_id')}
 
 
 def test_the_committed_records_are_the_ones_this_run_writes(replay):
@@ -104,10 +105,17 @@ def test_the_committed_records_are_the_ones_this_run_writes(replay):
 def test_the_committed_list_holds_one_row_per_record_as_the_hooks_files_write_the_entries(craft):
     data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
     assert (data['schema'], data['harness']) == (1, 'opencode')
+    # Wave 1's entries: the hooks files give each row's command fields, the class table its types, classes and mark.
+    wave_one = {entry: spec for entry, spec in classes.ENTRIES.items() if spec.wave == 1}
     types = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': []}
     expected = []
     for plugin in ('engineering-discipline', 'session-workflow'):
-        expected += helpers.rows_for(craft / 'plugins' / plugin, types, only=set(parity.TARGETS))
+        expected += helpers.rows_for(craft / 'plugins' / plugin, types, only=set(wave_one))
+    for row in expected:
+        spec = wave_one[row['entry']]
+        row.update(types=list(spec.types), parity_classes=list(spec.classes), marks_session=spec.marks_session)
+        if spec.acceptance_check:
+            row['acceptance_check'] = spec.acceptance_check
     key = (lambda row: row['entry'])
     assert sorted(data['row'], key=key) == sorted(expected, key=key)
     assert sorted(row['parity_record'] for row in data['row']) == RECORD_NAMES
