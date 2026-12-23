@@ -13,8 +13,9 @@ from `printf` or `echo`.
 Variables are read by value: from the session's environment, which the runner inherits from opencode as the model's
 shell does, or from a literal assignment earlier in the call; a name assigned by any other form is unreadable from
 then on. `cd`, `pushd`, `Set-Location` and `sl` move the working folder; after one whose operand cannot be read the
-folder is unknown. The Git Bash mount table (`/c` to `C:/`, `/tmp` to the owner's temporary folder, any other
-`/X` to Git's install folder) and the `/X` reading of PowerShell and cmd live here; the canonical form of a path is
+folder is unknown. A `cd` to a variable known to be unset (`cd "$X"`) stays where it is, as bash's `cd ""` does.
+The Git Bash mount table (`/c` to `C:/`, `/tmp` to the owner's temporary folder, any other `/X` to Git's install
+folder) and the `/X` reading of PowerShell and cmd live here; the canonical form of a path is
 `paths.py`'s.
 
 Standard library only; loaded by the runner as part of the `guard` package.
@@ -1242,6 +1243,12 @@ class Reader:
             if operand.value is None or len(operands) > 1:
                 # more than one operand fails and stays put in bash and PowerShell: where it is, is not known
                 st.move(None)
+                return
+            if operand.value == '' and dialect != 'cmd':
+                # an empty operand, a variable the reading knows is unset or empty: bash's `cd ""` and Windows
+                # PowerShell 5.1 stay where they are (measured), so the folder stays known and later paths are judged
+                # against it. Bash's unquoted `cd $X` and PowerShell 7 go to the home instead (measured); that folder
+                # is not judged yet, since the working-folder rule would refuse a home outside the allowed roots
                 return
             if operand.value == '-' and dialect == 'bash':
                 st.move(st.oldcwd)

@@ -298,7 +298,11 @@ bash or cmd pipe) changes neither the folder nor a variable for what follows (a 
 their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
 or relative while `CDPATH` or `BASHOPTS` is set (or unreadable) or `cdable_vars` is on, every
 later command but a plain `echo` is refused; after a `cd` into a folder that is not there, what follows `&&` is
-judged in that folder (it never runs) and what follows the chain is refused the same way. A git fact a rule needs
+judged in that folder (it never runs) and what follows the chain is refused the same way. A `cd` to a variable
+known to be unset (`cd "$X"`) stays where it is, as bash's `cd ""` does, and later paths, in operands and in code,
+are judged from there; a variable whose value cannot be known (set by `$( )`, `read` or a loop over a substitution)
+leaves the `cd` unreadable. Written loss: bash's unquoted `cd $X` and PowerShell 7's `cd "$X"` go to the home, which
+the guard does not judge yet. A git fact a rule needs
 (the remotes, the remote's default branch, the branch, the push configuration, what a push changes, the hooks
 folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
 `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any

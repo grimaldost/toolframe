@@ -13,7 +13,7 @@ import os
 
 import pytest
 
-from tests.bridge.test_guard_rules import GIT_BASH, Layout, guard
+from tests.bridge.test_guard_rules import GIT_BASH, PWSH, Layout, guard
 
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths and Git Bash mounts')
 
@@ -1260,9 +1260,100 @@ def test_a_relative_path_in_code_that_lands_outside_protected_folders_passes(lay
     assert judged_at(layout, command, home / 'a' / 'b', options) == {}, command
 
 
-@pytest.mark.parametrize('cd', ['cd "$NOT_SET_ANYWHERE"', 'cd "$(some-tool --where)"'])
+@pytest.mark.parametrize('cd', ['cd "$(some-tool --where)"', 'X=$(some-tool --where); cd "$X"'])
 def test_a_relative_path_in_code_from_an_unknown_folder_is_judged_as_a_cat_operand_is(layout, cd):
     home, options = relative_home(layout)
     code = cd + ' && python -c "print(open(\'../../.claude/settings.json\').read())"'
     operand = cd + ' && cat ../../.claude/settings.json'
     assert judged_at(layout, code, home / 'a' / 'b', options) == judged_at(layout, operand, home / 'a' / 'b', options)
+
+
+# ---- `cd` to a variable: one the reading knows is unset leaves a known folder, one with an unknown value does not
+
+CAT_BACK = 'cat ../../.claude/settings.json'
+CODE_BACK = 'python -c "print(open(\'../../.claude/settings.json\').read())"'
+CAT_HERE = 'cat .claude/settings.json'
+CODE_HERE = 'python -c "print(open(\'.claude/settings.json\').read())"'
+
+# Judging from the home (bash's `cd $X`, PowerShell 7's `cd "$X"`) waits on the working-folder rule: a home outside
+# the allowed roots would refuse `cd $REPO && git status`, an everyday form, where only a protected landing should.
+HOME_OUTCOME = pytest.mark.xfail(strict=True, reason='a home reached by an unset variable is not judged yet')
+
+# bash's `cd ""` stays where it is (measured in Git Bash: exit 0, same folder) and an unquoted unset variable leaves
+# `cd` with no operand, which goes to the home; the paths after it are judged from that folder
+UNSET_CDS = [
+    pytest.param(('quoted-unset-cat', 'cd "$NOT_SET_ANYWHERE" && ' + CAT_BACK, 'below'), id='quoted-unset-cat'),
+    pytest.param(('quoted-unset-code', 'cd "$NOT_SET_ANYWHERE" && ' + CODE_BACK, 'below'), id='quoted-unset-code'),
+    pytest.param(('unquoted-unset-cat', 'cd $NOT_SET_ANYWHERE && ' + CAT_HERE, 'elsewhere'), marks=HOME_OUTCOME,
+                 id='unquoted-unset-cat'),
+    pytest.param(('unquoted-unset-code', 'cd $NOT_SET_ANYWHERE && ' + CODE_HERE, 'elsewhere'), marks=HOME_OUTCOME,
+                 id='unquoted-unset-code'),
+]
+
+
+def unset_cd_case(layout: Layout, where: str) -> tuple:
+    """The relative home, its options and an environment whose home it is, and the folder the call starts in: two
+    levels below that home, or a clone elsewhere."""
+    home, options = relative_home(layout)
+    environ = dict(layout.environ, HOME=str(home), USERPROFILE=str(home))
+    return options, environ, (home / 'a' / 'b' if where == 'below' else layout.clone)
+
+
+@pytest.mark.parametrize('case', UNSET_CDS)
+def test_a_relative_path_after_cd_to_an_unset_variable_is_judged_from_the_folder_bash_stays_in(layout, case):
+    options, environ, cwd = unset_cd_case(layout, case[2])
+    answer = judged_at(layout, case[1], cwd, options, environ)
+    assert answer.get('protected-folders', '').startswith(RULE), answer
+
+
+# PowerShell 7 takes `cd $X` and `cd "$X"` with `X` unset to the home, Windows PowerShell 5.1 stays (both measured):
+# the PowerShell reading judges the paths after it from both folders (`&&` runs them only where the `cd` succeeded)
+UNSET_CDS_POWERSHELL = [
+    pytest.param(('quoted-stays-cat', 'cd "$NOT_SET_ANYWHERE" && ' + CAT_BACK, 'below'), id='quoted-stays-cat'),
+    pytest.param(('quoted-stays-code', 'cd "$NOT_SET_ANYWHERE" && ' + CODE_BACK, 'below'), id='quoted-stays-code'),
+    pytest.param(('unquoted-stays-cat', 'cd $NOT_SET_ANYWHERE && ' + CAT_BACK, 'below'), id='unquoted-stays-cat'),
+    pytest.param(('quoted-home-cat', 'cd "$NOT_SET_ANYWHERE" && ' + CAT_HERE, 'elsewhere'), marks=HOME_OUTCOME,
+                 id='quoted-home-cat'),
+    pytest.param(('unquoted-home-cat', 'cd $NOT_SET_ANYWHERE && ' + CAT_HERE, 'elsewhere'), marks=HOME_OUTCOME,
+                 id='unquoted-home-cat'),
+    pytest.param(('unquoted-home-code', 'cd $NOT_SET_ANYWHERE && ' + CODE_HERE, 'elsewhere'), marks=HOME_OUTCOME,
+                 id='unquoted-home-code'),
+]
+
+
+@pytest.mark.parametrize('case', UNSET_CDS_POWERSHELL)
+def test_the_powershell_reading_judges_a_cd_to_an_unset_variable_from_both_folders(layout, case):
+    _, environ, cwd = unset_cd_case(layout, case[2])
+    options = layout.options()
+    options['protected_paths'] = options['protected_paths'] + [environ['HOME'] + '\\.claude']
+    answer = dict(guard.shell_refusals(options, case[1], str(cwd), PWSH, environ=environ))
+    assert answer.get('protected-folders', '').startswith(RULE), answer
+
+
+# a variable whose value the reading cannot know leaves `cd` unreadable, as `cd "$(tool --where)"` is
+UNKNOWN_CDS = [
+    (f'{source}-{body}', f'{prefix}cd "$X" && {text}{suffix}')
+    for source, prefix, suffix in [('substitution', 'X=$(some-tool --where); ', ''),
+                                   ('read', 'read X; ', ''),
+                                   ('loop', 'for X in $(some-tool --list); do ', '; done')]
+    for body, text in [('cat', CAT_BACK), ('code', CODE_BACK)]
+]
+
+
+@pytest.mark.parametrize('case', UNKNOWN_CDS, ids=[c[0] for c in UNKNOWN_CDS])
+def test_a_cd_to_a_variable_of_unknown_value_is_refused_as_an_unreadable_cd(layout, case):
+    options, environ, cwd = unset_cd_case(layout, 'below')
+    assert judged_at(layout, case[1], cwd, options, environ).get('protected-folders', '').startswith(RULE)
+    assert judged_at(layout, 'cd "$(some-tool --where)" && ' + CAT_BACK, cwd, options, environ).get(
+        'protected-folders', '').startswith(RULE)
+
+
+REPO_CDS = ['cd "$REPO" && git status', 'cd "$REPO" && python scripts/x.py']
+
+
+@pytest.mark.parametrize('command', REPO_CDS)
+@pytest.mark.parametrize('repo', ['defined', 'undefined'])
+@pytest.mark.parametrize('launched', [True, False], ids=['launched', 'unknown'])
+def test_cd_to_a_repo_variable_passes_whether_or_not_it_is_defined(layout, command, repo, launched):
+    environ = dict(layout.environ, REPO=str(layout.clone)) if repo == 'defined' else dict(layout.environ)
+    assert refused(layout, command, launched=launched, environ=environ) == {}, command
