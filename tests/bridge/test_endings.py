@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import time
 
 import pytest
 
 from tests.bridge.helpers import Bridge, envelope, make_plugin, recording, rows_for, shell_event, standin
+from tests.processes import HANG_GUARD_S, process_gone
 
 TAG = '[toolframe bridge]'
 
@@ -171,41 +171,55 @@ def test_every_entry_runs_with_the_current_folder_kept_out_of_its_command_search
     assert seen['env'][NO_CWD_SEARCH] == '1'
 
 
-def test_a_timeout_is_a_failure_that_refuses_the_call(tmp_path):
-    bridge = one_entry_bridge(tmp_path, standin('slow', '--sleep', '20', timeout=1))
-    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
-    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout'
+def assert_killed_before_its_end(pid: int, marker, what: str) -> None:
+    """The process `pid` has ended, and the marker it writes only at the end of its sleep is absent: it was killed."""
+    assert process_gone(pid), f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the runner answered'
+    assert not marker.exists(), f'{what} was not killed: it lived to the end of its sleep and wrote {marker.name}'
+
+
+def test_a_timeout_is_a_failure_that_refuses_the_call_and_kills_the_entry(tmp_path):
+    # The entry sleeps 20 s and only then writes its marker; past its 1 s timeout it is killed, so once it has ended
+    # the marker is still absent.
+    marker = tmp_path / 'slept-out.txt'
+    bridge = one_entry_bridge(tmp_path, recording('slow', '--sleep', '20', '--mark', str(marker), timeout=1))
+    answer = bridge.pre('echo x')
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
     assert answer['decision'] == 'deny'
     assert answer['reasons'][0].startswith(TAG) and 'demo/slow-pre' in answer['reasons'][0]
+    [seen] = bridge.recorded('demo', 'slow')
+    assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
 
 
 def test_an_entry_that_never_reads_a_large_payload_still_times_out(tmp_path):
     # A payload larger than the pipe's buffer, sent to an entry that does not read it, must not hold the runner
-    # past the entry's own timeout.
-    bridge = one_entry_bridge(tmp_path, standin('deaf', '--no-stdin', '--sleep', '20', timeout=1))
+    # past the entry's own timeout: a runner stuck writing it would wait for the entry's whole sleep.
+    marker = tmp_path / 'slept-out.txt'
+    bridge = one_entry_bridge(tmp_path, recording('deaf', '--no-stdin', '--sleep', '20', '--mark', str(marker),
+                                                  timeout=1))
     command = 'echo ' + 'x' * (1200 * 1024)
-    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event(command), bridge.work), timeout=60)
+    answer = bridge.run('pre', envelope_data=envelope(shell_event(command), bridge.work), timeout=HANG_GUARD_S)[0]
     assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
     assert answer['decision'] == 'deny'
+    [seen] = bridge.recorded('demo', 'deaf')
+    assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
 
 
 def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path):
     # The entry prints a deny and exits 0, but a process it started keeps its stdout open: what it printed cannot be
-    # read whole, so the entry has not decided, and the call is refused rather than let through.
+    # read whole, so the entry has not decided, and the call is refused rather than let through. The descendant
+    # holds the output 8 s and only then writes its marker.
     marker = tmp_path / 'descendant-lived.txt'
+    held = tmp_path / 'descendant.pid'
     out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': 'no'}})
     bridge = one_entry_bridge(tmp_path, standin('gate', '--stdout', out, '--hold-stdout', '8',
-                                                '--hold-marker', str(marker)))
-    started = time.monotonic()
-    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
+                                                '--hold-marker', str(marker), '--hold-pid', str(held)))
+    answer = bridge.pre('echo x')
     assert ending(answer)['ending'] == 'failure', answer
     assert ending(answer)['cause'] == 'exit'
     assert 'did not close' in ending(answer)['reason']
     assert answer['decision'] == 'deny' and answer['refusals'] == ['failure']
     assert answer['reasons'][0].startswith(TAG) and 'demo/gate-pre' in answer['reasons'][0]
-    # The descendant would write its marker 8 s after it started; waiting past that shows it was killed.
-    time.sleep(max(0.0, 11 - (time.monotonic() - started)))
-    assert not marker.exists(), 'the descendant holding the output was not killed'
+    assert_killed_before_its_end(int(held.read_text(encoding='utf-8')), marker, 'the descendant holding the output')
 
 
 def test_every_listed_entry_runs_and_every_deny_reason_is_given(tmp_path):
@@ -228,6 +242,19 @@ def test_two_entries_of_one_call_run_at_once(tmp_path):
     answer, _, _ = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work), timeout=180)
     assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion'], answer
     assert [bridge.recorded('demo', name)[-1]['met'] for name in ('meet_a', 'meet_b')] == [True, True]
+def test_two_listed_entries_run_at_the_same_time_each_waiting_for_the_other_s_start(tmp_path):
+    """Each entry marks that it started and exits 0 only after it sees the other's mark. Run one after the other, the
+    first would wait out its hang guard and fail."""
+    def waiting(script: str, other: str) -> dict:
+        folder = '${CLAUDE_PLUGIN_DATA}/'
+        return standin(script, '--mark', folder + script + '.started', '--wait-for', folder + other + '.started',
+                       timeout=90)
+
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [waiting('first', 'second')]},
+                            {'matcher': 'Bash', 'hooks': [waiting('second', 'first')]}]}
+    root = make_plugin(tmp_path / 'roots', 'demo', hooks)
+    answer = Bridge(tmp_path, [root], rows_for(root)).pre('echo x')
+    assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion'], answer
 
 
 def test_entries_get_the_plugin_root_and_data_folder_expanded_and_in_their_environment(tmp_path):
