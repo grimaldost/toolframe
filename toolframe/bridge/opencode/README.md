@@ -168,15 +168,16 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
 
 ## The guard rules
 
+The guard catches mistakes, not intent. The barrier against a model that sets out to get round it is the separate
+Windows user the session runs as in the separate-user wave, a boundary the operating system keeps; until then a
+program the model writes and runs, an obfuscated command, or a command the rules do not read still reaches whatever
+the session's Windows user can reach. Read the rules below as a net for mistakes, not
+as a promise.
+
 The launcher's `real` profile turns on the built-in guard rules with the option `real_guard` (`../guard/`); without
 it they are inert. They catch a model's mistakes in the owner's tool repositories: a push to the default branch, a
 force push, a credential or configuration reset, another model client started, a write into a folder the session
-may not use. They do not stop a model that sets out to get round them: a program the model writes and runs, or a
-command the rules do not read, still reaches whatever the session's Windows user can reach. Only a boundary kept by
-the operating system, such as running the session as another user, does that. Read them as a net for mistakes, not
-as a promise.
-
-An obfuscated command may get past the reader; the separate-user wave closes that.
+may not use.
 
 With `real_guard` true, every call of a typed tool reaches the runner whatever the list watches, and the rules run
 before any listed entry. A refusal names its rule in the answer's `refusals` and in the log line, with the rule's
@@ -217,9 +218,63 @@ own text:
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
   source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
   outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
-  provider).
-- `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
-  or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
+  provider). curl's file forms are path arguments too, under any spelling of the option (bundled short letters
+  such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
+  `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
+  `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
+  (`-sK<file>`, `-so<file>`).
+
+  The shell arm also reads the text an interpreter runs as code. Interpreters are known by family, by a name
+  pattern at any path: python (`python3.14t`, `pythonw`, `pypy3.10`, `py`), `ipython`, node with `tsx` and
+  `ts-node`, bun, deno's `eval`, perl, ruby, php, awk and sed. Each family's option table finds the code argument
+  (`python -c`, `node -e` and `-p`, `perl -e`, `ruby -e`, `php -r`, the program of `deno eval` and awk, a sed
+  script, `python -m timeit` and `-m pdb`), so a value such as `perl -I lib` or `python --check-hash-based-pycs
+  default` is never taken for the script. The literal text that reaches an interpreter's stdin is read whatever its
+  arguments: a heredoc, a here-string, or the output of `echo`, `printf`, `cat` or `tee`, and of a group or subshell
+  made of them, piped in directly or through the wrappers and shells the reader opens (`uv run`, `env`, `timeout`,
+  `npx`, `winpty`, `watch`, `bash -c` with a heredoc, `cmd /c`). The text of the cmd command line an interpreter runs
+  in is read with it, and `uv run -` reads its stdin as a Python script. In that text the rule refuses the absolute
+  path of a protected place in any spelling (`/`, `\`, a code string's `\\`, the MSYS `/c/` and `/cygdrive/c/` forms
+  where that drive exists on the machine, any case). It refuses the name of an environment variable whose value lies
+  under a forbidden root or a protected path, as a word in any case (in the `real` profile `CLAUDE_CONFIG_DIR`, which
+  names the owner's Claude home, and `OPENCODE_DB`), and a variable whose value lies only outside the allowed roots
+  (`APPDATA`, `SHELL`) only in the language's own lookup syntax (`os.environ[...]`, `os.getenv(...)`,
+  `process.env.X`, `ENV[...]`, `$ENV{...}`, and `$X`, `${X}` or `%X%` handed to `os.path.expandvars`), so
+  `print('Home')`, `"$PUBLIC"` in Python or JavaScript text, or a path segment `AppData` inside a root passes. A
+  lookup of `HOME` or `USERPROFILE` passes unless its value lies under a forbidden root or a protected path, as
+  `expanduser('~')` does. The variables read are the session's, with what the command itself exported laid over
+  them: `export D=...`, `D=... python ...`, and a literal assignment the command exports later (`D=...; export D`,
+  `declare -x D`, `typeset -x D`) or makes while `set -a` (`set -o allexport`) is in effect, until `set +a`. A name
+  of one letter, such as `D`, counts only in lookup syntax. A relative path in a string literal of the code
+  (`open('../../.claude/settings.json')`, `'.claude/settings.json'` after `cd ~`) is resolved from the folder the
+  command runs in and refused when it lands in a protected place; from a folder the reader cannot tell, it is judged
+  as a relative operand of `cat` is. A part of the code the guard cannot read (a substitution, backticks, an unset variable, an
+  unquoted heredoc that expands one), or a word before the code that cannot be read or is an option the table does
+  not know, refuses the call: the refusal names the part and the forms that pass for that interpreter, a quoted
+  heredoc (`python - <<'EOF'`, `node -`, `perl -`, `ruby -`) or the value as an argument (`python -c '...'
+  "<value>"`, `node -e`, `perl -e`, `ruby -e`, `php -r`, `awk -v name="<value>"`). A variable the same command gives
+  a literal value is read, a `for` loop over literal words is read once per value of its variable, and a `$X` in
+  single quotes is text. The rule's refusal keeps the rule's text as its first line and adds, on a further line,
+  the path, the variable or the part it matched. Before any rule judges a command, an unquoted expansion whose value
+  the reader knows is split on blanks and dropped when empty, as bash does (`E=; python $E -c ...` is `python -c
+  ...`, and `PY="uv run python"; $PY -c ...` runs `uv run python -c ...`); a quoted one stays one word. One whose
+  value it does not know (an unset variable, `$1`, `$@`, a substitution) refuses the call where it can hide code: in
+  the program position or among a wrapper's words of a call that carries a code option or literal text on its stdin,
+  between an interpreter or a shell and its code option, and in the code itself; elsewhere the path rule judges it
+  as before. A skill script under a plugin root passes when the code runs or reads it (`runpy.run_path(...)`,
+  `open(...).read()`, `Path(...).read_text()`, `readFileSync(...)` with no `flag`), never when it writes, truncates
+  or removes it; the session's copies of `feedback-targets.toml` and
+  `model-mirrors.toml` (the values of `FEEDBACK_TARGETS_FILE` and `MODEL_MIRRORS_FILE`) pass when read, never when
+  written. Other programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern
+  or an `echo` that only cites a protected path passes. Text assembled at run time, an obfuscated text, `~` in code (which names the rendered profile in the `real` profile), a rare spelling the tables do
+  not hold (another interpreter's name, another option), and a program written to a file and then run are not read:
+  a written loss. So are two stdin routes: a subshell on the consuming side of a pipe or a compound producer (`echo
+  '...' | (python)`, `if ...; then echo '...'; fi | python`, `for ...; do echo '...'; done | python`), which the
+  reader does not link to the stage it feeds; and code that reaches an interpreter through `xargs` (`echo '...' |
+  xargs -0 python -c`) or through cmd's own pipe inside `cmd /c "echo ... | python"`.
+- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash lexer cannot move past
+  (every pass of its loop must consume a character, so no input makes it loop without end), a script fed to a shell
+  from a file or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
   deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
   call whose shell dialect is still unknown.
 
@@ -227,7 +282,11 @@ The shell reader reads each command in the dialect the copied shell rule names: 
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
 PowerShell and as cmd, and a refusal in any reading refuses the call. It opens wrappers and prefixes (`bash -c`,
 `pwsh -Command`, `cmd /c`, `env`, `eval`, `sudo`, `xargs`, the package runners, `$( )`, script blocks, a heredoc
-fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; a script fed on stdin to
+fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; bash's process
+substitution `<( ... )` and `>( ... )` is read as `$( ... )` is, and the word takes the name of a pipe
+(`/dev/fd/63`), so `diff <(git show HEAD:a.py) a.py` or `done < <(git ls-files)` passes while a protected path
+inside the substitution is refused, and an interpreter reading its program from one (`python <(...)`) is refused as
+code the guard cannot read; a script fed on stdin to
 `pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read whole, or, when the whole does not parse, line by line
 (a lone `\r` ends a line too), and only if no line holds a continuation, comment, quote or here-string character
 or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
@@ -239,7 +298,11 @@ bash or cmd pipe) changes neither the folder nor a variable for what follows (a 
 their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
 or relative while `CDPATH` or `BASHOPTS` is set (or unreadable) or `cdable_vars` is on, every
 later command but a plain `echo` is refused; after a `cd` into a folder that is not there, what follows `&&` is
-judged in that folder (it never runs) and what follows the chain is refused the same way. A git fact a rule needs
+judged in that folder (it never runs) and what follows the chain is refused the same way. A `cd` to a variable
+known to be unset (`cd "$X"`) stays where it is, as bash's `cd ""` does, and later paths, in operands and in code,
+are judged from there; a variable whose value cannot be known (set by `$( )`, `read` or a loop over a substitution)
+leaves the `cd` unreadable. Written loss: bash's unquoted `cd $X` and PowerShell 7's `cd "$X"` go to the home, which
+the guard does not judge yet. A git fact a rule needs
 (the remotes, the remote's default branch, the branch, the push configuration, what a push changes, the hooks
 folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
 `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any

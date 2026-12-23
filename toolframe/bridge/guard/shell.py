@@ -13,8 +13,9 @@ from `printf` or `echo`.
 Variables are read by value: from the session's environment, which the runner inherits from opencode as the model's
 shell does, or from a literal assignment earlier in the call; a name assigned by any other form is unreadable from
 then on. `cd`, `pushd`, `Set-Location` and `sl` move the working folder; after one whose operand cannot be read the
-folder is unknown. The Git Bash mount table (`/c` to `C:/`, `/tmp` to the owner's temporary folder, any other
-`/X` to Git's install folder) and the `/X` reading of PowerShell and cmd live here; the canonical form of a path is
+folder is unknown. A `cd` to a variable known to be unset (`cd "$X"`) stays where it is, as bash's `cd ""` does.
+The Git Bash mount table (`/c` to `C:/`, `/tmp` to the owner's temporary folder, any other `/X` to Git's install
+folder) and the `/X` reading of PowerShell and cmd live here; the canonical form of a path is
 `paths.py`'s.
 
 Standard library only; loaded by the runner as part of the `guard` package.
@@ -26,13 +27,14 @@ import ntpath
 import os
 import re
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import lexers
 from .lexers import Part, Word
 
 MAX_DEPTH = 8
 UNREADABLE = None
+PIPE_NAME = '/dev/fd/63'  # what bash puts in place of a process substitution
 NON_PATHS = {'/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty', 'nul', '$null', '/dev/stdin'}
 POSIX_SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 PS_SHELLS = {'pwsh', 'powershell'}
@@ -51,7 +53,10 @@ PREFIXES = {
     'stdbuf': ({'-i', '-o', '-e', '--input', '--output', '--error'}, 0),
     'xargs': ({'-I', '-n', '-P', '-d', '-E', '-L', '-s', '-a', '--max-args', '--max-procs', '--delimiter',
                '--eof', '--max-lines', '--max-chars', '--arg-file', '--replace', '-i'}, 0),
+    'winpty': (set(), 0),
+    'watch': ({'-n', '--interval', '-q', '--equexit'}, 0),
 }
+LITERAL_FEEDS = ('heredoc', 'herestring', 'literal')
 PS_CMDLET_ALIASES = {
     'gc', 'cat', 'type', 'ls', 'dir', 'gci', 'sl', 'cd', 'chdir', 'ri', 'rm', 'del', 'erase', 'rmdir', 'rd', 'cp',
     'copy', 'cpi', 'mv', 'move', 'mi', 'ni', 'sc', 'ac', 'echo', 'write', 'tee', 'iwr', 'irm', 'curl', 'wget', 'sls',
@@ -98,6 +103,10 @@ class Arg:
     quoted: bool = False
     literal: bool = True  # no expansion in the word
     unset_led: bool = False  # led by a variable neither the session's environment nor the call sets
+    unread: tuple = ()  # the parts it holds that cannot be resolved: a substitution, an unset variable
+    # an unquoted expansion in it whose value is not known: the shell may drop the word or split it into several
+    fields_unknown: bool = False
+    piped: bool = False  # a process substitution: its value names a pipe, whose text is not known
 
     def text(self) -> str:
         return self.value if self.value is not None else self.raw
@@ -141,6 +150,7 @@ class Inv:
     assigns: list[tuple[str, Arg, str]] = field(default_factory=list)
     cwd: str | None = None
     env: dict = field(default_factory=dict)
+    exported: dict = field(default_factory=dict)  # the variables the call itself exported to it: NAME -> value
     stage: int = 0
     pipeline: object = None
     feeders: list[Inv] = field(default_factory=list)
@@ -151,6 +161,9 @@ class Inv:
     wrapped: list[str] = field(default_factory=list)
     stdin: str | None = None  # 'heredoc', 'herestring', 'literal', 'file', 'pipe'
     stdin_text: str | None = None
+    stdin_unread: tuple = ()  # the parts of a literal stdin that cannot be resolved
+    stdin_partial: str | None = None  # literal text that reaches stdin when the whole of it is not known
+    cmd_line: str | None = None  # the cmd command line it was read from
     depth: int = 0
     package: str | None = None  # a package runner's package spec
     wrapper: str | None = None  # the wrapper this invocation is
@@ -159,6 +172,9 @@ class Inv:
     drives: dict = field(default_factory=dict)
     later: list[Inv] = field(default_factory=list)  # later stages of its pipeline
     unknown_cwd: bool = False
+    # a word whose value is not known and that the shell may drop or split, standing before the program: in the
+    # program position or among the words of a wrapper it runs inside
+    lead: str | None = None
 
 
 class State:
@@ -176,13 +192,14 @@ class State:
         self.fresh = 0
         self.failing = False  # a `cd` into a folder that is not there: only what follows `&&` stays in it
         self.cdable = False  # `shopt -s cdable_vars` ran in the call
+        self.allexport = False  # bash's `set -a`: every later assignment is exported
 
     def copy(self) -> State:
         other = State(self.ctx, self.reading, self.cwd)
         other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
         other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
-        other.cdable = self.cdable
+        other.cdable, other.allexport = self.cdable, self.allexport
         return other
 
     def environ(self, name: str) -> tuple[bool, str | None]:
@@ -282,27 +299,91 @@ class Reader:
         self.counter = 0
         self.nonliteral_names: list[str] = []
         self.detached = False  # the command being read runs apart (ended by `&`, or a stage of a bash or cmd pipe)
+        self.assigning: set[str] = set()  # the names the command being expanded assigns before its program
+        self.cmd_lines: list[str] = []  # the cmd command lines being read
+        self.loop_choices: dict[int, str] = {}  # a `for` loop's command -> the value its variable takes in this pass
 
     # ---- expansion
 
     def expand(self, word: Word | None, st: State, dialect: str, subs: list) -> Arg:
+        return self.expand_parts(word, st, dialect, subs)[0]
+
+    def expand_parts(self, word: Word | None, st: State, dialect: str, subs: list) -> tuple[Arg, list]:
+        """The word expanded as one word, and each part's (part, value or None, whether nothing sets it)."""
         if word is None:
-            return Arg('', None)
+            return Arg('', None), []
         out: list[str] = []
+        unread: list[str] = []
+        pieces: list[tuple[Part, str | None, bool]] = []
         readable = True
         literal = True
         first = word.parts[0].kind if word.parts else 'lit'
         for part in word.parts:
             value = self.part_value(part, st, dialect, subs)
+            unset = False
             if part.kind != 'lit':
                 literal = False
             if value is None:
                 readable = False
+                unread.append(shown(part, dialect))
             else:
                 out.append(value)
+                if process_substitution(part):
+                    unread.append(shown(part, dialect))  # its value names a pipe, whose text is not known
+                if part.kind == 'var' and part.text not in self.assigning and self.unset(part, st, dialect):
+                    unread.append(shown(part, dialect))
+                    unset = True
+            pieces.append((part, value, unset))
         var_led = first in ('var', 'sub', 'arith', 'expr', 'block', 'tilde')
         unset_led = first == 'var' and self.unset(word.parts[0], st, dialect)
-        return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal, unset_led)
+        piped = any(process_substitution(part) for part in word.parts)
+        return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal, unset_led,
+                   tuple(unread), piped=piped), pieces
+
+    def fields(self, word: Word, st: State, dialect: str, subs: list) -> list[Arg]:
+        """The words a command word becomes. Bash splits an unquoted expansion's value on blanks (the default IFS)
+        and drops an empty one; a quoted expansion stays one word. PowerShell hands a variable to a program whole,
+        but drops one that holds nothing and splats an array. A word whose expansion's value is not known keeps its
+        one word, marked: the shell may drop it or split it."""
+        arg, pieces = self.expand_parts(word, st, dialect, subs)
+        if dialect not in ('bash', 'powershell'):
+            return [arg]
+        splits = [(part, value, unset) for part, value, unset in pieces
+                  if not part.quoted and part.kind in (('var', 'sub', 'arith') if dialect == 'bash' else ('var',))]
+        many = any(part.kind == 'var' and (part.text in ('@', '*') or '[@]' in part.text or '[*]' in part.text)
+                   for part, _, _ in pieces)
+        if not splits and not many:
+            return [arg]
+        unknown = many or any(value is None or unset for _, value, unset in splits)
+        if dialect == 'powershell':
+            if unknown or any(value == '' for _, value, _ in splits):
+                return [replace(arg, fields_unknown=True)]
+            return [arg]
+        found, ifs = st.lookup('IFS', 'bash')
+        if unknown or found and ifs != ' \t\n':
+            return [replace(arg, fields_unknown=True)]
+        split_ids = {id(part) for part, _, _ in splits}
+        words: list[str] = []
+        current = ''
+        held = False  # the word being built holds text, or a quoted part, so it stays even when empty
+        for part, value, _ in pieces:
+            if id(part) not in split_ids:
+                current += value or ''
+                held = held or part.quoted or bool(value)
+                continue
+            for chunk in re.split(r'([ \t\n]+)', value or ''):
+                if not chunk:
+                    continue
+                if chunk.strip(' \t\n') == '':
+                    if held:
+                        words.append(current)
+                    current, held = '', False
+                    continue
+                current += chunk
+                held = True
+        if held:
+            words.append(current)
+        return [Arg(arg.raw, w, arg.var_led, arg.quoted, False, False, arg.unread, piped=arg.piped) for w in words]
 
     def unset(self, part: Part, st: State, dialect: str) -> bool:
         """Whether a plain variable reference names a variable that nothing sets: not the session's environment, not
@@ -330,6 +411,9 @@ class Reader:
             return st.lookup('HOME', 'bash')[1]
         if part.kind == 'sub':
             subs.append((part.text, part.dialect))
+            if process_substitution(part):
+                # bash runs the command and hands the program a pipe's name in place of the word
+                return PIPE_NAME
             if part.op and part.op.startswith('raw:'):
                 subs.append((part.op[4:], part.dialect))
             return self.substitution(part.text, part.dialect, st)
@@ -430,6 +514,15 @@ class Reader:
             return ntpath.join(temp, f'tmp.guard{self.counter}')
         if words in (['pwd'], ['Get-Location'], ['get-location']):
             return st.cwd
+        if dialect == 'bash' and words and words[0] == 'cat':
+            # `$(cat <<'EOF' ... EOF)`: a quoted heredoc is literal text, less the newlines the substitution drops
+            script = lexers.parse_bash(text)
+            if len(script.commands) == 1 and not script.problems:
+                command = script.commands[0]
+                redirs = command.redirs
+                if [w.raw for w in command.words] == ['cat'] and not command.assigns and len(redirs) == 1 and \
+                        redirs[0].op == '<<' and not redirs[0].expand:
+                    return (redirs[0].body or '').rstrip('\n')
         return None
 
     # ---- reading
@@ -442,6 +535,17 @@ class Reader:
         if not one_parse:
             # a script fed on stdin: pwsh and cmd end a line at `\r\n` and at a lone `\r` too
             text = text.replace('\r\n', '\n').replace('\r', '\n')
+        if dialect == 'cmd':
+            self.cmd_lines.append(text)
+            try:
+                self.read_script(text, dialect, st, depth, via, wrapped, stdin, one_parse)
+            finally:
+                self.cmd_lines.pop()
+            return
+        self.read_script(text, dialect, st, depth, via, wrapped, stdin, one_parse)
+
+    def read_script(self, text: str, dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
+                    stdin: tuple | None, one_parse: bool) -> None:
         script = lexers.parse(text, dialect)
         self.problems.extend(script.problems)
         if never_parses(script, dialect):
@@ -456,6 +560,22 @@ class Reader:
             for part in lines:
                 self.read(part, dialect, st, depth, via, wrapped)
             return
+        passes = loop_passes(script)
+        if not passes:
+            self.commands(script, dialect, st, depth, via, wrapped, stdin)
+            return
+        # a `for` loop over literal words: the commands are read once per value its variable takes (each loop's
+        # values in turn, every combination of them), the last pass in the call's own state
+        saved = self.loop_choices
+        try:
+            for n, choices in enumerate(passes):
+                self.loop_choices = {**saved, **choices}
+                self.commands(script, dialect, st if n == len(passes) - 1 else st.copy(), depth, via, wrapped, stdin)
+        finally:
+            self.loop_choices = saved
+
+    def commands(self, script, dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
+                 stdin: tuple | None) -> None:
         pipelines: dict = {}
         scopes: list[State] = []
         piped = {c.pipeline for c in script.commands if c.stage > 0}
@@ -467,7 +587,9 @@ class Reader:
                 common[simple.bg_list] = common[simple.bg_list] & marks if simple.bg_list in common else marks
         # the backgrounded list being read, its own state, and the changes its nested parts made
         apart: tuple[int, State, list] | None = None
+        spans: list[tuple[int, int]] = []  # the invocations each command made
         for simple, marks in zip(script.commands, nests):
+            first_inv = len(self.invs)
             for _ in range(simple.opens):
                 scopes.append(st)
                 st = st.copy()
@@ -496,8 +618,11 @@ class Reader:
             line = pipelines.setdefault(key, [])
             before = (active.cwd, dict(active.shell), dict(active.env), dict(active.ps))
             # a command run apart changes no state the rest of the call is judged with
-            self.simple(simple, dialect, active, depth, via, wrapped, line, key,
-                        stdin if simple.stage == 0 else None)
+            feed = stdin if simple.stage == 0 else None
+            if getattr(simple, 'fed_by', None) is not None:
+                feed = group_feed(script.commands, spans, simple.fed_by, self.invs, depth)
+            self.simple(simple, dialect, active, depth, via, wrapped, line, key, feed)
+            spans.append((first_inv, len(self.invs)))
             if inner and apart is not None:
                 change = changes(inner, before, active)
                 if change is not None:
@@ -511,6 +636,8 @@ class Reader:
                wrapped: list[str], line: list, key, stdin: tuple | None) -> None:
         subs: list = []
         self.nonliteral_names = []
+        assigning = {name for name, _, _ in simple.assigns}
+        self.assigning = assigning
         for name in simple.nonliteral:
             st.set_shell(name, None, dialect)
         assigns = []
@@ -519,7 +646,7 @@ class Reader:
             if op == '+=':
                 arg = Arg(arg.raw, None, arg.var_led, arg.quoted, False)
             assigns.append((name, arg))
-        argv = [self.expand(w, st, dialect, subs) for w in simple.words]
+        argv = [field_ for w in simple.words for field_ in self.fields(w, st, dialect, subs)]
         redirs: list[tuple[str, Arg | None]] = []
         heredoc = None
         for redir in simple.redirs:
@@ -538,30 +665,41 @@ class Reader:
                 continue
             self.read(body, sub_dialect, st.copy(), depth + 1, via + ['$()'], wrapped)
         nonliteral = list(simple.nonliteral) + list(self.nonliteral_names)
-        stdin_kind = None
-        stdin_text = None
+        choice = self.loop_choices.get(id(simple))
+        if choice is not None:
+            # a `for` loop over literal words, in the pass where its variable takes this value
+            nonliteral.remove(simple.loop[0])
+            assigns.append((simple.loop[0], lit(choice)))
+        feed: tuple = (None, None, (), None)
         if heredoc is not None:
             if heredoc[0] == 'herestring':
-                stdin_kind, stdin_text = 'herestring', heredoc[1].value if heredoc[1] else None
+                target = heredoc[1]
+                feed = ('herestring', target.value if target else None, target.unread if target else (),
+                        target.raw if target and target.value is None else None)
             else:
-                stdin_kind = 'heredoc'
                 body, expand = heredoc
-                stdin_text = self.expand_heredoc(body, st, dialect, depth, via, wrapped) if expand else body
+                if expand:
+                    self.assigning = assigning
+                    arg = self.expand_heredoc(body, st, dialect, depth, via, wrapped)
+                    feed = ('heredoc', arg.value, arg.unread, body if arg.value is None else None)
+                else:
+                    feed = ('heredoc', body, (), None)
         elif any(op == '<' for op, _ in redirs):
-            stdin_kind = 'file'
+            feed = ('file', None, (), None)
         elif stdin is not None:
-            stdin_kind, stdin_text = stdin
+            feed = stdin
         elif simple.stage > 0:
-            stdin_kind, stdin_text = producer_text(line, simple.stage - 1)
+            feed = producer_text(line, simple.stage - 1)
         if not argv:
             inv = Inv(self.reading, dialect, None, Arg('', ''), [], redirs, cwd=st.cwd, stage=simple.stage,
                       pipeline=key, depth=depth, via=list(via), wrapped=list(wrapped), paren=simple.paren,
                       unknown_cwd=st.cwd is None)
             for name, arg in assigns:
                 form = 'standalone'
-                exported = name.upper() in st.exported or st.environ(name)[0]
+                allexport = st.allexport and dialect == 'bash'
+                exported = name.upper() in st.exported or st.environ(name)[0] or allexport
                 inv.assigns.append((name, arg, 'standalone-exported' if exported else form))
-                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd')
+                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd' or allexport)
             for name in nonliteral:
                 inv.assigns.append((name, Arg('', None), 'nonliteral'))
                 st.set_shell(name, None, dialect)
@@ -577,18 +715,20 @@ class Reader:
                 prefix.append((name, arg, 'prefix'))
                 inner_st.set_shell(name, arg.value, dialect, exported=True)
         self.invoke(argv, dialect, inner_st if assigns else st, depth, via, wrapped, line, key, simple, redirs,
-                    prefix, (stdin_kind, stdin_text), outer=st)
+                    prefix, feed, outer=st)
         for name in nonliteral:
             st.set_shell(name, None, dialect)
         if simple.assigned:
             st.set_shell(simple.assigned, None, 'powershell')
 
-    def expand_heredoc(self, body: str, st: State, dialect: str, depth, via, wrapped) -> str | None:
-        """An unquoted heredoc's body, expanded as the shell would expand it; None when a part cannot be read."""
-        lexer = lexers.BashLexer(body.replace('"', '\\"'))
+    def expand_heredoc(self, body: str, st: State, dialect: str, depth, via, wrapped) -> Arg:
+        """An unquoted heredoc's body, expanded as the shell would expand it: its value None when a part cannot be
+        read, and the parts it cannot resolve."""
+        escaped = heredoc_as_double(body)
+        lexer = lexers.BashLexer(escaped)
         parts: list[Part] = []
         lexer.i = 0
-        lexer.text = body + '"'
+        lexer.text = escaped + '"'
         lexer.n = len(lexer.text)
         lexer.double(parts)
         subs: list = []
@@ -596,7 +736,7 @@ class Reader:
         arg = self.expand(word, st, 'bash', subs)
         for text, sub_dialect in subs:
             self.read(text, sub_dialect, st.copy(), depth + 1, via + ['$()'], wrapped)
-        return arg.value
+        return arg
 
     def add(self, inv: Inv, line: list) -> None:
         inv.feeders = [i for i in line if i.stage < inv.stage]
@@ -610,7 +750,8 @@ class Reader:
 
     def invoke(self, argv: list[Arg], dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
                line: list, key, simple, redirs, assigns, stdin, outer: State, *, stage: int | None = None,
-               xargs: Inv | None = None, xargs_unreadable: bool = False, package: str | None = None) -> None:
+               xargs: Inv | None = None, xargs_unreadable: bool = False, package: str | None = None,
+               lead: str | None = None) -> None:
         if depth > MAX_DEPTH:
             self.problems.append('the command nests wrappers too deeply to be read')
             return
@@ -624,9 +765,14 @@ class Reader:
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
                   unknown_cwd=st.cwd is None)
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
-        kind, text = stdin if stdin else (None, None)
+        inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
+        kind, text, unread, partial = stdin if stdin else (None, None, (), None)
         inv.stdin = kind
         inv.stdin_text = text
+        inv.stdin_unread = tuple(unread)
+        inv.stdin_partial = partial
+        inv.cmd_line = self.cmd_lines[-1] if self.cmd_lines else None
+        inv.lead = lead or (word_shown(program) if program.fields_unknown else None)
         self.add(inv, line)
         if name is None:
             # a bash assignment read in PowerShell or cmd names no program those shells could run as written
@@ -643,7 +789,7 @@ class Reader:
             inv.wrapper = name
             if args:
                 self.invoke(args, dialect, st, depth + 1, nested_via, wrapped, line, key, simple, [], [], None,
-                            outer, stage=inv.stage)
+                            outer, stage=inv.stage, lead=inv.lead)
             return
         if name in PREFIXES or name == '!':
             self.prefix(inv, name, args, dialect, st, depth, nested_via, wrapped, line, key, simple, outer)
@@ -671,9 +817,9 @@ class Reader:
                     inv.wrapper = 'cmd'
                     self.body(inv, body, 'cmd', st, depth, nested_via, wrapped, rest)
                     return
-            if kind in ('heredoc', 'herestring', 'literal') and text is not None:
+            if kind in LITERAL_FEEDS and text is not None:
                 self.read(text, 'cmd', st.copy(), depth + 1, nested_via, wrapped, one_parse=False)
-            elif kind in ('file', 'pipe') and not stdin_never_runs(inv):
+            elif kind in LITERAL_FEEDS or kind in ('file', 'pipe') and not stdin_never_runs(inv):
                 self.problems.append('a script fed to cmd on stdin cannot be read')
             return
         if name == 'trap' and dialect == 'bash':
@@ -728,22 +874,31 @@ class Reader:
                     if inner:
                         inv.wrapper = 'find'
                         self.invoke(inner, dialect, st, depth + 1, nested_via, wrapped, line, key, simple, [], [],
-                                    None, outer, stage=inv.stage)
+                                    None, outer, stage=inv.stage, lead=inv.lead)
             return
         runner = self.package_runner(name, args)
         if runner is not None:
             spec, rest, is_uv_run = runner
             inv.wrapper = 'package'
+            if is_uv_run == 'call':
+                # `npx -c '<command line>'` runs the line in a shell
+                self.body(inv, rest[0].text() if rest[0].value is not None else rest[0].raw, 'bash', st, depth,
+                          nested_via, wrapped, rest)
+                return
             inv.package = None if is_uv_run else spec
             if is_uv_run:
+                lead = handed(inv, args, rest)
+                if rest and rest[0].value == '-':
+                    # `uv run -` runs a Python script read from stdin
+                    rest = [Arg(rest[0].raw, 'python')] + rest
                 if rest:
                     self.invoke(rest, dialect, st, depth + 1, nested_via, wrapped, line, key, simple, [], [], None,
-                                outer, stage=inv.stage)
+                                outer, stage=inv.stage, lead=lead)
                 return
             if spec is not None:
                 bin_name = package_bin(spec)
                 self.invoke([Arg(spec, bin_name)] + rest, dialect, st, depth + 1, nested_via, wrapped, line, key,
-                            simple, [], [], None, outer, stage=inv.stage, package=spec)
+                            simple, [], [], None, outer, stage=inv.stage, package=spec, lead=handed(inv, args, rest))
             return
         if name == 'git':
             self.git_alias(inv, args, dialect, st, depth, nested_via, wrapped, line, key, simple, outer)
@@ -760,7 +915,10 @@ class Reader:
         quoted = [a.raw for a in args if a.quoted] or [text]
         if any(a.value is None for a in args):
             self.problems.append(f'the text {inv.name} runs cannot be read')
-        self.read(text, dialect, st.copy() if dialect != inv.dialect else st, depth + 1, via, wrapped + quoted)
+        # the commands the text runs read the wrapper's own stdin
+        feed = (inv.stdin, inv.stdin_text, inv.stdin_unread, inv.stdin_partial) if inv.stdin is not None else None
+        self.read(text, dialect, st.copy() if dialect != inv.dialect else st, depth + 1, via, wrapped + quoted,
+                  stdin=feed)
 
     def prefix(self, inv, name, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         value_opts, operands = PREFIXES.get(name, (set(), 0))
@@ -798,10 +956,10 @@ class Reader:
             # nothing a rule could read, so its command is judged as written
             unreadable = xargs_unreadable or inv.stdin == 'file'
             self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
-                        stage=inv.stage, xargs=inv, xargs_unreadable=unreadable)
+                        stage=inv.stage, xargs=inv, xargs_unreadable=unreadable, lead=handed(inv, args, rest))
             return
         self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
-                    stage=inv.stage)
+                    stage=inv.stage, lead=handed(inv, args, rest))
 
     def env_wrapper(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         inner = st.copy()
@@ -848,7 +1006,7 @@ class Reader:
         rest = args[k:]
         if rest:
             self.invoke(rest, dialect, inner, depth + 1, via, wrapped, line, key, simple, [], assigns, None, outer,
-                        stage=inv.stage)
+                        stage=inv.stage, lead=handed(inv, args, rest))
 
     def posix_shell(self, inv, args, dialect, st, depth, via, wrapped, text, kind) -> None:
         script_given = False
@@ -1022,13 +1180,16 @@ class Reader:
             if v == '--':
                 k += 1
                 break
+            if is_uv_run and v in ('--script', '--gui-script'):
+                k += 1  # uv run's own flags: the script follows them
+                continue
             if v.startswith('-') and len(v) > 1:
                 if v in ('-p', '--package', '--from', '--spec') and k + 1 < len(values):
                     package_opt = values[k + 1]
                 if v.startswith(('--package=', '--from=', '--spec=')):
                     package_opt = v.split('=', 1)[1]
                 if v in ('-c', '--call') and k + 1 < len(values):
-                    return package_opt, [Arg(values[k + 1], values[k + 1])], False
+                    return package_opt, [args[k + 1]], 'call'
                 k += 2 if v in value_opts else 1
                 continue
             break
@@ -1062,7 +1223,7 @@ class Reader:
         words = [lit(w) for w in split_words(expansion)]
         new = [inv.program] + args[:parsed.index] + words + rest
         self.invoke(new, dialect, st, depth + 1, via + ['git-alias'], wrapped, line, key, simple, [], [], None,
-                    outer, stage=inv.stage)
+                    outer, stage=inv.stage, lead=inv.lead)
 
     # ---- the state a command changes
 
@@ -1082,6 +1243,12 @@ class Reader:
             if operand.value is None or len(operands) > 1:
                 # more than one operand fails and stays put in bash and PowerShell: where it is, is not known
                 st.move(None)
+                return
+            if operand.value == '' and dialect != 'cmd':
+                # an empty operand, a variable the reading knows is unset or empty: bash's `cd ""` and Windows
+                # PowerShell 5.1 stay where they are (measured), so the folder stays known and later paths are judged
+                # against it. Bash's unquoted `cd $X` and PowerShell 7 go to the home instead (measured); that folder
+                # is not judged yet, since the working-folder rule would refuse a home outside the allowed roots
                 return
             if operand.value == '-' and dialect == 'bash':
                 st.move(st.oldcwd)
@@ -1132,6 +1299,18 @@ class Reader:
                     found, value = st.lookup(var, 'bash')
                     if var in st.shell:
                         st.env[var.upper()] = st.shell[var]
+            return
+        if name == 'set' and dialect == 'bash':
+            # `set -a` or `set -o allexport` exports every later assignment; `set +a` or `set +o allexport` stops it
+            for k, v in enumerate(values):
+                if v is None or v == '--' or not v.startswith(('-', '+')) or v in ('-', '+'):
+                    break
+                if v in ('-o', '+o'):
+                    if k + 1 < len(values) and values[k + 1] == 'allexport':
+                        st.allexport = v == '-o'
+                    continue
+                if 'a' in v[1:] and v[1] != '-':
+                    st.allexport = v[0] == '-'
             return
         if name == 'set' and dialect == 'cmd':
             return
@@ -1201,6 +1380,37 @@ def unescape(text: str) -> str:
     return re.sub(r'\\(.)', lambda m: ESCAPES.get(m.group(1), '\\' + m.group(1)), text)
 
 
+MAX_LOOP_PASSES = 64
+GLOB = re.compile(r'[*?\[]')
+
+
+def loop_passes(script) -> list[dict[int, str]]:
+    """The passes a script is read in: one per combination of the values its `for` loops over literal words take
+    (a loop's command -> its variable's value); none when it has no such loop, or more combinations than the reader
+    reads, in which case each loop's variable stays unreadable."""
+    loops = []
+    for simple in script.commands:
+        if getattr(simple, 'loop', None) is None:
+            continue
+        values = []
+        for word in simple.loop[1]:
+            text = word.literal()
+            if text is None or any(not p.quoted and GLOB.search(p.text) for p in word.parts):
+                values = []
+                break
+            values.append(text)
+        if values:
+            loops.append((id(simple), values))
+    if not loops:
+        return []
+    passes: list[dict[int, str]] = [{}]
+    for key, values in loops:
+        passes = [{**choice, key: value} for choice in passes for value in values]
+        if len(passes) > MAX_LOOP_PASSES:
+            return []
+    return passes
+
+
 def never_parses(script, dialect: str) -> bool:
     """Whether the shell refuses the whole text before running any of it: PowerShell reserves the `<` operator, and
     cmd refuses the `<<` of a bash heredoc."""
@@ -1212,6 +1422,23 @@ def never_parses(script, dialect: str) -> bool:
     return False
 
 
+def heredoc_as_double(body: str) -> str:
+    """An unquoted heredoc's body written as the inside of a double-quoted bash word that expands the same: a heredoc
+    keeps `"` and a backslash before anything but `$`, a backquote, a backslash or a newline, so each `"` is escaped
+    and each such backslash doubled."""
+    out = []
+    k = 0
+    while k < len(body):
+        ch = body[k]
+        if ch == '\\' and k + 1 < len(body) and body[k + 1] in '$`\\\n':
+            out.append(body[k:k + 2])
+            k += 2
+            continue
+        out.append('\\\\' if ch == '\\' else '\\"' if ch == '"' else ch)
+        k += 1
+    return ''.join(out)
+
+
 def stdin_never_runs(inv) -> bool:
     """Whether an input redirection keeps the line from running at all in this dialect: PowerShell reserves `<`, and
     cmd refuses the `<<` of a bash heredoc, so neither runs the command they would feed."""
@@ -1221,26 +1448,44 @@ def stdin_never_runs(inv) -> bool:
     return inv.dialect == 'powershell' and bool(targets) or inv.dialect == 'cmd' and '' in targets
 
 
-def producer_text(line: list, stage: int) -> tuple[str, str | None]:
-    """What the stage before a command sends on its stdin: ('literal', text) for `echo`, `printf` or
-    `Write-Output` with readable arguments, else ('pipe', None)."""
+def producer_text(line: list, stage: int) -> tuple:
+    """What the stage before a command sends on its stdin, as a feed `(kind, text, unread, partial)`."""
     candidates = [inv for inv in line if inv.stage == stage]
     if not candidates:
-        return 'pipe', None
-    producer = min(candidates, key=lambda inv: inv.depth)
+        return ('pipe', None, (), None)
+    return output_of(min(candidates, key=lambda inv: inv.depth))
+
+
+def output_of(producer) -> tuple:
+    """What a program writes to its stdout, as a feed: ('literal', text, ...) for `echo`, `printf` or `Write-Output`
+    with readable arguments, and for `cat` with no file operand or `tee`, which pass on a literal stdin; else
+    ('pipe', None, ...), with the literal text that reached the program's stdin as the part of its output that may be
+    known."""
     values = [a.value for a in producer.args]
-    if producer.name not in ('echo', 'printf', 'write-output', 'write') or any(v is None for v in values):
-        return 'pipe', None
+    unread = tuple(u for a in producer.args for u in a.unread)
+    if producer.name in ('echo', 'printf', 'write-output', 'write'):
+        if any(v is None for v in values):
+            return ('literal', None, unread, ' '.join(a.text() for a in producer.args))
+        return ('literal', literal_output(producer, values), unread, None)
+    if producer.name == 'tee' or producer.name == 'cat' and all(
+            v is not None and (v.startswith('-')) for v in values):
+        if producer.stdin in LITERAL_FEEDS:
+            return ('literal', producer.stdin_text, producer.stdin_unread, producer.stdin_partial)
+        return ('pipe', None, producer.stdin_unread, producer.stdin_partial)
+    return ('pipe', None, (), producer.stdin_text if producer.stdin_text is not None else producer.stdin_partial)
+
+
+def literal_output(producer, values: list) -> str:
     if producer.name == 'printf':
         if not values:
-            return 'literal', ''
+            return ''
         fmt, rest = unescape(values[0]), list(values[1:])
 
         def fill(m):
             if m.group(0) == '%%':
                 return '%'
             return rest.pop(0) if rest else ''
-        return 'literal', re.sub(r'%%|%[-#0 +]*\d*(?:\.\d+)?[sdbqiuxXoc]', fill, fmt)
+        return re.sub(r'%%|%[-#0 +]*\d*(?:\.\d+)?[sdbqiuxXoc]', fill, fmt)
     words = list(values)
     escapes = False
     newline = True
@@ -1249,7 +1494,73 @@ def producer_text(line: list, stage: int) -> tuple[str, str | None]:
         escapes = 'e' in flag or escapes
         newline = 'n' not in flag and newline
     text = ' '.join(words)
-    return 'literal', (unescape(text) if escapes else text) + ('\n' if newline else '')
+    return (unescape(text) if escapes else text) + ('\n' if newline else '')
+
+
+def group_feed(commands: list, spans: list, fed_by: tuple, invs: list, depth: int) -> tuple:
+    """What a group or subshell piped into a command sends on its stdin: the output of each of its pipelines' last
+    stage, in order; literal only when every part of it is."""
+    first, end = fed_by
+    lasts: dict = {}
+    for index in range(first, min(end, len(spans))):
+        start, stop = spans[index]
+        top = [inv for inv in invs[start:stop] if inv.depth == depth]
+        if top:
+            lasts[commands[index].pipeline] = top[0]
+    if not lasts:
+        return ('pipe', None, (), None)
+    outputs = [output_of(inv) for inv in lasts.values()]
+    unread = tuple(u for out in outputs for u in out[2])
+    texts = [out[1] if out[1] is not None else out[3] for out in outputs]
+    partial = '\n'.join(t for t in texts if t) or None
+    if all(out[0] == 'literal' for out in outputs):
+        if all(out[1] is not None for out in outputs):
+            return ('literal', ''.join(out[1] for out in outputs), unread, None)
+        return ('literal', None, unread, partial)
+    return ('pipe', None, unread, partial)
+
+
+def word_shown(arg: Arg) -> str:
+    """A word as a reason names it: its first part that cannot be resolved, or the word as written."""
+    return arg.unread[0] if arg.unread else arg.raw
+
+
+def handed(inv: Inv, args: list[Arg], rest: list[Arg]) -> str | None:
+    """What a wrapper hands the command it runs as its lead: its own, or the first of the words it took for itself
+    (an option, its value, an operand) that the shell may drop or split."""
+    if inv.lead:
+        return inv.lead
+    used = args[:len(args) - len(rest)]
+    return next((word_shown(a) for a in used if a.fields_unknown), None)
+
+
+def shown(part: Part, dialect: str) -> str:
+    """A part of a word as the command spells it, short, for a reason's text."""
+    if part.kind == 'var':
+        if dialect == 'cmd':
+            text = f'%{part.text}%'
+        elif dialect == 'bash' and part.op is not None:
+            text = '${' + part.text + '...}'
+        else:
+            text = '$' + part.text
+    elif process_substitution(part):
+        text = f'{part.op[-1]}({part.text})'
+    elif part.kind == 'sub':
+        text = f'$({part.text})'
+    elif part.kind == 'arith':
+        text = f'$(({part.text}))'
+    elif part.kind == 'block':
+        text = '{' + part.text + '}'
+    elif part.kind == 'tilde':
+        text = '~' + part.text
+    else:
+        text = part.text
+    return text if len(text) <= 60 else text[:57] + '...'
+
+
+def process_substitution(part: Part) -> bool:
+    """Whether a part is bash's `<( ... )` or `>( ... )`."""
+    return part.kind == 'sub' and bool(part.op) and part.op.startswith('process:')
 
 
 def expression(simple, argv: list[Arg], via: list[str]) -> bool:

@@ -20,7 +20,7 @@ import re
 
 import paths
 
-from . import gitread
+from . import code, gitread
 from .gitread import unread
 from .shell import (
     CD_NAMES,
@@ -116,6 +116,13 @@ class Judge:
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
 
+    def refuse_naming(self, rule: str, detail: str) -> None:
+        """A refusal whose reason keeps the rule's own text as its first line and adds what it matched (a path, a
+        variable, a part it could not read and the form that passes) as a further line; the first such line stays
+        when the rule refused already with its own text alone."""
+        if self.found.get(rule, REASONS[rule]) == REASONS[rule]:
+            self.found[rule] = REASONS[rule] + '\n' + detail
+
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
 
@@ -134,6 +141,9 @@ class Judge:
         self.wrapped_tokens(inv)
         self.environment(inv)
         self.working_folder(inv)
+        hidden = code.hidden_code(inv, reader)
+        if hidden is not None:
+            self.refuse_naming('protected-folders', code.hidden_reason(TAG, hidden))
         name = inv.name
         if name is None:
             self.redirections(inv)
@@ -159,6 +169,15 @@ class Judge:
         if name == 'vaultcmd' or CREDENTIAL_READS.search(inv.program.raw + ' ' + ' '.join(a.raw for a in args)):
             self.refuse('owner-credential')
         self.paths(inv, reader)
+        self.code(inv, reader)
+
+    def code(self, inv: Inv, reader) -> None:
+        """`protected-folders` over the text an interpreter runs as code (`code.py`)."""
+        found = code.reading(inv, reader)
+        if found is None:
+            return
+        for reason in code.refusals(self.ctx, inv, found, TAG, qualifies):
+            self.refuse_naming('protected-folders', reason)
 
     # ---------------------------------------------------------------- wrappers, clients, the launcher
 
@@ -1532,7 +1551,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
     if inv.wrapper in ('shell-c', 'pwsh-command', 'cmd', 'eval', 'start-process', 'start', 'wsl', 'package',
                        'env', 'sudo', 'timeout', 'nohup', 'time', 'command', 'exec', 'nice', 'xargs', 'doas',
                        'setsid', 'stdbuf', 'ionice', 'builtin', 'call', 'encoded', '&', '.', 'iex',
-                       'invoke-expression', 'exec-c', 'find', 'shell-stdin'):
+                       'invoke-expression', 'exec-c', 'find', 'shell-stdin', 'winpty', 'watch'):
         if inv.wrapper == 'find':
             return found + find_paths(inv, ps)
         if inv.wrapper == 'shell-c':
@@ -1594,6 +1613,95 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
                 found.append((Arg(v[2:], v[2:]), roles.get(k, 'option-value'), False))
             continue
         found.append((arg, roles.get(k, 'arg'), cmdlet))
+    if name == 'curl':
+        found += curl_files(values)
+    return found
+
+
+# curl 8's short options that take a value, bundled or not (`-sd @f`): the rest of the word, or the next word
+CURL_VALUE_SHORT = 'AbcCdDeEFhHKmoPQrtTuUwxXyYz'
+CURL_SHORT_LONG = {'d': 'data', 'H': 'header', 'F': 'form', 'w': 'write-out'}
+# a file an option names in a bundle's attached value (`-sK<file>`, `-so<file>`), which no word of its own holds
+CURL_SHORT_FILES = {'T': 'arg', 'K': 'arg', 'E': 'arg', 'o': 'write', 'D': 'write', 'c': 'write'}
+# the options whose value reads a file as `@file`, as `name@file`, or in a form part
+CURL_AT_FILE = {'data', 'data-ascii', 'data-binary', 'json', 'header', 'proxy-header', 'write-out'}
+CURL_NAMED_AT = {'data-urlencode', 'url-query', 'variable'}
+
+
+def curl_files(values: list) -> list[tuple[Arg, str, bool]]:
+    """The files curl reads for a request through its `@` forms, under every spelling of the option (bundled short
+    letters, `--expand-` variants): `@file` after a data, JSON, header or write-out option, `name@file` after
+    `--data-urlencode`, `--url-query` and `--variable`, and `name=@file`, `name=<file` and `headers=@file` in a form
+    part, a quoted file name included; and a file a bundled letter names in its attached value."""
+    out: list[tuple[Arg, str, bool]] = []
+
+    def add(target: str, role: str = 'arg') -> None:
+        target = target.strip()
+        if len(target) >= 2 and target[0] == target[-1] == '"':
+            target = target[1:-1]
+        if target and target != '-':
+            out.append((Arg(target, target), role, False))
+
+    def take(option: str, value: str | None) -> None:
+        if value is None:
+            return
+        option = option.removeprefix('expand-')
+        if option in CURL_AT_FILE:
+            if value.startswith('@'):
+                add(value[1:])
+        elif option in CURL_NAMED_AT:
+            head, at, tail = (value.lstrip('+') if option == 'url-query' else value).partition('@')
+            if at and '=' not in head and not head.startswith('%'):
+                add(tail)
+        elif option == 'form':
+            for target in form_files(value):
+                add(target)
+
+    k = 0
+    while k < len(values):
+        v = values[k]
+        if v is None:
+            k += 1
+            continue
+        if v.startswith('--'):
+            name, eq, rest = v[2:].partition('=')
+            if name.removeprefix('expand-') in CURL_AT_FILE | CURL_NAMED_AT | {'form'}:
+                take(name, rest if eq else values[k + 1] if k + 1 < len(values) else None)
+                k += 1 if eq else 2
+                continue
+            k += 1
+            continue
+        if v.startswith('-') and len(v) > 1:
+            letters = v[1:]
+            step = 1
+            for j, ch in enumerate(letters):
+                if ch in CURL_VALUE_SHORT:
+                    rest = letters[j + 1:]
+                    if not rest:
+                        step = 2
+                    value = rest or (values[k + 1] if k + 1 < len(values) else None)
+                    if ch in CURL_SHORT_LONG:
+                        take(CURL_SHORT_LONG[ch], value)
+                    elif ch in CURL_SHORT_FILES and rest and len(letters) > 1:
+                        add(rest, CURL_SHORT_FILES[ch])
+                    break
+            k += step
+            continue
+        k += 1
+    return out
+
+
+def form_files(value: str) -> list[str]:
+    """The files a curl form part reads: its content after `@` or `<` (a quoted name may hold `;`), and a
+    `headers=@file` or `headers=<file` parameter."""
+    _, eq, content = value.partition('=')
+    if not eq:
+        return []
+    found = []
+    m = re.match(r'^[@<]("(?:[^"\\]|\\.)*"|[^;]*)', content)
+    if m:
+        found += [part for part in m.group(1).split(',')] if not m.group(1).startswith('"') else [m.group(1)]
+    found += [h for h in re.findall(r';\s*headers\s*=\s*[@<]("(?:[^"\\]|\\.)*"|[^;]*)', content)]
     return found
 
 
