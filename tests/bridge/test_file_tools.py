@@ -469,9 +469,10 @@ def test_the_real_owner_acts_gate_denies_a_governed_write_without_a_naming_promp
 def test_the_real_owner_acts_gate_allows_a_governed_write_after_a_naming_prompt(gate, tool):
     bridge, home = gate
     env = gate_env(home)
-    prompt = bridge.run('prompt', env, envelope({'sessionID': 'ses_root', 'messageID': 'm1',
-                                                 'prompt': {'text': 'Pode editar o CLAUDE.md.', 'files': []}},
-                                                bridge.work))[0]
+    # The plugin names `harness` for a prompt it did not send; an envelope with no origin authorizes nothing.
+    data = envelope({'sessionID': 'ses_root', 'messageID': 'm1',
+                     'prompt': {'text': 'Pode editar o CLAUDE.md.', 'files': []}}, bridge.work)
+    prompt = bridge.run('prompt', env, {**data, 'prompt_origin': 'harness'})[0]
     assert prompt['clean'] is True, prompt
     answer = bridge.run('pre', env, envelope(gate_calls(home)[tool], bridge.work))[0]
     assert answer['decision'] == 'none', answer
