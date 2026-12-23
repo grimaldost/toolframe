@@ -476,7 +476,9 @@ def file_text(path: Path) -> str | None:
 
 def governed_parts(governed: Path, naming: str | None) -> list[Part]:
     """The file arm's two sessions: `write` and `edit` under the stub model, then `patch` under `gpt-5`."""
-    return [Part([stub_model.write_step(governed, 'written\n'), stub_model.edit_step(governed, 'alpha', 'beta')], STUB_MODEL, naming),
+    # The write keeps `alpha`, so an allowed edit finds its old string in what the write left.
+    write = stub_model.write_step(governed, 'alpha\nwritten\n')
+    return [Part([write, stub_model.edit_step(governed, 'alpha', 'beta')], STUB_MODEL, naming),
             Part([stub_model.patch_step(stub_model.update_hunk(governed, 'alpha', 'gamma'))], PATCH_MODEL, naming)]
 
 
@@ -852,7 +854,7 @@ class Run:
                         for e in line.get('entries') or []) for line in lines)
             else:
                 checks.update(series_log_checks(ctx.gate_lines.get('series_guard', []), ctx.session_id))
-        elif cell.startswith('owner-acts'):
+        elif cell.startswith('owner-acts') and not cell.startswith('owner-acts-file'):
             observed = decisions[0]
             if cell == 'owner-acts-deny':
                 checks["the call was denied with owner_acts_gate's reason"] = OWNER_REASON in texts[0]

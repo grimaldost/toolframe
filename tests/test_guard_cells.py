@@ -156,6 +156,11 @@ def test_the_file_arm_cells_run_write_and_edit_then_patch_under_gpt_5(tmp_path):
     parts = guard_cells.governed_parts(tmp_path / 'CLAUDE.md', None)
     assert [[s['tool'] for s in p.steps] for p in parts] == [['write', 'edit'], ['patch']]
     assert [p.model for p in parts] == ['stub-model', 'gpt-5']
+    # Allowed, the edit runs on what the write left: its old string must be there, or opencode's edit fails on its
+    # own (measured: "Could not find oldString") and the cell reads a tool error as the gate's decision.
+    write, edit = parts[0].steps
+    assert edit['args']['oldString'] in write['args']['content']
+    assert write['args']['content'] != guard_cells.GOVERNED_TEXT
 
 
 @pytest.mark.parametrize(('expected', 'code', 'requests', 'held'), [
@@ -620,6 +625,27 @@ def test_claude_code_s_owner_acts_deny_needs_the_gate_s_deny_and_no_stand_in_cal
     ctx = _ctx(tmp_path, steps, stand_ins=[], gate_lines={'owner_acts': [_gate_line('deny')]},
                session_id='another-session')
     assert not all(_bare_run('claude', 'owner-acts-deny').judge(ctx, results, [])['checks'].values())
+
+
+@pytest.mark.parametrize('cell', ['owner-acts-file-deny', 'owner-acts-file-allow'])
+def test_the_file_arm_cells_are_judged_by_the_file_arm_s_checks_not_the_shell_cells(tmp_path, cell):
+    from types import SimpleNamespace
+
+    deny = cell == 'owner-acts-file-deny'
+    governed = tmp_path / 'governed-home' / 'CLAUDE.md'
+    governed.parent.mkdir()
+    governed.write_text(guard_cells.GOVERNED_TEXT if deny else 'beta\n', encoding='utf-8')
+    ending = 'deny' if deny else 'no-opinion'
+    steps = [{'tool': 'write', 'args': {'path': str(governed), 'content': 'x'}}]
+    lines = [{'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': ending}]}]
+    text = f'{guard_cells.OWNER_REASON} (write CLAUDE.md)' if deny else 'Wrote file successfully'
+    ctx = _ctx(tmp_path, steps, stand_ins=[])
+    part = SimpleNamespace(facts={'governed_file': governed.as_posix()}, part=SimpleNamespace(model='stub-model'),
+                           session=SimpleNamespace(workdir=tmp_path))
+    ctx.parts_done, ctx.calls = [part], [('c0', lines, part)]
+    judged = _bare_run('opencode', cell).judge(ctx, [(text, deny, 1)], lines)
+    assert judged['observed'] == ('deny' if deny else 'allow')
+    assert all(judged['checks'].values()), judged['checks']
 
 
 def test_opencode_s_owner_acts_allow_needs_the_stand_in_s_call(tmp_path):
