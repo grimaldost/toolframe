@@ -197,3 +197,17 @@ def test_no_subcommand_of_the_table_runner_reads_as_a_harness_run_command():
         invocation = f'C:/Users/me/python.exe probes/plugins/table.py {command}'
         assert not record.is_session_record({'harness': 'opencode', 'invocation': invocation})
         assert not record.is_session_record({'harness': 'claude', 'invocation': invocation})
+
+
+def test_through_the_launcher_only_opencode_s_own_run_command_reads_as_a_harness_run_command():
+    # The launcher's own subcommand is `run` too; a served start (`-- serve`) is not a run session, and its record
+    # carries no run setting.
+    from probes import e2e_session, record
+
+    launcher = 'C:/py/python.exe -m toolframe.launcher run --policy C:/h/policy.toml --home C:/h/launcher-home --'
+    served = f'{launcher} serve --hostname 127.0.0.1 --port 51507'
+    ran = f'{launcher} run --standalone --auto --format json --model stub/stub-model "hello"'
+    assert not record.is_session_record({'harness': 'opencode', 'invocation': served})
+    assert record.is_session_record({'harness': 'opencode', 'invocation': ran})
+    assert e2e_session.setting_of(served) == record.NA
+    assert e2e_session.setting_of(ran) == record.permission_setting('opencode')

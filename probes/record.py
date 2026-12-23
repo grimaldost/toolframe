@@ -188,6 +188,9 @@ def is_session_record(data: Mapping[str, Any]) -> bool:
     if harness not in HARNESSES or not isinstance(invocation, str):
         return False
     tokens = invocation.split()
+    if 'toolframe.launcher' in tokens and '--' in tokens:
+        # Through the launcher, whose own subcommand is `run` too: the harness's arguments follow its `--`.
+        tokens = tokens[tokens.index('--') + 1:]
     if harness == 'claude':
         return '-p' in tokens or '--print' in tokens
     return 'run' in tokens

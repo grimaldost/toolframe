@@ -101,6 +101,13 @@ def same_path(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
+def setting_of(invocation: str) -> str:
+    """The permission setting a record of this invocation carries: the run setting for a run session, n/a for a
+    served start."""
+    run = record.is_session_record({'harness': 'opencode', 'invocation': invocation})
+    return record.permission_setting('opencode') if run else record.NA
+
+
 def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
@@ -452,7 +459,7 @@ class E2E:
         while (self.out / f'{self.prefix}-{probe}--{rep}.json').exists():
             rep += 1
         invocation = ran.invocation or 'n/a'
-        setting = record.permission_setting('opencode') if 'run' in invocation.split() else record.NA
+        setting = setting_of(invocation)
         listing = Path(ran.spec.get('listing') or typed_setup.LIST)
         rec = record.Record(
             harness='opencode', harness_version=self.version, binary_path=homes.binary_text('opencode'),
