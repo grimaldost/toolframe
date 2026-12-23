@@ -207,8 +207,8 @@ own text:
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
   `-h`.
-- `protected-folders`, `[toolframe bridge] the call reaches a protected folder: the model may neither read nor write
-  there` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
+- `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
+  by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
   working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths` path (plugin roots
   are covered when `protected_paths` names them, as the `real` profile does), the adapter's data folder or the
   toolframe installation, or, when `allowed_roots` is set, outside every allowed root. Under the plugin roots and the
@@ -232,25 +232,40 @@ own text:
   arguments: a heredoc, a here-string, or the output of `echo`, `printf`, `cat` or `tee`, and of a group or subshell
   made of them, piped in directly or through the wrappers and shells the reader opens (`uv run`, `env`, `timeout`,
   `npx`, `winpty`, `watch`, `bash -c` with a heredoc, `cmd /c`). The text of the cmd command line an interpreter runs
-  in is read with it. In that text the rule refuses the absolute path of a protected place in any spelling (`/`, `\`,
-  a code string's `\\`, the MSYS `/c/` and `/cygdrive/c/` forms, any case). It refuses the name of an environment
-  variable whose value lies under a forbidden root or a protected path, as a word in any case (in the `real` profile
-  `CLAUDE_CONFIG_DIR`, which names the owner's Claude home, and `OPENCODE_DB`), and a variable whose value lies only
-  outside the allowed roots (`HOME`, `APPDATA`, `SHELL`) only in its lookup syntax (`os.environ[...]`,
-  `os.getenv(...)`, `process.env.X`, `ENV[...]`, `$ENV{...}`, `$X`, `${X}`, `%X%`, `$env:X`), so `print('Home')` or a
-  path segment `AppData` inside a root passes. A part of the code the guard cannot read (a substitution, backticks,
-  an unset variable, an unquoted heredoc that expands one), or a word before the code that cannot be read or is an
-  option the table does not know, refuses the call: the refusal names the part and a form that passes, a quoted
-  heredoc (`<<'EOF'`) or the value as an argument. A variable the same command gives a literal value is read, and a
-  `$X` in single quotes is text. The refusal names the path, the variable or the part. A skill script under a plugin
-  root passes when the code runs or reads it (`runpy.run_path(...)`, `open(...).read()`, `Path(...).read_text()`,
-  `readFileSync(...)`), never when it writes it; the session's copies of `feedback-targets.toml` and
+  in is read with it, and `uv run -` reads its stdin as a Python script. In that text the rule refuses the absolute
+  path of a protected place in any spelling (`/`, `\`, a code string's `\\`, the MSYS `/c/` and `/cygdrive/c/` forms
+  where that drive exists on the machine, any case). It refuses the name of an environment variable whose value lies
+  under a forbidden root or a protected path, as a word in any case (in the `real` profile `CLAUDE_CONFIG_DIR`, which
+  names the owner's Claude home, and `OPENCODE_DB`), and a variable whose value lies only outside the allowed roots
+  (`APPDATA`, `SHELL`) only in the language's own lookup syntax (`os.environ[...]`, `os.getenv(...)`,
+  `process.env.X`, `ENV[...]`, `$ENV{...}`, and `$X`, `${X}` or `%X%` handed to `os.path.expandvars`), so
+  `print('Home')`, `"$PUBLIC"` in Python or JavaScript text, or a path segment `AppData` inside a root passes. A
+  lookup of `HOME` or `USERPROFILE` passes unless its value lies under a forbidden root or a protected path, as
+  `expanduser('~')` does. A part of the code the guard cannot read (a substitution, backticks, an unset variable, an
+  unquoted heredoc that expands one), or a word before the code that cannot be read or is an option the table does
+  not know, refuses the call: the refusal names the part and the forms that pass for that interpreter, a quoted
+  heredoc (`python - <<'EOF'`, `node -`, `perl -`, `ruby -`) or the value as an argument (`python -c '...'
+  "<value>"`, `node -e`, `perl -e`, `ruby -e`, `php -r`, `awk -v name="<value>"`). A variable the same command gives
+  a literal value is read, a `for` loop over literal words is read once per value of its variable, and a `$X` in
+  single quotes is text. The rule's refusal keeps the rule's text as its first line and adds, on a further line,
+  the path, the variable or the part it matched. Before any rule judges a command, an unquoted expansion whose value
+  the reader knows is split on blanks and dropped when empty, as bash does (`E=; python $E -c ...` is `python -c
+  ...`, and `PY="uv run python"; $PY -c ...` runs `uv run python -c ...`); a quoted one stays one word. One whose
+  value it does not know (an unset variable, `$1`, `$@`, a substitution) refuses the call where it can hide code: in
+  the program position or among a wrapper's words of a call that carries a code option or literal text on its stdin,
+  between an interpreter or a shell and its code option, and in the code itself; elsewhere the path rule judges it
+  as before. A skill script under a plugin root passes when the code runs or reads it (`runpy.run_path(...)`,
+  `open(...).read()`, `Path(...).read_text()`, `readFileSync(...)` with no `flag`), never when it writes, truncates
+  or removes it; the session's copies of `feedback-targets.toml` and
   `model-mirrors.toml` (the values of `FEEDBACK_TARGETS_FILE` and `MODEL_MIRRORS_FILE`) pass when read, never when
   written. Other programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern
   or an `echo` that only cites a protected path passes. Text assembled at run time, an obfuscated text, a relative
   path in code, `~` in code (which names the rendered profile in the `real` profile), a rare spelling the tables do
   not hold (another interpreter's name, another option), and a program written to a file and then run are not read:
-  a written loss.
+  a written loss. So are two stdin routes: a subshell on the consuming side of a pipe or a compound producer (`echo
+  '...' | (python)`, `if ...; then echo '...'; fi | python`, `for ...; do echo '...'; done | python`), which the
+  reader does not link to the stage it feeds; and code that reaches an interpreter through `xargs` (`echo '...' |
+  xargs -0 python -c`) or through cmd's own pipe inside `cmd /c "echo ... | python"`.
 - `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
   or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
   deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a

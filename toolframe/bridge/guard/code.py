@@ -12,10 +12,13 @@ names it.
 
 `refusals(ctx, inv, reading, tag, skill_script)` answers the reasons the reading gives the rule: the absolute path of
 a protected place in any spelling (`/`, `\\`, a code string's doubled backslash, the MSYS `/c/` and `/cygdrive/c/`
-forms, any case), the name of an environment variable whose value lies under a forbidden root or a protected path in
-any case, the lookup of one whose value lies only outside the allowed roots (`os.environ[...]`, `getenv(...)`,
-`process.env.X`, `ENV[...]`, `$ENV{...}`, `$X`, `${X}`, `%X%`, `$env:X`), and each part it could not read, with a
-form that passes. The protected places are the arm's own: the forbidden roots, the protected paths and, when
+forms of a drive that exists, any case), the name of an environment variable whose value lies under a forbidden root
+or a protected path in any case, the lookup of one whose value lies only outside the allowed roots in the language's
+own syntax (`os.environ[...]`, `getenv(...)`, `process.env.X`, `ENV[...]`, `$ENV{...}`, and `$X`, `${X}` or `%X%`
+handed to `os.path.expandvars`; `HOME` and `USERPROFILE` pass there), and each part it could not read, with the forms
+that pass for that interpreter. `hidden_code(inv, reader)` answers a word whose value is not known that the shell may
+drop or split where it can hide code: in the program position or among a wrapper's words of a call shaped as code,
+or between a shell and its code option. The protected places are the arm's own: the forbidden roots, the protected paths and, when
 `allowed_roots` is set, everything outside those roots. Two exceptions stay, narrowed to what the shell arm allows: a
 skill script under a plugin root that the code runs or reads (`runpy.run_path(...)`, `open(...).read()`), never one it
 writes; and the session's copies of the Claude Code registries (the values of `FEEDBACK_TARGETS_FILE` and
@@ -30,8 +33,10 @@ Standard library only; loaded by the runner as part of the `guard` package.
 from __future__ import annotations
 
 import ntpath
+import os
 import re
 from dataclasses import dataclass, field
+from functools import cache
 
 import paths
 
@@ -167,8 +172,27 @@ FAMILIES = [
 ]
 TABLES = {'python': PYTHON_TABLE, 'node': NODE, 'ts-node': TS_NODE, 'bun': BUN, 'perl': PERL, 'ruby': RUBY,
           'php': PHP, 'awk': AWK, 'sed': SED}
-# where `$name` is the language's own variable, so only the exact name looks up the environment
-DOLLAR_LANGUAGES = {'perl', 'php', 'ruby', 'awk', 'sed'}
+# a lookup of these passes unless their value lies under a forbidden root or a protected path
+HOME_VARIABLES = {'HOME', 'USERPROFILE'}
+# each family's forms that pass: a quoted heredoc on stdin, and the value given as an argument to the code
+WAYS_OUT = {
+    'python': ("{p} - <<'EOF'", "{p} -c '...' \"<value>\""),
+    'ipython': (None, "{p} -c '...' \"<value>\""),
+    'node': ("{p} - <<'EOF'", "{p} -e '...' \"<value>\""),
+    'ts-node': (None, "{p} -e '...' \"<value>\""),
+    'bun': (None, "{p} -e '...' \"<value>\""),
+    'deno': (None, "{p} eval '...' \"<value>\""),
+    'perl': ("{p} - <<'EOF'", "{p} -e '...' \"<value>\""),
+    'ruby': ("{p} - <<'EOF'", "{p} -e '...' \"<value>\""),
+    'php': (None, "{p} -r '...' \"<value>\""),
+    'awk': (None, "{p} -v name=\"<value>\" '...'"),
+    'sed': (None, None),
+}
+
+
+def ways_out(program: str | None, fam: str) -> tuple[str | None, str | None]:
+    heredoc, argument = WAYS_OUT.get(fam, (None, None))
+    return (heredoc.format(p=program) if heredoc else None, argument.format(p=program) if argument else None)
 
 
 def family(name: str | None) -> str | None:
@@ -396,13 +420,67 @@ def wrapper_of(inv, reader):
     return None
 
 
+# ---------------------------------------------------------------- a word the shell may drop or split, before the code
+
+SHELL_NAMES = {'bash', 'sh', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd'}
+
+
+def code_flag(value: str | None) -> bool:
+    """Whether a word is an option whose value is code, in the shape interpreters and shells share: `-c`, `-e`, a
+    short bundle ending in one (`-pe`, `-Ic`), `--eval`, `--print`, `-Command` and its prefixes, cmd's `/c` and `/k`."""
+    if value is None:
+        return False
+    low = value.lower()
+    if low in ('/c', '//c', '/k', '//k', '--eval', '--print', '--command') or low.startswith(('--eval=', '--print=')):
+        return True
+    return bool(re.fullmatch(r'-[a-z]{0,3}[ce]', low) or re.fullmatch(r'-co(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?', low))
+
+
+def hidden_code(inv, reader) -> str | None:
+    """The word whose value is not known that the shell may drop or split where it can hide code: in the program
+    position, or among a wrapper's words, of a call shaped as code (a code option, or literal text on its stdin);
+    or between a shell and its code option. None when there is none."""
+    if inv.lead is not None:
+        holder = stdin_holder(inv, reader)
+        if any(code_flag(a.value) for a in inv.args) or holder is not None and holder.stdin in LITERAL_FEEDS:
+            return inv.lead
+    if inv.name in SHELL_NAMES:
+        skip = False
+        for arg in inv.args:
+            if arg.fields_unknown:
+                return None if skip else arg.unread[0] if arg.unread else arg.raw
+            value = arg.value or ''
+            if skip:
+                skip = False
+                continue
+            if code_flag(value):
+                return None
+            if not value.startswith(('-', '+', '/')):
+                return None  # a script operand: the words after it are its own arguments
+            skip = bool(re.fullmatch(r'[-+][A-Za-z]*[oO]', value))  # `-o pipefail`, `-O extglob`
+    return None
+
+
+def hidden_reason(tag: str, what: str) -> str:
+    return (f'{tag} the word {what} before the code this command runs cannot be read, and the shell may drop it or '
+            f'split it into several words, so the guard cannot tell which program runs or which word is the code: '
+            f'write the word out, or give its variable a literal value earlier in the same command '
+            f'(NAME=value; ... $NAME)')
+
+
 # ---------------------------------------------------------------- what the rule refuses in it
 
 
+@cache
+def drive_exists(letter: str) -> bool:
+    return os.path.exists(f'{letter.upper()}:\\')
+
+
 def normalised(text: str) -> str:
-    """The text with every run of slashes and backslashes written `/` and each MSYS drive form as its drive."""
+    """The text with every run of slashes and backslashes written `/` and each MSYS drive form as its drive, when
+    that drive exists on the machine (`/v/api/users` is a URL path where there is no `V:`)."""
     text = re.sub(r'[\\/]+', '/', text)
-    return MSYS.sub(lambda m: m.group(1) + ':/', text)
+    return MSYS.sub(lambda m: m.group(1) + ':/' if drive_exists(m.group(1)) else m.group(0), text)
 
 
 def drive_spans(flat: str) -> list[tuple[int, int, str]]:
@@ -438,7 +516,8 @@ READ_FORMS = [
     # tomllib.load(open(<p>, 'rb')), json.load(open(<p>))
     (r'load\(\s*open\(\s*$', r'''^\s*(?:,\s*(?:mode\s*=\s*)?['"]r[bt]?['"]\s*)?\)\s*\)'''),
     (r'Path\(\s*$', r'^\s*\)\s*\.\s*read_(?:text|bytes)\s*\('),
-    (r'readFileSync\(\s*$', r'''^\s*(?:,\s*['"][\w-]+['"]\s*|,\s*\{[^}]*\}\s*)?\)'''),
+    # an options object with a `flag` may open the file for writing (`{flag: 'w'}` empties it)
+    (r'readFileSync\(\s*$', r'''^\s*(?:,\s*['"][\w-]+['"]\s*|,\s*\{(?![^}]*\bflag\b)[^}]*\}\s*)?\)'''),
     (r'(?:File\.read|file_get_contents)\(\s*$', r'^\s*\)'),
 ]
 RUN_FORMS = [
@@ -521,9 +600,11 @@ def protected_variables(ctx) -> dict[str, tuple[str, bool]]:
     return found
 
 
-def lookups(key: str, exact_dollar: bool) -> re.Pattern:
-    """The lookup syntax of a variable in code, the name in any case (`$NAME` exact where `$name` is the language's
-    own variable)."""
+def lookups(key: str, shell_style: bool) -> re.Pattern:
+    """The lookup syntax of a variable in code, the name in any case: the language's own (`os.environ[...]`,
+    `getenv(...)`, `process.env.X`, `ENV[...]`, `$ENV{...}`), and `$X`, `${X}` and `%X%` only where the code hands
+    text to something that expands them (Python's `os.path.expandvars`); in Python or JavaScript string text they are
+    only text."""
     n = re.escape(key)
     q = r'''['"`]'''
     end = r'(?![A-Za-z0-9_])'
@@ -533,22 +614,18 @@ def lookups(key: str, exact_dollar: bool) -> re.Pattern:
         rf'(?:(?:process|Deno|Bun)\s*\.\s*)?env\s*(?:\[\s*{q}|\.\s*(?:get|fetch)\s*\(\s*{q}){n}{q}\s*[\])]?',
         rf'(?:(?:process|Bun|import\.meta)\s*\.\s*)?env\s*\.\s*{n}{end}',
         rf'\$ENV\s*\{{\s*{q}?{n}{q}?\s*\}}',
-        rf'%{n}%',
-        rf'\$env:{n}{end}',
     ]
-    pattern = '|'.join(f'(?:{f})' for f in forms)
-    dollar = rf'\$\{{?{n}{end}'
-    if exact_dollar:
-        return re.compile(rf'(?i:{pattern})|{dollar}')
-    return re.compile(rf'(?i:{pattern}|{dollar})')
+    if shell_style:
+        forms += [rf'%{n}%', rf'\$\{{?{n}{end}']
+    return re.compile('(?i:' + '|'.join(f'(?:{f})' for f in forms) + ')')
 
 
-def variable_hits(flat: str, key: str, strong: bool, exact_dollar: bool) -> list[tuple[int, int]]:
+def variable_hits(flat: str, key: str, strong: bool, shell_style: bool) -> list[tuple[int, int]]:
     """Where the text names the variable: as a word in any case when strong, else by its lookup syntax only."""
     if strong:
         word = re.compile(rf'(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])', re.IGNORECASE)
         return [m.span() for m in word.finditer(flat)]
-    return [m.span() for m in lookups(key, exact_dollar).finditer(flat)]
+    return [m.span() for m in lookups(key, shell_style).finditer(flat)]
 
 
 # sed reads or writes a file only through its `r`, `R`, `w` and `W` commands (and the `w` flag); `e` runs a command
@@ -566,8 +643,10 @@ def refusals(ctx, inv, found: Reading, tag: str, skill_script) -> list[str]:
     reasons: list[str] = []
     program = inv.name
     # what could not be read comes first: the call's one text names it and the form that passes
-    way_out = (f"give the code in a quoted heredoc ({program} - <<'EOF'), or pass the value as an argument "
-               f"({program} -c '...' \"<value>\")")
+    heredoc, argument = ways_out(program, found.family)
+    way_out = ', or '.join(filter(None, [f'give the code in a quoted heredoc ({heredoc})' if heredoc else None,
+                                        f'pass the value as an argument ({argument})' if argument else None]))
+    way_out = way_out or 'write the value out in the script'
     for kind, what in found.unread:
         if kind == 'part':
             reasons.append(f'{tag} the code {program} runs holds {what}, which the guard cannot read, so the code '
@@ -577,9 +656,8 @@ def refusals(ctx, inv, found: Reading, tag: str, skill_script) -> list[str]:
                            f'tell which word is the code: write the word out, or {way_out}')
         else:
             reasons.append(f'{tag} the option {what} before the code {program} runs is not one the guard knows, so it '
-                           f"cannot tell which word is the code: drop the option, or give the code in a quoted heredoc "
-                           f"({program} - <<'EOF')")
-    exact_dollar = found.family in DOLLAR_LANGUAGES
+                           f'cannot tell which word is the code: drop the option'
+                           + (f', or give the code in a quoted heredoc ({heredoc})' if heredoc else ''))
     copies = registry_copies(ctx)
     for text, mode in found.texts:
         flat = normalised(text)
@@ -595,9 +673,12 @@ def refusals(ctx, inv, found: Reading, tag: str, skill_script) -> list[str]:
                                f'folder ({place}): the model may neither read nor write there')
         if mode == 'sed':
             continue
+        shell_style = found.family in ('python', 'ipython') and 'expandvars' in flat
         for key, (place, strong) in protected_variables(ctx).items():
+            if not strong and key.upper() in HOME_VARIABLES:
+                continue  # the home a session runs in, as `expanduser('~')` gives it
             registry = key.upper() in REGISTRY_VARIABLES and any(v == key for v in copies.values())
-            for start, end in variable_hits(flat, key, strong, exact_dollar):
+            for start, end in variable_hits(flat, key, strong, shell_style):
                 if registry and in_context(flat, start, end, READ_FORMS, quoted=False):
                     continue
                 reasons.append(f'{tag} the code {program} runs names the variable {key}, whose value lies in a '

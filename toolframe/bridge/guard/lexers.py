@@ -79,6 +79,7 @@ class Simple:
     bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
     inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
     fed_by: tuple[int, int] | None = None  # bash: the commands of the group or subshell piped into it
+    loop: tuple[str, list[Word]] | None = None  # bash: a `for NAME in WORDS` loop's variable and its words
 
 
 @dataclass
@@ -581,7 +582,14 @@ def parse_bash(text: str) -> Script:
                 continue
             if raw in ('for', 'select') and not word.quoted:
                 if k < len(tokens) and tokens[k][0] == 'word':
-                    current.nonliteral.append(tokens[k][1].raw)  # type: ignore[union-attr]
+                    name = tokens[k][1].raw  # type: ignore[union-attr]
+                    current.nonliteral.append(name)
+                    if raw == 'for' and k + 1 < len(tokens) and tokens[k + 1][0] == 'word' and \
+                            tokens[k + 1][1].raw == 'in' and NAME.fullmatch(name):  # type: ignore[union-attr]
+                        j = k + 2
+                        while j < len(tokens) and tokens[j][0] == 'word':
+                            j += 1
+                        current.loop = (name, [tokens[i][1] for i in range(k + 2, j)])  # type: ignore[misc]
                 finish(True)
                 skip_to_separator = True
                 continue

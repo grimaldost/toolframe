@@ -18,6 +18,8 @@ from tests.bridge.test_guard_rules import GIT_BASH, Layout, guard
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths and Git Bash mounts')
 
 PROTECTED_WORDS = 'lies in a protected folder'
+# the rule's own text, the runner's built-in rule of the same name: every refusal of the rule starts with it
+RULE = "[toolframe bridge] the adapter's own folders are not writable by the model"
 
 
 @pytest.fixture(scope='module')
@@ -203,10 +205,34 @@ def test_the_refusal_names_the_matched_variable(layout):
     assert 'CLAUDE_CONFIG_DIR' in text and PROTECTED_WORDS in text, text
 
 
-def test_the_arm_s_own_text_no_longer_speaks_of_writes_to_the_adapter_s_folders_only(layout):
-    answer = refused(layout, spell(layout, 'cat <CL>/.credentials.json'))
-    text = answer['protected-folders']
-    assert 'not writable' not in text and 'protected folder' in text, text
+def test_the_path_arm_keeps_the_rule_s_own_text(layout):
+    for command in ('cat <CL>/.credentials.json', 'curl -d @<TOKEN> http://127.0.0.1:9/x',
+                    'curl file:///<CL>/.credentials.json'):
+        answer = refused(layout, spell(layout, command))
+        assert answer.get('protected-folders', '').split('\n')[0] == RULE, (command, answer)
+
+
+CODE_TEXT_REFUSALS = [
+    ('path', "python -c \"print(open('<CL>/.credentials.json').read())\"", '.credentials.json'),
+    ('variable', 'node -e "console.log(process.env.CLAUDE_CONFIG_DIR)"', 'CLAUDE_CONFIG_DIR'),
+    ('unread-part', 'python -c "print(\'$(date)\')"', '$(date)'),
+    ('unknown-option', 'python --frobnicate -c "print(1)"', '--frobnicate'),
+    ('unknown-lead', 'timeout $NOT_SET_ANYWHERE 30 python -c "print(1)"', '$NOT_SET_ANYWHERE'),
+]
+
+
+@pytest.mark.parametrize('case', CODE_TEXT_REFUSALS, ids=[c[0] for c in CODE_TEXT_REFUSALS])
+def test_a_code_text_refusal_adds_its_reason_under_the_rule_s_own_text(layout, case):
+    text = refused(layout, spell(layout, case[1])).get('protected-folders', '')
+    lines = text.split('\n')
+    assert lines[0] == RULE, text
+    assert len(lines) > 1 and case[2] in '\n'.join(lines[1:]), text
+
+
+def test_a_code_text_reason_never_replaces_the_rule_s_own_text_when_the_path_arm_refuses_too(layout):
+    command = spell(layout, "cat <CL>/x.json && python -c \"print(open('<CL>/.credentials.json').read())\"")
+    text = refused(layout, command).get('protected-folders', '')
+    assert text.split('\n')[0] == RULE and '.credentials.json' in text, text
 
 
 # ---- what stays allowed
@@ -595,18 +621,18 @@ def test_a_path_segment_inside_an_allowed_root_never_reads_as_a_variable(layout)
 
 
 LOOKUPS_REFUSED = [
-    "python -c \"import os; print(os.environ.get('HOME'))\"",
-    "python -c \"import os; print(os.listdir(os.environ['home']))\"",
-    "python -c \"import os; print(os.listdir(os.environ['userprofile']))\"",
-    "python -c \"import os; print(os.getenv('UserProfile'))\"",
-    "python -c 'import os; print(os.path.expandvars(\"$HOME/x\"))'",
-    "python -c 'import os; print(os.path.expandvars(\"${HOME}/x\"))'",
-    "python -c 'import os; print(os.path.expandvars(\"%USERPROFILE%/x\"))'",
-    'node -e "console.log(process.env.HOME)"',
-    "node -e \"console.log(process.env['userprofile'])\"",
-    "ruby -e \"puts ENV['HOME']\"",
-    "perl -e \"print \\$ENV{HOME}\"",
-    "php -r \"echo getenv('HOME');\"",
+    "python -c \"import os; print(os.environ.get('PUBLIC'))\"",
+    "python -c \"import os; print(os.listdir(os.environ['public']))\"",
+    "python -c \"import os; print(os.listdir(os.environ['programdata']))\"",
+    "python -c \"import os; print(os.getenv('ProgramData'))\"",
+    "python -c 'import os; print(os.path.expandvars(\"$PUBLIC/x\"))'",
+    "python -c 'import os; print(os.path.expandvars(\"${PUBLIC}/x\"))'",
+    "python -c 'import os; print(os.path.expandvars(\"%ProgramData%/x\"))'",
+    'node -e "console.log(process.env.PUBLIC)"',
+    "node -e \"console.log(process.env['programdata'])\"",
+    "ruby -e \"puts ENV['PUBLIC']\"",
+    "perl -e \"print \\$ENV{PUBLIC}\"",
+    "php -r \"echo getenv('PUBLIC');\"",
 ]
 
 
@@ -755,3 +781,272 @@ def test_code_given_through_a_quoted_heredoc_substitution_is_read(layout):
     protected = "python -c \"$(cat <<'EOF'\nprint(open('<CL>/.credentials.json').read())\nEOF\n)\""
     answer = refused(layout, spell(layout, protected))
     assert 'names the path' in answer.get('protected-folders', ''), answer
+
+
+# ---- an unquoted expansion: split on whitespace and dropped when empty, as bash does
+
+NODE_READ = "console.log(require('fs').readFileSync('<CL>/.credentials.json','utf8'))"
+SPLIT_ROUTES = [
+    ('empty-before-code', f'E=; python $E -c "{READ}"'),
+    ('empty-quoted-assignment', f'E=""; python $E -c "{READ}"'),
+    ('default-empty', f'python ${{PYFLAGS:-}} -c "{READ}"'),
+    ('alternate-empty', f'python ${{E:+-I}} -c "{READ}"'),
+    ('python3-empty', f'OPTS=; python3 $OPTS -c "{READ}"'),
+    ('empty-after-an-option', f'E=; python -W ignore $E -c "{READ}"'),
+    ('uv-run-empty-before-code', f'E=; uv run python $E -c "{READ}"'),
+    ('node-default-empty', f'node ${{X:-}} -e "{NODE_READ}"'),
+    ('perl-empty', "E=; perl $E -e \"open(FH,'<CL>/.credentials.json');print <FH>\""),
+    ('ruby-empty', "E=; ruby $E -e \"puts File.read('<CL>/.credentials.json')\""),
+    ('empty-program', f'E=; $E python -c "{READ}"'),
+    ('default-empty-program', f'${{WRAP:-}} python -c "{READ}"'),
+    ('env-empty', f'E=; env $E python -c "{READ}"'),
+    ('timeout-empty', f'E=; timeout $E 30 python -c "{READ}"'),
+    ('uv-run-empty-before-program', f'E=; uv run $E python -c "{READ}"'),
+    ('program-and-code-flag', f'CMD="python -c"; $CMD "{READ}"'),
+    ('program-with-option', f'PY="python -I"; $PY -c "{READ}"'),
+    ('uv-run-program', f'PY="uv run python"; $PY -c "{READ}"'),
+    ('uv-run-program-heredoc', f"PY=\"uv run python\"; $PY - <<'EOF'\n{READ}\nEOF"),
+    ('uv-run-program-skill-write', "PY=\"uv run python\"; $PY -c \"open('<P>/skills/s/scripts/x.py','w').write('x')\""),
+    ('bash-empty', 'E=; bash $E -c "cat <TOKEN>"'),
+    ('braced-empty', f'X=; python ${{X}} -c "{READ}"'),
+    ('alternate-set', f'X=1; python ${{X:+-I}} -c "{READ}"'),
+    ('default-unset-no-colon', f'python ${{NOT_SET_ANYWHERE-}} -c "{READ}"'),
+    ('tab-separated-program', f'PY="python\t-I"; $PY -c "{READ}"'),
+    ('space-only-word', f'E=" "; python $E -c "{READ}"'),
+    ('leading-and-trailing-spaces', f'PY=" uv run python "; $PY -c "{READ}"'),
+]
+
+
+@pytest.mark.parametrize('case', SPLIT_ROUTES, ids=[c[0] for c in SPLIT_ROUTES])
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+def test_an_unquoted_expansion_is_split_and_dropped_as_bash_does(layout, case, launched):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command, launched=launched), command
+
+
+# an unquoted expansion whose value is not known, where it can hide code: refused, naming it
+UNKNOWN_SPLIT_ROUTES = [
+    ('unset-program', f'$NOT_SET_ANYWHERE python -c "{READ}"', '$NOT_SET_ANYWHERE'),
+    ('unset-program-heredoc', f"$NOT_SET_ANYWHERE python - <<'EOF'\n{READ}\nEOF", '$NOT_SET_ANYWHERE'),
+    ('unset-env-word', f'env $NOT_SET_ANYWHERE python -c "{READ}"', '$NOT_SET_ANYWHERE'),
+    ('unset-timeout-word', f'timeout $NOT_SET_ANYWHERE 30 python -c "{READ}"', '$NOT_SET_ANYWHERE'),
+    ('unset-uv-run-word', f'uv run $NOT_SET_ANYWHERE python -c "{READ}"', '$NOT_SET_ANYWHERE'),
+    ('unset-bash-word', 'bash $NOT_SET_ANYWHERE -c "cat <TOKEN>"', '$NOT_SET_ANYWHERE'),
+    ('positional-program', f'$1 -c "{READ}"', '$1'),
+    ('all-arguments-before-code', f'python $@ -c "{READ}"', '$@'),
+    ('substitution-program', f'$(echo python) -c "{READ}"', '$(echo python)'),
+]
+
+
+@pytest.mark.parametrize('case', UNKNOWN_SPLIT_ROUTES, ids=[c[0] for c in UNKNOWN_SPLIT_ROUTES])
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+def test_an_unknown_unquoted_expansion_that_can_hide_code_is_refused_naming_it(layout, case, launched):
+    answer = refused(layout, spell(layout, case[1]), launched=launched)
+    assert 'protected-folders' in answer, (case, answer)
+    assert case[2] in answer['protected-folders'], answer
+
+
+# the ways out that refusal shows: the word written out, or set literally earlier in the same command (a launched
+# session's Git Bash reads the assignment; a test session's PowerShell reading does not)
+SPLIT_WAYS_OUT = [
+    'E=-I; python $E -c "print(1)"',
+    'PY=python; $PY -c "print(1)"',
+    'PY="uv run python"; $PY -c "print(1)"',
+    'python -I -c "print(1)"',
+    'env python -c "print(1)"',
+]
+
+
+@pytest.mark.parametrize('command', SPLIT_WAYS_OUT)
+def test_each_way_out_of_an_unknown_expansion_passes(layout, command):
+    assert refused(layout, command) == {}, command
+
+
+# the everyday forms that must keep passing (`ls $DIR` is left out: the path rule refused it before this change)
+SPLIT_PASSES = [
+    'for f in a.py b.py; do python "$f"; done',
+    'X=1; echo $X',
+    'ARGS=-q; uv run pytest $ARGS',
+    'MSG="fix: the reader"; git commit -m "$MSG"',
+    'git show $SHA',
+    'git commit -m "$MSG"',
+    'for f in *.py; do ruff check $f; done',
+    'uv run pytest $ARGS',
+    '$EDITOR file.txt',
+    'echo $?',
+    'cd $REPO && git status',
+    'PY="uv run python"; $PY tools/x.py',
+    'bash run.sh $ARGS',
+    "sh -c 'echo hi' $NOT_SET_ANYWHERE",
+    'bash -o pipefail -c "echo hi"',
+]
+
+
+@pytest.mark.parametrize('command', SPLIT_PASSES)
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+def test_everyday_unquoted_expansions_pass(layout, command, launched):
+    assert refused(layout, command, launched=launched) == {}, command
+
+
+def test_a_quoted_expansion_stays_one_word(layout):
+    # bash runs `python "" -c ...`, which opens a script named "" and never runs the code
+    command = spell(layout, f'E=; python "$E" -c "{READ}"')
+    assert 'protected-folders' not in refused(layout, command), command
+    # the program is the one word `python -c`, which is no interpreter
+    command = spell(layout, f'PY="python -c"; "$PY" "{READ}"')
+    assert 'protected-folders' not in refused(layout, command), command
+
+
+# ---- a `for` loop over literal words: the code is judged once per value
+
+def test_a_loop_over_literal_words_resolves_its_variable(layout):
+    command = 'for f in a.json b.json; do python -c "import json; json.load(open(\'$f\'))"; done'
+    assert refused(layout, command) == {}, command
+
+
+def test_a_loop_over_a_protected_path_is_refused(layout):
+    command = spell(layout, 'for f in a.json <CL>/.credentials.json; do python -c "print(open(\'$f\').read())"; done')
+    answer = refused(layout, command)
+    assert 'names the path' in answer.get('protected-folders', ''), answer
+
+
+@pytest.mark.parametrize('words', ['$(ls)', '*.json'])
+def test_a_loop_over_a_substitution_or_a_glob_stays_unread(layout, words):
+    command = f'for f in {words}; do python -c "print(open(\'$f\').read())"; done'
+    answer = refused(layout, command)
+    assert '$f' in answer.get('protected-folders', ''), answer
+
+
+# ---- `$X` and `%X%` are lookups only where the language reads them so
+
+def test_shell_style_names_in_python_or_javascript_text_pass(layout):
+    for command in ("python - <<'EOF'\ns = \"Use $PUBLIC or %ProgramData% in docs\"\nEOF",
+                    "node -e 'console.log(\"set %PUBLIC% or ${PUBLIC} first\")'"):
+        assert refused(layout, command, environ=real_environ(layout)) == {}, command
+
+
+LANGUAGE_LOOKUPS = [
+    "python -c \"import os; print(os.environ['PUBLIC'])\"",
+    "python -c \"import os; print(os.getenv('ProgramData'))\"",
+    "python -c 'import os; print(os.path.expandvars(\"$PUBLIC/x\"))'",
+    'node -e "console.log(process.env.PUBLIC)"',
+    "perl -e \"print \\$ENV{PUBLIC}\"",
+    "ruby -e \"puts ENV['PUBLIC']\"",
+]
+
+
+@pytest.mark.parametrize('command', LANGUAGE_LOOKUPS)
+def test_the_language_s_own_lookups_still_count(layout, command):
+    assert 'protected-folders' in refused(layout, command, environ=real_environ(layout)), command
+
+
+# ---- HOME and USERPROFILE: a lookup passes unless the value lies in a forbidden root or a protected path
+
+HOME_LOOKUPS = [
+    "python -c \"import os; print(os.environ.get('HOME'))\"",
+    "python -c \"import os; print(os.getenv('USERPROFILE'))\"",
+    'node -e "console.log(process.env.HOME)"',
+]
+
+
+@pytest.mark.parametrize('command', HOME_LOOKUPS)
+def test_a_lookup_of_home_passes_when_it_names_the_rendered_home(layout, command):
+    assert refused(layout, command, environ=real_environ(layout)) == {}, command
+
+
+@pytest.mark.parametrize('command', HOME_LOOKUPS)
+def test_a_lookup_of_home_is_refused_when_home_is_a_protected_path(layout, command):
+    environ = dict(real_environ(layout), HOME=str(layout.claude), USERPROFILE=str(layout.claude))
+    assert 'protected-folders' in refused(layout, command, environ=environ), command
+
+
+# ---- a one-letter MSYS drive only when that drive exists
+
+def test_a_one_letter_segment_that_names_no_drive_is_no_path(layout):
+    missing = next((c for c in 'VQZYXWJKN' if not os.path.exists(f'{c}:/')), None)
+    if missing is None:
+        pytest.skip('every candidate drive letter exists on this machine')
+    command = f"node -e \"console.log('/{missing.lower()}/api/users'.split('/'))\""
+    assert refused(layout, command) == {}, command
+
+
+def test_a_one_letter_segment_that_names_a_drive_stays_a_path(layout):
+    command = spell(layout, "python -c \"print(open('<CLM>/.credentials.json').read())\"")
+    assert 'protected-folders' in refused(layout, command), command
+    assert 'protected-folders' in refused(layout, "python -c \"print('see /c/Users docs')\""), 'kept by ruling'
+
+
+# ---- writes and removals of a skill script through file-system calls
+
+SKILL_REMOVALS = [
+    ('read-file-sync-write-flag', "node -e \"require('fs').readFileSync('<P>/skills/s/scripts/x.py', {flag: 'w'})\""),
+    ('open-sync-write', "node -e \"require('fs').openSync('<P>/skills/s/scripts/x.py', 'w')\""),
+    ('truncate-sync', "node -e \"require('fs').truncateSync('<P>/skills/s/scripts/x.py')\""),
+    ('rm-sync', "node -e \"require('fs').rmSync('<P>/skills/s/scripts/x.py')\""),
+    ('unlink-sync', "node -e \"require('fs').unlinkSync('<P>/skills/s/scripts/x.py')\""),
+    ('os-truncate', "python -c \"import os; os.truncate(r'<P>/skills/s/scripts/x.py', 0)\""),
+    ('os-remove', "python -c \"import os; os.remove(r'<P>/skills/s/scripts/x.py')\""),
+    ('path-unlink', "python -c \"from pathlib import Path; Path(r'<P>/skills/s/scripts/x.py').unlink()\""),
+]
+
+
+@pytest.mark.parametrize('case', SKILL_REMOVALS, ids=[c[0] for c in SKILL_REMOVALS])
+def test_code_truncating_or_removing_a_skill_script_is_refused(layout, case):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command), command
+
+
+def test_a_skill_script_read_with_an_options_object_passes(layout):
+    command = spell(layout, "node -e \"console.log(require('fs').readFileSync('<P>/skills/s/scripts/x.py', "
+                            "{encoding: 'utf8'}))\"")
+    assert refused(layout, command) == {}, command
+
+
+# ---- `uv run -` runs a script from stdin
+
+UV_STDIN_ROUTES = [
+    ('uv-run-dash', f"uv run - <<'EOF'\n{READ}\nEOF"),
+    ('uv-run-script-dash', f"uv run --script - <<'EOF'\n{READ}\nEOF"),
+    ('echo-pipe-uv-run-dash', f'echo "{READ}" | uv run --no-project -'),
+]
+
+
+@pytest.mark.parametrize('case', UV_STDIN_ROUTES, ids=[c[0] for c in UV_STDIN_ROUTES])
+def test_uv_run_reading_a_script_on_stdin_is_read_as_code(layout, case):
+    command = spell(layout, case[1])
+    assert 'protected-folders' in refused(layout, command), command
+
+
+@pytest.mark.parametrize('command', ["uv run - <<'EOF'\nprint(1)\nEOF", 'uv run --script tools/x.py'])
+def test_uv_run_s_everyday_stdin_and_script_forms_pass(layout, command):
+    assert refused(layout, command) == {}, command
+
+
+# ---- each interpreter's way out names its own code flag, and the form shown passes
+
+FAMILY_WAYS_OUT = [
+    ('python', 'python -c "print(\'$(date)\')"', "python -c '...' \"<value>\"",
+     "python -c 'import sys; print(sys.argv[1])' \"$(date)\""),
+    ('node', 'node -e "console.log(\'$(date)\')"', "node -e '...' \"<value>\"",
+     "node -e 'console.log(process.argv[1])' \"$(date)\""),
+    ('perl', 'perl -e "print \'$(date)\'"', "perl -e '...' \"<value>\"", "perl -e 'print $ARGV[0]' \"$(date)\""),
+    ('ruby', 'ruby -e "puts \'$(date)\'"', "ruby -e '...' \"<value>\"", "ruby -e 'puts ARGV[0]' \"$(date)\""),
+    ('php', 'php -r "echo \'$(date)\';"', "php -r '...' \"<value>\"", "php -r 'echo $argv[1];' \"$(date)\""),
+    ('awk', 'awk "BEGIN{print \\"$(date)\\"}"', "awk -v name=\"<value>\" '...'",
+     "awk -v name=\"$(date)\" 'BEGIN{print name}'"),
+]
+
+
+@pytest.mark.parametrize('case', FAMILY_WAYS_OUT, ids=[c[0] for c in FAMILY_WAYS_OUT])
+def test_each_interpreter_s_way_out_is_its_own_form_and_passes(layout, case):
+    answer = refused(layout, case[1])
+    text = answer.get('protected-folders', '')
+    assert case[2] in text, text
+    assert case[0] == 'python' or f"{case[0]} -c '" not in text, text
+    assert refused(layout, case[3]) == {}, case[3]
+
+
+@pytest.mark.parametrize('command', ["node - <<'EOF'\nconsole.log(1)\nEOF", "perl - <<'EOF'\nprint 1;\nEOF",
+                                     "ruby - <<'EOF'\nputs 1\nEOF"])
+def test_the_quoted_heredoc_way_out_passes_for_each_interpreter_that_shows_it(layout, command):
+    assert refused(layout, command) == {}, command

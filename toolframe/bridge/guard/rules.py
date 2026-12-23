@@ -41,11 +41,12 @@ REASONS = {
     'owner-repo': f"{TAG} this repository act is the owner's",
     'owner-credential': f"{TAG} the session's credential and configuration are the owner's",
     'model-clients': f"{TAG} another model client needs the owner's yes",
-    'protected-folders': f'{TAG} the call reaches a protected folder: the model may neither read nor write there',
+    # the text of the runner's built-in rule of the same name, which both arms extend
+    'protected-folders': f"{TAG} the adapter's own folders are not writable by the model",
     'shell-reader': f'{TAG} the command cannot be read, so it cannot be judged',
 }
-TEMP_REASON = (f"{TAG} the call reaches a protected folder: Git Bash maps /tmp to the owner's temporary folder, "
-               'outside the roots: use $TMPDIR')
+TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
+               'temporary folder, outside the roots: use $TMPDIR')
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
 CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
@@ -113,9 +114,14 @@ class Judge:
         self.cwd_cache: dict = {}
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
-        # a reason that names what it matched replaces the rule's own text, never another named reason
-        if rule not in self.found or reason and self.found[rule] == REASONS[rule]:
-            self.found[rule] = reason or REASONS[rule]
+        self.found.setdefault(rule, reason or REASONS[rule])
+
+    def refuse_naming(self, rule: str, detail: str) -> None:
+        """A refusal whose reason keeps the rule's own text as its first line and adds what it matched (a path, a
+        variable, a part it could not read and the form that passes) as a further line; the first such line stays
+        when the rule refused already with its own text alone."""
+        if self.found.get(rule, REASONS[rule]) == REASONS[rule]:
+            self.found[rule] = REASONS[rule] + '\n' + detail
 
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
@@ -135,6 +141,9 @@ class Judge:
         self.wrapped_tokens(inv)
         self.environment(inv)
         self.working_folder(inv)
+        hidden = code.hidden_code(inv, reader)
+        if hidden is not None:
+            self.refuse_naming('protected-folders', code.hidden_reason(TAG, hidden))
         name = inv.name
         if name is None:
             self.redirections(inv)
@@ -168,7 +177,7 @@ class Judge:
         if found is None:
             return
         for reason in code.refusals(self.ctx, inv, found, TAG, qualifies):
-            self.refuse('protected-folders', reason)
+            self.refuse_naming('protected-folders', reason)
 
     # ---------------------------------------------------------------- wrappers, clients, the launcher
 

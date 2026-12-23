@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows
 
 GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe'
 MERGE = "[toolframe bridge] merging and pushing to the default branch stay the owner's"
-PROTECTED = '[toolframe bridge] the call reaches a protected folder: the model may neither read nor write there'
+PROTECTED = "[toolframe bridge] the adapter's own folders are not writable by the model"
 
 
 def repository(folder: Path) -> Path:
