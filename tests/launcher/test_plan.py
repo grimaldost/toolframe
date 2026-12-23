@@ -8,11 +8,13 @@ import os
 import re
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from tests.launcher.helpers import git, git_env, plugin_root, repo, write_policy
+from tests.processes import HANG_GUARD_S, process_gone
 from toolframe.launcher import policy as policy_mod, render, run, token
 from toolframe.launcher.policy import Refused
 
@@ -159,22 +161,20 @@ def test_the_canary_copy_routes_every_typed_call_to_the_runner(s, profile):
     assert found.config['plugins'][0]['options'].get('real_guard', False) is (profile == 'real')
 
 
-def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monkeypatch, capsys):
+def test_a_change_during_the_canary_stops_the_canary_and_the_start(s, monkeypatch, capsys):
     # The watch's baseline is the state before the canary: a write while the canary runs (a slow plugin set can keep
-    # it running for tens of seconds) stops the start, and the session's opencode never starts.
-    import threading
-    import time
-
+    # it running for tens of seconds) sets the abort the canary is handed, while the canary still runs, and the
+    # session's opencode never starts. The stand-in canary runs until that abort is set, or fails when its hang
+    # guard expires first.
     found = s.plan(s.test_policy())
+    seen = {}
 
     def slow_canary(**kw):
         found.home.rules.write_text('a new rule', encoding='utf-8')
         abort = kw.get('abort')
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            if abort is not None and abort.is_set():
-                return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary'}
-            time.sleep(0.05)
+        seen['aborted'] = abort is not None and abort.wait(HANG_GUARD_S)
+        if seen['aborted']:
+            return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary'}
         return {'ok': True}
 
     def no_session(*a, **kw):
@@ -182,29 +182,46 @@ def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monke
 
     monkeypatch.setattr(run.canary, 'run', slow_canary)
     monkeypatch.setattr(run.subprocess, 'Popen', no_session)
-    started = time.time()
     code = run.start(found)
+    assert seen['aborted'] is True, f'the watch did not stop the canary within the {HANG_GUARD_S:g} s hang guard'
     assert code == run.EXIT_STOPPED
-    assert time.time() - started < 4
     assert 'launcher: stopped:' in capsys.readouterr().err
 
 
 def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
+    # The stand-in opencode is a command file whose Python child writes its process id, sleeps 20 s and only then
+    # writes its marker. The abort is set once the child has started; once the child has ended, the marker is absent.
+    import sys
     import threading
-    import time
 
     from toolframe.launcher import canary
 
+    pid_file, marker = tmp_path / 'opencode.pid', tmp_path / 'slept-out.txt'
+    script = tmp_path / 'slow.py'
+    script.write_text(f'import os, pathlib, time\n'
+                      f'pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n'
+                      f'time.sleep(20)\n'
+                      f'pathlib.Path({str(marker)!r}).write_text("slept out")\n', encoding='utf-8')
     binary = tmp_path / 'slow.cmd'
-    binary.write_text('@ping -n 30 127.0.0.1 >nul\r\n', encoding='utf-8')
+    binary.write_text(f'@"{sys.executable}" -I "{script}"\r\n', encoding='utf-8')
     config = {'providers': {'stub': {'settings': {}}}}
     abort = threading.Event()
-    threading.Timer(0.5, abort.set).start()
-    started = time.time()
+
+    def abort_once_started():
+        # A hang guard only: should the child never start, the abort still comes, and the test fails below.
+        deadline = time.monotonic() + HANG_GUARD_S
+        while not pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        abort.set()
+
+    threading.Thread(target=abort_once_started, daemon=True).start()
     result = canary.run(binary=binary, config=config, folder=tmp_path / 'canary', env=dict(os.environ),
                         model='stub-model', write_config=lambda path, c: path.write_text(json.dumps(c)), abort=abort)
-    assert time.time() - started < 5
-    assert result['ok'] is False and result.get('stopped') is True
+    assert result['ok'] is False and result.get('stopped') is True, result
+    assert pid_file.is_file(), 'the stand-in opencode never started'
+    pid = int(pid_file.read_text())
+    assert process_gone(pid), f"the canary's opencode child (pid {pid}) still ran {HANG_GUARD_S:g} s after the abort"
+    assert not marker.exists(), "the canary's opencode child was not killed: it slept out and wrote its marker"
 
 
 def test_the_test_session_finds_node_as_the_launcher_does(s):
