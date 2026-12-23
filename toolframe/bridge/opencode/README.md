@@ -207,8 +207,8 @@ own text:
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
   `-h`.
-- `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
-  by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
+- `protected-folders`, `[toolframe bridge] the call reaches a protected folder: the model may neither read nor write
+  there` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
   working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths` path (plugin roots
   are covered when `protected_paths` names them, as the `real` profile does), the adapter's data folder or the
   toolframe installation, or, when `allowed_roots` is set, outside every allowed root. Under the plugin roots and the
@@ -217,7 +217,22 @@ own text:
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
   source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
   outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
-  provider).
+  provider). curl's `@file` values (`-d @file`, `--data-binary @file`, `--json @file`, `-H @file`,
+  `--data-urlencode name@file`, `-F name=@file` and `-F name=<file`) are path arguments too.
+
+  The shell arm also reads the text an interpreter runs as code: a code argument (`python -c`, `py -c`, `node -e`,
+  `-p`, `--eval` and `--print`, `perl -e` and `-E`, `ruby -e`, `php -r`, `deno eval`, `bun -e`), and code reaching
+  an interpreter on stdin when no script is named (a heredoc, a here-string, text piped in by `echo` or `printf`),
+  behind the wrappers the reader opens (`uv run`, `env`, `timeout`, `npx` and the rest). In that text it refuses the
+  absolute path of a protected place in any spelling (`/`, `\`, a code string's `\\`, the MSYS `/c/` form, any
+  case), and the name of an environment variable whose value is a path in a protected place, the set read from the
+  session's environment (in the `real` profile `CLAUDE_CONFIG_DIR`, which names the owner's Claude home, and
+  `OPENCODE_DB` among them). A name without `_` spelt all in lower case (`home`) is taken for an ordinary word. The
+  refusal names the path or the variable and says it lies in a protected folder. A skill script under a plugin root
+  and the copies of `feedback-targets.toml` and `model-mirrors.toml` outside the Claude homes stay allowed. Other
+  programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern or an `echo`
+  that only cites a protected path passes. Text assembled at run time, an obfuscated text, a relative path in code,
+  and a program written to a file and then run are not read: a written loss.
 - `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
   or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
   deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a

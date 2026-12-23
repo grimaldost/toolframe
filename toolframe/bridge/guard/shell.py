@@ -585,10 +585,11 @@ class Reader:
 
     def expand_heredoc(self, body: str, st: State, dialect: str, depth, via, wrapped) -> str | None:
         """An unquoted heredoc's body, expanded as the shell would expand it; None when a part cannot be read."""
-        lexer = lexers.BashLexer(body.replace('"', '\\"'))
+        escaped = heredoc_as_double(body)
+        lexer = lexers.BashLexer(escaped)
         parts: list[Part] = []
         lexer.i = 0
-        lexer.text = body + '"'
+        lexer.text = escaped + '"'
         lexer.n = len(lexer.text)
         lexer.double(parts)
         subs: list = []
@@ -1210,6 +1211,23 @@ def never_parses(script, dialect: str) -> bool:
     if dialect == 'cmd':
         return any(r.op != '<' or r.target is None or not r.target.raw for r in redirs)
     return False
+
+
+def heredoc_as_double(body: str) -> str:
+    """An unquoted heredoc's body written as the inside of a double-quoted bash word that expands the same: a heredoc
+    keeps `"` and a backslash before anything but `$`, a backquote, a backslash or a newline, so each `"` is escaped
+    and each such backslash doubled."""
+    out = []
+    k = 0
+    while k < len(body):
+        ch = body[k]
+        if ch == '\\' and k + 1 < len(body) and body[k + 1] in '$`\\\n':
+            out.append(body[k:k + 2])
+            k += 2
+            continue
+        out.append('\\\\' if ch == '\\' else '\\"' if ch == '"' else ch)
+        k += 1
+    return ''.join(out)
 
 
 def stdin_never_runs(inv) -> bool:

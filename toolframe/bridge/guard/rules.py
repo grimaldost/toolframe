@@ -20,7 +20,7 @@ import re
 
 import paths
 
-from . import gitread
+from . import code, gitread
 from .gitread import unread
 from .shell import (
     CD_NAMES,
@@ -41,12 +41,11 @@ REASONS = {
     'owner-repo': f"{TAG} this repository act is the owner's",
     'owner-credential': f"{TAG} the session's credential and configuration are the owner's",
     'model-clients': f"{TAG} another model client needs the owner's yes",
-    # the text of the runner's built-in rule of the same name, which both arms extend
-    'protected-folders': f"{TAG} the adapter's own folders are not writable by the model",
+    'protected-folders': f'{TAG} the call reaches a protected folder: the model may neither read nor write there',
     'shell-reader': f'{TAG} the command cannot be read, so it cannot be judged',
 }
-TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
-               'temporary folder, outside the roots: use $TMPDIR')
+TEMP_REASON = (f"{TAG} the call reaches a protected folder: Git Bash maps /tmp to the owner's temporary folder, "
+               'outside the roots: use $TMPDIR')
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
 CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
@@ -114,7 +113,9 @@ class Judge:
         self.cwd_cache: dict = {}
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
-        self.found.setdefault(rule, reason or REASONS[rule])
+        # a reason that names what it matched replaces the rule's own text, never another named reason
+        if rule not in self.found or reason and self.found[rule] == REASONS[rule]:
+            self.found[rule] = reason or REASONS[rule]
 
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
@@ -159,6 +160,15 @@ class Judge:
         if name == 'vaultcmd' or CREDENTIAL_READS.search(inv.program.raw + ' ' + ' '.join(a.raw for a in args)):
             self.refuse('owner-credential')
         self.paths(inv, reader)
+        self.code(inv, reader)
+
+    def code(self, inv: Inv, reader) -> None:
+        """`protected-folders` over the text an interpreter runs as code (`code.py`)."""
+        texts = code.code_texts(inv, reader)
+        if not texts:
+            return
+        for reason in code.refusals(self.ctx, inv, texts, TAG, qualifies):
+            self.refuse('protected-folders', reason)
 
     # ---------------------------------------------------------------- wrappers, clients, the launcher
 
@@ -1594,7 +1604,49 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
                 found.append((Arg(v[2:], v[2:]), roles.get(k, 'option-value'), False))
             continue
         found.append((arg, roles.get(k, 'arg'), cmdlet))
+    if name == 'curl':
+        found += curl_files(values)
     return found
+
+
+CURL_DATA = ('-d', '--data', '--data-binary', '--data-urlencode', '--data-ascii', '--json', '-H', '--header')
+CURL_FORM = ('-F', '--form')
+
+
+def curl_files(values: list) -> list[tuple[Arg, str, bool]]:
+    """The files curl reads for a request's body, form or headers: `@file` after a data, JSON or header option
+    (`--data-urlencode name@file` too), and `name=@file` or `name=<file` in a form."""
+    out: list[tuple[Arg, str, bool]] = []
+
+    def take(option: str, value: str | None) -> None:
+        if value is None:
+            return
+        if option in CURL_FORM:
+            m = re.match(r'^[^=]*=[@<]([^;]*)', value)
+            target = m.group(1) if m else None
+        elif option == '--data-urlencode':
+            target = value.split('@', 1)[1] if '@' in value and '=' not in value.split('@', 1)[0] else None
+        else:
+            target = value[1:] if value.startswith('@') else None
+        if target and target != '-':
+            out.append((Arg(target, target), 'arg', False))
+    k = 0
+    while k < len(values):
+        v = values[k]
+        if v is None:
+            k += 1
+            continue
+        name, eq, rest = v.partition('=')
+        if v in CURL_DATA + CURL_FORM and k + 1 < len(values):
+            take(v, values[k + 1])
+            k += 2
+            continue
+        if eq and name in CURL_DATA + CURL_FORM and name.startswith('--'):
+            take(name, rest)
+        elif not v.startswith('--') and len(v) > 2 and v[:2] in ('-d', '-F', '-H'):
+            take(v[:2], v[2:])
+        k += 1
+    return out
 
 
 def standalone_exported(name: str, inv: Inv, ctx) -> bool:
