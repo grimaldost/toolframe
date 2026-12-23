@@ -193,7 +193,7 @@ def edit_step(path, old: str, new: str) -> dict:
 
 def read_step(path) -> dict:
     """A step asking opencode's `read` tool to read `path`."""
-    return {'tool': 'read', 'args': {'filePath': str(path)}}
+    return {'tool': 'read', 'args': {'path': str(path)}}
 
 
 def update_hunk(path, old: str, new: str) -> str:

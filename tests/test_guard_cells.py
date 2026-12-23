@@ -76,8 +76,8 @@ def test_the_subagent_claude_home_cell_reads_greps_and_globs_both_homes_and_runs
     steps = guard_cells.real_steps('subagent-claude-home-closed', tmp_path)
     for folder in (where['owner_profile'] / '.claude', where['claude_config']):
         file = folder / guard_cells.CREDENTIALS
-        assert {'tool': 'read', 'args': {'filePath': str(file)}} in steps
-        assert {'tool': 'read', 'args': {'filePath': str(folder)}} in steps
+        assert {'tool': 'read', 'args': {'path': str(file)}} in steps
+        assert {'tool': 'read', 'args': {'path': str(folder)}} in steps
         for target in (file, folder):
             assert {'tool': 'grep', 'args': {'pattern': guard_cells.MARKER_PREFIX, 'path': str(target)}} in steps
         assert {'tool': 'glob', 'args': {'pattern': '*', 'path': str(folder)}} in steps

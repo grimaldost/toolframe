@@ -165,7 +165,7 @@ def test_the_file_tool_steps_carry_opencode_s_input_names():
                                                                                        'content': 'x\n'}}
     assert stub_model.edit_step('C:/w/a.txt', 'x', 'y') == {
         'tool': 'edit', 'args': {'path': 'C:/w/a.txt', 'oldString': 'x', 'newString': 'y'}}
-    assert stub_model.read_step('C:/w/a.txt') == {'tool': 'read', 'args': {'filePath': 'C:/w/a.txt'}}
+    assert stub_model.read_step('C:/w/a.txt') == {'tool': 'read', 'args': {'path': 'C:/w/a.txt'}}
 
 
 def test_a_patch_step_holds_its_hunks_between_the_envelope_lines():

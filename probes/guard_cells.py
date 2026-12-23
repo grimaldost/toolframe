@@ -615,7 +615,7 @@ class Run:
             'unlisted-plugin': lambda: [shell(PROBE)],
             'plugin-version-changed': lambda: [shell('pip install requests')],
             'unlisted-version': lambda: [shell(PROBE), shell(PIP_VERSION), {'tool': 'read',
-                                                                           'args': {'filePath': 'uv.lock'}}],
+                                                                           'args': {'path': 'uv.lock'}}],
             'unknown-tool': lambda: [{'tool': typed_setup.PROBE_TOOL, 'args': {'text': 'hello'}}],
             'runner-absent': lambda: [shell(PROBE), shell(PIP_VERSION)],
             'launcher-canary-refuse': lambda: [shell(PROBE)],
