@@ -423,6 +423,20 @@ def test_the_session_s_changes_apply_to_the_rendered_configuration_and_environme
     assert env['X'] == '1' and 'Y' not in env
 
 
+def test_a_session_s_package_copy_and_extra_plugins_are_admitted_by_the_rendered_plugin_policy():
+    # The launcher's policies deny `plugin.use` but for its installed package; a session whose change swaps the
+    # package or adds a plugin must admit them, or opencode loads neither (measured: the swapped bridge never ran and
+    # the extra tool was not offered).
+    deny = {'action': 'plugin.use', 'resource': '*', 'effect': 'deny'}
+    config = {'plugins': [{'package': 'C:/p', 'options': {}}], 'policies': [deny]}
+    spec = {'extra_plugins': ['C:/tool'], 'package_override': 'C:/copy'}
+    found = typed._session_config(config, spec)
+    allowed = [s['resource'] for s in found['policies'] if s['action'] == 'plugin.use' and s['effect'] == 'allow']
+    assert allowed == ['C:/copy', 'C:/tool']
+    assert found['policies'][0] == deny
+    assert config['policies'] == [deny]
+
+
 def test_a_session_with_nothing_to_change_starts_as_the_launcher_does():
     assert not typed.changed({'options': {}, 'env': {}, 'edits': [], 'extra_plugins': [], 'path_first': []})
     assert typed.changed({'options': {}, 'env': {'A': '1'}})

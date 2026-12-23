@@ -342,6 +342,14 @@ def _session_config(config: dict, spec: dict) -> dict:
     if spec.get('package_override'):
         entry['package'] = spec['package_override']
     found['plugins'] = [entry, *spec.get('extra_plugins', [])]
+    # The launcher's policies admit only its installed package: a swapped package and each extra plugin are admitted
+    # too, or opencode loads neither.
+    from toolframe.launcher import render
+
+    added = [spec['package_override']] if spec.get('package_override') else []
+    added += [p['package'] if isinstance(p, dict) else p for p in spec.get('extra_plugins', [])]
+    if added and isinstance(found.get('policies'), list):
+        found['policies'] += [render.statement('plugin.use', render.posix(path), 'allow') for path in added]
     return found
 
 
