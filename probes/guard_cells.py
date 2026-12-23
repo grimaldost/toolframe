@@ -639,10 +639,10 @@ class Context:
 class Run:
     """One cell of one harness, `reps` sessions (two for a cell of two parts)."""
 
-    def __init__(self, harness: str, cell: str, reps: int) -> None:
+    def __init__(self, harness: str, cell: str, reps: int, first_rep: int = 1) -> None:
         if cell not in CELLS or harness not in CELLS[cell].harnesses:
             raise homes.SetupError(f'the guard cell {cell} does not run in {harness}')
-        self.harness, self.cell, self.reps = harness, cell, reps
+        self.harness, self.cell, self.reps, self.first_rep = harness, cell, reps, first_rep
         self.settings = homes.settings()
         self.task = homes.task_of(self.settings.probe_root)
         self.prefix = homes.probe_prefix(self.task)
@@ -1187,6 +1187,12 @@ class Run:
               flush=True)
         return rec.verdict if not problems else 'fail'
 
+    @staticmethod
+    def reps_of(reps: int, first_rep: int) -> list[int]:
+        """The rep numbers a run writes: `reps` of them from `first_rep` (a re-run after a ruling starts past the
+        superseded record)."""
+        return list(range(first_rep, first_rep + reps))
+
     def run(self) -> list[str]:
         binary = self.settings.binary(self.harness)
         self.version, printed = homes.read_version(binary, self.run_dir / 'version', self.harness, keep=True)
@@ -1194,7 +1200,7 @@ class Run:
             raise homes.SetupError(f'{binary} printed {printed!r}, not {record.PINNED[self.harness]}')
         self.adapter.install(self.harness, self.run_dir)
         verdicts = []
-        for rep in range(1, self.reps + 1):
+        for rep in self.reps_of(self.reps, getattr(self, 'first_rep', 1)):
             started = time.time()
             verdicts.append(self.write(self.one(rep)))
             print(f'  {self.cell} rep {rep}: {time.time() - started:.1f} s', flush=True)
@@ -1576,13 +1582,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--harness', choices=record.HARNESSES, required=True)
     parser.add_argument('--cell', choices=list(CELLS), required=True)
     parser.add_argument('--reps', type=int, default=1)
+    parser.add_argument('--first-rep', type=int, default=1, help='the first rep number to write (default 1)')
     args = parser.parse_args(argv)
     if args.harness not in CELLS[args.cell].harnesses:
         print(f'setup error: the guard cell {args.cell} runs in {", ".join(CELLS[args.cell].harnesses)} only',
               file=sys.stderr)
         return 2
     try:
-        verdicts = Run(args.harness, args.cell, args.reps).run()
+        verdicts = Run(args.harness, args.cell, args.reps, args.first_rep).run()
     except homes.SetupError as error:
         print(f'setup error: {error}', file=sys.stderr)
         return 2

@@ -582,7 +582,7 @@ def test_a_setup_error_exits_2(monkeypatch, capsys):
                                                 (['inconclusive'], 1)])
 def test_the_command_line_exits_0_only_when_every_record_holds(monkeypatch, verdicts, code):
     class Fake:
-        def __init__(self, harness, cell, reps):
+        def __init__(self, harness, cell, reps, first_rep=1):
             self.reps = reps
 
         def run(self):
@@ -590,6 +590,24 @@ def test_the_command_line_exits_0_only_when_every_record_holds(monkeypatch, verd
 
     monkeypatch.setattr(guard_cells, 'Run', Fake)
     assert guard_cells.main(['--harness', 'opencode', '--cell', 'canary', '--reps', str(len(verdicts))]) == code
+
+
+def test_a_re_run_numbers_its_records_from_the_first_rep_asked(monkeypatch):
+    # A re-run after a ruling writes `--2` beside the superseded `--1`.
+    made = {}
+    real = guard_cells.Run
+
+    class Fake:
+        def __init__(self, harness, cell, reps, first_rep=1):
+            made.update(reps=reps, first_rep=first_rep)
+
+        def run(self):
+            return ['pass']
+
+    monkeypatch.setattr(guard_cells, 'Run', Fake)
+    assert guard_cells.main(['--harness', 'opencode', '--cell', 'claude-home-shell', '--first-rep', '2']) == 0
+    assert made == {'reps': 1, 'first_rep': 2}
+    assert real.reps_of(1, 2) == [2] and real.reps_of(2, 1) == [1, 2]
 
 
 # ---- judging a session, with its evidence given
