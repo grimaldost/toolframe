@@ -1,9 +1,9 @@
 """A stand-in hook script for the runner's tests.
 
-It reads the payload on stdin and does what its arguments say: record the payload, sleep, mark that it started and wait
-for another's mark, write to stdout and stderr, and exit with a code (or with the code an environment variable it is named holds, when that variable is set). The
-tests copy it into a temporary plugin root's `hooks/` folder under the names they need, so that each entry has its
-own script stem.
+It reads the payload on stdin and does what its arguments say: record the payload and its process id, sleep, mark
+that it started and wait for another's mark, write to stdout and stderr, and exit with a code (or with the code an
+environment variable it is named holds, when that variable is set). The tests copy it into a temporary plugin root's
+`hooks/` folder under the names they need, so that each entry has its own script stem.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ def main() -> int:
     parser.add_argument('--hold-stdout', type=float, default=0.0,
                         help='leave a child that keeps stdout open this many seconds, then writes --hold-marker')
     parser.add_argument('--hold-marker', default=None)
+    parser.add_argument('--hold-pid', default=None, help='write the process id of the --hold-stdout child here')
     parser.add_argument('--deny-path', default=None,
                         help='exit 2 when a path of the payload\'s file operations ends with this text')
     args = parser.parse_args()
@@ -55,6 +56,7 @@ def main() -> int:
             'payload': payload,
             'argv': sys.argv[1:],
             'cwd': os.getcwd(),
+            'pid': os.getpid(),
             'started': started,
             'env': {name: os.environ.get(name) for name in ('CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA',
                                                             'NoDefaultCurrentDirectoryInExePath')},
@@ -80,8 +82,10 @@ def main() -> int:
         code = (f'import time, pathlib; time.sleep({args.hold_stdout!r}); '
                 f'pathlib.Path({args.hold_marker!r}).write_text("held")' if args.hold_marker
                 else f'import time; time.sleep({args.hold_stdout!r})')
-        subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL, stdout=sys.stdout,
-                         stderr=subprocess.DEVNULL)
+        child = subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL, stdout=sys.stdout,
+                                 stderr=subprocess.DEVNULL)
+        if args.hold_pid:
+            pathlib.Path(args.hold_pid).write_text(str(child.pid), encoding='utf-8')
     if args.deny_path and isinstance(payload_of(text), dict):
         profile = payload_of(text).get('tool_profile') or {}
         operations = (profile.get('input') or {}).get('operations') or []

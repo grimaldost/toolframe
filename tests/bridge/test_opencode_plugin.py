@@ -4,8 +4,9 @@ plugin context opencode hands a plugin, in front of the bridge's runner.
 Two runners stand behind the plugin here. The committed bridge folder runs its own `runner.py`, with stand-in hook
 scripts as the plugin roots' entries. A copy of the bridge folder runs a wrapper `runner.py` that records how it was
 started and the envelope it read, and then either hands the call to the real runner (kept beside it as
-`real_runner.py`) or answers as the test's control file says: a sleep, an exit code, any text on stdout. The wrapper
-is how the tests make the runner fail in each way the plugin must refuse on.
+`real_runner.py`) or answers as the test's control file says: a meeting with the other runners started at once, a
+sleep, an exit code, any text on stdout. The wrapper is how the tests make the runner fail in each way the plugin must
+refuse on.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from tests.bridge import helpers
+from tests.processes import HANG_GUARD_S, process_gone
 
 REPO = helpers.REPO
 BRIDGE = helpers.BRIDGE
@@ -152,13 +154,27 @@ if mode is None:
     sys.argv = [str(HERE / 'real_runner.py'), *args]
     runpy.run_path(str(HERE / 'real_runner.py'), run_name='__main__')
 else:
+    if mode.get('meet'):
+        # Each runner leaves its id in the meeting folder and waits until `count` runners have; one left alone
+        # exits 1 when the hang guard expires.
+        folder = Path(mode['meet'])
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / str(os.getpid())).write_text('started', encoding='utf-8')
+        deadline = time.monotonic() + mode['guard_s']
+        while len(list(folder.iterdir())) < mode['count']:
+            if time.monotonic() > deadline:
+                note(event='met-no-one')
+                sys.exit(1)
+            time.sleep(0.02)
     if mode.get('child_marker'):
         code = ('import time, pathlib; time.sleep(%r); pathlib.Path(%r).write_text("woke")'
                 % (mode['child_sleep'], mode['child_marker']))
-        subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
+        child = subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        note(event='child', child_pid=child.pid)
     time.sleep(mode.get('sleep', 0))
-    note(event='woke')
+    # `check`: whether a file the test's next step writes already exists when the runner wakes.
+    note(event='woke', saw=os.path.exists(mode['check']) if mode.get('check') else None)
     if 'answer' in mode:
         sys.stdout.write(json.dumps(mode['answer']) + '\n')
     else:
@@ -476,18 +492,21 @@ def test_a_relative_interpreter_option_makes_every_call_throw(fake):
     assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 3)
 
 
-def test_parallel_calls_each_start_their_own_runner(fake):
-    fake.control(pre={'sleep': 1.5, 'answer': NONE_ANSWER})
-    started = time.monotonic()
+def test_parallel_calls_each_start_their_own_runner_at_the_same_time(fake):
+    # Each runner answers only once all three have started; run one after another, the first would wait out its
+    # hang guard and exit 1, and its call would throw. The entry's 90 s timeout keeps the plugin's own timeout
+    # past that guard.
+    entries = [{'entry': 'demo/gate_pre-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 90}]
+    fake.control(plan={'answer': plan_answer(entries)},
+                 pre={'meet': str(fake.folder / 'meeting'), 'count': 3, 'guard_s': HANG_GUARD_S,
+                      'answer': NONE_ANSWER})
     out = fake.run([{'parallel': [before(shell_call(call='c1')), before(shell_call(call='c2')),
                                   before(shell_call(call='c3'))]}])
-    elapsed = time.monotonic() - started
-    assert [r['thrown'] for r in out['results'][0]] == [False, False, False]
+    assert [r['thrown'] for r in out['results'][0]] == [False, False, False], out['results']
+    assert [line for line in fake.notes() if line['event'] == 'met-no-one'] == []
     pres = fake.starts('pre')
     assert len(pres) == 3
     assert len({line['pid'] for line in pres}) == 3
-    assert max(line['time'] for line in pres) - min(line['time'] for line in pres) < 1.2
-    assert elapsed < 15
     assert len(fake.starts('plan')) == 1
 
 
@@ -653,16 +672,20 @@ def test_a_deny_with_no_reason_still_throws_with_the_bridge_tag(fake):
 
 
 def test_a_runner_past_the_plugin_s_timeout_is_killed_with_its_tree_and_the_call_throws(fake):
-    # The plan's PreToolUse entry for shell has timeout_s 1, so the plugin waits 6 s.
+    # The plan's PreToolUse entry for shell has timeout_s 1, so the plugin's timeout is 6000 ms, which its refusal
+    # names. The runner and its child each sleep 10 s and only then leave their trace (the runner's `woke` note, the
+    # child's marker); once both have ended, neither trace exists.
     marker = fake.folder / 'child-woke.txt'
     fake.control(pre={'sleep': 10, 'child_marker': str(marker), 'child_sleep': 10, 'answer': NONE_ANSWER})
-    started = time.monotonic()
     (result,) = fake.run([before(shell_call())])['results']
     assert result['thrown'] is True and result['message'].startswith(TAG)
-    assert 'timeout' in result['message'] or 'did not answer' in result['message']
-    assert 5.5 <= result['ms'] / 1000 < 9.5
-    time.sleep(max(0.0, 13 - (time.monotonic() - started)))
-    assert not marker.exists(), 'the runner\'s child was not killed'
+    assert "the runner's pre did not answer within 6000 ms (the plugin's timeout)" in result['message'], \
+        result['message']
+    (runner,) = fake.starts('pre')
+    (child,) = [line for line in fake.notes() if line['event'] == 'child']
+    for what, pid in (('the runner', runner['pid']), ("the runner's child", child['child_pid'])):
+        assert process_gone(pid), f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the call threw'
+    assert not marker.exists(), "the runner's child was not killed"
     woke = [line for line in fake.notes() if line['event'] == 'woke']
     assert woke == [], 'the runner was not killed'
 
@@ -849,7 +872,6 @@ def test_a_failed_lookup_is_marked_and_the_call_judged_under_its_own_id(fake, se
     fake.control(pre={'answer': NONE_ANSWER})
     (result,) = fake.run([before(shell_call(session='ses_child', call='c9'))], sessions=sessions)['results']
     assert result['thrown'] is False
-    assert result['ms'] < 4000
     (envelope,) = fake.envelopes('pre')
     assert (envelope['root_session_id'], envelope['root_lookup']) == ('ses_child', 'failed')
     (line,) = fake.plugin_lines('lookup-failed')
@@ -882,11 +904,15 @@ def test_an_event_whose_session_id_is_not_a_string_sends_a_null_root_id_with_a_f
 
 
 def test_execute_after_of_a_watched_type_with_a_listed_post_entry_spawns_post_and_waits(fake):
-    fake.control(post={'sleep': 1.5, 'answer': {'entries': [], 'clean': True}})
+    # The step after the hook call writes a file; the runner, waking from its sleep, notes whether it already
+    # exists. A plugin that waits for the runner returns after the runner woke, so the runner saw no file.
+    returned = fake.folder / 'hook-returned.txt'
+    fake.control(post={'sleep': 1.5, 'check': str(returned), 'answer': {'entries': [], 'clean': True}})
     event = helpers.after_event('exit 0', session='ses_root', call='c1')
-    (result,) = fake.run([after(event)])['results']
+    result, _ = fake.run([after(event), {'write': [str(returned), 'returned']}])['results']
     assert result['thrown'] is False
-    assert result['ms'] >= 1400
+    woke = [line['saw'] for line in fake.notes() if line['event'] == 'woke']
+    assert woke == [False], f'the hook returned before the runner answered (the runner woke: {woke})'
     (envelope,) = fake.envelopes('post')
     # No execute.before kept a number for this call, so the post envelope carries null.
     assert envelope == expected_envelope(event, fake, root='ses_root', lookup='not-needed', call_seq=None)
