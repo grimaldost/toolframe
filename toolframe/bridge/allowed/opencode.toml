@@ -1,6 +1,7 @@
 # The hook entries the opencode adapter may run. Each `[[row]]` names one entry of a plugin's hooks file, the plugin
 # version and hooks digest the parity test admitted, the entry's event, matcher, command and arguments as the hooks
-# file writes them, the types it covers, and its parity record's file name under `parity/`. Rows are written only
+# file writes them, the types it covers, its parity record's file name under `parity/`, its parity classes, its named
+# acceptance check when it has one, and whether its failure leaves the session's prompt mark. Rows are written only
 # from passing parity records; `python -m toolframe.bridge.allowed --check` holds them to those records.
 schema = 1
 harness = "opencode"
@@ -8,59 +9,69 @@ harness = "opencode"
 [[row]]
 entry = "engineering-discipline/uv_enforce-pre"
 plugin = "engineering-discipline"
-plugin_version = "0.6.3"
-hooks_digest = "8739cc4f297562004c9d781eec2e1245f6033a125529f474a75d4f4b3fcb741a"
+plugin_version = "0.6.5"
+hooks_digest = "b9c1e6f0cb37194c22d23242500a82942ebc8f0baae89368e979e24a2ab24d10"
 event = "PreToolUse"
 matcher = "Bash|PowerShell"
 command = "uv"
 args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/uv_enforce.py"]
 types = ["shell"]
 parity_record = "engineering-discipline--uv_enforce-pre.json"
+parity_classes = ["decision"]
+marks_session = false
 
 [[row]]
 entry = "session-workflow/series_guard-pre"
 plugin = "session-workflow"
-plugin_version = "0.32.0"
-hooks_digest = "4da20c18b8d2d7c0991a2f28063ad90c8b7e971c821270ceefe0ac297dc2a9cf"
+plugin_version = "0.32.1"
+hooks_digest = "04abb795e2ca2ce52ee81d929358cfac3e3d3278ae6bd0cb0e3985097514138b"
 event = "PreToolUse"
 matcher = "Bash|PowerShell"
 command = "uv"
 args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/series_guard.py", "--pre-tool-use"]
 types = ["shell"]
 parity_record = "session-workflow--series_guard-pre.json"
+parity_classes = ["decision"]
+marks_session = false
+
+[[row]]
+entry = "session-workflow/owner_acts_gate-pre"
+plugin = "session-workflow"
+plugin_version = "0.32.1"
+hooks_digest = "04abb795e2ca2ce52ee81d929358cfac3e3d3278ae6bd0cb0e3985097514138b"
+event = "PreToolUse"
+matcher = "Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit"
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/owner_acts_gate.py", "--pre-tool-use"]
+types = ["shell", "file.modify"]
+parity_record = "session-workflow--owner_acts_gate-pre.json"
+parity_classes = ["decision"]
+marks_session = false
 
 [[row]]
 entry = "session-workflow/series_guard-post"
 plugin = "session-workflow"
-plugin_version = "0.32.0"
-hooks_digest = "4da20c18b8d2d7c0991a2f28063ad90c8b7e971c821270ceefe0ac297dc2a9cf"
+plugin_version = "0.32.1"
+hooks_digest = "04abb795e2ca2ce52ee81d929358cfac3e3d3278ae6bd0cb0e3985097514138b"
 event = "PostToolUse"
 matcher = "Bash|PowerShell"
 command = "uv"
 args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/series_guard.py", "--post-tool-use"]
 types = ["shell"]
 parity_record = "session-workflow--series_guard-post.json"
-
-[[row]]
-entry = "session-workflow/owner_acts_gate-pre"
-plugin = "session-workflow"
-plugin_version = "0.32.0"
-hooks_digest = "4da20c18b8d2d7c0991a2f28063ad90c8b7e971c821270ceefe0ac297dc2a9cf"
-event = "PreToolUse"
-matcher = "Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit"
-command = "uv"
-args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/owner_acts_gate.py", "--pre-tool-use"]
-types = ["shell"]
-parity_record = "session-workflow--owner_acts_gate-pre.json"
+parity_classes = ["state"]
+marks_session = false
 
 [[row]]
 entry = "session-workflow/owner_acts_gate-prompt"
 plugin = "session-workflow"
-plugin_version = "0.32.0"
-hooks_digest = "4da20c18b8d2d7c0991a2f28063ad90c8b7e971c821270ceefe0ac297dc2a9cf"
+plugin_version = "0.32.1"
+hooks_digest = "04abb795e2ca2ce52ee81d929358cfac3e3d3278ae6bd0cb0e3985097514138b"
 event = "UserPromptSubmit"
 matcher = ""
 command = "uv"
 args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/owner_acts_gate.py", "--prompt-submit"]
 types = []
 parity_record = "session-workflow--owner_acts_gate-prompt.json"
+parity_classes = ["state"]
+marks_session = true

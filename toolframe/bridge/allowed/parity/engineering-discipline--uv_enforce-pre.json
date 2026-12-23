@@ -1,22 +1,29 @@
 {
-  "craft_collection_sha": "efb3615fabf03f10a65cabcbfaab35213c2787f7",
+  "craft_collection_sha": "81d1c7ac72ac22485368bee06990ae122d6edfdd",
   "plugin": "engineering-discipline",
-  "plugin_version": "0.6.3",
-  "hooks_digest": "8739cc4f297562004c9d781eec2e1245f6033a125529f474a75d4f4b3fcb741a",
+  "plugin_version": "0.6.5",
+  "hooks_digest": "b9c1e6f0cb37194c22d23242500a82942ebc8f0baae89368e979e24a2ab24d10",
   "opencode_version": "2.2.5",
   "table_row": "2.2.5",
-  "adapter_digest": "9b8e0d074c270ec336a237f26e3a94177029c634a8991b2ac4a1bda136363389",
+  "adapter_digest": "881fb9583837c477e0facc1b99ffdc3c10ec3f48b86e511e22cfc607d8c3cbab",
   "counts": {
-    "calls": 2218,
-    "equal": 2218,
+    "calls": 2288,
+    "equal": 2288,
     "listed": 0,
     "skip_file_tool": 0,
     "skip_unreadable": 0,
     "skip_no_session": 0,
     "skip_background": 0,
-    "skip_foreign_tool": 0
+    "skip_foreign_tool": 0,
+    "skip_notebook": 0,
+    "skip_clear": 0,
+    "skip_unreadable_path": 0
   },
   "listed_rows": [],
-  "elapsed_s": 1813.5,
+  "elapsed_s": 850.2,
+  "parity_classes": [
+    "decision"
+  ],
+  "run_id": "20261223T074636Z-267147e9",
   "verdict": "pass"
 }
