@@ -1,7 +1,7 @@
 """A stand-in hook script for the runner's tests.
 
-It reads the payload on stdin and does what its arguments say: record the payload, sleep, write to stdout and stderr,
-and exit with a code (or with the code an environment variable it is named holds, when that variable is set). The
+It reads the payload on stdin and does what its arguments say: record the payload, sleep, mark that it started and wait
+for another's mark, write to stdout and stderr, and exit with a code (or with the code an environment variable it is named holds, when that variable is set). The
 tests copy it into a temporary plugin root's `hooks/` folder under the names they need, so that each entry has its
 own script stem.
 """
@@ -11,9 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import time
+
+WAIT_GUARD_S = 60.0  # a hang guard only: no test's verdict depends on how long a wait took
 
 
 def payload_of(text: str) -> object:
@@ -27,6 +30,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--sleep', type=float, default=0.0)
     parser.add_argument('--exit', type=int, default=0)
+    parser.add_argument('--mark', default=None, help='write this file before --wait-for')
+    parser.add_argument('--wait-for', default=None,
+                        help=f'wait until this file exists; exit 1 after {WAIT_GUARD_S:g} s without it')
     parser.add_argument('--stdout', default='')
     parser.add_argument('--stderr', default='')
     parser.add_argument('--record', default=None)
@@ -57,6 +63,15 @@ def main() -> int:
             handle.write(json.dumps(line) + '\n')
     if args.sleep:
         time.sleep(args.sleep)
+    if args.mark:
+        pathlib.Path(args.mark).write_text('started', encoding='utf-8')
+    if args.wait_for:
+        deadline = time.monotonic() + WAIT_GUARD_S
+        while not os.path.exists(args.wait_for):
+            if time.monotonic() > deadline:
+                sys.stderr.write(f'stand-in never saw {args.wait_for}')
+                return 1
+            time.sleep(0.02)
     sys.stdout.write(args.stdout)
     sys.stderr.write(args.stderr)
     sys.stdout.flush()

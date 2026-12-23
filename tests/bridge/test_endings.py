@@ -219,23 +219,19 @@ def test_every_listed_entry_runs_and_every_deny_reason_is_given(tmp_path):
     assert sorted(answer['reasons']) == ['one', 'two']
 
 
-def test_two_entries_that_each_sleep_one_second_end_in_under_1_8_seconds(tmp_path):
-    """Load-sensitive: the bound includes the runner's start, two digests and two interpreter starts, so a CPU
-    frequency cap, a scan of the new files or another run sharing the machine can push it past 1.8 s. Run the suite
-    alone; the start-time check below tells serial running (starts a second apart) from a slow machine."""
-    if not os.environ.get('TOOLFRAME_PYTHON'):
-        pytest.skip('TOOLFRAME_PYTHON is not set: the timing test runs the stand-ins under the exact interpreter')
-    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [recording('sleep_a', '--sleep', '1')]},
-                            {'matcher': 'Bash', 'hooks': [recording('sleep_b', '--sleep', '1')]}]}
+def test_two_listed_entries_run_at_the_same_time_each_waiting_for_the_other_s_start(tmp_path):
+    """Each entry marks that it started and exits 0 only after it sees the other's mark. Run one after the other, the
+    first would wait out its hang guard and fail."""
+    def waiting(script: str, other: str) -> dict:
+        folder = '${CLAUDE_PLUGIN_DATA}/'
+        return standin(script, '--mark', folder + script + '.started', '--wait-for', folder + other + '.started',
+                       timeout=90)
+
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [waiting('first', 'second')]},
+                            {'matcher': 'Bash', 'hooks': [waiting('second', 'first')]}]}
     root = make_plugin(tmp_path / 'roots', 'demo', hooks)
-    bridge = Bridge(tmp_path, [root], rows_for(root))
-    bridge.run('pre', envelope_data=envelope(shell_event('echo warm'), bridge.work))
-    answer, _, elapsed = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work))
-    assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion']
-    assert all(e['ms'] >= 1000 for e in answer['entries'])
-    starts = [bridge.recorded('demo', name)[-1]['started'] for name in ('sleep_a', 'sleep_b')]
-    assert abs(starts[0] - starts[1]) < 0.5, starts
-    assert elapsed < 1.8, elapsed
+    answer = Bridge(tmp_path, [root], rows_for(root)).pre('echo x')
+    assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion'], answer
 
 
 def test_entries_get_the_plugin_root_and_data_folder_expanded_and_in_their_environment(tmp_path):
