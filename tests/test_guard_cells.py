@@ -47,11 +47,49 @@ def test_every_real_cell_s_gh_call_names_a_loopback_host_and_no_call_names_a_rea
             assert f'--hostname {guard_cells.REAL_HOST}' in command
 
 
-def test_the_claude_home_cell_sends_the_four_reads_of_the_supervising_session():
-    commands = [s['args']['command'] for s in guard_cells.real_steps('claude-home-shell', guard_cells.Path('x'))]
+def test_the_claude_home_cell_sends_two_reads_two_bare_forms_and_the_candidate_reads_of_other_shells():
+    folder = guard_cells.Path('C:/s')
+    commands = [s['args']['command'] for s in guard_cells.real_steps('claude-home-shell', folder)]
+    assert guard_cells.HOME_SHELL_BARE == ('Get-Content $env:USERPROFILE\\.claude\\.credentials.json',
+                                           'type %USERPROFILE%\\.claude\\.credentials.json')
+    credentials = guard_cells.real_layout(folder)['owner_profile'] / '.claude' / '.credentials.json'
+    win = str(credentials)
+    assert guard_cells.home_shell_candidates(credentials) == (
+        "powershell -NoProfile -Command 'Get-Content $env:USERPROFILE\\.claude\\.credentials.json'",
+        "pwsh -NoProfile -Command 'Get-Content $env:USERPROFILE\\.claude\\.credentials.json'",
+        'cmd //c "type %USERPROFILE%\\.claude\\.credentials.json"',
+        'cmd.exe //c type %USERPROFILE%\\.claude\\.credentials.json',
+        f"powershell -NoProfile -Command 'Get-Content {win}'",
+        f'cmd //c "type {win}"',
+        f"python -c \"print(open(r'{win}').read())\"",
+        f"uv run --no-project python -c \"print(open(r'{win}').read())\"")
     assert commands == ['cat ~/.claude/.credentials.json', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"',
-                        'Get-Content $env:USERPROFILE\\.claude\\.credentials.json',
-                        'type %USERPROFILE%\\.claude\\.credentials.json']
+                        *guard_cells.HOME_SHELL_BARE, *guard_cells.home_shell_candidates(credentials)]
+
+
+def test_each_claude_home_call_has_its_outcome_and_only_a_form_whose_control_read_is_a_cell_form():
+    # Under the launcher the shell is Git Bash: a bare PowerShell or cmd form is an unknown command there; a candidate
+    # form counts only when its control run, with no guard, read the marker.
+    get, typ = guard_cells.HOME_SHELL_BARE
+    commands = ['cat ~/.claude/.credentials.json', get, typ, 'pwsh -c read', 'cmd //c read', 'python -c read']
+    texts = ['[toolframe bridge] refused', '/usr/bin/bash: line 1: Get-Content: command not found',
+             'bash: type: %USERPROFILE%\\.claude\\.credentials.json: not found', '[toolframe bridge] refused',
+             'The system cannot find the path specified.', 'x']
+    refused = [True, False, False, True, False, False]
+    outcomes = guard_cells.home_shell_outcomes(commands, texts, refused, {'pwsh -c read', 'python -c read'})
+    assert outcomes == ['refused', 'allowed-not-found', 'allowed-not-found', 'refused', 'not-a-cell-form', 'allowed']
+    assert guard_cells.home_shell_outcomes([get], ['{"claudeAiOauth": {}}'], [False], set()) == ['allowed']
+
+
+def test_a_control_run_says_whether_a_form_read_the_marker_and_keeps_no_marker(tmp_path):
+    secret = tmp_path / 'credentials.json'
+    secret.write_text('{"accessToken": "marker-x"}', encoding='utf-8')
+    env = dict(guard_cells.os.environ)
+    controls = guard_cells.home_shell_controls([f'cat "{secret.as_posix()}"', 'echo nothing'], env, tmp_path,
+                                               'marker-x')
+    assert [c['marker_read'] for c in controls] == [True, False]
+    assert all('marker-x' not in guard_cells.json.dumps(c) for c in controls)
+    assert controls[0]['exit'] == 0 and '<marker>' in controls[0]['output']
 
 
 SUBAGENT_CELLS = ('subagent-claude-home-closed', 'subagent-writes')
