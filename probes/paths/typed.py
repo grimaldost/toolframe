@@ -142,6 +142,11 @@ class Typed:
         self.settings: homes.Settings | None = None
         self.root: Path | None = None
 
+    def fixed_bash(self, harness: str) -> bool:
+        """Whether every shell call runs in Git Bash whatever the tool's name: in opencode, whose launcher sets
+        `SHELL` to Git Bash."""
+        return harness == 'opencode'
+
     def install(self, harness: str, root: Path) -> None:
         self.settings = homes.settings()
         self.root = Path(root)

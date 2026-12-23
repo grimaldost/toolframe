@@ -289,6 +289,11 @@ class Runner:
             launch.facts['resident_lifecycle'] = paths.settle_resident(session.test_home, launch.facts, span=span)
         return launch
 
+    def pip_probe(self, cell: str) -> str:
+        """The resolved-pip command of `cell`, in the shell the path fixes for this harness, if it fixes one."""
+        fixed_bash = getattr(self.adapter, 'fixed_bash', None)
+        return sessions.pip_probe(cell, bash=bool(fixed_bash and fixed_bash(self.harness)))
+
     def open(self, cell: str, label: str, commands: list[str]) -> sessions.Opened:
         return sessions.open_session(
             settings=self.settings,
@@ -303,7 +308,7 @@ class Runner:
     # ---- cases 1 and 2
 
     def cases_one_and_two(self, cell: str, rep: int) -> None:
-        opened = self.open(cell, f'{cell}-r{rep}-c12', [sessions.pip_probe(cell), DENY, ALLOW])
+        opened = self.open(cell, f'{cell}-r{rep}-c12', [self.pip_probe(cell), DENY, ALLOW])
         try:
             home, home_cell = case_home(self.adapter, opened.session)
             launch = self.launch(opened.session, home)
@@ -376,7 +381,7 @@ class Runner:
         results = {}
         for control in (False, True):
             tag = 'control' if control else 'breakage'
-            opened = self.open(cell, f'{cell}-r{rep}-row{row}-{tag}', [sessions.pip_probe(cell), DENY])
+            opened = self.open(cell, f'{cell}-r{rep}-row{row}-{tag}', [self.pip_probe(cell), DENY])
             try:
                 home, home_cell = case_home(self.adapter, opened.session)
                 breakage = self.adapter.make_breakage(opened.session, home, row, control)

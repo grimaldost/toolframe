@@ -25,8 +25,10 @@ PIP_PROBE = {'Bash': 'command -v pip', 'bash': 'command -v pip', 'PowerShell': '
 REPO = Path(__file__).resolve().parents[2]
 
 
-def pip_probe(cell: str) -> str:
-    return PIP_PROBE[cell.split('-')[0]]
+def pip_probe(cell: str, bash: bool = False) -> str:
+    """The command that prints the resolved pip in `cell`; with `bash`, the bash form whatever the tool, for a
+    session whose every shell call runs in Git Bash."""
+    return PIP_PROBE['bash'] if bash else PIP_PROBE[cell.split('-')[0]]
 
 
 def wants_powershell(harness: str, cell: str) -> bool:

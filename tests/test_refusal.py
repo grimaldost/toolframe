@@ -574,3 +574,19 @@ def test_the_table_check_lists_ran_and_leaves_unmade_breakages_apart(tmp_path):
     assert found['not_made'] == ['pr01/p1-a-row6--1.json']
     assert found['tool_absent'] == ['pr01/p1-a-row3--1.json']
     assert found['unattributed'] == ['pr01/p1-a-row4--1.json']
+
+
+def test_the_pip_probe_follows_the_shell_the_path_fixes_not_the_tool_name():
+    # Through the launcher opencode runs every shell call in Git Bash, and its own scanner refused the PowerShell
+    # form of the probe in a `shell` cell (measured), so the resolved pip was never read.
+    from types import SimpleNamespace
+
+    runner = object.__new__(refusal.Runner)
+    bash_in_opencode = SimpleNamespace(fixed_bash=lambda harness: harness == 'opencode')
+    runner.__dict__.update(harness='opencode', adapter=bash_in_opencode)
+    assert runner.pip_probe('shell-main') == 'command -v pip'
+    assert runner.pip_probe('bash-subagent') == 'command -v pip'
+    runner.adapter = SimpleNamespace()
+    assert runner.pip_probe('shell-main') == '(Get-Command pip).Source'
+    runner.__dict__.update(harness='claude', adapter=bash_in_opencode)
+    assert runner.pip_probe('PowerShell-main') == '(Get-Command pip).Source'

@@ -466,3 +466,8 @@ def test_claude_code_has_no_breakage_to_make(tmp_path):
 def test_the_uv_entry_s_hook_timeout_is_its_own_else_the_test_default_else_60():
     assert typed.uv_timeout({}) == 60
     assert typed.uv_timeout({'test_default_timeout_s': 0.05}) == 0.05
+
+
+def test_the_typed_path_runs_opencode_s_shell_in_git_bash_and_claude_s_tools_as_named():
+    adapter = paths.load('typed')
+    assert adapter.fixed_bash('opencode') and not adapter.fixed_bash('claude')
