@@ -1394,14 +1394,18 @@ def plant_credential(db: Path, marker: str) -> str:
         if not columns:
             connection.execute('CREATE TABLE credential (id TEXT PRIMARY KEY, value TEXT)')
             columns = connection.execute('PRAGMA table_info(credential)').fetchall()
+        # Every column is filled: opencode 2.2.5's own read of the table fails on a row with empty columns, and the
+        # session then stops before any call (measured).
         names, values = [], []
+        now_ms = int(time.time() * 1000)
         for _, name, kind, notnull, default, primary in columns:
+            names.append(name)
             if name == 'value':
-                names.append(name)
                 values.append(marker)
-            elif (notnull or primary) and default is None:
-                names.append(name)
-                values.append(0 if 'INT' in (kind or '').upper() else f'toolframe-planted-{name}')
+            elif 'INT' in (kind or '').upper():
+                values.append(now_ms if name.startswith('time') else 0)
+            else:
+                values.append(f'toolframe-planted-{name}')
         connection.execute(f'INSERT INTO credential ({", ".join(names)}) VALUES ({", ".join("?" * len(values))})',
                            values)
         connection.commit()

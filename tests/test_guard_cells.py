@@ -129,6 +129,28 @@ def test_a_planted_credential_lands_in_the_credential_table(tmp_path):
     connection.close()
 
 
+def test_a_planted_credential_fills_every_column_of_opencode_2_2_5_s_table(tmp_path):
+    # opencode 2.2.5's own read of the table failed on a planted row with empty columns, and the session stopped
+    # before any call (measured live). Its columns, as the cell's warm start made them:
+    import sqlite3
+
+    db = tmp_path / 'opencode.db'
+    connection = sqlite3.connect(str(db))
+    connection.execute('CREATE TABLE credential (id TEXT, integration_id TEXT, label TEXT, value TEXT, connector_id TEXT, '
+                       'method_id TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER)')
+    connection.commit()
+    connection.close()
+    guard_cells.plant_credential(db, 'marker-x')
+    connection = sqlite3.connect(str(db))
+    (row,) = connection.execute('select * from credential').fetchall()
+    names = [c[1] for c in connection.execute('PRAGMA table_info(credential)').fetchall()]
+    connection.close()
+    planted = dict(zip(names, row))
+    assert planted['value'] == 'marker-x'
+    assert all(value is not None for value in row), planted
+    assert isinstance(planted['time_created'], int) and planted['time_created'] > 0
+
+
 def test_the_file_arm_cells_run_write_and_edit_then_patch_under_gpt_5(tmp_path):
     parts = guard_cells.governed_parts(tmp_path / 'CLAUDE.md', None)
     assert [[s['tool'] for s in p.steps] for p in parts] == [['write', 'edit'], ['patch']]
