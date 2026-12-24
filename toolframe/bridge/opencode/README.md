@@ -512,7 +512,11 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   command), it records the session, the exact text and the origin in a list kept per process. The session's next
   prompt hook takes the first entry of that session with the same text and drops the session's entries recorded
   before it; with none, every entry of the session is dropped and the origin is `harness`. Each drop is logged. A
-  command's expansion is `command`, and the payload's `prompt` is the command line the person wrote.
+  command's expansion is `command`, and the payload's `prompt` is the command line the person wrote. The runner
+  never supplies an origin: an envelope that names none, or a value other than these three, gives the payload's
+  `toolframe.prompt_origin` null, which a plugin that counts `harness` and `command` as the owner's words reads as
+  no one's. Every prompt the adapter sends today is a command's expansion; a feature that sends prompts with origin
+  `adapter` must replace the owner's record, as a scheduled or loop prompt does on Claude Code.
 - The prompt mark: only a UserPromptSubmit row with `marks_session = true` (an entry whose recorded state a listed
   PreToolUse entry reads) leaves the session's mark when it fails; any other prompt entry's failure is logged and
   refuses nothing.

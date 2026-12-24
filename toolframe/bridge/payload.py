@@ -59,8 +59,9 @@ Every payload carries the extension object `toolframe`. Its fields and their sou
   PostToolBatch).
 - prompt_origin: for a prompt, `harness` when opencode's prompt hook delivered a prompt the adapter did not send,
   `command` for the adapter's own expansion of a command the person ran, `adapter` for any other prompt the adapter
-  sent, as the plugin read it from its own list of the prompts it sent (the envelope's `prompt_origin`, `harness`
-  when the envelope names none); null for any other payload.
+  sent, as the plugin read it from its own list of the prompts it sent (the envelope's `prompt_origin`); null when
+  the envelope names none or names another value, since a plugin may count `harness` and `command` as the owner's
+  words and the runner never supplies either; null for any other payload.
 - start_folder: for a session start, the folder the session started in, `location.directory` from the plugin's
   `ctx.session.get` of the session (the envelope's `start_folder`); null for any other payload.
 - session_start_detail: for a session start, `new` (a session with no history), `continued` (a session with history
@@ -138,9 +139,10 @@ def _text_or_none(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def prompt_origin(envelope: dict) -> str:
+def prompt_origin(envelope: dict) -> str | None:
+    """The envelope's origin when it is one of `ORIGINS`; None when it is missing or anything else, never a guess."""
     origin = envelope.get('prompt_origin')
-    return origin if origin in ORIGINS else 'harness'
+    return origin if isinstance(origin, str) and origin in ORIGINS else None
 
 
 def extension(envelope: dict, *, shell: str | None, adapter: str | None, event_name: str = 'PreToolUse') -> dict:

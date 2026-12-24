@@ -201,11 +201,15 @@ def test_a_prompt_entry_s_plain_stdout_and_json_context_are_contexts(bridge):
     assert {e['entry']: e['context'] for e in answer['entries']} == {'events/prompter-prompt': 'plain prompt context'}
 
 
-def test_a_prompt_s_origin_defaults_to_harness_and_follows_the_envelope(bridge):
+def test_a_prompt_s_origin_is_null_when_the_envelope_names_none_and_follows_the_envelope(bridge):
     bridge.run('prompt', envelope_data=envelope(prompt_event('"typed"'), bridge.work))
     got = payload_of(bridge, 'prompter')
     assert got['prompt'] == 'typed'
-    assert got['toolframe']['prompt_origin'] == 'harness'
+    assert got['toolframe']['prompt_origin'] is None
+    data = envelope(prompt_event('typed in the session'), bridge.work)
+    data['prompt_origin'] = 'harness'
+    bridge.run('prompt', envelope_data=data)
+    assert payload_of(bridge, 'prompter')['toolframe']['prompt_origin'] == 'harness'
     data = envelope(prompt_event('sent by the adapter'), bridge.work)
     data['prompt_origin'] = 'adapter'
     bridge.run('prompt', envelope_data=data)
