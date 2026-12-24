@@ -231,3 +231,15 @@ def test_a_failed_end_to_end_record_cites_its_cause(records_root):
     data['evidence_paths'] = {**data['evidence_paths'], 'harness_stdout': cited}
     data['cause'] = f'opencode exited 1: {cited}'
     assert errors(records_root, data) == []
+
+
+@pytest.mark.parametrize('build', [lambda root: guard_record(root, **LIVE), e2e])
+def test_a_record_naming_a_loopback_gh_host_validates(records_root, build):
+    assert errors(records_root, {**build(records_root), 'gh_host': '127.0.0.1'}) == []
+
+
+@pytest.mark.parametrize('host', ['github.com', '', 7])
+@pytest.mark.parametrize('build', [lambda root: guard_record(root, **LIVE), e2e])
+def test_a_record_naming_a_gh_host_off_loopback_is_refused(records_root, build, host):
+    found = errors(records_root, {**build(records_root), 'gh_host': host})
+    assert any(e.startswith('gh_host:') for e in found), found

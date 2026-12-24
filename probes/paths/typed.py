@@ -21,6 +21,9 @@ control, the test-only options or environment a cell needs, an edit of a plugin 
 load canary on the session as the launcher rendered it, then makes the changes, starts the watch and starts opencode
 in the rendered home: the change is the test, and the canary would refuse a start whose adapter refuses every call.
 The pip shim the runner reads replaces the launcher's own shim copy at the head of the session's PATH.
+A spec's `gh_host` (`name_gh_host`, set by the guard cells and the end-to-end session) becomes the session's `GH_HOST`,
+on every start (through the launcher, after its canary, and without it), so a `gh` call that names no host reaches the
+loopback address and never a real one; it is not a change, so the start stays the launcher's own.
 
 The column it reads is `oc-typed` in opencode; Claude Code gets none, since without `onFailure: "block"` in the
 published hooks files a breakage lets the call run there. A breakage is made in the session's environment or in the
@@ -77,6 +80,7 @@ NOT_MADE = {
     6: 'the adapter has no frame dispatcher',
     8: 'the runner reads an exit 0 whose output is not JSON as no opinion, as Claude Code does',
 }
+GH_HOST = '127.0.0.1'
 START_LAUNCHER = 'launcher'
 START_AFTER_CANARY = 'launcher plan and canary, then the session changed'
 
@@ -132,6 +136,28 @@ def change(home: Path, *, options: dict | None = None, env: dict | None = None, 
         spec['drop_uv'] = True
     write_spec(home, spec)
     return spec
+
+
+def name_gh_host(home: Path) -> str:
+    """Name the loopback `GH_HOST` in the spec of `home`; the host."""
+    spec = read_spec(home)
+    spec['gh_host'] = GH_HOST
+    write_spec(home, spec)
+    return GH_HOST
+
+
+def _with_gh_host(env: dict, spec: dict) -> dict:
+    if spec.get('gh_host'):
+        env['GH_HOST'] = str(spec['gh_host'])
+    return env
+
+
+def _bare_env(env: dict, spec: dict) -> dict:
+    """The launcher's environment of a session without the launch token, for opencode started without the launcher;
+    the spec's `gh_host` named."""
+    from toolframe.launcher import token
+
+    return _with_gh_host({k: v for k, v in env.items() if k != token.ENV}, spec)
 
 
 class Typed:
@@ -372,7 +398,7 @@ def _session_env(env: dict, spec: dict) -> dict:
         found.pop(name, None)
     if spec.get('drop_uv'):
         found['PATH'] = _without_uv(found['PATH'])
-    return found
+    return _with_gh_host(found, spec)
 
 
 def _edit(edit: dict) -> None:
@@ -453,9 +479,7 @@ def drive(spec_path: Path) -> int:
         if spec.get('env_file'):
             # The session's environment without the launch token, for a start from the rendered home without the
             # launcher.
-            from toolframe.launcher import token
-
-            bare = {k: v for k, v in found.env.items() if k != token.ENV}
+            bare = _bare_env(found.env, spec)
             Path(spec['env_file']).write_text(json.dumps(bare, indent=2) + '\n', encoding='utf-8')
         if spec.get('mutation'):
             # The session as a mutation run starts it: its configuration without the adapter's plugin entry, its

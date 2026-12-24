@@ -120,6 +120,8 @@ NO_SESSION_DECISIONS = ('start-refused', 'stopped')
 E2E_PROBE = re.compile(r'-e2e-[a-z0-9]+(?:-[a-z0-9]+)*$')
 MUTATIONS = ('plugin-entry-removed',)
 CODE_MODES = ('on', 'off')
+# The hosts a session's `GH_HOST` may name (the record's `gh_host`): loopback only.
+LOOPBACK_HOSTS = ('127.0.0.1', '::1', 'localhost')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 # What a guard record observes when no call of its session got a tool result: never a decision, so only a failed
 # record may carry it.
@@ -491,6 +493,13 @@ def _check_dirty(data: Mapping, errors: list[str]) -> None:
                           'measured')
 
 
+def _check_gh_host(data: Mapping, errors: list[str]) -> None:
+    """The session's `GH_HOST`, when the record names it: a loopback host. Records made before the sessions named
+    one carry none, and are not asked for it."""
+    if 'gh_host' in data and data['gh_host'] not in LOOPBACK_HOSTS:
+        errors.append(f'gh_host: {data["gh_host"]!r} is not a loopback host ({", ".join(LOOPBACK_HOSTS)})')
+
+
 def _check_exit(data: Mapping, errors: list[str]) -> None:
     """A passing end-to-end record ended as its session should: exit 0, or the exit of a server the probe stopped
     itself, which the record states."""
@@ -650,6 +659,7 @@ def validate(
     if 'guard_cell' in data or 'case' in data:
         _check_live_fields(data, errors, required=False)
     _check_dirty(data, errors)
+    _check_gh_host(data, errors)
     if 'smoke' in data:
         _check_smoke(data, errors)
     return errors

@@ -974,3 +974,45 @@ def test_the_guard_run_refuses_to_start_on_uncommitted_changes(tmp_path, monkeyp
     monkeypatch.setattr(sessions, 'git_head', lambda folder: ('0' * 40, folder == str(sessions.REPO)))
     with pytest.raises(homes.SetupError, match='uncommitted changes in toolframe'):
         guard_cells.Run('opencode', 'canary', 1)
+
+
+# ---- the gh host every guard-cell session names
+
+
+def _part_run(tmp_path, harness: str, seen: dict):
+    """A run of one part over stand-ins, its launch keeping the session's environment and the home's spec."""
+    from types import SimpleNamespace
+
+    from probes.paths import typed
+
+    home = tmp_path / 'home'
+    home.mkdir()
+    typed.write_spec(home, {'env': {}, 'data_folder': (tmp_path / 'data').as_posix()})
+    session = SimpleNamespace(env={'PATH': 'C:/x'}, evidence=tmp_path / 'evidence', folder=tmp_path / 'session')
+    opened = SimpleNamespace(session=session, close=list, call_id=lambda i: f'call_{i}')
+
+    def launch(sess, at):
+        seen.update(env=dict(sess.env), spec=typed.read_spec(at))
+        return SimpleNamespace(exit_code=0, facts={})
+
+    run = object.__new__(guard_cells.Run)
+    run.harness, run.cell, run.run_dir = harness, 'series-guard', tmp_path
+    run.parts = lambda nonce, folder: [guard_cells.Part([])]
+    run.open = lambda rep, part, index, sid: opened
+    run.tool = lambda: 'bash-main'
+    run.home_for = lambda ctx: home
+    run.prepare = lambda ctx: None
+    run.adapter = SimpleNamespace(launch=launch)
+    run.opencode_evidence = run.status = run.claude_evidence = lambda ctx: None
+    return run
+
+
+@pytest.mark.parametrize('harness', ['opencode', 'claude'])
+def test_every_guard_cell_session_names_a_loopback_gh_host_and_its_record_says_so(tmp_path, harness):
+    seen: dict = {}
+    ctx = _part_run(tmp_path, harness, seen).one_part(1, 0, 'sid', '')
+    # Claude Code starts from the session's environment; opencode from the launcher's, to which the typed path's
+    # child adds the spec's `gh_host` as GH_HOST.
+    assert seen['env']['GH_HOST'] == '127.0.0.1'
+    assert seen['spec']['gh_host'] == '127.0.0.1'
+    assert ctx.facts['gh_host'] == '127.0.0.1'

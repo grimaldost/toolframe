@@ -276,3 +276,46 @@ def test_every_end_to_end_record_carries_both_dirty_flags(tmp_path, monkeypatch)
     path = run.write('e2e-uv-rule', ran, command='c', expected='e', observed='o', verdict='pass', extra={})
     data = json.loads(path.read_text(encoding='utf-8'))
     assert data['toolframe_dirty'] is False and data['craft_collection_dirty'] is False
+
+
+# ---- the gh host every end-to-end session names
+
+
+@pytest.mark.parametrize('mutation', [False, True])
+def test_every_end_to_end_session_names_a_loopback_gh_host(tmp_path, monkeypatch, mutation):
+    seen: dict = {}
+    ran = _ran(tmp_path, 's', [], {'env': {}})
+    typed.write_spec(ran.home, ran.spec)
+    ran.opened.session.env = {'PATH': 'C:/x'}
+    ran.opened.session.binary = 'C:/Users/me/bin/opencode.exe'
+    ran.opened.session.argv_tail = []
+    ran.opened.session.workdir = tmp_path
+    run = object.__new__(e2e_session.E2E)
+    run.mutation, run.settings = mutation, SimpleNamespace(records=tmp_path)
+
+    def launch(session, home):
+        seen['spec'] = typed.read_spec(home)
+        return SimpleNamespace(invocation='i', exit_code=0, facts={}, evidence={})
+
+    def mutated_env(r):
+        seen['spec'] = typed.read_spec(r.home)
+        return {}
+
+    run.adapter = SimpleNamespace(launch=launch)
+    run.mutated_env = mutated_env
+    monkeypatch.setattr(homes, 'run_process', lambda argv, **k: (0, 0.0))
+    run.start(ran)
+    assert seen['spec']['gh_host'] == '127.0.0.1' == ran.spec['gh_host']
+    assert ran.opened.session.env['GH_HOST'] == '127.0.0.1'
+
+
+def test_every_end_to_end_record_carries_its_gh_host(tmp_path, monkeypatch):
+    run = object.__new__(e2e_session.E2E)
+    run.__dict__.update(prefix='t1', out=tmp_path, version='2.2.5', sha='0' * 40, craft='833b568', dirty=False,
+                        craft_dirty=False)
+    monkeypatch.setattr(homes, 'binary_text', lambda harness: 'C:/Users/me/bin/opencode.exe')
+    listing = tmp_path / 'opencode.toml'
+    listing.write_text('x', encoding='utf-8')
+    ran = _ran(tmp_path, 's', [], {'listing': str(listing), 'gh_host': '127.0.0.1'})
+    path = run.write('e2e-uv-rule', ran, command='c', expected='e', observed='o', verdict='pass', extra={})
+    assert json.loads(path.read_text(encoding='utf-8'))['gh_host'] == '127.0.0.1'

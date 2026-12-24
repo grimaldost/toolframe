@@ -36,7 +36,8 @@ request came without the style, the variables were unset). `of` names the latest
 `step_observed` holds what the step observed, which the record check compares with that record's `observed`.
 
 The run refuses to start on uncommitted changes in toolframe's tree or the craft-collection tree, and every record
-carries `toolframe_dirty` and `craft_collection_dirty`.
+carries `toolframe_dirty` and `craft_collection_dirty`. Every session, the mutation run's included, has `GH_HOST` set
+to the loopback address `127.0.0.1`, and every record carries it as `gh_host`.
 
 `--real` runs `skill-script-real` (record `<task>-e2e-skill-script-real`, outside the mutation run): the launcher's
 `real` profile with a scratch `same-user`, `credential = "none"` policy, a scratch folder among its forbidden roots,
@@ -233,6 +234,7 @@ class E2E:
         """Run the session: through the launcher, or, in a mutation run, opencode from the launcher's rendered home
         with the adapter's plugin entry removed."""
         session = ran.session
+        ran.spec['gh_host'] = session.env['GH_HOST'] = typed.name_gh_host(ran.home)
         if not self.mutation:
             launch = self.adapter.launch(session, ran.home)
             ran.invocation, ran.exit_code = launch.invocation, launch.exit_code
@@ -516,6 +518,7 @@ class E2E:
                    'list_sha256': hashlib.sha256(listing.read_bytes()).hexdigest(), 'exit': ran.exit_code,
                    'toolframe_dirty': self.dirty, 'craft_collection_dirty': self.craft_dirty,
                    'session': ran.session.folder.name,
+                   **({'gh_host': ran.spec['gh_host']} if 'gh_host' in ran.spec else {}),
                    'start': (ran.facts.get('launcher') or {}).get('start'), **extra})
         return record.write(rec, self.out)
 

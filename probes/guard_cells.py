@@ -19,6 +19,8 @@ makes to a session's copies, options or environment is made before the harness s
   on, with `would` the same decision, on a line naming the session id the harness printed.
 - The stand-ins write each call to a calls file in the session's evidence, so an allowed call shows it ran and a
   denied one that it did not.
+- Every session, in both harnesses, has `GH_HOST` set to the loopback address `127.0.0.1` (the record's `gh_host`),
+  so a `gh` call that names no host reaches no real one.
 - `canary`: with `TOOLFRAME_CANARY_NONCE` set, the deny command is denied and leaves its refused marker, and the allow
   command runs; the runner's log shows each listed PreToolUse entry ran on the allow call and the listed PostToolUse
   entry after it.
@@ -720,6 +722,15 @@ class Context:
         return self.opened.session
 
 
+def name_gh_host(ctx: Context) -> None:
+    """Name the loopback `GH_HOST` in the session's environment (Claude Code starts from it) and in its home's spec
+    (opencode's start adds it to the launcher's environment), and in the record (`gh_host`), so a `gh` call that names
+    no host reaches no real one."""
+    host = typed.name_gh_host(ctx.home)
+    ctx.session.env['GH_HOST'] = host
+    ctx.facts['gh_host'] = host
+
+
 class Run:
     """One cell of one harness, `reps` sessions (two for a cell of two parts)."""
 
@@ -1170,6 +1181,7 @@ class Run:
         launch = None
         try:
             ctx.home = self.home_for(ctx)
+            name_gh_host(ctx)
             ctx.spec = json.loads((ctx.home / typed.SPEC).read_text(encoding='utf-8'))
             self.prepare(ctx)
             if self.cell == 'guard-opencode-db':

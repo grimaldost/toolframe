@@ -471,3 +471,23 @@ def test_the_uv_entry_s_hook_timeout_is_its_own_else_the_test_default_else_60():
 def test_the_typed_path_runs_opencode_s_shell_in_git_bash_and_claude_s_tools_as_named():
     adapter = paths.load('typed')
     assert adapter.fixed_bash('opencode') and not adapter.fixed_bash('claude')
+
+
+def test_the_spec_s_gh_host_reaches_the_session_environment_without_counting_as_a_change():
+    env = typed._session_env({'PATH': 'C:/git'}, {'gh_host': '127.0.0.1'})
+    assert env['GH_HOST'] == '127.0.0.1'
+    assert not typed.changed({'gh_host': '127.0.0.1'})
+    assert 'GH_HOST' not in typed._session_env({'PATH': 'C:/git'}, {})
+
+
+def test_a_start_without_the_launcher_names_the_spec_s_gh_host_and_carries_no_launch_token():
+    from toolframe.launcher import token
+
+    env = typed._bare_env({token.ENV: 'secret', 'PATH': 'C:/git'}, {'gh_host': '127.0.0.1'})
+    assert env == {'PATH': 'C:/git', 'GH_HOST': '127.0.0.1'}
+
+
+def test_name_gh_host_writes_the_loopback_host_into_the_home_s_spec(tmp_path):
+    typed.write_spec(tmp_path, {'env': {}})
+    assert typed.name_gh_host(tmp_path) == '127.0.0.1' == typed.GH_HOST
+    assert typed.read_spec(tmp_path) == {'env': {}, 'gh_host': '127.0.0.1'}
