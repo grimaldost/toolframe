@@ -1093,6 +1093,20 @@ layout = None if request.get('lex') else Layout(Path(tempfile.mkdtemp(dir=reques
 if request.get('stuck_word'):
     # a stand-in for any defect that leaves the lexer at a word it cannot consume
     guard.lexers.BashLexer.word = lambda self, stop=None: guard.lexers.Word([], '')
+if request.get('stuck_powershell_word'):
+    # the same for the PowerShell reader: a word step that hands back a word and consumes nothing
+    guard.lexers.PsLexer.word = lambda self: guard.lexers.Word([guard.lexers.Part('lit', 'x')], 'x')
+if request.get('stuck_cmd_word'):
+    # and for the cmd reader
+    guard.lexers.cmd_word = lambda text, i: (guard.lexers.Word([guard.lexers.Part('lit', 'x')], 'x'), i)
+if request.get('parse'):
+    # for each (text, dialect): whether the reader stopped as unreadable, its words, and the text's length
+    out = []
+    for text, dialect in request['parse']:
+        script = guard.lexers.parse(text, dialect)
+        out.append([guard.lexers.UNREADABLE in script.problems, sum(len(c.words) for c in script.commands), len(text)])
+    print(json.dumps(out))
+    raise SystemExit(0)
 if request.get('lex'):
     # how many tokens the lexer emits for each text, and whether it stopped by raising
     counts = []
@@ -1179,6 +1193,39 @@ def test_the_lexer_emits_at_most_one_token_per_character_of_a_process_substituti
     texts = PROCESS_SUBSTITUTIONS + ['cat <(echo x) >(cat) <(<(echo y))', 'diff <(', 'cat >(']
     counts = judged_in_child(tmp_path, [], lex=texts)
     assert [(text, c) for text, c in zip(texts, counts) if c[0] > c[1] or c[2] is not None] == []
+
+
+STUCK_READERS = {
+    'powershell': ('stuck_powershell_word', ["pwsh -Command 'echo hi'", 'powershell -c "Get-ChildItem"']),
+    'cmd': ('stuck_cmd_word', ['cmd /c echo hi', 'cmd.exe /d /c "dir"']),
+}
+
+
+@pytest.mark.parametrize('dialect', sorted(STUCK_READERS))
+def test_a_powershell_or_cmd_reader_step_that_consumes_nothing_is_refused_as_unreadable(tmp_path, dialect):
+    flag, commands = STUCK_READERS[dialect]
+    cases = [(command, launched) for command in commands for launched in (True, False)]
+    answers = judged_in_child(tmp_path, cases, **{flag: True})
+    unreadable = {'shell-reader': '[toolframe bridge] the command cannot be read, so it cannot be judged'}
+    assert [(case, answer) for case, answer in zip(cases, answers) if answer != unreadable] == []
+
+
+@pytest.mark.parametrize('dialect', sorted(STUCK_READERS))
+def test_a_powershell_or_cmd_reader_that_consumes_nothing_stops_with_at_most_one_word_per_character(tmp_path,
+                                                                                                   dialect):
+    flag, _ = STUCK_READERS[dialect]
+    texts = ['echo hi', 'x', 'dir /b; echo (a)' if dialect == 'cmd' else 'Get-Item (Get-Location) | Out-Null']
+    counts = judged_in_child(tmp_path, [], parse=[[text, dialect] for text in texts], **{flag: True})
+    assert [(text, c) for text, c in zip(texts, counts) if not c[0] or c[1] > c[2]] == []
+
+
+def test_the_powershell_and_cmd_readers_still_read_ordinary_commands_whole(tmp_path):
+    texts = [('Get-ChildItem -Recurse | Select-Object -First 3', 'powershell'),
+             ("$x = 'a'; if ($x) { Write-Output (Get-Date) }", 'powershell'),
+             ('dir /b && echo "done" & type a.txt', 'cmd'),
+             ('set X=1 && echo %X%', 'cmd')]
+    counts = judged_in_child(tmp_path, [], parse=[list(item) for item in texts])
+    assert [(text, c) for text, c in zip(texts, counts) if c[0] or c[1] == 0] == []
 
 
 def test_a_lexer_that_consumes_nothing_stops_after_at_most_one_token_per_character(tmp_path):

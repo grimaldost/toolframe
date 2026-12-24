@@ -851,6 +851,13 @@ PS_ASSIGN = re.compile(r'\$(?:\{([^}]+)\}|((?:[A-Za-z]+:)?[A-Za-z_][A-Za-z0-9_]*
 
 def parse_powershell(text: str) -> Script:
     lexer = PsLexer(text)
+    try:
+        return _parse_powershell(lexer)
+    except Unreadable:
+        return Script(dialect='powershell', problems=lexer.problems + [UNREADABLE])
+
+
+def _parse_powershell(lexer: PsLexer) -> Script:
     script = Script(dialect='powershell', problems=list(lexer.problems))
     t, n = lexer.text, lexer.n
     pipeline = 0
@@ -869,7 +876,12 @@ def parse_powershell(text: str) -> Script:
         current = Simple(pipeline=pipeline, stage=stage)
 
     list_start = 0  # the first command of the `&&`/`||` chain being read
+    last = -1
     while lexer.i < n:
+        if lexer.i == last:
+            # every pass consumes at least one character, so no input can make the loop run without end
+            raise Unreadable(f'the PowerShell reader cannot move past character {lexer.i}')
+        last = lexer.i
         c = t[lexer.i]
         if c in ' \t\r':
             lexer.i += 1
@@ -917,6 +929,8 @@ def parse_powershell(text: str) -> Script:
         if c == '(' and not current.words:
             end = matching(t, lexer.i, '(', ')', 'powershell')
             inner = parse_powershell(t[lexer.i + 1:end - 1])
+            if UNREADABLE in inner.problems:
+                raise Unreadable('a group the PowerShell reader cannot read')
             for command in inner.commands:
                 command.paren = True
                 command.pipeline += 10_000 * (pipeline + 1)
@@ -1086,7 +1100,12 @@ def parse_cmd(text: str) -> Script:
             stage += 1
         current = Simple(pipeline=pipeline, stage=stage)
 
+    last = -1
     while i < n:
+        if i == last:
+            # every pass consumes at least one character, so no input can make the loop run without end
+            return Script(dialect='cmd', problems=script.problems + [UNREADABLE])
+        last = i
         c = text[i]
         if c in ' \t\r;':
             i += 1
