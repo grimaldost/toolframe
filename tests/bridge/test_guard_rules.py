@@ -1800,16 +1800,16 @@ def deep_patch(prefix: str, rel: str) -> str:
 
 
 APPLY_INTO_HOOKS = [
-    ('p2-deep', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -p2 deep.patch'),
+    ('strip-two-deep', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -p2 deep.patch'),
     ('p-space-2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -p 2 deep.patch'),
-    ('p3-deeper', 'deep.patch', deep_patch('x/y/', '.githooks/pre-commit'), 'git apply -p3 deep.patch'),
+    ('strip-three-deeper', 'deep.patch', deep_patch('x/y/', '.githooks/pre-commit'), 'git apply -p3 deep.patch'),
     ('bundle-vp2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -vp2 deep.patch'),
-    ('p0', 'flat.patch', deep_patch('', '.githooks/pre-commit').replace('a/.githooks', '.githooks')
+    ('strip-zero', 'flat.patch', deep_patch('', '.githooks/pre-commit').replace('a/.githooks', '.githooks')
      .replace('b/.githooks', '.githooks'), 'git apply -p0 flat.patch'),
     ('directory', 'plain.patch', deep_patch('', 'pre-commit'), 'git apply --directory=.githooks plain.patch'),
     ('directory-prefix', 'plain.patch', deep_patch('', 'pre-commit'), 'git apply --dir=.githooks plain.patch'),
-    ('am-p2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git am -p2 deep.patch'),
-    ('stdin-p2', None, deep_patch('x/', '.githooks/pre-commit'), 'cat deep.patch | git apply -p2'),
+    ('am-strip-two', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git am -p2 deep.patch'),
+    ('stdin-strip-two', None, deep_patch('x/', '.githooks/pre-commit'), 'cat deep.patch | git apply -p2'),
 ]
 
 
