@@ -5,7 +5,9 @@
 // - The content is the runner's `content` answer (`content.py`), asked once per plugin instance, synchronously, the
 //   first time any of the three needs it: opencode calls a transform's callback and does not wait for a promise it
 //   returns, so every edit is made before `register` returns. The runner reads `<data_folder>/content-options.json`,
-//   which holds the plugin roots, the data folder, the list and the interpreter from the plugin's options.
+//   which holds the plugin roots, the data folder, the list and the interpreter from the plugin's options. The
+//   plugin registers the transforms after its plan, so this read never runs while the plan's deadline runs; the
+//   content log line says when the read started (`started`) and how long it took (`ms`).
 // - `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` are expanded in every registered text to the plugin's root
 //   and its data folder (`<data_folder>/plugins/<name>`, as its hook entries get it), with forward slashes.
 // - Skills: id and name `<plugin>:<skill>`, the path of the `SKILL.md` in the plugin folder, the body;
@@ -279,11 +281,13 @@ const loaded = (bridge) => {
   if (bridge.content) return bridge.content;
   let plugins = [];
   const losses = [];
+  const started = new Date();
   try {
     plugins = askRunner(bridge);
   } catch (error) {
     losses.push(`${TAG} no content is delivered: ${text(error)}`);
   }
+  const ms = Date.now() - started.getTime();
   let built;
   try {
     built = build(plugins, bridge);
@@ -296,6 +300,7 @@ const loaded = (bridge) => {
   logContent(bridge, [...losses, ...built.losses, ...(built.found.failure ? [built.found.failure] : [])], {
     skills: built.found.skills.length, commands: built.found.commands.length, agents: built.found.agents.length,
     mcp_servers: built.found.mcp.length, output_styles: built.found.styles.length,
+    started: started.toISOString(), ms,
   });
   return bridge.content;
 };

@@ -44,6 +44,7 @@ file's own location, so a copy of the bridge folder runs its own runner.
 | `allowed_list` | The absolute path of the list of entries that may run. |
 | `test_default_timeout_s` | Test homes only: replaces the 60 s timeout of an entry that has none. |
 | `test_control` | Test homes only: switches off the adapter's refusals for a paired control. |
+| `test_margin_s` | Test homes only: replaces the plugin's 30 s margin beyond an entry's timeout, so a test of a deadline need not wait it out. |
 
 At setup the plugin writes these options, once, to `<data_folder>/bridge-options.json`, and passes that file to every
 runner command. `status` and every log line show a test-only option whenever it is set.
@@ -63,8 +64,12 @@ runner command. `status` and every log line show a test-only option whenever it 
   starts no runner, writes no mark and returns without throwing: opencode 2.2.5 answers a prompt hook that throws
   with `UnexpectedStatus: 500` before any model request, so the turn would make no tool call, and the refusal's
   reason would reach neither the person nor the model.
-- Setup awaits `plan` and the table read, each within 5 s and each followed, past that, by up to 5 s of stopping the
-  process: about 20 s at worst. Whether opencode bounds a plugin's setup is unmeasured.
+- Setup awaits `plan` and the table read, each within 30 s and each followed, past that, by up to 5 s of stopping
+  the process: about 70 s at worst. A setup failure is written to the log as a `setup-failed` line with its
+  `reason`, which the launcher's canary quotes. The skill, command, agent and MCP transforms are registered after
+  the plan and the table read: the content read their first callback starts is synchronous and blocks every timer
+  of the plugin, so run beside the plan it could spend the plan's deadline.
+  Whether opencode bounds a plugin's setup is unmeasured.
 - At setup the plugin also keeps the SHA-256 of each file the plan is built from: the options file, the list
   `allowed_list`, the type table and each plugin root's `.claude-plugin/plugin.json` (an absent file kept as
   absent). The runner reads them again on every call, so the plugin reads them again before every runner call
@@ -76,14 +81,17 @@ runner command. `status` and every log line show a test-only option whenever it 
   session's mark, its one way left to fail closed.
 - Each call that needs the runner starts its own runner process; parallel calls run their own runners at once.
 - The plugin waits for a runner command as long as the largest `timeout_s` among the plan's entries for the call's
-  event and type (for `prompt`, the UserPromptSubmit entries), plus 5 s; with no such entry, as for `plan`, 5 s. Past
+  event and type (for `prompt`, the UserPromptSubmit entries), plus 30 s; with no such entry, as for `plan`, 30 s.
+  The 30 s margin covers the interpreter's start, the plan's building, the guard's git reads, the log lock's wait and
+  the ending of a timed-out entry, all on top of the entry's own timeout. Past
   that it kills the runner's process tree (`taskkill /F /T` on Windows, the process group elsewhere) and throws; no
   call is left waiting.
 - An answer counts only when the runner exited 0 and its stdout is exactly one JSON object. For `pre`, `decision`
   `none` lets the call through, `deny` throws with the runner's reasons, and any other shape throws with
   `[toolframe bridge]`. A `post` or `prompt` answer is clean only when its `clean` is exactly `true`; the plugin reads
   no other key of it.
-- The plugin writes its own log lines (`unknown-tool`, `prompt-not-sent`, `lookup-failed`) to the same
+- The plugin writes its own log lines (`unknown-tool`, `prompt-not-sent`, `lookup-failed`, `setup-failed`,
+  `post-failed`) to the same
   `bridge-log.jsonl`, appending each line in one write, without the runner's lock file. In a synthetic test of
   heavy concurrent runner appends beside plugin appends, some were lost: a few plugin lines, never a runner line.
 - The prompt hook: the prompts of one session are judged one after another, in the order opencode delivered them,
@@ -108,7 +116,7 @@ Every runner command gets one JSON object on stdin:
   context has no config domain), and `env_shell`, `process.env.SHELL` in the plugin process, the empty string when
   it is not set; with the key unreadable, the copied shell rule answers `unknown`;
 - `root_session_id` and `root_lookup`: the root session found by walking `parentID` through `ctx.session.get`, at
-  most 4 levels within 1 s, kept per session for tool calls and walked again for every prompt. `not-needed` for a
+  most 4 levels within 10 s, kept per session for tool calls and walked again for every prompt. `not-needed` for a
   root session (its own id), `ok` for a subagent's session (the root's id), `failed` when the walk failed (the
   session's own id, or null when the event's session id is not a string). A failed lookup is logged and tried again
   on the session's next call.
@@ -382,9 +390,10 @@ dialects only.
 A shell call made through Code Mode's `execute` tool is unmeasured on opencode 2.2.5. `execute` itself is known and
 has no profile, so it passes with no runner; the tools it runs arrive under their own names.
 
-A failed `post`, of an entry, of the runner or of the plugin at `execute.after`, leaves `series_guard`'s series record
-of a created pull request unwritten, so a later second create passes. opencode gives a plugin no way to refuse after
-the call, and Claude Code does not block on a failed PostToolUse hook either.
+A failed `post`, of an entry, of the runner or of the plugin at `execute.after` (a runner past its deadline
+included), leaves `series_guard`'s series record of a created pull request unwritten, so a later second create
+passes. The plugin writes the failure to the log as a `post-failed` line with its `error`. opencode gives a plugin no
+way to refuse after the call, and Claude Code does not block on a failed PostToolUse hook either.
 
 Every entry not on the list does not run; the plan writes it as a loss, which `status` shows.
 
@@ -486,7 +495,7 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   of a root session, and the session's next `context` hook awaits it. The bus delivers that event after the next
   request's `context` hook has fired, and `session.compaction.started` before it (measured), so the wait opens at
   `started`, once per compaction, and closes when the run ends or at `session.compaction.failed`. The hook waits for
-  the run to start within the largest SessionStart timeout plus 5 s, then for the run within that budget plus 2 s
+  the run to start within the largest SessionStart timeout plus 30 s, then for the run within that budget plus 2 s
   from the run's own start. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
   context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
   names sources and an empty matcher takes every source. The payload's `cwd` is the agent's folder and

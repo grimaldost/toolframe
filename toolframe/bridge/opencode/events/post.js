@@ -1,5 +1,6 @@
 // `execute.after`: for a watched type with a listed PostToolUse entry, starts the runner's `post` and waits for it;
-// opencode offers no way to refuse there, so a failure is a written loss, not a throw. The call takes the number its
+// opencode offers no way to refuse there, so a failure (the runner past its deadline included) is a written loss, a
+// `post-failed` line in the bridge log, not a throw. The call takes the number its
 // `execute.before` kept under its id and tool name (`events/pre.js`), the oldest first, and the runner's envelope
 // carries it as `call_seq`, null when none was kept.
 //
@@ -62,8 +63,9 @@ export const onExecuteAfter = async (bridge, event) => {
   try {
     answer = await runRunner("post", { ...envelope(event, root), call_seq: seq },
       budgetMs("PostToolUse", profile));
-  } catch {
-    // See above: nothing can be refused after the call.
+  } catch (error) {
+    // See above: nothing can be refused after the call, so the loss is written.
+    note(bridge, "post-failed", event, root, { call_id: event.id ?? null, tool: event.tool, error: text(error) });
     return;
   }
   await deliverPost(bridge, event, root, answer);

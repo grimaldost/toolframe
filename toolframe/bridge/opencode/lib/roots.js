@@ -1,10 +1,10 @@
 // The root session of an event's session: `parentID` is walked through `ctx.session.get` for at most 4 levels within
-// 1 s; the answer is kept per session for tool calls, every prompt walks it again, and a failed lookup is logged and
+// 10 s; the answer is kept per session for tool calls, every prompt walks it again, and a failed lookup is logged and
 // tried again on the next call.
 import { text, isObject } from "./runner_call.js";
 
 const LOOKUP_LEVELS = 4;
-const LOOKUP_MS = 1000;
+const LOOKUP_MS = 10000;
 
 // `bridge` holds `ctx`, `roots` (a Map of session id to the lookup's promise) and `log`.
 export const createRoots = (bridge) => {

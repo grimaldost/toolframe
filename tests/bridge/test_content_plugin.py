@@ -126,6 +126,15 @@ def test_every_domain_is_registered_before_the_register_call_returns(tmp_path):
     assert out['errors'] == [] and out['failure'] is None
 
 
+def test_the_content_line_says_when_the_content_read_started_and_how_long_it_took(tmp_path):
+    # The evidence that the content read ran after the plan: its start, beside the runner's plan line.
+    out = run_content(tmp_path, [FIXTURE])
+    (line,) = [line for line in out['log'] if line.get('source') == 'plugin' and line.get('command') == 'content']
+    detail = line['content']
+    assert isinstance(detail['started'], str) and detail['started'] <= line['time'], detail
+    assert isinstance(detail['ms'], int) and detail['ms'] >= 0, detail
+
+
 def test_skills_are_added_with_the_plugin_prefix_their_path_and_expanded_bodies(tmp_path):
     out = run_content(tmp_path, [FIXTURE])
     skills = {s['id']: s for s in out['skills']}
