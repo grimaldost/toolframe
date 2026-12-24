@@ -5,7 +5,7 @@
   "hooks_digest": "04abb795e2ca2ce52ee81d929358cfac3e3d3278ae6bd0cb0e3985097514138b",
   "opencode_version": "2.2.5",
   "table_row": "2.2.5",
-  "adapter_digest": "424cd8aa93be6bd9abf4d05f32af62a56e3bec2209a11ecefeb71c6303704502",
+  "adapter_digest": "54d0e7ad2aeac6257042eb256433f680169522084ea966851f6e0136468f0021",
   "counts": {
     "calls": 136,
     "equal": 135,
@@ -26,10 +26,10 @@
       "reason": "Claude Code reads this Bash call in bash, where a heredoc writes a script to a file; the owner gate denies on opencode when either reading denies, and the PowerShell reading has no heredoc and reads the body lines as commands, each opening with an owner act."
     }
   ],
-  "elapsed_s": 406.8,
+  "elapsed_s": 434.7,
   "parity_classes": [
     "decision"
   ],
-  "run_id": "20261223T224704Z-4c7af5dd",
+  "run_id": "20261224T024333Z-54a88edf",
   "verdict": "pass"
 }
