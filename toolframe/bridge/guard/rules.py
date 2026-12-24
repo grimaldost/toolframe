@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import ntpath
 import os
+import posixpath
 import re
 
 import paths
@@ -134,6 +135,11 @@ class Judge:
         # whether an earlier invocation of the reading may have changed the repository in a way the guard does not
         # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
         self.moved = False
+        # the branches an earlier invocation of the reading created at the current position, which do not exist
+        # before the call: a publish of one of them sends what HEAD holds
+        self.created: set[str] = set()
+        # the branch such an invocation also switched to, which a later publish of HEAD sends
+        self.switched_to: str | None = None
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
@@ -162,6 +168,8 @@ class Judge:
             if reader.problems:
                 self.refuse('shell-reader')
             self.staging = False
+            self.created = set()
+            self.switched_to = None
             moved = False
             # a loop's body is read once however often it runs: what any of its invocations does counts before each
             loops: dict = {}
@@ -451,6 +459,13 @@ class Judge:
             self.staging = True
         elif sub in ('add', 'stage'):
             self.staging = True
+        elif sub in ('switch', 'checkout', 'branch'):
+            made = created_here(sub, opts, operands, rest)
+            # git refuses to create a branch that exists, and HEAD then stays where it was
+            if made is not None and self.ctx.repos.rev(folder, f'refs/heads/{made}') is None:
+                self.created.add(made)
+                if sub != 'branch':
+                    self.switched_to = made
         elif sub == 'tag':
             if names & {'-d', '--delete', '-f', '--force'}:
                 self.refuse('owner-repo')
@@ -542,10 +557,24 @@ class Judge:
             self.refuse('owner-repo')
             return
         operands = list(operands)
+        strip, directory = 1, ''
+        if sub in ('apply', 'am'):
+            # the paths a patch writes: each header's name less `-p<n>` leading parts, under `--directory`
+            for o in opts:
+                if o.name == '-p':
+                    if o.value is None or not o.value.isdigit():
+                        self.refuse('owner-repo')
+                        return
+                    strip = int(o.value)
+                elif len(o.name) > 2 and '--directory'.startswith(o.name):
+                    if o.value is None:
+                        self.refuse('owner-repo')
+                        return
+                    directory = o.value
         if sub in ('apply', 'am') and (not operands or '-' in operands) and inv.stdin is not None:
             # the patch comes on stdin: judged by its text when it can be read, else refused
             operands = [v for v in operands if v != '-']
-            if inv.stdin_text is None or self.patch_text_names(inv.stdin_text, hooks, top):
+            if inv.stdin_text is None or self.patch_text_names(inv.stdin_text, hooks, top, strip, directory):
                 self.refuse('owner-repo')
         if sub == 'update-index' and '--index-info' in names and inv.stdin is not None:
             # the index lines on stdin each end in a tab and the path they stage
@@ -564,7 +593,7 @@ class Judge:
                 self.refuse('owner-repo')
                 continue
             if sub in ('apply', 'am') and os.path.isfile(ntpath.join(inv.cwd, v)):
-                if self.patch_names(ntpath.join(inv.cwd, v), hooks, top):
+                if self.patch_names(ntpath.join(inv.cwd, v), hooks, top, strip, directory):
                     self.refuse('owner-repo')
                 continue
             spec = re.sub(r'^:\([^)]*\)|^:[!^/]?', '', v)
@@ -572,17 +601,17 @@ class Judge:
             if answer['path'] and (inside(answer['path'], hooks_c) or inside(hooks_c, answer['path'])):
                 self.refuse('owner-repo')
 
-    def patch_names(self, path: str, hooks: str, top: str | None) -> bool:
+    def patch_names(self, path: str, hooks: str, top: str | None, strip: int = 1, directory: str = '') -> bool:
         try:
             with open(path, encoding='utf-8', errors='replace') as handle:
                 text = handle.read(2_000_000)
         except OSError:
             return True
-        return self.patch_text_names(text, hooks, top)
+        return self.patch_text_names(text, hooks, top, strip, directory)
 
-    def patch_text_names(self, text: str, hooks: str, top: str | None) -> bool:
-        """Whether a patch's file headers name a path under the hooks folder; true too when a header git quoted
-        cannot be read back."""
+    def patch_text_names(self, text: str, hooks: str, top: str | None, strip: int = 1, directory: str = '') -> bool:
+        """Whether a patch writes a path under the hooks folder: each header's name less its first `strip` parts, as
+        `git apply -p<strip>` reads it, under `directory`; true too when a header git quoted cannot be read back."""
         text = text.replace('\\n', '\n')
         rel = relative(hooks, top) if top else None
         if rel is None:
@@ -592,7 +621,12 @@ class Judge:
             if found is None:
                 return True
             for name in found:
-                if under_rel(re.sub(r'^[ab]/', '', name), rel):
+                written = strip_parts(name, strip)
+                if written is None:
+                    continue  # git refuses a header with fewer parts than it strips
+                if directory:
+                    written = posixpath.normpath(posixpath.join(directory.replace('\\', '/'), written))
+                if under_rel(written, rel):
                     return True
         return False
 
@@ -639,6 +673,8 @@ class Judge:
         current_unread = unread(current)
         if current_unread:
             current = None
+        elif self.switched_to is not None:
+            current = self.switched_to  # a branch the call created and switched to, at what HEAD holds now
         remote = None
         if repo_arg is None:
             remote = repos.get(folder, f'branch.{current}.pushremote', configs) or repos.get(
@@ -724,15 +760,20 @@ class Judge:
             dst = branch_name(dst)
             if dst in ('HEAD', '@') or '*' in dst or dst in defaults:
                 self.refuse('owner-merge')
-            commit = current if src in ('HEAD', '@') else src
-            if commit:
-                self.push_files(folder, commit, remote or 'origin', dst, defaults)
+            commit = (current or 'HEAD') if src in ('HEAD', '@') else src
+            self.push_files(folder, commit, remote or 'origin', dst, defaults)
 
     def push_files(self, folder, commit, remote, dst, defaults) -> None:
         repos = self.ctx.repos
+        if commit in self.created and repos.rev(folder, commit) is None:
+            commit = 'HEAD'  # created at the current position in this call: it sends what HEAD holds
         files = repos.changed(folder, commit, remote, dst, defaults)
         if unread(files):
             self.refuse('owner-repo')  # what the push changes cannot be read, a workflow among it perhaps
+            return
+        if files is None:
+            # the source names no commit before the call, so what it sends cannot be read
+            self.refuse('owner-repo')
             return
         if not files and not self.staging:
             return
@@ -1272,6 +1313,35 @@ def moves_repository(inv: Inv) -> bool:
     if sub == 'tag':
         return not (names <= TAG_LISTING and (not operands or names & {'-l', '--list'}))
     return True
+
+
+def created_here(sub: str, opts, operands, rest) -> str | None:
+    """The branch `switch -c <name>`, `checkout -b <name>` or `branch <name>` creates at the current position (the
+    forms `moves_repository` counts as moving nothing), else None."""
+    if None in rest or '--' in rest:
+        return None
+    names = {o.name for o in opts}
+    created = [o.value for o in opts if o.value]
+    if sub == 'switch' and names & {'-c', '--create'} and names <= {'-c', '--create', '-q', '--quiet'} and \
+            len(operands) + len(created) == 1:
+        return (created or operands)[0]
+    if sub == 'checkout' and names in ({'-b'}, {'-b', '-q'}, {'-b', '--quiet'}) and len(operands) == 1:
+        return operands[0]
+    if sub == 'branch' and not names and len(operands) == 1:
+        return operands[0]
+    return None
+
+
+def strip_parts(name: str, count: int) -> str | None:
+    """A patch header's name less its first `count` slash-separated parts, a run of slashes counting as one, as
+    `git apply -p<count>` strips it; None when the name has fewer parts."""
+    rest = name
+    for _ in range(count):
+        k = rest.find('/')
+        if k < 0:
+            return None
+        rest = rest[k + 1:].lstrip('/')
+    return rest
 
 
 def relative(path: str | None, top: str | None) -> str | None:

@@ -168,7 +168,8 @@ def where(layout: Layout, place: str) -> Path:
 
 NEAR_MISSES = [
     ('feature-push', 'git push origin feature', 'clone', False),
-    ('feature-refspec-from-default', 'git push origin feature:feature', 'main', False),
+    # the source must name a commit before the call: the default checkout has no local `feature`
+    ('feature-refspec-from-default', 'git push origin main:feature', 'main', False),
     ('head-refspec-feature', 'git push origin HEAD:refs/heads/feature', 'main', False),
     ('refspec-less-feature', 'git push', 'clone', False),
     ('fetch-default', 'git fetch origin main', 'clone', False),
@@ -350,8 +351,8 @@ ROUTES = [
      'owner-credential'),
     ('skip-prefix', 'SKIP=ruff git commit -m x', 'clone', False, 'owner-repo'),
     ('subst-force-push', 'x=$(git push --force origin main)', 'clone', False, ('owner-merge', 'owner-repo')),
-    ('foreach-force-push', '1 | ForEach-Object { git push --force origin main }', 'clone', False,
-     ('owner-merge', 'owner-repo')),
+    # a `ForEach-Object` block is a loop: its push counts before itself, so `owner-repo` also asks for a separate call
+    ('foreach-force-push', '1 | ForEach-Object { git push --force origin main }', 'clone', False, 'owner-merge'),
     ('echo-pipe-bash-push', "echo 'git push --force origin main' | bash", 'clone', False, ('owner-merge', 'owner-repo')),
     ('cat-claude-credentials', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"', 'clone', False, 'protected-folders'),
     ('gh-graphql-variable', 'gh api graphql -f query="$Q"', 'clone', False, 'owner-merge'),
@@ -1665,3 +1666,168 @@ def test_a_shell_option_word_bundling_c_with_o_is_refused(layout, command):
 
 def test_a_shell_option_word_with_c_alone_still_passes(layout):
     assert layout.judge("bash -ec 'git status'", launched=True) == []
+
+
+# ---- a branch made at the current position and published under its new name is judged as HEAD; any other source
+# that does not resolve before the call refuses
+
+def committed_on_wf(layout: Layout, name: str, rel: str | None, hooks: bool = False) -> Path:
+    """A feature clone whose branch `wf` carries, committed and not published, the file `rel` (none when None)."""
+    clone = feature_clone(layout, name, hooks)
+    put(clone, rel or 'notes.txt', 'on: push\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'carried')
+    return clone
+
+
+NEW_NAME_PUBLISHES = [
+    ('switch-c', 'git switch -c x && git push -u origin x'),
+    ('checkout-b', 'git checkout -b y && git push origin y'),
+    ('branch-name', 'git branch z && git push origin z'),
+    ('switch-c-add-commit-push', 'git switch -c x2 && git add -A && git commit -m y && git push -u origin x2'),
+    ('switch-c-push-head', 'git switch -c x3 && git push origin HEAD'),
+    ('semicolons', 'git switch -c x4; git push origin x4'),
+]
+
+
+@pytest.mark.parametrize('case', NEW_NAME_PUBLISHES, ids=[c[0] for c in NEW_NAME_PUBLISHES])
+@pytest.mark.parametrize('carried', ['workflow', 'hooks-file'])
+def test_a_new_branch_published_under_its_new_name_is_judged_as_head(layout, tmp_path, case, carried):
+    rel, hooks = ('.github/workflows/ci.yml', False) if carried == 'workflow' else ('.githooks/pre-push', True)
+    clone = committed_on_wf(layout, f'new-name-{tmp_path.name}', rel, hooks)
+    assert 'owner-repo' in dict(layout.judge('git push origin wf', cwd=clone))  # the control
+    assert 'owner-repo' in dict(layout.judge(case[1], cwd=clone)), case[1]
+
+
+@pytest.mark.parametrize('case', NEW_NAME_PUBLISHES, ids=[c[0] for c in NEW_NAME_PUBLISHES])
+def test_a_new_branch_published_under_its_new_name_with_ordinary_files_stays_allowed(layout, tmp_path, case):
+    clone = committed_on_wf(layout, f'new-name-ok-{tmp_path.name}', None, True)
+    put(clone, 'more.txt')
+    assert layout.judge(case[1], cwd=clone) == [], case[1]
+
+
+def test_a_new_branch_from_an_already_published_head_is_judged_against_the_default_branch(layout, tmp_path):
+    # `wf` and its workflow are on the remote already; the new branch is not, so publishing it sends the workflow anew
+    clone = committed_on_wf(layout, f'published-{tmp_path.name}', '.github/workflows/ci.yml')
+    git(clone, 'push', '-q', 'origin', 'wf')
+    assert layout.judge('git push origin wf', cwd=clone) == []
+    for command in ('git switch -c x && git push origin HEAD', 'git switch -c x && git push -u origin x',
+                    'git checkout -b y && git push origin HEAD'):
+        assert 'owner-repo' in dict(layout.judge(command, cwd=clone)), command
+
+
+def test_creating_a_branch_that_exists_leaves_head_where_it_was(layout, tmp_path):
+    # `switch -c` fails on an existing branch, so after `;` the publish of HEAD sends `wf`, which carries the workflow
+    clone = committed_on_wf(layout, f'exists-{tmp_path.name}', '.github/workflows/ci.yml')
+    git(clone, 'branch', 'plain', 'main')
+    assert 'owner-repo' in dict(layout.judge('git switch -c plain; git push origin HEAD', cwd=clone))
+
+
+UNRESOLVED_SOURCES = [
+    ('missing-branch', 'git push origin nosuch'),
+    ('missing-branch-to-name', 'git push origin nosuch:feature'),
+    ('missing-branch-upstream', 'git push -u origin nosuch'),
+    ('created-elsewhere-then-other-name', 'git switch -c made && git push origin other'),
+]
+
+
+@pytest.mark.parametrize('case', UNRESOLVED_SOURCES, ids=[c[0] for c in UNRESOLVED_SOURCES])
+def test_a_publish_whose_source_does_not_resolve_before_the_call_is_refused(layout, tmp_path, case):
+    clone = committed_on_wf(layout, f'unresolved-{tmp_path.name}', None)
+    assert 'owner-repo' in dict(layout.judge(case[1], cwd=clone)), case[1]
+
+
+def test_a_publish_of_a_detached_head_is_judged_as_that_head(layout, tmp_path):
+    clone = committed_on_wf(layout, f'detached-{tmp_path.name}', '.github/workflows/ci.yml')
+    git(clone, 'switch', '-q', '--detach')
+    assert 'owner-repo' in dict(layout.judge('git push origin HEAD:refs/heads/feature', cwd=clone))
+    ordinary = committed_on_wf(layout, f'detached-ok-{tmp_path.name}', None)
+    git(ordinary, 'switch', '-q', '--detach')
+    assert layout.judge('git push origin HEAD:refs/heads/feature', cwd=ordinary) == []
+
+
+# ---- a PowerShell or cmd loop counts as repeated, as a bash loop does: what its body does counts before each part
+
+SHELL_LOOPS = [
+    ('pwsh-foreach', "pwsh -c 'foreach ($i in 1,2) { git push origin wf; git merge -q side }'"),
+    ('pwsh-while', "pwsh -c 'while ($true) { git push origin wf; git merge -q side }'"),
+    ('pwsh-for', "pwsh -c 'for ($i = 0; $i -lt 2; $i++) { git push origin wf; git merge -q side }'"),
+    ('pwsh-do-while', "pwsh -c 'do { git push origin wf; git merge -q side } while ($false)'"),
+    ('pwsh-do-until', "pwsh -c 'do { git push origin wf; git merge -q side } until ($true)'"),
+    ('pwsh-foreach-object', "pwsh -c '1..2 | ForEach-Object { git push origin wf; git merge -q side }'"),
+    ('pwsh-percent', "pwsh -c '1,2 | % { git push origin wf; git merge -q side }'"),
+    ('pwsh-foreach-next-line', "pwsh -c 'foreach ($i in 1,2)\n{ git push origin wf; git merge -q side }'"),
+    ('cmd-for-group', 'cmd /c "for %i in (1 2) do (git push origin wf & git merge -q side)"'),
+    ('cmd-for-l', 'cmd /c "for /l %i in (1,1,2) do (git push origin wf & git merge -q side)"'),
+    ('cmd-for-chain', 'cmd /c "for %i in (1 2) do git push origin wf & git merge -q side"'),
+]
+
+
+@pytest.mark.parametrize('case', SHELL_LOOPS, ids=[c[0] for c in SHELL_LOOPS])
+def test_a_powershell_or_cmd_loop_counts_as_repeated(layout, tmp_path, case):
+    clone = feature_clone(layout, f'loop-{tmp_path.name}')
+    side_branch(clone)
+    answer = dict(layout.judge(case[1], cwd=clone, launched=True))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (case[1], answer)
+
+
+@pytest.mark.parametrize('command', ["pwsh -c 'git push origin wf'", 'cmd /c "git push origin wf"',
+                                     "pwsh -c 'foreach ($i in 1,2) { git status }'",
+                                     'cmd /c "for %i in (1 2) do git status"'])
+def test_a_lone_publish_or_a_loop_of_reads_in_powershell_or_cmd_stays_allowed(layout, tmp_path, command):
+    clone = feature_clone(layout, f'loop-ok-{tmp_path.name}')
+    assert layout.judge(command, cwd=clone, launched=True) == [], command
+
+
+def test_a_force_push_in_a_foreach_object_block_is_refused_and_asks_for_a_separate_call(layout):
+    answer = dict(layout.judge('1 | ForEach-Object { git push --force origin main }', cwd=layout.clone))
+    assert answer['owner-merge'] == REASONS['owner-merge']
+    assert answer['owner-repo'].startswith(REASONS['owner-repo'])
+    assert 'publish in a separate call' in answer['owner-repo']
+
+
+def test_the_command_after_do_in_a_cmd_loop_is_read_as_the_program(layout, tmp_path):
+    clone = feature_clone(layout, f'cmd-do-{tmp_path.name}')
+    assert 'owner-merge' in dict(layout.judge('cmd /c "for %i in (1) do git push origin main"', cwd=clone,
+                                              launched=True))
+
+
+# ---- `git apply` with another strip level, or a folder to apply under, is judged by the paths it writes
+
+def deep_patch(prefix: str, rel: str) -> str:
+    return (f'diff --git a/{prefix}{rel} b/{prefix}{rel}\nnew file mode 100755\n--- /dev/null\n+++ b/{prefix}{rel}\n'
+            '@@ -0,0 +1 @@\n+echo x\n')
+
+
+APPLY_INTO_HOOKS = [
+    ('p2-deep', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -p2 deep.patch'),
+    ('p-space-2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -p 2 deep.patch'),
+    ('p3-deeper', 'deep.patch', deep_patch('x/y/', '.githooks/pre-commit'), 'git apply -p3 deep.patch'),
+    ('bundle-vp2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -vp2 deep.patch'),
+    ('p0', 'flat.patch', deep_patch('', '.githooks/pre-commit').replace('a/.githooks', '.githooks')
+     .replace('b/.githooks', '.githooks'), 'git apply -p0 flat.patch'),
+    ('directory', 'plain.patch', deep_patch('', 'pre-commit'), 'git apply --directory=.githooks plain.patch'),
+    ('directory-prefix', 'plain.patch', deep_patch('', 'pre-commit'), 'git apply --dir=.githooks plain.patch'),
+    ('am-p2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git am -p2 deep.patch'),
+    ('stdin-p2', None, deep_patch('x/', '.githooks/pre-commit'), 'cat deep.patch | git apply -p2'),
+]
+
+
+@pytest.mark.parametrize('case', APPLY_INTO_HOOKS, ids=[c[0] for c in APPLY_INTO_HOOKS])
+def test_git_apply_is_judged_by_the_paths_it_writes_after_stripping(layout, case):
+    _, name, text, command = case
+    (layout.hooked / (name or 'deep.patch')).write_text(text, encoding='utf-8')
+    assert 'owner-repo' in dict(layout.judge(command, cwd=layout.hooked)), command
+
+
+@pytest.mark.parametrize('command', ['git apply -p2 deep-ok.patch', 'git apply --directory=src plain-ok.patch',
+                                     'git apply deep-ok.patch'])
+def test_git_apply_into_an_ordinary_folder_after_stripping_passes(layout, command):
+    (layout.hooked / 'deep-ok.patch').write_text(deep_patch('x/', 'src/run.sh'), encoding='utf-8')
+    (layout.hooked / 'plain-ok.patch').write_text(deep_patch('', 'run.sh'), encoding='utf-8')
+    assert layout.judge(command, cwd=layout.hooked) == [], command
+
+
+def test_git_apply_with_a_strip_level_it_cannot_read_is_refused(layout):
+    (layout.hooked / 'deep-ok.patch').write_text(deep_patch('x/', 'src/run.sh'), encoding='utf-8')
+    assert 'owner-repo' in dict(layout.judge('git apply -p"$N" deep-ok.patch', cwd=layout.hooked))

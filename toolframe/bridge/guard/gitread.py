@@ -87,7 +87,8 @@ SUB_LONG = {
 }
 SUB_SHORT_VALUE = {
     'push': {'o'}, 'commit': {'m', 'F', 'c', 'C', 't', 'u'}, 'tag': {'m', 'F', 'u'}, 'config': {'f'},
-    'clone': {'o', 'b', 'u', 'c', 'j'}, 'merge': {'m', 'F', 's', 'X'}, 'stash': {'m'},
+    'clone': {'o', 'b', 'u', 'c', 'j'}, 'merge': {'m', 'F', 's', 'X'}, 'stash': {'m'}, 'apply': {'p', 'C'},
+    'am': {'p', 'C'},
 }
 SUB_LONG_VALUE = {'--repo', '--receive-pack', '--exec', '--push-option', '--reuse-message', '--reedit-message',
                   '--fixup', '--squash', '--file', '--author', '--date', '--message', '--template', '--trailer',

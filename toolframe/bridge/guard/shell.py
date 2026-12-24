@@ -623,12 +623,17 @@ class Reader:
             feed = stdin if simple.stage == 0 else None
             if getattr(simple, 'fed_by', None) is not None:
                 feed = group_feed(script.commands, spans, simple.fed_by, self.invs, depth)
-            self.simple(simple, dialect, active, depth, via, wrapped, line, key, feed)
+            subs_end = self.simple(simple, dialect, active, depth, via, wrapped, line, key, feed)
             spans.append((first_inv, len(self.invs)))
             if simple.in_loop:
                 for made in self.invs[first_inv:]:
                     if made.loop is None:
                         made.loop = (id(script), simple.in_loop)
+            if simple.loop_body:
+                # a PowerShell loop: what its blocks and conditions run sits in the loop, the statement itself not
+                for made in self.invs[first_inv:subs_end]:
+                    if made.loop is None:
+                        made.loop = (id(script), 'body', simple.loop_body)
             if inner and apart is not None:
                 change = changes(inner, before, active)
                 if change is not None:
@@ -639,7 +644,9 @@ class Reader:
         self.detached = saved
 
     def simple(self, simple: lexers.Simple, dialect: str, st: State, depth: int, via: list[str],
-               wrapped: list[str], line: list, key, stdin: tuple | None) -> None:
+               wrapped: list[str], line: list, key, stdin: tuple | None) -> int:
+        """Read one command; the number of invocations made once its substitutions and script blocks were read,
+        before its own."""
         subs: list = []
         self.nonliteral_names = []
         assigning = {name for name, _, _ in simple.assigns}
@@ -670,6 +677,7 @@ class Reader:
             if sub_dialect == 'expr':
                 continue
             self.read(body, sub_dialect, st.copy(), depth + 1, via + ['$()'], wrapped)
+        subs_end = len(self.invs)
         nonliteral = list(simple.nonliteral) + list(self.nonliteral_names)
         choice = self.loop_choices.get(id(simple))
         if choice is not None:
@@ -712,7 +720,7 @@ class Reader:
             if simple.assigned:
                 st.set_shell(simple.assigned, None, 'powershell')
             self.add(inv, line)
-            return
+            return subs_end
         inner_st = st
         prefix = []
         if assigns:
@@ -726,6 +734,7 @@ class Reader:
             st.set_shell(name, None, dialect)
         if simple.assigned:
             st.set_shell(simple.assigned, None, 'powershell')
+        return subs_end
 
     def expand_heredoc(self, body: str, st: State, dialect: str, depth, via, wrapped) -> Arg:
         """An unquoted heredoc's body, expanded as the shell would expand it: its value None when a part cannot be

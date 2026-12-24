@@ -85,7 +85,10 @@ class Simple:
     inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
     fed_by: tuple[int, int] | None = None  # bash: the commands of the group or subshell piped into it
     loop: tuple[str, list[Word]] | None = None  # bash: a `for NAME in WORDS` loop's variable and its words
-    in_loop: int = 0  # bash: the outermost `while`, `until`, `for` or `select` loop it sits in (numbered from 1), or 0
+    in_loop: int = 0  # bash and cmd: the outermost loop it sits in (numbered from 1), or 0
+    # PowerShell: a loop statement (`foreach`, `for`, `while`, `do`) or a `ForEach-Object` stage whose script blocks run
+    # once per pass; the commands read from its blocks and conditions sit in this loop (numbered from 1), or 0
+    loop_body: int = 0
 
 
 @dataclass
@@ -845,6 +848,8 @@ class PsLexer:
 
 
 PS_CALL = {'&', '.'}
+# the statements and the pipeline stage whose script blocks PowerShell runs once per pass
+PS_LOOPS = {'foreach', 'for', 'while', 'do', 'foreach-object', '%'}
 # `$name` or `${name}` (a scope such as `env:` included) right before an assignment operator.
 PS_ASSIGN = re.compile(r'\$(?:\{([^}]+)\}|((?:[A-Za-z]+:)?[A-Za-z_][A-Za-z0-9_]*))(?=\s*[-+*/%]?=(?!=))')
 
@@ -863,10 +868,23 @@ def _parse_powershell(lexer: PsLexer) -> Script:
     pipeline = 0
     stage = 0
     current = Simple(pipeline=pipeline, stage=stage)
+    loop_count = 0
+    pending_loop = 0  # a loop statement whose block starts on a later line
 
     def finish(next_pipeline: bool) -> None:
-        nonlocal current, pipeline, stage
+        nonlocal current, pipeline, stage, loop_count, pending_loop
         if current.words or current.assigns or current.redirs or current.assigned:
+            first = current.words[0] if current.words else None
+            if first is not None and not first.quoted and first.raw.lower() in PS_LOOPS:
+                loop_count += 1
+                current.loop_body = loop_count
+                has_block = any(p.kind == 'block' for w in current.words for p in w.parts)
+                pending_loop = 0 if has_block else loop_count
+            elif pending_loop and first is not None and first.parts and first.parts[0].kind == 'block':
+                current.loop_body = pending_loop
+                pending_loop = 0
+            else:
+                pending_loop = 0
             script.commands.append(current)
         if next_pipeline:
             pipeline += 1
@@ -1089,9 +1107,18 @@ def parse_cmd(text: str) -> Script:
     stage = 0
     current = Simple(pipeline=pipeline, stage=stage)
 
+    # a `for` loop: its header up to `do` is read as now; its body, from `do` to the end of the line (or of the group
+    # the loop stands in), runs once per pass
+    loop_count = 0
+    loop_state = ''  # '', 'header' or 'body'
+    loop_depth = 0
+    depth = 0
+
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage
         if current.words or current.assigns or current.redirs or current.nonliteral:
+            if loop_state == 'body':
+                current.in_loop = loop_count
             script.commands.append(current)
         if next_pipeline:
             pipeline += 1
@@ -1120,6 +1147,12 @@ def parse_cmd(text: str) -> Script:
             continue
         if c in '\n&()':
             finish(True)
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                depth = max(0, depth - 1)
+            if loop_state and ((c == '\n' and depth <= loop_depth) or (c == ')' and depth < loop_depth)):
+                loop_state = ''
             i += 1
             continue
         if c == '|':
@@ -1141,6 +1174,14 @@ def parse_cmd(text: str) -> Script:
         word, i = cmd_word(text, i)
         if not word.raw:
             i += 1
+            continue
+        if not current.words and not word.quoted and word.raw.lower() == 'for' and not loop_state:
+            loop_count += 1
+            loop_state, loop_depth = 'header', depth
+        elif not current.words and not word.quoted and word.raw.lower() == 'do' and loop_state == 'header':
+            # `do` opens the body: the command after it is the program
+            finish(True)
+            loop_state = 'body'
             continue
         if not current.words and word.raw.lower() == 'rem':
             end = text.find('\n', i)
