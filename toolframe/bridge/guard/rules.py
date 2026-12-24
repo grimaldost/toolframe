@@ -112,6 +112,9 @@ class Judge:
         self.ctx = ctx
         self.found: dict[str, str] = {}
         self.cwd_cache: dict = {}
+        # whether an earlier invocation of the reading adds or commits: a later commit or push then takes what the
+        # working tree holds now, which a read of the repository before the call does not show
+        self.staging = False
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
@@ -134,6 +137,7 @@ class Judge:
         for reader in readers:
             if reader.problems:
                 self.refuse('shell-reader')
+            self.staging = False
             for inv in reader.invs:
                 self.invocation(inv, reader)
 
@@ -408,6 +412,9 @@ class Judge:
             if '--no-gpg-sign' in names:
                 self.refuse('owner-repo')
             self.commit_hooks(folder, '-a' in names or '--all' in names)
+            self.staging = True
+        elif sub in ('add', 'stage'):
+            self.staging = True
         elif sub == 'tag':
             if names & {'-d', '--delete', '-f', '--force'}:
                 self.refuse('owner-repo')
@@ -464,7 +471,7 @@ class Judge:
         rel = relative(hooks, top)
         if rel is None:
             return
-        staged = repos.staged(top, everything)
+        staged = repos.working(top) if self.staging else repos.staged(top, everything)
         if unread(staged):
             self.refuse('owner-repo')
             return
@@ -532,14 +539,18 @@ class Judge:
         return self.patch_text_names(text, hooks, top)
 
     def patch_text_names(self, text: str, hooks: str, top: str | None) -> bool:
-        """Whether a patch's file headers name a path under the hooks folder."""
+        """Whether a patch's file headers name a path under the hooks folder; true too when a header git quoted
+        cannot be read back."""
         text = text.replace('\\n', '\n')
         rel = relative(hooks, top) if top else None
         if rel is None:
             return False
-        for m in re.finditer(r'^(?:\+\+\+|---) (?:[ab]/)?(\S+)|^diff --git a/(\S+) b/(\S+)', text, re.MULTILINE):
-            for name in m.groups():
-                if name and under_rel(name, rel):
+        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$', text, re.MULTILINE):
+            found = header_names(m.group(1), 1) if m.group(1) is not None else header_names(m.group(2), 2)
+            if found is None:
+                return True
+            for name in found:
+                if under_rel(re.sub(r'^[ab]/', '', name), rel):
                     return True
         return False
 
@@ -681,13 +692,20 @@ class Judge:
         if unread(files):
             self.refuse('owner-repo')  # what the push changes cannot be read, a workflow among it perhaps
             return
-        if not files:
+        if not files and not self.staging:
             return
         top = repos.top(folder)
         hooks = repos.local_hooks_path(folder)
         if unread(top) or unread(hooks):
             self.refuse('owner-repo')
             return
+        if self.staging and top:
+            # an add or a commit earlier in the call may put the working tree's changes into the pushed commits
+            more = repos.working(top)
+            if unread(more):
+                self.refuse('owner-repo')
+                return
+            files = [*(files or []), *more]
         rel_hooks = relative(hooks, top) if hooks and top else None
         for name in files:
             low = name.replace('\\', '/').lower()
@@ -1182,6 +1200,27 @@ def under_rel(name: str, rel: str) -> bool:
     low = name.replace('\\', '/').lower().strip('/')
     rel = rel.lower().strip('/')
     return rel == '' or low == rel or low.startswith(rel + '/')
+
+
+def header_names(text: str, count: int) -> list[str] | None:
+    """The names a patch header carries after its marker, one after `---` or `+++` and two after `diff --git`: a name
+    git C-quoted is read back, an unquoted one runs to the next space. None when a quoted name cannot be read."""
+    found: list[str] = []
+    rest = text
+    for _ in range(count):
+        rest = rest.lstrip()
+        if not rest:
+            break
+        if rest.startswith('"'):
+            got = gitread.c_unquote(rest)
+            if got is None:
+                return None
+            name, rest = got
+        else:
+            word = re.match(r'\S+', rest)
+            name, rest = word.group(0), rest[word.end():]
+        found.append(name)
+    return found
 
 
 def pflag(values: list, value_flags: set) -> tuple[list[tuple[str, str | None]], list[str | None]]:

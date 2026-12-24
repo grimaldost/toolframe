@@ -4,8 +4,9 @@ unambiguous long prefixes expanded), and a repository's local facts read without
 The repository facts come from git itself, run with `-c core.fsmonitor=false` so that no configured program runs:
 the effective configuration (`git config --list`, includes followed, the command's own `-c` given), the current
 branch, the default branch from `refs/remotes/<remote>/HEAD` (both `main` and `master` when it is absent), the
-`core.hooksPath` folder from the repository's local configuration, the files a push changes and the files a commit
-stages. Each answer is cached for the call.
+`core.hooksPath` folder from the repository's local configuration, the files a push changes, the files a commit
+stages, and the working tree's changes (staged, unstaged, untracked and not ignored), every file list read with `-z`.
+Each answer is cached for the call.
 
 Standard library only; loaded by the runner as part of the `guard` package.
 """
@@ -239,6 +240,44 @@ def unread(value) -> bool:
     return value is UNREAD
 
 
+def names(out: str | None) -> list[str]:
+    """The file names of a listing git wrote with `-z`: separated by NUL, never quoted."""
+    return [name for name in (out or '').split('\0') if name]
+
+
+C_ESCAPES = {'a': 7, 'b': 8, 't': 9, 'n': 10, 'v': 11, 'f': 12, 'r': 13, '"': 34, '\\': 92}
+
+
+def c_unquote(text: str) -> tuple[str, str] | None:
+    """A name git wrote C-quoted (`"a\\303\\247"`) at the start of `text`, read back as UTF-8, and the text after the
+    closing quote; None when the quote does not close, an escape is not git's, or the bytes are not UTF-8."""
+    if not text.startswith('"'):
+        return None
+    out = bytearray()
+    i = 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            try:
+                return out.decode('utf-8'), text[i + 1:]
+            except UnicodeDecodeError:
+                return None
+        if ch != '\\':
+            out += ch.encode('utf-8', 'surrogatepass')
+            i += 1
+            continue
+        nxt = text[i + 1:i + 2]
+        if nxt in C_ESCAPES:
+            out.append(C_ESCAPES[nxt])
+            i += 2
+        elif all(c in '01234567' for c in text[i + 1:i + 4]) and len(text) >= i + 4 and text[i + 1] in '0123':
+            out.append(int(text[i + 1:i + 4], 8))
+            i += 4
+        else:
+            return None
+    return None
+
+
 class Repos:
     """The local facts of the repositories a call names, read through git and cached. A read that fails or times out
     answers `UNREAD`; an exit code a command gives for "not there" (`absent`) answers None."""
@@ -413,10 +452,10 @@ class Repos:
                     if base:
                         break
         if base is None:
-            out = self.git(folder, 'ls-tree', '-r', '--name-only', head)
-            return UNREAD if out is None or unread(out) else out.splitlines()
-        out = self.git(folder, 'diff', '--name-only', base, head)
-        return UNREAD if out is None or unread(out) else out.splitlines()
+            out = self.git(folder, 'ls-tree', '-r', '-z', '--full-tree', '--name-only', head)
+            return UNREAD if out is None or unread(out) else names(out)
+        out = self.git(folder, 'diff', '--name-only', '-z', '--no-renames', base, head)
+        return UNREAD if out is None or unread(out) else names(out)
 
     def tracks(self, top: str, folder: str) -> bool:
         """Whether the repository at `top` tracks any file under `folder`; true too when that cannot be read."""
@@ -429,16 +468,27 @@ class Repos:
         """The files a commit would take; `UNREAD` when git cannot say."""
         if not self.exists(folder):
             return []
-        out = self.git(folder, 'diff', '--cached', '--name-only')
+        out = self.git(folder, 'diff', '--cached', '--name-only', '-z', '--no-renames')
         if unread(out):
             return UNREAD  # type: ignore[return-value]
-        files = out.splitlines() if out else []
+        files = names(out)
         if everything:
-            more = self.git(folder, 'diff', '--name-only')
+            more = self.git(folder, 'diff', '--name-only', '-z', '--no-renames')
             if unread(more):
                 return UNREAD  # type: ignore[return-value]
-            files += more.splitlines() if more else []
+            files += names(more)
         return files
+
+    def working(self, top: str) -> list[str]:
+        """The working tree's changes at the repository's top: staged, unstaged, and untracked files that are not
+        ignored; `UNREAD` when git cannot say."""
+        files = self.staged(top, everything=True)
+        if unread(files) or not self.exists(top):
+            return files
+        out = self.git(top, 'ls-files', '--others', '--exclude-standard', '-z')
+        if unread(out):
+            return UNREAD  # type: ignore[return-value]
+        return files + names(out)
 
     def alias(self, folder, name: str, configs: tuple = ()) -> str | None:
         if folder is None or not os.path.isdir(folder):

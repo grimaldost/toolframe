@@ -194,7 +194,12 @@ own text:
   force push, deleting or moving a ref or a tag, `--no-verify` and `--no-gpg-sign`, `-n` on `git commit`, skipping
   the hooks by `SKIP`, `HUSKY`, `PRE_COMMIT_*` and the like, a bot merge command in a comment, and a
   write under `.github/workflows/`, `.git/hooks/` or the folder `core.hooksPath` names, or a push or commit that
-  changes a file there.
+  changes a file there. When a call adds or commits before it commits or pushes (`git add -A && git commit -m x &&
+  git push origin feature`), the working tree's changes count too (staged, unstaged, and untracked files that are
+  not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
+  git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
+  (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
+  name in a patch header is read back, and one that cannot be read refuses the patch.
 - `owner-credential`, `[toolframe bridge] the session's credential and configuration are the owner's`: credential
   reads and writes (`git credential`, a credential helper, `gh auth` but `gh auth status`, `cmdkey /list`, the
   PowerShell credential store), the remote's URL and `HEAD`, `gh alias`, the launcher itself, a `git config` write
