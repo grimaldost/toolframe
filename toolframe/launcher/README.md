@@ -295,7 +295,8 @@ them.
 
 In `real` the plugin entry also carries `real_guard`, `forbidden_roots` (with the session's database folder and the
 owner's real opencode data folder, whose database keeps provider and login secrets in plain text), `allowed_roots`
-(the roots and the session's temporary folder), `protected_paths` (the policy and its hash record, the token file,
+(the roots and the session's temporary folder, which a shell call's `Temp:` drive resolves to; a file tool's path is
+joined to the agent folder), `protected_paths` (the policy and its hash record, the token file,
 the relay's key file, the opencode binary, the global git file, the installation and the plugin roots) and
 `model_clients`. The rendered permissions also deny writes under the forbidden roots, the protected paths and the
 owner secrets, reads under the forbidden roots and the owner secrets (and `.env` files anywhere), `gh pr merge` and a
