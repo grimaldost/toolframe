@@ -479,16 +479,25 @@ class Repos:
             files += names(more)
         return files
 
-    def working(self, top: str) -> list[str]:
+    def working(self, top: str, watched: tuple[str | None, ...] = ()) -> list[str]:
         """The working tree's changes at the repository's top: staged, unstaged, and untracked files that are not
-        ignored; `UNREAD` when git cannot say."""
+        ignored, and under each folder of `watched` (relative to the top) the untracked files ignored too, since a
+        forced add or a `.gitignore` the call changes takes them; `UNREAD` when git cannot say."""
         files = self.staged(top, everything=True)
         if unread(files) or not self.exists(top):
             return files
         out = self.git(top, 'ls-files', '--others', '--exclude-standard', '-z')
         if unread(out):
             return UNREAD  # type: ignore[return-value]
-        return files + names(out)
+        files = files + names(out)
+        folders = [f':(icase){w.strip("/") or "."}' for w in watched if w is not None]
+        if folders:
+            # without `--exclude-standard`, ls-files lists the ignored untracked files as well
+            more = self.git(top, 'ls-files', '--others', '-z', '--', *folders)
+            if unread(more):
+                return UNREAD  # type: ignore[return-value]
+            files += names(more)
+        return files
 
     def alias(self, folder, name: str, configs: tuple = ()) -> str | None:
         if folder is None or not os.path.isdir(folder):

@@ -47,6 +47,7 @@ REASONS = {
 }
 TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
                'temporary folder, outside the roots: use $TMPDIR')
+WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's own runners
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
 CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
@@ -471,7 +472,7 @@ class Judge:
         rel = relative(hooks, top)
         if rel is None:
             return
-        staged = repos.working(top) if self.staging else repos.staged(top, everything)
+        staged = repos.working(top, (WORKFLOWS, rel)) if self.staging else repos.staged(top, everything)
         if unread(staged):
             self.refuse('owner-repo')
             return
@@ -699,14 +700,14 @@ class Judge:
         if unread(top) or unread(hooks):
             self.refuse('owner-repo')
             return
+        rel_hooks = relative(hooks, top) if hooks and top else None
         if self.staging and top:
             # an add or a commit earlier in the call may put the working tree's changes into the pushed commits
-            more = repos.working(top)
+            more = repos.working(top, (WORKFLOWS, rel_hooks))
             if unread(more):
                 self.refuse('owner-repo')
                 return
             files = [*(files or []), *more]
-        rel_hooks = relative(hooks, top) if hooks and top else None
         for name in files:
             low = name.replace('\\', '/').lower()
             if low.startswith('.github/workflows/') or (rel_hooks and under_rel(name, rel_hooks)):

@@ -197,6 +197,8 @@ own text:
   changes a file there. When a call adds or commits before it commits or pushes (`git add -A && git commit -m x &&
   git push origin feature`), the working tree's changes count too (staged, unstaged, and untracked files that are
   not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
+  Under `.github/workflows/` and the hooks folder, ignored untracked files count as well, since a forced add or a
+  `.gitignore` the call changes takes them.
   git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
   (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
   name in a patch header is read back, and one that cannot be read refuses the patch.

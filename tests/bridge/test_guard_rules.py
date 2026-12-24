@@ -756,12 +756,44 @@ def test_a_chain_with_ordinary_files_and_a_lone_commit_or_push_pass(layout, tmp_
     assert layout.judge(command, cwd=clone) == [], command
 
 
-def test_an_ignored_file_under_the_hooks_folder_leaves_the_chain_allowed(layout, tmp_path):
-    clone = feature_clone(layout, f'chain-ignored-{tmp_path.name}', hooks=True)
-    put(clone, '.gitignore', '.githooks/*.local\n')
+IGNORED_ROUTES = [
+    # (id, command, the ignored file, hooks folder set): an ignored file of the two folders is seen, since a forced
+    # add, or a `.gitignore` the call empties or removes, takes it
+    ('forced-add-workflow', 'git add -f .github/workflows/local.yml && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('add-all-force-workflow', 'git add -A --force && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('emptied-gitignore', 'printf "" > .gitignore && git add -A && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('removed-gitignore', 'rm .gitignore && git add -A && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('forced-add-hooks-file', 'git add -f .githooks/pre-push.local && git commit -m x', '.githooks/pre-push.local',
+     True),
+    ('add-all-ignored-hooks-file', 'git add -A && git commit -m x && git push origin wf', '.githooks/pre-push.local',
+     True),
+]
+
+
+@pytest.mark.parametrize('case', IGNORED_ROUTES, ids=[c[0] for c in IGNORED_ROUTES])
+def test_an_ignored_file_under_the_workflows_or_hooks_folder_is_seen_in_the_chain(layout, tmp_path, case):
+    _, command, rel, hooks = case
+    clone = feature_clone(layout, f'chain-ignored-{tmp_path.name}')
+    put(clone, '.gitignore', '.github/workflows/local.yml\n.githooks/*.local\n')
     git(clone, 'add', '.gitignore')
     git(clone, 'commit', '-q', '-m', 'ignore')
-    put(clone, '.githooks/pre-push.local')
+    put(clone, rel, 'on: push\n')
+    if hooks:
+        git(clone, 'config', 'core.hooksPath', '.githooks')
+    assert 'owner-repo' in dict(layout.judge(command, cwd=clone)), command
+
+
+def test_an_ignored_file_elsewhere_leaves_the_chain_allowed(layout, tmp_path):
+    clone = feature_clone(layout, f'chain-ignored-ok-{tmp_path.name}', hooks=True)
+    put(clone, '.gitignore', 'build/\n')
+    git(clone, 'add', '.gitignore')
+    git(clone, 'commit', '-q', '-m', 'ignore')
+    put(clone, 'build/out.txt')
+    put(clone, 'notes.txt')
     assert layout.judge('git add -A && git commit -m x && git push origin wf', cwd=clone) == []
 
 
