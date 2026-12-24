@@ -85,7 +85,11 @@ class Simple:
     inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
     fed_by: tuple[int, int] | None = None  # bash: the commands of the group or subshell piped into it
     loop: tuple[str, list[Word]] | None = None  # bash: a `for NAME in WORDS` loop's variable and its words
-    in_loop: int = 0  # bash: the outermost `while`, `until`, `for` or `select` loop it sits in (numbered from 1), or 0
+    in_loop: int = 0  # bash and cmd: the outermost loop it sits in (numbered from 1), or 0
+    # PowerShell: a loop statement (`foreach`, `for`, `while`, `do`) or a `ForEach-Object` stage whose script blocks run
+    # once per pass; the commands read from its blocks and conditions sit in this loop (numbered from 1), or 0
+    loop_body: int = 0
+    starts: list[int] = field(default_factory=list)  # PowerShell and cmd: where each word starts in the text read
 
 
 @dataclass
@@ -93,6 +97,7 @@ class Script:
     commands: list[Simple] = field(default_factory=list)
     dialect: str = 'bash'
     problems: list[str] = field(default_factory=list)
+    text: str = ''  # PowerShell and cmd: the text read, which `starts` index
 
 
 # ---------------------------------------------------------------- shared scanning
@@ -845,21 +850,52 @@ class PsLexer:
 
 
 PS_CALL = {'&', '.'}
+# the statements and the pipeline stage whose script blocks PowerShell runs once per pass
+PS_LOOPS = {'foreach', 'for', 'while', 'do', 'foreach-object', '%'}
+PS_LABEL = re.compile(r':[A-Za-z_][A-Za-z0-9_]*')
+# `foreach(` and `for(`: a loop keyword written with no space before its parenthesis
+PS_TIGHT_LOOP = re.compile(r'(?:foreach|for)(?=\()', re.IGNORECASE)
+# how deeply the reader reads `( )` groups standing for a command inside one another; deeper is refused
+PS_MAX_NESTING = 64
+NESTED = 'the command nests its groups too deeply to be read'
 # `$name` or `${name}` (a scope such as `env:` included) right before an assignment operator.
 PS_ASSIGN = re.compile(r'\$(?:\{([^}]+)\}|((?:[A-Za-z]+:)?[A-Za-z_][A-Za-z0-9_]*))(?=\s*[-+*/%]?=(?!=))')
 
 
-def parse_powershell(text: str) -> Script:
+def parse_powershell(text: str, depth: int = 0) -> Script:
     lexer = PsLexer(text)
-    script = Script(dialect='powershell', problems=list(lexer.problems))
+    try:
+        return _parse_powershell(lexer, depth)
+    except Unreadable as error:
+        nested = [NESTED] if error.args and error.args[0] == NESTED else []
+        return Script(dialect='powershell', problems=lexer.problems + [UNREADABLE] + nested)
+
+
+def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
+    script = Script(dialect='powershell', problems=list(lexer.problems), text=lexer.text)
     t, n = lexer.text, lexer.n
     pipeline = 0
     stage = 0
     current = Simple(pipeline=pipeline, stage=stage)
+    loop_count = 0
+    pending_loop = 0  # a loop statement whose block starts on a later line
 
     def finish(next_pipeline: bool) -> None:
-        nonlocal current, pipeline, stage
+        nonlocal current, pipeline, stage, loop_count, pending_loop
         if current.words or current.assigns or current.redirs or current.assigned:
+            first = current.words[0] if current.words else None
+            if first is not None and len(current.words) > 1 and PS_LABEL.fullmatch(first.raw):
+                first = current.words[1]  # a loop's label (`:outer foreach ...`) stands before its keyword
+            if first is not None and not first.quoted and first.raw.lower() in PS_LOOPS:
+                loop_count += 1
+                current.loop_body = loop_count
+                has_block = any(p.kind == 'block' for w in current.words for p in w.parts)
+                pending_loop = 0 if has_block else loop_count
+            elif pending_loop and first is not None and first.parts and first.parts[0].kind == 'block':
+                current.loop_body = pending_loop
+                pending_loop = 0
+            else:
+                pending_loop = 0
             script.commands.append(current)
         if next_pipeline:
             pipeline += 1
@@ -869,7 +905,12 @@ def parse_powershell(text: str) -> Script:
         current = Simple(pipeline=pipeline, stage=stage)
 
     list_start = 0  # the first command of the `&&`/`||` chain being read
+    last = -1
     while lexer.i < n:
+        if lexer.i == last:
+            # every pass consumes at least one character, so no input can make the loop run without end
+            raise Unreadable(f'the PowerShell reader cannot move past character {lexer.i}')
+        last = lexer.i
         c = t[lexer.i]
         if c in ' \t\r':
             lexer.i += 1
@@ -901,6 +942,7 @@ def parse_powershell(text: str) -> Script:
             continue
         if c == '&' and not current.words:
             current.words.append(Word([Part('lit', '&')], '&'))
+            current.starts.append(lexer.i)
             lexer.i += 1
             continue
         if c == '&':
@@ -915,11 +957,16 @@ def parse_powershell(text: str) -> Script:
             lexer.i += 1
             continue
         if c == '(' and not current.words:
+            if depth >= PS_MAX_NESTING:
+                raise Unreadable(NESTED)
             end = matching(t, lexer.i, '(', ')', 'powershell')
-            inner = parse_powershell(t[lexer.i + 1:end - 1])
+            inner = parse_powershell(t[lexer.i + 1:end - 1], depth + 1)
+            if UNREADABLE in inner.problems:
+                raise Unreadable(NESTED if NESTED in inner.problems else 'a group the PowerShell reader cannot read')
             for command in inner.commands:
                 command.paren = True
                 command.pipeline += 10_000 * (pipeline + 1)
+                command.starts = [s + lexer.i + 1 for s in command.starts]
                 script.commands.append(command)
             lexer.i = end
             # a member access or index after the group (`(...).Delete()`) is part of the expression
@@ -943,6 +990,7 @@ def parse_powershell(text: str) -> Script:
             continue
         if c == '.' and not current.words and lexer.i + 1 < n and t[lexer.i + 1] in ' \t':
             current.words.append(Word([Part('lit', '.')], '.'))
+            current.starts.append(lexer.i)
             lexer.i += 1
             continue
         if t.startswith('--%', lexer.i) and current.words:
@@ -960,11 +1008,18 @@ def parse_powershell(text: str) -> Script:
                 if after == k:
                     piece, after = Word([Part('lit', segment[k])], segment[k]), k + 1
                 current.words.append(piece)
+                current.starts.append(lexer.i + 3 + k)
                 k = after
             lexer.i = end
             continue
+        word_start = lexer.i
         head = PS_ASSIGN.match(t, lexer.i) if not current.words and not current.assigned else None
-        if head:
+        tight = PS_TIGHT_LOOP.match(t, lexer.i) if not current.words and not current.assigned else None
+        if tight:
+            # the keyword is a word of its own; the parenthesis and the block after it are read as its next word
+            word = Word([Part('lit', tight.group(0))], tight.group(0))
+            lexer.i = tight.end()
+        elif head:
             word = Word([Part('var', head.group(1) or head.group(2), dialect='powershell')], head.group(0))
             lexer.i += len(head.group(0))
         else:
@@ -1006,6 +1061,7 @@ def parse_powershell(text: str) -> Script:
             # in argument mode `[Type]::Member` is a bare word, not an expression
             word = Word([Part('lit', word.raw)], word.raw)
         current.words.append(word)
+        current.starts.append(word_start)
     finish(True)
     return script
 
@@ -1069,15 +1125,25 @@ def cmd_word(text: str, i: int) -> tuple[Word, int]:
 def parse_cmd(text: str) -> Script:
     script = Script(dialect='cmd', problems=[TRUNCATED] if len(text) > MAX_TEXT else [])
     text = text[:MAX_TEXT]
+    script.text = text
     n = len(text)
     i = 0
     pipeline = 0
     stage = 0
     current = Simple(pipeline=pipeline, stage=stage)
 
+    # a `for` loop: its header up to `do` is read as now; its body, from `do` to the end of the line (or of the group
+    # the loop stands in), runs once per pass
+    loop_count = 0
+    loop_state = ''  # '', 'header' or 'body'
+    loop_depth = 0
+    depth = 0
+
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage
         if current.words or current.assigns or current.redirs or current.nonliteral:
+            if loop_state == 'body':
+                current.in_loop = loop_count
             script.commands.append(current)
         if next_pipeline:
             pipeline += 1
@@ -1086,7 +1152,12 @@ def parse_cmd(text: str) -> Script:
             stage += 1
         current = Simple(pipeline=pipeline, stage=stage)
 
+    last = -1
     while i < n:
+        if i == last:
+            # every pass consumes at least one character, so no input can make the loop run without end
+            return Script(dialect='cmd', problems=script.problems + [UNREADABLE])
+        last = i
         c = text[i]
         if c in ' \t\r;':
             i += 1
@@ -1101,6 +1172,12 @@ def parse_cmd(text: str) -> Script:
             continue
         if c in '\n&()':
             finish(True)
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                depth = max(0, depth - 1)
+            if loop_state and ((c == '\n' and depth <= loop_depth) or (c == ')' and depth < loop_depth)):
+                loop_state = ''
             i += 1
             continue
         if c == '|':
@@ -1119,9 +1196,18 @@ def parse_cmd(text: str) -> Script:
             target, i = cmd_word(text, i) if i < n and text[i] not in '\n&|' else (None, i)
             current.redirs.append(Redir(op, fd, target))
             continue
+        word_start = i
         word, i = cmd_word(text, i)
         if not word.raw:
             i += 1
+            continue
+        if not current.words and not word.quoted and word.raw.lower() == 'for' and not loop_state:
+            loop_count += 1
+            loop_state, loop_depth = 'header', depth
+        elif not current.words and not word.quoted and word.raw.lower() == 'do' and loop_state == 'header':
+            # `do` opens the body: the command after it is the program
+            finish(True)
+            loop_state = 'body'
             continue
         if not current.words and word.raw.lower() == 'rem':
             end = text.find('\n', i)
@@ -1131,6 +1217,7 @@ def parse_cmd(text: str) -> Script:
             literal = ''.join(p.text for p in word.parts)
             if literal.startswith('/'):
                 current.words.append(word)
+                current.starts.append(word_start)
                 continue
             if '=' in word.raw:
                 name, _, _ = literal.partition('=')
@@ -1139,8 +1226,10 @@ def parse_cmd(text: str) -> Script:
                 if current.words[0].raw.lower() == 'set':
                     current.assigns.append((name.strip(), '=', value))
                     current.words = []
+                    current.starts = []
                     continue
         current.words.append(word)
+        current.starts.append(word_start)
     finish(True)
     return script
 

@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
+import signal
 import subprocess
 
 import pytest
 
-from tests.bridge.helpers import Bridge, envelope, make_plugin, recording, rows_for, shell_event, standin
+from tests.bridge.helpers import (
+    Bridge,
+    envelope,
+    make_plugin,
+    python,
+    recording,
+    rows_for,
+    shell_event,
+    standin,
+)
 from tests.processes import HANG_GUARD_S, process_gone
 
 TAG = '[toolframe bridge]'
@@ -171,55 +183,143 @@ def test_every_entry_runs_with_the_current_folder_kept_out_of_its_command_search
     assert seen['env'][NO_CWD_SEARCH] == '1'
 
 
+def recorded_once(bridge: Bridge, script: str) -> dict:
+    """The one record the entry wrote when it started. Its timeout is the hang guard, so an entry with no record is a
+    stuck test, never one its deadline cut short."""
+    seen = bridge.recorded('demo', script)
+    assert len(seen) == 1, f'{script} wrote {len(seen)} records within its {HANG_GUARD_S:g} s timeout (the guard)'
+    return seen[0]
+
+
 def assert_killed_before_its_end(pid: int, marker, what: str) -> None:
-    """The process `pid` has ended, and the marker it writes only at the end of its sleep is absent: it was killed."""
-    assert process_gone(pid), f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the runner answered'
+    """The process `pid` has ended, and the marker it writes only at the end of its sleep is absent: it was killed. A
+    process still alive when the hang guard expires is killed here, so a failing test leaks nothing."""
+    gone = process_gone(pid)
+    if not gone:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+    assert gone, f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the runner answered'
     assert not marker.exists(), f'{what} was not killed: it lived to the end of its sleep and wrote {marker.name}'
 
 
 def test_a_timeout_is_a_failure_that_refuses_the_call_and_kills_the_entry(tmp_path):
-    # The entry sleeps 20 s and only then writes its marker; past its 1 s timeout it is killed, so once it has ended
-    # the marker is still absent.
+    # The entry records itself, sleeps 600 s and only then writes its marker; past its timeout it is killed, so once
+    # it has ended the marker is still absent. The timeout is the hang guard, wide enough that the entry has recorded
+    # itself before it fires: what is checked is decided by the files it wrote, not by a race against the deadline.
     marker = tmp_path / 'slept-out.txt'
-    bridge = one_entry_bridge(tmp_path, recording('slow', '--sleep', '20', '--mark', str(marker), timeout=1))
-    answer = bridge.pre('echo x')
+    bridge = one_entry_bridge(tmp_path, recording('slow', '--sleep', '600', '--mark', str(marker),
+                                                  timeout=HANG_GUARD_S))
+    answer = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work),
+                        timeout=2 * HANG_GUARD_S + 60)[0]
+    seen = recorded_once(bridge, 'slow')
+    assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
     assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
     assert answer['decision'] == 'deny'
     assert answer['reasons'][0].startswith(TAG) and 'demo/slow-pre' in answer['reasons'][0]
-    [seen] = bridge.recorded('demo', 'slow')
-    assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
 
 
 def test_an_entry_that_never_reads_a_large_payload_still_times_out(tmp_path):
     # A payload larger than the pipe's buffer, sent to an entry that does not read it, must not hold the runner
-    # past the entry's own timeout: a runner stuck writing it would wait for the entry's whole sleep.
+    # past the entry's own timeout: a runner stuck writing it would wait for the entry's whole 600 s sleep, past the
+    # hang guard given to the runner here. The entry's timeout is the hang guard too (see the test above).
     marker = tmp_path / 'slept-out.txt'
-    bridge = one_entry_bridge(tmp_path, recording('deaf', '--no-stdin', '--sleep', '20', '--mark', str(marker),
-                                                  timeout=1))
+    bridge = one_entry_bridge(tmp_path, recording('deaf', '--no-stdin', '--sleep', '600', '--mark', str(marker),
+                                                  timeout=HANG_GUARD_S))
     command = 'echo ' + 'x' * (1200 * 1024)
-    answer = bridge.run('pre', envelope_data=envelope(shell_event(command), bridge.work), timeout=HANG_GUARD_S)[0]
+    answer = bridge.run('pre', envelope_data=envelope(shell_event(command), bridge.work),
+                        timeout=2 * HANG_GUARD_S + 60)[0]
+    seen = recorded_once(bridge, 'deaf')
+    assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
     assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
     assert answer['decision'] == 'deny'
-    [seen] = bridge.recorded('demo', 'deaf')
-    assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
 
 
-def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path):
-    # The entry prints a deny and exits 0, but a process it started keeps its stdout open: what it printed cannot be
-    # read whole, so the entry has not decided, and the call is refused rather than let through. The descendant
-    # holds the output 8 s and only then writes its marker.
-    marker = tmp_path / 'descendant-lived.txt'
+def through_uv(entry: dict) -> dict:
+    """The same stand-in entry started as the plugins' real hooks are: `uv run --no-project -- python <script>`, so the
+    script is a grandchild of the process the runner starts, and its own children are not children of that process."""
+    uv = shutil.which('uv')
+    if uv is None:
+        pytest.skip('uv is not on PATH, and the real hooks start through it')
+    return dict(entry, command='uv', args=['run', '--no-project', '--python', python(), '--', 'python', *entry['args']])
+
+
+STARTS = {'direct': lambda entry: entry, 'through-uv': through_uv}
+
+
+def assert_killed(pid: int, what: str) -> None:
+    """The process `pid`, which never ends on its own, has ended: it was killed. A process still alive when the hang
+    guard expires is killed here, so a failing test leaks nothing."""
+    gone = process_gone(pid)
+    if not gone:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    assert gone, f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the runner answered'
+
+
+@pytest.mark.parametrize('start', sorted(STARTS))
+def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path, start):
+    # The entry prints a deny and exits 0, but a process it started keeps its stdout open until it is killed: what it
+    # printed cannot be read whole, so the entry has not decided, and the call is refused rather than let through.
+    # Started through uv, as the real hooks are, the holder is not a child of the process the runner started.
     held = tmp_path / 'descendant.pid'
     out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': 'no'}})
-    bridge = one_entry_bridge(tmp_path, standin('gate', '--stdout', out, '--hold-stdout', '8',
-                                                '--hold-marker', str(marker), '--hold-pid', str(held)))
+    entry = STARTS[start](standin('gate', '--stdout', out, '--hold-until-killed', '--hold-pid', str(held)))
+    bridge = one_entry_bridge(tmp_path, entry)
     answer = bridge.pre('echo x')
+    assert_killed(int(held.read_text(encoding='utf-8')), 'the descendant holding the output')
     assert ending(answer)['ending'] == 'failure', answer
     assert ending(answer)['cause'] == 'exit'
     assert 'did not close' in ending(answer)['reason']
     assert answer['decision'] == 'deny' and answer['refusals'] == ['failure']
     assert answer['reasons'][0].startswith(TAG) and 'demo/gate-pre' in answer['reasons'][0]
-    assert_killed_before_its_end(int(held.read_text(encoding='utf-8')), marker, 'the descendant holding the output')
+
+
+def test_a_timeout_kills_a_descendant_whose_parent_already_exited(tmp_path):
+    # Each entry, one started directly and one through uv, starts through a go-between that exits at once a child that
+    # holds its output until killed, records itself, then sleeps past its timeout. The child's parent is gone, so it
+    # hangs from no living process of the entry's tree; the timeout must still end it. The timeout is the hang guard:
+    # an entry that has not started its holder and recorded itself by then is a stuck test, so whether the case was
+    # reached is decided by the files the entry wrote, never by a race against a short deadline. Both entries run at
+    # once, in one call, so the test waits out the deadline once.
+    entries = {}
+    starts = [('direct', 'slow')] + ([('through-uv', 'slowuv')] if shutil.which('uv') else [])
+    for start, script in starts:
+        held, marker = tmp_path / f'{script}.pid', tmp_path / f'{script}-slept-out.txt'
+        entries[script] = (held, marker, STARTS[start](recording(
+            script, '--orphan-holder', str(held), '--sleep', '600', '--mark', str(marker), timeout=HANG_GUARD_S)))
+    root = make_plugin(tmp_path / 'roots', 'demo', {'PreToolUse': [
+        {'matcher': 'Bash|PowerShell', 'hooks': [entry for _, _, entry in entries.values()]}]})
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    answer = bridge.run('pre', envelope_data=envelope(shell_event('echo x'), bridge.work),
+                        timeout=2 * HANG_GUARD_S + 60)[0]
+    for script, (held, _, _) in entries.items():
+        assert held.exists(), f'{script} never started its holder within its {HANG_GUARD_S:g} s timeout (the guard)'
+    # every process is waited on (and killed if alive) before any verdict, so a failing case leaks none
+    alive = []
+    for script, (held, _, _) in entries.items():
+        seen = recorded_once(bridge, script)
+        for pid, what in ((int(held.read_text(encoding='utf-8')), f'the orphaned descendant of {script}'),
+                          (seen['pid'], f'{script} past its timeout')):
+            if not process_gone(pid):
+                alive.append(f'{what} (pid {pid})')
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM)
+    assert not alive, f'{alive} still ran {HANG_GUARD_S:g} s after the runner answered'
+    for script, (_, marker, _) in entries.items():
+        assert not marker.exists(), f'{script} was not killed: it lived to the end of its sleep'
+    endings = {e['entry']: e for e in answer['entries']}
+    assert set(endings) == {f'demo/{script}-pre' for script in entries}, answer
+    assert all(e['ending'] == 'failure' and e['cause'] == 'timeout' for e in endings.values()), answer
+    assert answer['decision'] == 'deny'
+
+
+def test_an_entry_that_exits_and_closes_its_output_through_uv_decides(tmp_path):
+    out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': 'no pip'}})
+    answer = one_entry_bridge(tmp_path, through_uv(standin('gate', '--stdout', out))).pre('pip install x')
+    assert ending(answer)['ending'] == 'deny' and ending(answer)['reason'] == 'no pip', answer
+    assert answer['decision'] == 'deny' and answer['reasons'] == ['no pip']
 
 
 def test_every_listed_entry_runs_and_every_deny_reason_is_given(tmp_path):
@@ -387,3 +487,66 @@ def test_a_malformed_envelope_is_answered_with_a_refusal_not_a_crash(tmp_path):
     assert done.returncode == 0, done.stderr
     answer = json.loads(done.stdout)
     assert answer['decision'] == 'deny' and answer['reasons'][0].startswith(TAG)
+
+
+def main_thread_suspend_count(pid: int) -> int:
+    """How many times the first thread of process `pid` is suspended, read without changing it: suspended once more,
+    the previous count noted, then resumed."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ThreadID', wintypes.DWORD),
+                    ('th32OwnerProcessID', wintypes.DWORD), ('tpBasePri', wintypes.LONG),
+                    ('tpDeltaPri', wintypes.LONG), ('dwFlags', wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.SuspendThread.restype = wintypes.DWORD
+    kernel32.SuspendThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    entry = ThreadEntry()
+    entry.dwSize = ctypes.sizeof(ThreadEntry)
+    try:
+        more = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == pid:
+                thread = kernel32.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                assert thread, ctypes.get_last_error()
+                try:
+                    count = kernel32.SuspendThread(thread)
+                    kernel32.ResumeThread(thread)
+                    return count
+                finally:
+                    kernel32.CloseHandle(thread)
+            more = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    raise AssertionError(f'no thread of process {pid} was found')
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='the job object is the Windows way of holding an entry\'s tree')
+def test_an_entry_is_still_suspended_when_it_is_put_in_its_job(monkeypatch):
+    # Nothing the entry starts may run before the entry is in its job: the process is created suspended and resumed
+    # only once assigned. Its first thread's suspend count, read at the assignment, shows it never ran before.
+    from toolframe.bridge import entries
+
+    seen = []
+
+    class Watching(entries._Job):
+        def __init__(self, pid: int) -> None:
+            seen.append(main_thread_suspend_count(pid))
+            super().__init__(pid)
+
+    monkeypatch.setattr(entries, '_Job', Watching)
+    result = entries.run_one([python(), '-I', '-c', 'print("ran")'], b'', env=dict(os.environ), cwd=None,
+                             timeout_s=HANG_GUARD_S)
+    assert result.get('code') == 0 and result['stdout'].strip() == 'ran', result
+    assert seen == [1], seen

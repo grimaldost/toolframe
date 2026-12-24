@@ -69,9 +69,25 @@ def _equal_value(value: str) -> bool:
     return value in ('clean', 'none') or value.startswith('context:')
 
 
+def shrunk(counts: dict, previous: dict) -> list[str]:
+    """How the counts shrank beside the previous release's record: fewer replayed calls, or a larger skip class."""
+    found = []
+    before = previous.get('calls')
+    if isinstance(before, int) and counts['calls'] < before:
+        found.append(f'the replayed calls dropped from {before} in the previous record to {counts["calls"]}; '
+                     'accept the change only after reading why, with --accept-count-change')
+    for name in SKIPS:
+        was = previous.get(name, 0)
+        if isinstance(was, int) and counts.get(name, 0) > was:
+            found.append(f'the skip class {name} grew from {was} in the previous record to {counts[name]}; accept '
+                         'the change only after reading why, with --accept-count-change')
+    return found
+
+
 def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict], pinned: dict | None,
           pre_passed: bool | None, classes: tuple[str, ...] | None = None,
-          acceptance: tuple[str, str | None] | None = None) -> dict:
+          acceptance: tuple[str, str | None] | None = None, previous: dict | None = None,
+          accept_change: bool = False) -> dict:
     """The counts, listed rows, verdict and problems of one entry's record.
 
     `calls` holds one `{command, tool, direct, opencode, direct_exit, opencode_exit}` per replayed call. For a deciding
@@ -82,7 +98,12 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
     deciding and output entries of the entry's fixture (its corpus) judged in the run all passed, and None when none
     was judged. A `state` entry is judged through them; one whose fixture has none is judged through its named
     acceptance check, `acceptance` (the check's name and its live record's file name, or None for the record), and
-    fails without one. `classes` defaults to `decision` for an entry whose id ends in `-pre` and `state` otherwise."""
+    fails without one. `classes` defaults to `decision` for an entry whose id ends in `-pre` and `state` otherwise.
+
+    `previous` is the counts of the entry's committed record when that record is for another plugin version or hooks
+    digest (a new release, which `pinned` does not cover): fewer replayed calls than it, or a skip class larger than in
+    it, fails, so the replay's coverage never shrinks unseen, unless `accept_change` says the change was read and
+    accepted."""
     if classes is None:
         classes = ('decision',) if entry.endswith('-pre') else ('state',)
     deciding = 'decision' in classes
@@ -146,5 +167,7 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
                         'state shows only in those decisions and outputs')
     if pinned is not None and dict(pinned) != counts:
         problems.append(f'the counts {counts} differ from the first passing run\'s {dict(pinned)}')
+    if pinned is None and previous is not None and not accept_change:
+        problems += shrunk(counts, previous)
     return {'counts': counts, 'listed_rows': [{k: row[k] for k in ('command', 'direction', 'reason')} for row in rows],
             'verdict': 'fail' if problems else 'pass', 'problems': problems}

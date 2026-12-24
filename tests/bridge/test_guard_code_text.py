@@ -10,6 +10,7 @@ Every command here is fed to the rules as text: nothing refused is run. The layo
 from __future__ import annotations
 
 import os
+import re
 
 import pytest
 
@@ -18,8 +19,16 @@ from tests.bridge.test_guard_rules import GIT_BASH, PWSH, Layout, guard
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths and Git Bash mounts')
 
 PROTECTED_WORDS = 'lies in a protected folder'
-# the rule's own text, the runner's built-in rule of the same name: every refusal of the rule starts with it
+# the rule's own text, the runner's built-in rule of the same name: the code arm's refusals start with it
 RULE = "[toolframe bridge] the adapter's own folders are not writable by the model"
+# the path arm's text for a path under a protected path: it names the path and the protected path
+UNDER_PROTECTED = re.compile(r'\[toolframe bridge\] the path [^\n]+ lies under a protected path \(')
+
+
+def protected_first_line(text: str) -> bool:
+    """Whether a refusal of the rule starts with the rule's own text or with the path arm's text for a path under a
+    protected path, whichever arm refused first."""
+    return text.startswith(RULE) or UNDER_PROTECTED.match(text) is not None
 
 
 @pytest.fixture(scope='module')
@@ -205,11 +214,11 @@ def test_the_refusal_names_the_matched_variable(layout):
     assert 'CLAUDE_CONFIG_DIR' in text and PROTECTED_WORDS in text, text
 
 
-def test_the_path_arm_keeps_the_rule_s_own_text(layout):
+def test_the_path_arm_names_the_path_and_the_protected_path(layout):
     for command in ('cat <CL>/.credentials.json', 'curl -d @<TOKEN> http://127.0.0.1:9/x',
                     'curl file:///<CL>/.credentials.json'):
         answer = refused(layout, spell(layout, command))
-        assert answer.get('protected-folders', '').split('\n')[0] == RULE, (command, answer)
+        assert UNDER_PROTECTED.match(answer.get('protected-folders', '').split('\n')[0]), (command, answer)
 
 
 CODE_TEXT_REFUSALS = [
@@ -229,10 +238,12 @@ def test_a_code_text_refusal_adds_its_reason_under_the_rule_s_own_text(layout, c
     assert len(lines) > 1 and case[2] in '\n'.join(lines[1:]), text
 
 
-def test_a_code_text_reason_never_replaces_the_rule_s_own_text_when_the_path_arm_refuses_too(layout):
+def test_a_code_text_reason_never_replaces_the_path_arm_s_text_when_the_path_arm_refuses_too(layout):
     command = spell(layout, "cat <CL>/x.json && python -c \"print(open('<CL>/.credentials.json').read())\"")
     text = refused(layout, command).get('protected-folders', '')
-    assert text.split('\n')[0] == RULE and '.credentials.json' in text, text
+    lines = text.split('\n')
+    assert UNDER_PROTECTED.match(lines[0]) and 'x.json' in lines[0], text
+    assert '.credentials.json' in '\n'.join(lines[1:]), text
 
 
 # ---- what stays allowed
@@ -1093,6 +1104,20 @@ layout = None if request.get('lex') else Layout(Path(tempfile.mkdtemp(dir=reques
 if request.get('stuck_word'):
     # a stand-in for any defect that leaves the lexer at a word it cannot consume
     guard.lexers.BashLexer.word = lambda self, stop=None: guard.lexers.Word([], '')
+if request.get('stuck_powershell_word'):
+    # the same for the PowerShell reader: a word step that hands back a word and consumes nothing
+    guard.lexers.PsLexer.word = lambda self: guard.lexers.Word([guard.lexers.Part('lit', 'x')], 'x')
+if request.get('stuck_cmd_word'):
+    # and for the cmd reader
+    guard.lexers.cmd_word = lambda text, i: (guard.lexers.Word([guard.lexers.Part('lit', 'x')], 'x'), i)
+if request.get('parse'):
+    # for each (text, dialect): whether the reader stopped as unreadable, its words, and the text's length
+    out = []
+    for text, dialect in request['parse']:
+        script = guard.lexers.parse(text, dialect)
+        out.append([guard.lexers.UNREADABLE in script.problems, sum(len(c.words) for c in script.commands), len(text)])
+    print(json.dumps(out))
+    raise SystemExit(0)
 if request.get('lex'):
     # how many tokens the lexer emits for each text, and whether it stopped by raising
     counts = []
@@ -1159,7 +1184,7 @@ def test_a_protected_path_inside_a_process_substitution_is_refused_as_in_a_comma
     for k, case in enumerate(PROTECTED_IN_PROCESS_SUBSTITUTION):
         process, command = answers[2 * k], answers[2 * k + 1]
         assert 'protected-folders' in process, (case, process)
-        assert process['protected-folders'].startswith(RULE), (case, process)
+        assert protected_first_line(process['protected-folders']), (case, process)
         assert 'protected-folders' in command, (case, command)
 
 
@@ -1179,6 +1204,39 @@ def test_the_lexer_emits_at_most_one_token_per_character_of_a_process_substituti
     texts = PROCESS_SUBSTITUTIONS + ['cat <(echo x) >(cat) <(<(echo y))', 'diff <(', 'cat >(']
     counts = judged_in_child(tmp_path, [], lex=texts)
     assert [(text, c) for text, c in zip(texts, counts) if c[0] > c[1] or c[2] is not None] == []
+
+
+STUCK_READERS = {
+    'powershell': ('stuck_powershell_word', ["pwsh -Command 'echo hi'", 'powershell -c "Get-ChildItem"']),
+    'cmd': ('stuck_cmd_word', ['cmd /c echo hi', 'cmd.exe /d /c "dir"']),
+}
+
+
+@pytest.mark.parametrize('dialect', sorted(STUCK_READERS))
+def test_a_powershell_or_cmd_reader_step_that_consumes_nothing_is_refused_as_unreadable(tmp_path, dialect):
+    flag, commands = STUCK_READERS[dialect]
+    cases = [(command, launched) for command in commands for launched in (True, False)]
+    answers = judged_in_child(tmp_path, cases, **{flag: True})
+    unreadable = {'shell-reader': '[toolframe bridge] the command cannot be read, so it cannot be judged'}
+    assert [(case, answer) for case, answer in zip(cases, answers) if answer != unreadable] == []
+
+
+@pytest.mark.parametrize('dialect', sorted(STUCK_READERS))
+def test_a_powershell_or_cmd_reader_that_consumes_nothing_stops_with_at_most_one_word_per_character(tmp_path,
+                                                                                                   dialect):
+    flag, _ = STUCK_READERS[dialect]
+    texts = ['echo hi', 'x', 'dir /b; echo (a)' if dialect == 'cmd' else 'Get-Item (Get-Location) | Out-Null']
+    counts = judged_in_child(tmp_path, [], parse=[[text, dialect] for text in texts], **{flag: True})
+    assert [(text, c) for text, c in zip(texts, counts) if not c[0] or c[1] > c[2]] == []
+
+
+def test_the_powershell_and_cmd_readers_still_read_ordinary_commands_whole(tmp_path):
+    texts = [('Get-ChildItem -Recurse | Select-Object -First 3', 'powershell'),
+             ("$x = 'a'; if ($x) { Write-Output (Get-Date) }", 'powershell'),
+             ('dir /b && echo "done" & type a.txt', 'cmd'),
+             ('set X=1 && echo %X%', 'cmd')]
+    counts = judged_in_child(tmp_path, [], parse=[list(item) for item in texts])
+    assert [(text, c) for text, c in zip(texts, counts) if c[0] or c[1] == 0] == []
 
 
 def test_a_lexer_that_consumes_nothing_stops_after_at_most_one_token_per_character(tmp_path):
@@ -1205,7 +1263,7 @@ EXPORTED_LATER = [
 def test_a_protected_value_exported_after_its_assignment_is_refused(layout, case, launched):
     answer = refused(layout, spell(layout, case[1].format(v='<CL>')), launched=launched)
     assert 'protected-folders' in answer, answer
-    assert answer['protected-folders'].startswith(RULE), answer
+    assert protected_first_line(answer['protected-folders']), answer
 
 
 @pytest.mark.parametrize('case', EXPORTED_LATER, ids=[c[0] for c in EXPORTED_LATER])
@@ -1303,7 +1361,7 @@ def unset_cd_case(layout: Layout, where: str) -> tuple:
 def test_a_relative_path_after_cd_to_an_unset_variable_is_judged_from_the_folder_bash_stays_in(layout, case):
     options, environ, cwd = unset_cd_case(layout, case[2])
     answer = judged_at(layout, case[1], cwd, options, environ)
-    assert answer.get('protected-folders', '').startswith(RULE), answer
+    assert protected_first_line(answer.get('protected-folders', '')), answer
 
 
 # PowerShell 7 takes `cd $X` and `cd "$X"` with `X` unset to the home, Windows PowerShell 5.1 stays (both measured):
@@ -1327,7 +1385,7 @@ def test_the_powershell_reading_judges_a_cd_to_an_unset_variable_from_both_folde
     options = layout.options()
     options['protected_paths'] = options['protected_paths'] + [environ['HOME'] + '\\.claude']
     answer = dict(guard.shell_refusals(options, case[1], str(cwd), PWSH, environ=environ))
-    assert answer.get('protected-folders', '').startswith(RULE), answer
+    assert protected_first_line(answer.get('protected-folders', '')), answer
 
 
 # a variable whose value the reading cannot know leaves `cd` unreadable, as `cd "$(tool --where)"` is

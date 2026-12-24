@@ -13,8 +13,9 @@ table.
 
 - Which planned entries a call runs (`chosen`): PreToolUse and PostToolUse entries by the call's type;
   UserPromptSubmit, Stop and PostToolBatch entries by their event alone, since their rows write `types = []`;
-  SessionStart entries by their event and the session start's source, an entry running when the source is one of
-  its matcher's alternatives (`compact|resume|clear|startup`) or its matcher is empty or `*`.
+  SessionStart entries by their event and the session start's source, an entry running when its matcher covers the
+  source as Claude Code reads a matcher (`entries.matcher_covers`, shared with the parity replay); an entry whose
+  matcher cannot be read never runs and is a loss with the reason.
 - A UserPromptSubmit row's `marks_session` (true or absent) says whether the entry's failure leaves the session's
   prompt mark: only such an entry's state is read by a listed PreToolUse entry.
 
@@ -87,10 +88,10 @@ class Runnable:
 
 
 def source_matches(matcher: object, source: object) -> bool:
-    """Whether a SessionStart entry's matcher takes the session start's source."""
-    if not isinstance(matcher, str) or matcher.strip() in ('', '*'):
-        return True
-    return isinstance(source, str) and source in [part.strip() for part in matcher.split('|')]
+    """Whether a SessionStart entry's matcher takes the session start's source, read as Claude Code reads a matcher
+    (`entries.matcher_covers`, the function the parity replay uses); a matcher that cannot be read takes none."""
+    covered, problem = entries.matcher_covers(matcher, source)
+    return covered and problem is None
 
 
 def picks(event: str, matcher: object, types: list, event_name: str, kind: str | None,
@@ -246,6 +247,8 @@ def build_plan(options: dict, version: object, version_source: object) -> Plan:
                 lose(entry, 'not on the list')
             elif entry.event not in CARRIED:
                 lose(entry, f'the adapter does not run {entry.event} entries yet')
+            elif entry.event == 'SessionStart' and entries.matcher_covers(entry.matcher, 'startup')[1]:
+                lose(entry, f'it never runs: {entries.matcher_covers(entry.matcher, "startup")[1]}')
             elif not differs or control:
                 plan.runnable.append(Runnable(entry, plugin, list(row['types']), entry_timeout(entry, tests),
                                               row.get('marks_session') is True))

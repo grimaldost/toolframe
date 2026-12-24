@@ -503,9 +503,9 @@ def test_a_state_entry_s_peers_are_the_deciding_and_output_entries_of_its_own_co
     ('Write|Edit', 'MultiEdit', False), ('', 'Write', True), (None, 'Edit', True), ('Bash', 'BashOutput', False),
 ])
 def test_an_entry_s_matcher_covers_a_tool_as_claude_code_matches_it(matcher, tool, covered):
-    from toolframe.bridge.parity import convert
+    from toolframe.bridge import entries
 
-    assert convert.matcher_covers(matcher, tool) is covered
+    assert entries.matcher_covers(matcher, tool) == (covered, None)
 
 
 class _Entry:
@@ -519,9 +519,11 @@ class _Plugin:
 
 
 def _run_with(entry_id: str, matcher: str):
+    from toolframe.bridge import entries
     from toolframe.bridge.parity import engine
 
     run = engine.Run.__new__(engine.Run)
+    run.entries_module = entries
     plugin = entry_id.split('/')[0]
     run.plugins = {plugin: _Plugin(plugin, [_Entry(entry_id, matcher)])}
     run.typed = {'write': 'file', 'edit': 'file', 'patch': 'file'}
@@ -557,3 +559,134 @@ def test_a_typed_write_sent_to_an_entry_whose_matcher_covers_it_is_replayed():
     run.replay_call(_corpus('owner_acts_gate'), ('t',), raw(NON_SHELL_WRITE), {}, 0, b'', b'')
     assert run.skips['owner_acts_gate']['skip_foreign_tool'] == 0
     assert run.replayed == [NON_SHELL_WRITE]
+
+
+# ---- a new plugin version or hooks digest: its counts beside the previous record's
+
+def test_at_a_new_release_replayed_calls_that_drop_fail_unless_the_change_is_accepted():
+    calls = [pre_call('a', 'deny', 'deny')]
+    previous = {**judge(calls, listed=())['counts'], 'calls': 136}
+    dropped = parity.judge('session-workflow/series_guard-pre', calls, {}, listed_rows=[], pinned=None,
+                           pre_passed=True, previous=previous)
+    assert dropped['verdict'] == 'fail'
+    assert any('136' in problem and 'previous record' in problem for problem in dropped['problems'])
+    accepted = parity.judge('session-workflow/series_guard-pre', calls, {}, listed_rows=[], pinned=None,
+                            pre_passed=True, previous=previous, accept_change=True)
+    assert accepted['verdict'] == 'pass', accepted['problems']
+
+
+def test_at_a_new_release_a_skip_class_that_grows_fails():
+    calls = [pre_call('a', 'deny', 'deny')]
+    previous = judge(calls, listed=())['counts']
+    grown = parity.judge('session-workflow/series_guard-pre', calls, {'skip_unreadable_path': 135}, listed_rows=[],
+                         pinned=None, pre_passed=True, previous=previous)
+    assert grown['verdict'] == 'fail'
+    assert any('skip_unreadable_path' in problem for problem in grown['problems'])
+
+
+def test_at_a_new_release_counts_that_grow_or_hold_pass():
+    calls = [pre_call('a', 'deny', 'deny'), pre_call('b', 'no-opinion', 'no-opinion')]
+    previous = {**judge(calls, listed=())['counts'], 'calls': 1, 'equal': 1}
+    assert parity.judge('session-workflow/series_guard-pre', calls, {}, listed_rows=[], pinned=None, pre_passed=True,
+                        previous=previous)['verdict'] == 'pass'
+
+
+def test_the_previous_record_is_read_only_when_the_version_or_digest_changed(tmp_path):
+    from types import SimpleNamespace
+
+    from toolframe.bridge.parity import engine
+
+    folder = tmp_path / 'allowed' / 'parity'
+    folder.mkdir(parents=True)
+    counts = {'calls': 3}
+    (folder / 'p--e-pre.json').write_text(json.dumps({'plugin_version': '1.0.0', 'hooks_digest': 'd1',
+                                                      'counts': counts}), encoding='utf-8')
+    same = SimpleNamespace(version='1.0.0', digest='d1')
+    bumped = SimpleNamespace(version='1.1.0', digest='d2')
+    assert engine.previous_counts(tmp_path, 'p--e-pre.json', same) is None
+    assert engine.previous_counts(tmp_path, 'p--e-pre.json', bumped) == counts
+    assert engine.previous_counts(tmp_path, 'absent.json', bumped) is None
+
+
+# ---- a matcher read as Claude Code reads it
+
+@pytest.mark.parametrize(('matcher', 'tool', 'covers'), [
+    (None, 'Bash', True), ('', 'Bash', True), ('*', 'Edit', True),
+    ('Bash', 'Bash', True), ('Bash', 'Bash2', False), ('Edit|Write', 'Write', True), ('Edit|Write', 'MultiEdit', False),
+    ('Edit, Write', 'Write', True), ('Edit , Write', 'Edit', True), ('code-reviewer', 'code-reviewer', True),
+    ('Edit.*', 'MultiEdit', True), ('Edit.*', 'NotebookEdit', True), ('^Multi', 'MultiEdit', True),
+    ('^Edit$', 'MultiEdit', False), ('mcp__memory__.*', 'mcp__memory__read', True),
+    ('mcp__memory__.*', 'mcp__other__read', False),
+])
+def test_a_matcher_covers_a_tool_as_claude_code_matches_it(matcher, tool, covers):
+    from toolframe.bridge import entries
+
+    assert entries.matcher_covers(matcher, tool) == (covers, None)
+
+
+@pytest.mark.parametrize('matcher', ['(?<n>Edit)', '[^]', r'\p{L}+', '(unclosed'])
+def test_a_matcher_the_adapter_cannot_read_is_a_refusal_with_its_reason_never_an_exception(matcher):
+    from toolframe.bridge import entries
+
+    covered, problem = entries.matcher_covers(matcher, 'Edit')
+    assert covered is False and matcher in problem
+
+
+@pytest.mark.parametrize('matcher', ['(?<n>Write)', '(unclosed'])
+def test_a_typed_write_sent_to_an_entry_whose_matcher_cannot_be_read_is_a_problem_of_the_replay(matcher):
+    run = _run_with('session-workflow/owner_acts_gate-pre', matcher)
+    run.replay_call(_corpus('owner_acts_gate'), ('t',), raw(NON_SHELL_WRITE), {}, 0, b'', b'')
+    assert run.replayed == []
+    assert any(matcher in problem for problem in run.problems['owner_acts_gate']), run.problems
+
+
+def test_a_session_entry_whose_matcher_cannot_be_read_is_a_problem_of_the_replay_not_an_exception():
+    from toolframe.bridge import entries
+    from toolframe.bridge.parity import engine
+
+    run = engine.Run.__new__(engine.Run)
+    run.entries_module = entries
+    entry = _Entry('session-workflow/anchor-session-start', '(?<n>startup)')
+    entry.event = 'SessionStart'
+    problems: list = []
+    assert run._matches(entry, {'hook_event_name': 'SessionStart', 'source': 'startup'}, problems) is False
+    assert any('(?<n>startup)' in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize(('matcher', 'source', 'covers'), [('startup, resume', 'resume', True),
+                                                            ('^start', 'startup', True),
+                                                            ('compact|resume', 'startup', False)])
+def test_the_replay_matches_a_session_entry_by_the_adapter_s_own_matcher_function(matcher, source, covers):
+    from toolframe.bridge import entries
+    from toolframe.bridge.parity import engine
+
+    run = engine.Run.__new__(engine.Run)
+    run.entries_module = entries
+    entry = _Entry('session-workflow/anchor-session-start', matcher)
+    entry.event = 'SessionStart'
+    assert run._matches(entry, {'hook_event_name': 'SessionStart', 'source': source}, []) is covers
+
+
+def test_a_replay_at_a_new_release_judges_its_counts_against_the_committed_record(tmp_path):
+    from types import SimpleNamespace
+
+    from toolframe.bridge.parity import engine
+
+    entry = 'engineering-discipline/uv_enforce-pre'
+    folder = tmp_path / 'allowed' / 'parity'
+    folder.mkdir(parents=True)
+    calls = [pre_call('a', 'deny', 'deny')]
+    previous = {**judge(calls, entry=entry, listed=())['counts'], 'calls': 136}
+    (folder / engine.record_name(entry)).write_text(json.dumps({'plugin_version': '1.0.0', 'hooks_digest': 'd1',
+                                                                'counts': previous}), encoding='utf-8')
+    plugin = SimpleNamespace(name='engineering-discipline', version='1.1.0', digest='d2')
+    run = SimpleNamespace(corpora=[SimpleNamespace(name='uv', entries=(entry,))], elapsed={'uv': 1.0}, judged=set(),
+                          targets={entry: parity.ENTRIES[entry]}, selected=[entry],
+                          plugins={plugin.name: plugin}, skips={}, calls={entry: calls}, problems={}, enforcement={},
+                          plan_version='2.2.5', run_id='r')
+    records = engine.judge_records(run, tmp_path, 'digest', 'sha', {}, '', lambda text: text)
+    assert records[entry]['verdict'] == 'fail', records
+    assert any('136' in problem and 'previous record' in problem for problem in records[entry]['problems'])
+    accepted = engine.judge_records(run, tmp_path, 'digest', 'sha', {}, '', lambda text: text, accept_change=True)
+    assert accepted[entry]['verdict'] == 'pass', accepted
+    assert accepted[entry]['accepted_count_change'] == {'previous_counts': previous}
