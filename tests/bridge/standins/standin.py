@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 
 WAIT_GUARD_S = 60.0  # a hang guard only: no test's verdict depends on how long a wait took
+# A child that holds the stdout it inherited and never ends on its own: only a kill ends it.
+HOLD_FOREVER = 'import time\nwhile True:\n    time.sleep(3600)'
 
 
 def payload_of(text: str) -> object:
@@ -47,10 +49,22 @@ def main() -> int:
                              '--meet-count entries have, and record whether they all met')
     parser.add_argument('--meet-count', type=int, default=2)
     parser.add_argument('--hold-pid', default=None, help='write the process id of the --hold-stdout child here')
+    parser.add_argument('--hold-until-killed', action='store_true',
+                        help='the --hold-stdout child keeps stdout open until it is killed, never ending on its own')
+    parser.add_argument('--orphan-holder', default=None,
+                        help='before anything else, start through a go-between process that exits at once a child '
+                             'that keeps stdout open until it is killed, and write its process id to this file')
     parser.add_argument('--deny-path', default=None,
                         help='exit 2 when a path of the payload\'s file operations ends with this text')
     args = parser.parse_args()
     started = time.time()
+    if args.orphan_holder:
+        go_between = (f'import subprocess, sys, pathlib; '
+                      f'child = subprocess.Popen([sys.executable, "-I", "-c", {HOLD_FOREVER!r}], '
+                      f'stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL); '
+                      f'pathlib.Path({args.orphan_holder!r}).write_text(str(child.pid), encoding="utf-8")')
+        subprocess.run([sys.executable, '-I', '-c', go_between], stdin=subprocess.DEVNULL, stdout=sys.stdout,
+                       stderr=subprocess.DEVNULL, check=True)
     text = '' if args.no_stdin else sys.stdin.read()
     met = None
     if args.meet:
@@ -96,7 +110,12 @@ def main() -> int:
     sys.stderr.write(args.stderr)
     sys.stdout.flush()
     sys.stderr.flush()
-    if args.hold_stdout:
+    if args.hold_until_killed:
+        child = subprocess.Popen([sys.executable, '-I', '-c', HOLD_FOREVER], stdin=subprocess.DEVNULL,
+                                 stdout=sys.stdout, stderr=subprocess.DEVNULL)
+        if args.hold_pid:
+            pathlib.Path(args.hold_pid).write_text(str(child.pid), encoding='utf-8')
+    elif args.hold_stdout:
         code = (f'import time, pathlib; time.sleep({args.hold_stdout!r}); '
                 f'pathlib.Path({args.hold_marker!r}).write_text("held")' if args.hold_marker
                 else f'import time; time.sleep({args.hold_stdout!r})')

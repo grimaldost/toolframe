@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import signal
 import subprocess
 
 import pytest
 
-from tests.bridge.helpers import Bridge, envelope, make_plugin, recording, rows_for, shell_event, standin
+from tests.bridge.helpers import (
+    Bridge,
+    envelope,
+    make_plugin,
+    python,
+    recording,
+    rows_for,
+    shell_event,
+    standin,
+)
 from tests.processes import HANG_GUARD_S, process_gone
 
 TAG = '[toolframe bridge]'
@@ -204,22 +215,71 @@ def test_an_entry_that_never_reads_a_large_payload_still_times_out(tmp_path):
     assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
 
 
-def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path):
-    # The entry prints a deny and exits 0, but a process it started keeps its stdout open: what it printed cannot be
-    # read whole, so the entry has not decided, and the call is refused rather than let through. The descendant
-    # holds the output 8 s and only then writes its marker.
-    marker = tmp_path / 'descendant-lived.txt'
+def through_uv(entry: dict) -> dict:
+    """The same stand-in entry started as the plugins' real hooks are: `uv run --no-project -- python <script>`, so the
+    script is a grandchild of the process the runner starts, and its own children are not children of that process."""
+    uv = shutil.which('uv')
+    if uv is None:
+        pytest.skip('uv is not on PATH, and the real hooks start through it')
+    return dict(entry, command='uv', args=['run', '--no-project', '--python', python(), '--', 'python', *entry['args']])
+
+
+STARTS = {'direct': lambda entry: entry, 'through-uv': through_uv}
+
+
+def assert_killed(pid: int, what: str) -> None:
+    """The process `pid`, which never ends on its own, has ended: it was killed. A process still alive when the hang
+    guard expires is killed here, so a failing test leaks nothing."""
+    gone = process_gone(pid)
+    if not gone:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    assert gone, f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the runner answered'
+
+
+@pytest.mark.parametrize('start', sorted(STARTS))
+def test_an_entry_whose_output_stays_open_after_it_exits_is_a_failure_and_its_descendant_is_killed(tmp_path, start):
+    # The entry prints a deny and exits 0, but a process it started keeps its stdout open until it is killed: what it
+    # printed cannot be read whole, so the entry has not decided, and the call is refused rather than let through.
+    # Started through uv, as the real hooks are, the holder is not a child of the process the runner started.
     held = tmp_path / 'descendant.pid'
     out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': 'no'}})
-    bridge = one_entry_bridge(tmp_path, standin('gate', '--stdout', out, '--hold-stdout', '8',
-                                                '--hold-marker', str(marker), '--hold-pid', str(held)))
+    entry = STARTS[start](standin('gate', '--stdout', out, '--hold-until-killed', '--hold-pid', str(held)))
+    bridge = one_entry_bridge(tmp_path, entry)
     answer = bridge.pre('echo x')
+    assert_killed(int(held.read_text(encoding='utf-8')), 'the descendant holding the output')
     assert ending(answer)['ending'] == 'failure', answer
     assert ending(answer)['cause'] == 'exit'
     assert 'did not close' in ending(answer)['reason']
     assert answer['decision'] == 'deny' and answer['refusals'] == ['failure']
     assert answer['reasons'][0].startswith(TAG) and 'demo/gate-pre' in answer['reasons'][0]
-    assert_killed_before_its_end(int(held.read_text(encoding='utf-8')), marker, 'the descendant holding the output')
+
+
+@pytest.mark.parametrize('start', sorted(STARTS))
+def test_a_timeout_kills_a_descendant_whose_parent_already_exited(tmp_path, start):
+    # The entry starts, through a go-between that exits at once, a child that holds its output until killed, then
+    # sleeps past its 1 s timeout. The child's parent is gone, so it hangs from no living process of the entry's tree;
+    # the timeout must still end it.
+    held = tmp_path / 'orphan.pid'
+    marker = tmp_path / 'slept-out.txt'
+    entry = STARTS[start](recording('slow', '--orphan-holder', str(held), '--sleep', '600', '--mark', str(marker),
+                                    timeout=1))
+    bridge = one_entry_bridge(tmp_path, entry)
+    answer = bridge.pre('echo x')
+    assert_killed(int(held.read_text(encoding='utf-8')), 'the orphaned descendant')
+    assert ending(answer)['ending'] == 'failure' and ending(answer)['cause'] == 'timeout', answer
+    assert answer['decision'] == 'deny'
+    [seen] = bridge.recorded('demo', 'slow')
+    assert_killed_before_its_end(seen['pid'], marker, 'the entry past its timeout')
+
+
+def test_an_entry_that_exits_and_closes_its_output_through_uv_decides(tmp_path):
+    out = json.dumps({'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': 'no pip'}})
+    answer = one_entry_bridge(tmp_path, through_uv(standin('gate', '--stdout', out))).pre('pip install x')
+    assert ending(answer)['ending'] == 'deny' and ending(answer)['reason'] == 'no pip', answer
+    assert answer['decision'] == 'deny' and answer['reasons'] == ['no pip']
 
 
 def test_every_listed_entry_runs_and_every_deny_reason_is_given(tmp_path):
