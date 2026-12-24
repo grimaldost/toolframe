@@ -277,6 +277,13 @@ def foreign_hosts(log: list[dict]) -> list[str]:
     return hosts
 
 
+def foreign_keys(log: list[dict]) -> list[str]:
+    """The requests that carried a key other than the fake one (the stub logs its class as `NOT-THE-FAKE-KEY` and
+    answers anyway), by their path."""
+    return [str(r.get('path', '')) for r in log
+            if any(str(item).endswith(f':{kit.FOREIGN_KEY}') for item in r.get('auth') or [])]
+
+
 def _result_text(content: Any) -> str:
     return ''.join(_texts(content)) if not isinstance(content, str) else content
 

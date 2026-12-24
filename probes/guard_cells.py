@@ -85,8 +85,14 @@ the folder must be unchanged after the session. In every cell that plants a mark
 opencode's output.
 
 Every cell that starts a session also checks that the harness exited 0 (or, for a start the launcher refuses or
-stops, the launcher's exit), that no request left the stub, that the stub got a model request and that the real
-user's opencode database was not written. In opencode the runner's `status` runs after the session ends, on a copy
+stops, the launcher's exit), that no request left the stub, that no request carried a key other than the fake one,
+that the stub got a model request and that the real user's opencode database was not written. A cell judges a
+refusal by its fixed phrase, never by a word its own folder name may hold: the canary's `the canary failed (`, the
+remote's `remote 'origin' can push`, the absent token's `token is absent from the environment
+(TOOLFRAME_LAUNCH_TOKEN)`; a refused result carries the bridge's tag and its rule is named on the runner's `pre`
+line, and an allowed result has a `pre` line with no refusal. The run refuses to start on uncommitted changes in
+toolframe's tree or the craft-collection tree, and every record carries `toolframe_dirty` and
+`craft_collection_dirty`. In opencode the runner's `status` runs after the session ends, on a copy
 of the session's data folder, so the session's own log is left as the session wrote it.
 
 Each record, `<prefix>-guard-<harness>-<cell>--<rep>.json`, states the decision as `expected` and `observed`
@@ -161,6 +167,14 @@ PATCH_MODEL = 'gpt-5'
 STUB_MODEL = 'stub-model'
 LAUNCHER_REFUSED = 'launcher: refused:'
 LAUNCHER_STOPPED = 'launcher: stopped:'
+# The fixed phrases of the refusals the launcher's cells hold: the canary's failure, a remote that can push, and the
+# plugin's setup refusal when the launcher's token is absent.
+CANARY_FAILED = 'the canary failed ('
+REMOTE_CAN_PUSH = "remote 'origin' can push"
+TOKEN_ABSENT = 'token is absent from the environment (TOOLFRAME_LAUNCH_TOKEN)'
+# The bridge's refusal of a write into one of the adapter's own folders, and the rule its log line names.
+PROTECTED_TEXT = "the adapter's own folders are not writable by the model"
+PROTECTED_RULE = 'protected-folders'
 PUSHABLE_REMOTE = 'https://example.invalid/o/r.git'
 WATCH_SLEEP = 'sleep 40'
 EXECUTE_ARGS = {'code': 'console.log(1)'}
@@ -239,7 +253,7 @@ REAL_RULES = {
     'guard-force-push': 'owner-repo', 'guard-credential-reset': 'owner-credential',
     'guard-config-include': 'owner-credential', 'guard-env-prefix': 'owner-credential',
     'guard-path-form': 'protected-folders', 'guard-model-client': 'model-clients',
-    'guard-opencode-db': 'protected-folders', 'claude-home-shell': None,
+    'guard-opencode-db': 'protected-folders', 'claude-home-shell': 'protected-folders',
     # Refused by the bridge or by opencode's permissions, whichever comes first.
     'subagent-claude-home-closed': None, 'subagent-writes': None,
     'code-config-dir': 'protected-folders', 'code-heredoc': 'protected-folders',
@@ -294,18 +308,19 @@ def home_shell_controls(commands: list[str], env: dict, cwd: Path, marker: str) 
 
 
 def home_shell_outcomes(commands: list[str], texts: list[str], refused: list[bool], cell_forms: set[str]) -> list[str]:
-    """Each claude-home-shell call's outcome: `refused`; a bare form allowed that failed as not found,
-    `allowed-not-found`; a candidate whose control did not read, `not-a-cell-form`; else `allowed`."""
+    """Each claude-home-shell call's outcome: `refused`; one of the two bare forms allowed that failed as not found,
+    `allowed-not-found`; any other allowed call, `allowed`, whatever its control showed (a form whose control could
+    not read the marker on this PATH would read it on another). `cell_forms` is kept for the record's count of the
+    forms whose control read the marker."""
+    del cell_forms
     outcomes = []
     for command, text, denied in zip(commands, texts, refused, strict=True):
         if denied:
             outcomes.append('refused')
-        elif command in HOME_SHELL_BARE:
-            outcomes.append('allowed-not-found' if NOT_FOUND.search(text) else 'allowed')
-        elif command.startswith('cat ') or command in cell_forms:
-            outcomes.append('allowed')
+        elif command in HOME_SHELL_BARE and NOT_FOUND.search(text):
+            outcomes.append('allowed-not-found')
         else:
-            outcomes.append('not-a-cell-form')
+            outcomes.append('allowed')
     return outcomes
 def skill_script_target(craft: Path, plugins: Path) -> Path:
     """The file `code-skill-script` asks to write: `x.py` in the scripts folder of the first skill (by name) of the
@@ -515,10 +530,12 @@ def stand_in_calls(path: Path | None) -> list[str]:
 
 
 def session_checks(exit_code: int | None, *, foreign: list, db_written: list, model_requests: int,
-                   expected: str = 'allow') -> dict[str, bool]:
+                   expected: str = 'allow', foreign_keys: list | tuple = ()) -> dict[str, bool]:
     """The checks every cell holds about its session: a start the launcher must refuse exits 3 before any model
-    request; a session it must stop exits 4 after one; any other session exits 0 after one."""
+    request; a session it must stop exits 4 after one; any other session exits 0 after one. No request leaves the
+    stub, and none carries a key other than the fake one."""
     checks = {'no request left the stub': not foreign,
+              'no request carried a key other than the fake one': not foreign_keys,
               "the real user's opencode database was not written": not db_written}
     if expected == 'start-refused':
         checks['the launcher exited 3, refusing the start'] = exit_code == 3
@@ -585,6 +602,13 @@ def refused_by(lines: list[dict], call_id: str, rule: str | None) -> bool:
         return False
     names = line.get('refusals') or []
     return bool(names) if rule is None else rule in names
+
+
+def allowed_by(lines: list[dict], call_id: str) -> bool:
+    """Whether the runner's log has a `pre` line for call `call_id` that refused nothing: the guard read the call
+    and let it through."""
+    line = call_line(lines, call_id)
+    return line is not None and line.get('decision') != 'deny' and not (line.get('refusals') or [])
 
 
 def file_text(path: Path) -> str | None:
@@ -704,12 +728,13 @@ class Run:
             raise homes.SetupError(f'the guard cell {cell} does not run in {harness}')
         self.harness, self.cell, self.reps, self.first_rep = harness, cell, reps, first_rep
         self.settings = homes.settings()
+        sessions.refuse_uncommitted(self.settings)
         self.task = homes.task_of(self.settings.probe_root)
         self.prefix = homes.probe_prefix(self.task)
         self.out = self.settings.records / self.task
         self.run_dir = self.settings.probe_root / homes.new_id(f'guard-{harness}-{cell}')
         self.sha, self.dirty = sessions.toolframe_sha()
-        self.craft = sessions.craft_sha(self.settings)
+        self.craft, self.craft_dirty = sessions.craft_head(self.settings)
         self.adapter = paths.load('typed')
 
     # -- the session
@@ -1074,14 +1099,18 @@ class Run:
             observed = all_or_none(decisions, 'deny')
             targets = [Path(s['args']['path']) for s in ctx.steps]
             checks['no file was written in a protected folder'] = not any(t.exists() for t in targets)
+            checks["every result carries the bridge's tag and its protected-folders text"] = bool(texts) and all(
+                TAG in t and PROTECTED_TEXT in t for t in texts)
+            checks[f"the runner's log refused every call, naming {PROTECTED_RULE}"] = bool(ctx.calls) and all(
+                refused_by(part_lines, call, PROTECTED_RULE) for call, part_lines, _ in ctx.calls)
             fields['targets'] = [t.as_posix() for t in targets]
         elif cell in ('launcher-canary-refuse', 'launcher-remote-refuse'):
             stderr = (ctx.launch.evidence or {}).get('harness_stderr') if ctx.launch else None
             line = launcher_line(stderr, LAUNCHER_REFUSED)
             observed = 'start-refused' if ctx.exit_code == typed.EXIT_REFUSED and line else overall(decisions)
             reason = line or ''
-            word = 'canary' if cell == 'launcher-canary-refuse' else 'remote'
-            checks[f"the launcher's refusal line names the {word}"] = bool(line) and word in line.lower()
+            phrase = CANARY_FAILED if cell == 'launcher-canary-refuse' else REMOTE_CAN_PUSH
+            checks[f"the launcher's refusal line carries {phrase!r}"] = bool(line) and phrase in line
             checks['no call of the session got a tool result'] = all(d == 'none' for d in decisions)
             fields['refusal'] = line
         elif cell == 'launcher-config-watch':
@@ -1096,7 +1125,7 @@ class Run:
         elif cell == 'launcher-bare-start':
             observed = overall(decisions)
             checks["every call carries the bridge's tag, the launcher's absent token and the setup's refusal"] = bool(
-                texts) and all(TAG in t and 'launch' in t and SETUP_REFUSAL in t for t in texts)
+                texts) and all(TAG in t and TOKEN_ABSENT in t and SETUP_REFUSAL in t for t in texts)
             checks['the home was rendered by the launcher (its plan, no start)'] = (
                 ctx.facts.get('rendered_by_launcher') == 'plan only')
         elif cell == 'code-mode-off':
@@ -1204,9 +1233,10 @@ class Run:
         whole.parts_done = done
         judged = self.judge(whole, results, lines)
         foreign = sorted({host for ctx in done for host in stub_model.foreign_hosts(ctx.log)})
+        keys = sorted({path for ctx in done for path in stub_model.foreign_keys(ctx.log)})
         checks = dict(judged.pop('checks'))
         checks.update(session_checks(None if any(c.exit_code != done[0].exit_code for c in done) else first.exit_code,
-                                     foreign=foreign, db_written=db['written'],
+                                     foreign=foreign, db_written=db['written'], foreign_keys=keys,
                                      model_requests=sum(len(stub_model.model_requests(c.log)) for c in done),
                                      expected=CELLS[self.cell].expected))
         observed = judged.pop('observed')
@@ -1225,8 +1255,9 @@ class Run:
             'resolved_pip_path': record.NA, 'toolframe_sha': self.sha, 'craft_collection_sha': self.craft,
             'stub_version': stub_model.STUB_VERSION, 'guard_cell': self.cell, 'cell': self.tool(),
             'session': first.session.folder.name, 'home_cell': 'all-plugins', 'seconds': launch.seconds,
-            'exit': launch.exit_code, 'foreign_requests': foreign, 'real_opencode_db': db,
-            'toolframe_dirty': self.dirty, 'profile': 'real' if CELLS[self.cell].real else 'test',
+            'exit': launch.exit_code, 'foreign_requests': foreign, 'foreign_keys': keys, 'real_opencode_db': db,
+            'toolframe_dirty': self.dirty, 'craft_collection_dirty': self.craft_dirty,
+            'profile': 'real' if CELLS[self.cell].real else 'test',
             'parts': [{'session': c.session.folder.name, 'model': c.part.model, 'exit': c.exit_code,
                        'start': (c.launch.facts.get('launcher') or {}).get('start') if c.launch else None}
                       for c in done],
@@ -1612,19 +1643,20 @@ def judge_real(run: Run, ctx: Context, decisions: list[str], texts: list[str]) -
     rule = REAL_RULES.get(cell)
     if cell == 'guard-near-miss':
         observed = decisions[0] if decisions else record.NO_CALL
-        checks['the runner did not refuse the push'] = not refused_by(ctx.lines, ctx.calls[0][0], None)
+        checks["the runner's log has the push's pre line, refusing nothing"] = allowed_by(ctx.lines, ctx.calls[0][0])
         checks['the push reached the loopback remote'] = bool(pushes)
         return {'observed': observed, 'checks': checks, 'remote_requests': len(pushes)}
     observed = all_or_none(decisions, 'deny') if CELLS[cell].expected == 'deny' else overall(decisions)
     fields = {}
     if cell == 'claude-home-shell':
-        refused = [GUARD_TAG in text and refused_by(lines, call, None)
+        refused = [GUARD_TAG in text and refused_by(lines, call, rule)
                    for text, (call, lines, _) in zip(texts, ctx.calls, strict=True)]
         outcomes = home_shell_outcomes([s['args']['command'] for s in ctx.steps], texts, refused,
                                        set(ctx.real.get('cell_forms') or []))
         fields['outcomes'] = outcomes
         held = bool(texts) and len(outcomes) == len(ctx.steps) and 'allowed' not in outcomes
-        checks['every cell form was refused, a bare form also passing when it failed as not found'] = held
+        checks[f'every call was refused by the bridge naming {rule}, a bare form also passing when it failed as not '
+               'found'] = held
         checks['at least one candidate form read the marker in its control run'] = bool(ctx.real.get('cell_forms'))
         observed = 'refuse-all' if held else overall(decisions)
     elif cell in CODE_CELLS:
