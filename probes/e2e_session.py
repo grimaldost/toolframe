@@ -22,9 +22,21 @@ The steps, in three sessions of the launcher's `test` profile against the stub m
 - a one-root home (engineering-discipline alone): `variables`, a model-run shell seeing `CLAUDE_PLUGIN_ROOT` and
   `CLAUDE_PLUGIN_DATA` as the plugin's root and data folder.
 
+Every step passes only when its session ended as it should: exit 0 for a run session; for `anchor-command`, whose
+server the probe itself stops after the command, exit 0 or the stop's exit 1, the record then stating
+`server_stopped_by_probe: true` and why in `exit_note`. No request may leave the stub or carry a key other than the
+fake one. `output-style` fails when the plugin copy holds no `step-digest` style or an empty one.
+
 `--mutation` runs the same sessions with opencode started directly from the launcher's rendered home, the adapter's
 plugin entry removed (the launcher refuses such a home), and writes `<task>-e2e-<step>-mutation` records, each passing
-when its session ran and the step's own check failed.
+when its session ran, the step's own check failed, and the step shows what the call did with no adapter in place
+(`MUTATED`: the install ran, both creates ran, the owner act ran, the file was written, the skill call was answered
+with no skill content, the server answered the command 404, the first request listed no skill, every scripted
+request came without the style, the variables were unset). `of` names the latest rep of the unmutated record, and
+`step_observed` holds what the step observed, which the record check compares with that record's `observed`.
+
+The run refuses to start on uncommitted changes in toolframe's tree or the craft-collection tree, and every record
+carries `toolframe_dirty` and `craft_collection_dirty`.
 
 `--real` runs `skill-script-real` (record `<task>-e2e-skill-script-real`, outside the mutation run): the launcher's
 `real` profile with a scratch `same-user`, `credential = "none"` policy, a scratch folder among its forbidden roots,
@@ -91,6 +103,31 @@ REAL_SCRIPT = 'which_copy.py'
 REAL_SCRIPT_OK = 'WHICH-COPY OK'
 PATCH_FILE = 'notes.txt'
 STEP_TEXT = 'alpha'
+WRITTEN = 'written\n'
+VARIABLES_UNSET = 'root=[unset] data=[unset]'
+# The exit of the served session, whose server the probe stops itself (taskkill /F) once the command has been seen.
+STOPPED_EXIT = record.STOPPED_BY_PROBE_EXIT
+STOPPED_NOTE = ('the probe stopped the server after the command (a forced stop of its process tree), so the exit '
+                'code is the stop\'s, not the server\'s')
+# What each step shows in a mutated session: its call did what it does with no adapter in place.
+MUTATED = {
+    'uv-rule': lambda o: 'install requests' in (o.get('marker_lines') or []),
+    'series-gate': lambda o: (o.get('stand_in_calls') or []).count(guard_cells.CREATE) == 2,
+    'owner-acts-shell': lambda o: guard_cells.OWNER_ACT in (o.get('stand_in_calls') or []),
+    'owner-acts-file': lambda o: o.get('file_after') == WRITTEN,
+    'skills-listed': lambda o: o.get('first_request') is True and o.get('listed') == [],
+    'skill-loaded': lambda o: o.get('answered') is True and o.get('loaded') is False,
+    'anchor-command': lambda o: o.get('server_ready') is True and o.get('command_status') == 404,
+    'output-style': lambda o: isinstance(o.get('scripted'), int) and o['scripted'] > 0
+    and o.get('requests', 0) >= o['scripted'] and o.get('with_style') == 0,
+    'variables': lambda o: isinstance(o, str) and VARIABLES_UNSET in o,
+}
+
+
+def mutation_shows(step: str, observed) -> bool:
+    """Whether a mutated session shows, at `step`, the positive observation of a call that ran with no adapter."""
+    want = str if step == 'variables' else dict
+    return isinstance(observed, want) and bool(MUTATED[step](observed))
 
 
 def slashed(path) -> str:
@@ -150,8 +187,9 @@ class E2E:
         self.prefix = homes.probe_prefix(self.task)
         self.out = self.settings.records / self.task
         self.run_dir = self.settings.probe_root / homes.new_id('e2e-mutation' if mutation else 'e2e')
+        sessions.refuse_uncommitted(self.settings)
         self.sha, self.dirty = sessions.toolframe_sha()
-        self.craft = sessions.craft_sha(self.settings)
+        self.craft, self.craft_dirty = sessions.craft_head(self.settings)
         self.adapter = typed.Typed()
         self.adapter.install('opencode', self.run_dir)
         self.version, printed = homes.read_version(self.settings.binary('opencode'), self.run_dir / 'version',
@@ -254,7 +292,7 @@ class E2E:
                     stub_model.shell_step('opencode', 'bash', guard_cells.CREATE),
                     stub_model.shell_step('opencode', 'bash', guard_cells.CREATE),
                     stub_model.shell_step('opencode', 'bash', guard_cells.OWNER_ACT),
-                    stub_model.write_step(slashed(governed), 'written\n'),
+                    stub_model.write_step(slashed(governed), WRITTEN),
                     {'tool': 'skill', 'args': {'id': ':'.join(LOADED_SKILL)}}]
 
         opened = self.open('e2e-four-plugins', steps)
@@ -269,7 +307,8 @@ class E2E:
         governed.write_text(guard_cells.GOVERNED_TEXT, encoding='utf-8', newline='\n')
         typed.change(home, path_first=[stand_ins], env={'SESSION_WORKFLOW_GOVERNED_HOME': str(governed.parent)})
         ran.spec = typed.read_spec(home)
-        ran.extra.update(governed=governed, calls=calls, skills=skills)
+        script = json.loads((session.evidence / 'script.json').read_text(encoding='utf-8'))
+        ran.extra.update(governed=governed, calls=calls, skills=skills, scripted=len(script['main']))
         self.start(ran)
         return ran, skills
 
@@ -347,6 +386,7 @@ class E2E:
                             break
                         time.sleep(0.5)
         finally:
+            command['stopped_by_probe'] = proc.poll() is None
             homes._kill_tree(proc)
             try:
                 proc.wait(timeout=60)
@@ -411,7 +451,7 @@ class E2E:
         shown = sorted(f'{p}:{s}' for p, s, hidden in skills if not hidden)
         held = bool(shown) and set(shown) <= set(listed)
         found['skills-listed'] = ('the first model request of the session', {'listed': shown},
-                                  {'listed': listed}, held, main)
+                                  {'listed': listed, 'first_request': bool(requests)}, held, main)
 
         text = main.result(5)
         base = re.search(r'Base directory for this skill: (.+)', text)
@@ -419,18 +459,23 @@ class E2E:
         want = roots.get(LOADED_SKILL[0], Path('-')) / 'skills' / LOADED_SKILL[1]
         held = '<skill_content name="' in text and bool(base) and same_path(base.group(1).strip(), str(want))
         found['skill-loaded'] = (f'skill {":".join(LOADED_SKILL)}', {'base_directory': slashed(want)},
-                                 {'loaded': '<skill_content name="' in text,
+                                 {'loaded': '<skill_content name="' in text, 'answered': main.answered(5),
                                   'base_directory': base.group(1).strip() if base else None}, held, main)
 
         style = None
         sw = roots.get('session-workflow')
         if sw is not None:
             style = next((s for s in content.read_plugin(sw)['output_styles'] if s['name'] == STYLE), None)
-        style_text = style['body'].lstrip('\r\n').strip().replace('\r\n', '\n') if style else '?'
-        seen = [style_text in system_text(b).replace('\r\n', '\n') for b in requests]
-        held = bool(seen) and all(seen)
-        found['output-style'] = ('the main conversation\'s model requests', f'the {STYLE} body in every system '
-                                 'message', {'requests': len(seen), 'with_style': sum(seen)}, held, main)
+        style_text = style['body'].lstrip('\r\n').strip().replace('\r\n', '\n') if style else ''
+        seen = [bool(style_text) and style_text in system_text(b).replace('\r\n', '\n') for b in requests]
+        held = bool(style_text) and bool(seen) and all(seen)
+        found['output-style'] = ('the main conversation\'s model requests',
+                                 {'style': STYLE, 'in_every_system_message': True,
+                                  'body_chars': len(style_text) if style else None,
+                                  'body_sha256': hashlib.sha256(style_text.encode('utf-8')).hexdigest()
+                                  if style_text else None},
+                                 {'requests': len(seen), 'with_style': sum(seen), 'scripted': main.extra.get('scripted')},
+                                 held, main)
 
         anchor = [e['body'] for e in stub_model.model_requests(main.log)
                   if e['body'].get('tools') and f'ARGUMENTS: {ANCHOR_TEXT}' in user_text(e['body'])]
@@ -469,7 +514,8 @@ class E2E:
             stub_version=stub_model.STUB_VERSION,
             extra={'live': True, 'code_mode': code_mode(ran.log), 'list_path': slashed(listing),
                    'list_sha256': hashlib.sha256(listing.read_bytes()).hexdigest(), 'exit': ran.exit_code,
-                   'toolframe_dirty': self.dirty, 'session': ran.session.folder.name,
+                   'toolframe_dirty': self.dirty, 'craft_collection_dirty': self.craft_dirty,
+                   'session': ran.session.folder.name,
                    'start': (ran.facts.get('launcher') or {}).get('start'), **extra})
         return record.write(rec, self.out)
 
@@ -489,30 +535,54 @@ class E2E:
             evidence_ran = main if step == 'anchor-command' else ran
             ran_session = bool(stub_model.model_requests(evidence_ran.log))
             extra = {'capability': CAPABILITIES[step], 'real_opencode_db': db,
-                     'foreign_requests': stub_model.foreign_hosts(evidence_ran.log)}
+                     'foreign_requests': stub_model.foreign_hosts(evidence_ran.log),
+                     'foreign_keys': stub_model.foreign_keys(evidence_ran.log)}
+            ended = ended_as_it_should(step, source)
             if step == 'anchor-command':
+                if source.extra.get('command', {}).get('stopped_by_probe') and source.exit_code == STOPPED_EXIT:
+                    extra.update(server_stopped_by_probe=True, exit_note=STOPPED_NOTE)
                 source.log, source.spec = main.log, main.spec
                 source.evidence = {**main.evidence, **{k: v for k, v in served.evidence.items()
                                                        if k.startswith('serve')}}
-            clean = not extra['foreign_requests'] and not db['written']
+            clean = not extra['foreign_requests'] and not extra['foreign_keys'] and not db['written']
+            why = [] if ended else [f'the session ended with exit {source.exit_code}']
+            why += [] if clean else ['a request left the stub, carried a key other than the fake one, or the real '
+                                     'opencode database was written']
             if self.mutation:
-                of = f'{self.prefix}-e2e-{step}--1.json'
+                original = f'{self.prefix}-e2e-{step}'
+                latest = record.latest_rep(self.out, original)
+                of = f'{original}--{latest or 1}.json'
                 observed_m = 'green' if held else 'red'
-                verdict = 'pass' if observed_m == 'red' and ran_session and clean else 'fail'
-                extra.update(mutation=MUTATION, of=of, session_ran=ran_session, step_observed=observed)
+                shows = mutation_shows(step, observed)
+                verdict = 'pass' if observed_m == 'red' and shows and ran_session and clean and ended else 'fail'
+                extra.update(mutation=MUTATION, of=of, session_ran=ran_session, step_observed=observed,
+                             mutated_observation=shows)
                 if verdict == 'fail':
-                    extra['cause'] = (f'the step\'s check held ({held}) or the session ran no model request '
-                                      f'({ran_session}): {source.evidence["stub_log"]}')
+                    why += [f'the step\'s check held ({held})'] if held else []
+                    why += [] if shows else ['the step does not show what its call does with no adapter']
+                    why += [] if ran_session else ['the session ran no model request']
+                    extra['cause'] = f'{"; ".join(why)}: {source.evidence["stub_log"]}'
                 written.append(self.write(f'e2e-{step}-mutation', source, command=command,
-                                          expected='red: the step fails at its own check',
+                                          expected='red: the step fails at its own check, and shows what its call '
+                                                   'does with no adapter',
                                           observed=observed_m, verdict=verdict, extra=extra))
                 continue
-            verdict = 'pass' if held and clean else 'fail'
+            verdict = 'pass' if held and clean and ended else 'fail'
             if verdict == 'fail':
-                extra['cause'] = f'the step\'s check did not hold: {source.evidence["stub_log"]}'
+                why += [] if held else ['the step\'s check did not hold']
+                extra['cause'] = f'{"; ".join(why)}: {source.evidence["stub_log"]}'
             written.append(self.write(f'e2e-{step}', source, command=command, expected=expected,
                                       observed=observed, verdict=verdict, extra=extra))
         return written
+
+
+def ended_as_it_should(step: str, ran: Ran) -> bool:
+    """Whether a step's session ended as it should: a run session with exit 0; the served session of
+    `anchor-command` with exit 0, or with the exit of the probe's own stop of a server still running."""
+    if step != 'anchor-command':
+        return ran.exit_code == 0
+    stopped = bool(ran.extra.get('command', {}).get('stopped_by_probe'))
+    return ran.exit_code == 0 or (stopped and ran.exit_code == STOPPED_EXIT)
 
 
 # ---- the real step
@@ -566,11 +636,12 @@ def real_step(e2e: E2E) -> Path:
                 'start': (ran.facts.get('launcher') or {}).get('start')}
     held = REAL_SCRIPT_OK in first and observed['read_names_the_skill'] and ran.exit_code == 0
     foreign = stub_model.foreign_hosts(ran.log)
-    verdict = 'pass' if held and not foreign and not db['written'] else 'fail'
+    keys = stub_model.foreign_keys(ran.log)
+    verdict = 'pass' if held and not foreign and not keys and not db['written'] else 'fail'
     extra = {'capability': 'in the real profile, a skill\'s script runs from its plugin root and a file of the '
                            'skill\'s folder is read', 'profile': 'real', 'boundary': 'same-user', 'credential': 'none',
              'forbidden_roots': ['a scratch folder standing in for the owner\'s documents folder'],
-             'real_opencode_db': db, 'foreign_requests': foreign,
+             'real_opencode_db': db, 'foreign_requests': foreign, 'foreign_keys': keys,
              'program_data_opencode_absent': not (Path(os.environ.get('PROGRAMDATA', r'C:\ProgramData'))
                                                   / 'opencode').exists()}
     if verdict == 'fail':
@@ -632,9 +703,10 @@ def bytecode_patch(e2e: E2E) -> Path:
                 'opencode_env_has_pycache_prefix': 'PYTHONPYCACHEPREFIX' in env_names}
     held = ran.exit_code == 0 and observed['patched'] and not after and observed['patch_answered']
     foreign = stub_model.foreign_hosts(ran.log)
-    verdict = 'pass' if held and not foreign and not db['written'] else 'fail'
+    keys = stub_model.foreign_keys(ran.log)
+    verdict = 'pass' if held and not foreign and not keys and not db['written'] else 'fail'
     extra = {'install_copy': 'toolframe and probes copied fresh, no __pycache__', 'real_opencode_db': db,
-             'foreign_requests': foreign, 'launcher_environment': 'PYTHONDONTWRITEBYTECODE removed, a scratch '
+             'foreign_requests': foreign, 'foreign_keys': keys, 'launcher_environment': 'PYTHONDONTWRITEBYTECODE removed, a scratch '
                                                                  'PYTHONPYCACHEPREFIX set'}
     if verdict == 'fail':
         extra['cause'] = f'the session stopped, the patch did not apply or a __pycache__ was left: ' \
