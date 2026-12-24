@@ -332,11 +332,11 @@ def test_the_wait_counts_the_budget_from_the_run_s_start_not_from_the_hook_s(tmp
 
 
 def test_the_compaction_wait_takes_the_injected_margin(tmp_path):
-    # Budget 1 + 1 = 2 s with the margin injected at 1 s. The run starts 4 s after the hook, so the hook gives up
-    # before it starts and logs the late start; with a margin of 5 s or more it would have waited.
-    home = counter_home(tmp_path, timeout=1, test_margin_s=1)
+    # Budget 1 + 3 = 4 s with the margin injected at 3 s. The run starts 12 s after the hook, so the hook gives up
+    # before it starts and logs the late start; with the 30 s margin it would have waited.
+    home = counter_home(tmp_path, timeout=1, test_margin_s=3)
     home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
-              {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 4000, 'wait_ms': 5}]}])
+              {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 12000, 'wait_ms': 5}]}])
     assert [line for line in home.log() if line.get('command') == 'session-start-late']
 
 
