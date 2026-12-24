@@ -210,12 +210,14 @@ own text:
   not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
   Under `.github/workflows/` and the hooks folder, ignored untracked files count as well, since a forced add or a
   `.gitignore` the call changes takes them. In a call of more than one part, a push (or a commit while a hooks folder
-  is set) is judged only when every invocation before it is a git read (`status`, `log`, `diff`, `show`,
+  is set) is judged only when every git subcommand before it is a git read (`status`, `log`, `diff`, `show`,
   `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
-  `add`, `commit`, a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
-  start point), or a program that writes nothing (`cd`, `echo`, `ls`, `cat` and the like); anything else before it,
-  a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
-  the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
+  `add`, `commit`, or a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
+  start point), and no `gh` command before it changes the local repository (`gh pr checkout`, `gh repo sync`); any
+  other git subcommand before it, known or not, refuses it with "publish in a separate call, so the guard reads the
+  repository as it ended up". Another program does not count: `uv run pytest -q && git push origin <branch>` and
+  `ruff check . && git add -A && git commit -m x` pass (a written loss: such a program can change files the guard did
+  not read, below). A loop's body counts whole before each of its invocations, as if repeated, and its
   working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
   same two in two calls pass. A PowerShell loop (`foreach`, `for`, `while`, `do`, a `ForEach-Object` or `%` stage,
   with or without a label such as `:outer`) and a cmd `for` loop count as repeated in the same way, and the command
@@ -261,8 +263,12 @@ own text:
   of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
   source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
-  outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
-  provider). curl's file forms are path arguments too, under any spelling of the option (bundled short letters
+  outside the allowed roots. Through the runner, a file call's path with no drive letter is first joined to the agent
+  folder, so a PowerShell drive or provider form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`, `FileSystem::C:\x`)
+  is judged as the path under the agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive or
+  the provider: it passes inside an allowed root whatever the drive names, and is refused as a relative path when the
+  agent folder is unknown. The arm itself refuses those forms as written, but through the runner none reaches it
+  unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters
   such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
   `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
   `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
@@ -432,6 +438,21 @@ Three more, each a rare spelling the rule does not reach:
   a parameter list after its name (`function g($a,$b) { git $a $b }; g push origin main`), an alias whose value is
   computed (`Set-Alias g (Get-Command git)`), and an alias made through the alias drive (`New-Item -Path alias:g
   -Value git`).
+
+Written losses of the reading of the commands git runs from its own arguments:
+
+- The command git hands to `sh` is read in the dialect the git call was read in, not as `sh` reads it, so in cmd or
+  PowerShell a command line `sh` would split differently can pass: `cmd /c "git submodule foreach \"git status; git
+  push --force origin main\""` passes, and so does the same with `rebase -x`, while bash refuses them.
+- An option name split by a quote is not read: `git rebase --ex"ec=$(...)"` and `git rebase "--exec"="$(...)"`.
+- A cmd `for /f` variable used as the command is not read: `for /f %i in (cmd.txt) do git rebase -x %i HEAD~1`.
+- `git fetch --upload-pack=...` and `git ls-remote --upload-pack=...`, which run a program on the remote's side of
+  the connection, are not judged.
+
+A program run earlier in the same call than a publish or a commit can change files the guard did not read: only git
+subcommands and the `gh` commands that change the local repository ask for a separate call, so in `patch -p1 <
+../ci.patch && git add -A && git commit -m x && git push origin <branch>` a workflow the patch writes is not seen,
+since the guard read the repository before the call ran.
 
 A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
 such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the

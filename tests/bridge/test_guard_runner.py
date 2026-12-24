@@ -126,3 +126,20 @@ def test_nothing_is_refused_without_the_guard_option(tmp_path):
     bridge = guarded(tmp_path, test_no_launcher=True)
     for command in ('git push origin main', 'claude -p hi', 'git push --force origin x', 'gh auth token'):
         assert pre(bridge, shell_event(command), repo)['decision'] == 'none', command
+
+
+@pytest.mark.parametrize('path', ['Temp:\\x.txt', 'Env:\\x', 'HKCU:\\Software\\x'])
+def test_a_drive_or_provider_form_in_a_file_call_is_joined_to_the_agent_folder_and_judged_there(tmp_path, path):
+    # the runner joins a path with no drive letter to the agent folder before the file arm sees it, so the file arm
+    # judges `<agent folder>\Temp:\x.txt`, not the drive form: inside an allowed root it passes, whatever TEMP is
+    allowed = tmp_path / 'allowed'
+    allowed.mkdir()
+    bridge = guarded(tmp_path, real_guard=True, test_no_launcher=True, allowed_roots=[str(allowed)])
+    event = {'tool': 'write', 'sessionID': 'ses_root', 'agent': 'build', 'messageID': 'm', 'id': 'c',
+             'input': {'path': path, 'content': 'x'}}
+    answer = pre(bridge, event, allowed)
+    assert answer['decision'] == 'none', answer
+    [line] = [entry for entry in bridge.log() if entry.get('type') == 'file.modify']
+    assert line['operations'] == [{'kind': 'write', 'path': str(allowed) + '\\' + path}], line
+    unknown = bridge.run('pre', envelope_data=envelope(event, ''))[0]
+    assert unknown['decision'] == 'deny' and 'the agent folder is unknown' in unknown['reasons'][0], unknown

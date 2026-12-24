@@ -11,8 +11,10 @@ get round them, which only an operating-system boundary does.
   session a call whose dialect is still `unknown` is refused. Under `unknown` in any other session the call is read
   in each dialect (bash, PowerShell, cmd) and refused when any reading refuses it.
 - `file_refusals(options, operations, cwd, environ=None)` is `protected-folders`' file arm for the options
-  `protected_paths` and `allowed_roots` (the PowerShell provider and drive forms refused too), with the repository
-  and configuration clauses `owner-repo` and `owner-credential` hold for a file tool's write.
+  `protected_paths` and `allowed_roots` (the PowerShell provider and drive forms refused too, when they reach it as
+  written; the runner joins a path with no drive letter to the agent folder first, so through the runner they are
+  judged as the path under that folder), with the repository and configuration clauses `owner-repo` and
+  `owner-credential` hold for a file tool's write.
 
 The protected places: the folders `forbidden_roots` names; the paths `protected_paths` names (the `real` profile
 names the plugin roots the plan loads there, so they are covered when it does); the adapter's data folder, the bridge
