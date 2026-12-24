@@ -52,8 +52,10 @@ TEMP_REASON = (TAG + " the path {} lies outside the allowed folders: Git Bash ma
                'folder, outside the roots: use $TMPDIR')
 WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's own runners
 # A publish, or a commit while a local hooks folder is set, is judged against the repository as it stands before the
-# call. So it is judged only when every invocation before it in the call is a git read, `add`, `commit`, or a branch
-# created at the current position, or a program that changes nothing in the repository; anything else refuses it.
+# call. So it is judged only when every git subcommand before it in the call is a git read, `add`, `commit`, or a
+# branch created at the current position, and no `gh` command before it changes the local repository (`GH_MOVES`);
+# any other git subcommand, known or not, refuses it. Another program does not: a written loss, since it may change
+# files the guard did not read.
 SEPARATE = f'{TAG} publish in a separate call, so the guard reads the repository as it ended up'
 # A publish in the command `git submodule foreach` runs goes from repositories the guard does not read.
 EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule foreach runs its command in '
@@ -65,10 +67,9 @@ BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-
                   '--ignore-case', '-q', '--quiet'}
 TAG_LISTING = {'-l', '--list', '-n', '--sort', '--format', '--merged', '--no-merged', '--contains', '--no-contains',
                '--points-at', '--column', '--no-column', '--color', '--no-color', '-i', '--ignore-case'}
-STILL = {None, 'cd', 'pushd', 'popd', 'chdir', 'set-location', 'sl', 'push-location', 'pop-location', 'echo', 'printf',
-         'pwd', 'get-location', 'gl', 'true', 'false', ':', 'test', '[', 'ls', 'dir', 'gci', 'get-childitem', 'cat',
-         'type', 'gc', 'get-content', 'head', 'tail', 'wc', 'grep', 'rg', 'which', 'where', 'write-output',
-         'write-host', 'sleep', 'start-sleep'}
+# the gh commands that change the local repository (`co` is gh's own alias of `pr checkout`)
+GH_MOVES = {('pr', 'checkout'), ('pr', 'co'), ('co', None), ('repo', 'sync')}
+GH_VALUE_FLAGS = {'-R', '--repo', '--hostname'}
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
 CLIENTS = MODEL_CLIENTS
@@ -1370,12 +1371,15 @@ def stages_tree(inv: Inv) -> bool:
 
 def moves_repository(inv: Inv) -> bool:
     """Whether the invocation may change the repository in a way the guard does not read before a later publish or
-    commit: anything but a git read, `add`, `commit`, a branch created at the current position, or a program in
-    `STILL`. A wrapper and an alias are judged by the invocations they run."""
+    commit: a git subcommand other than a read, `add`, `commit` or a branch created at the current position, and a
+    `gh` command that changes the local repository (`GH_MOVES`). Another program does not count. A wrapper and an
+    alias are judged by the invocations they run."""
     if inv.wrapper is not None or inv.git_alias:
         return False
+    if inv.name == 'gh':
+        return gh_moves(inv)
     if inv.name != 'git':
-        return inv.name not in STILL
+        return False
     try:
         found = git_sub(inv)
     except ValueError:
@@ -1405,6 +1409,31 @@ def moves_repository(inv: Inv) -> bool:
     if sub == 'tag':
         return not (names <= TAG_LISTING and (not operands or names & {'-l', '--list'}))
     return True
+
+
+def gh_moves(inv: Inv) -> bool:
+    """Whether a `gh` invocation changes the local repository (`pr checkout`, `repo sync`); a word that cannot be read
+    before its command is taken as one that may."""
+    words: list[str | None] = []
+    skip = False
+    for arg in inv.args:
+        value = arg.value
+        if skip:
+            skip = False
+            continue
+        if value is not None and value in GH_VALUE_FLAGS:
+            skip = True
+            continue
+        if value is not None and value.startswith('-'):
+            continue
+        words.append(value)
+        if len(words) == 2:
+            break
+    if None in words:
+        return True
+    first = words[0] if words else None
+    second = words[1] if len(words) > 1 else None
+    return (first, second) in GH_MOVES or (first, None) in GH_MOVES
 
 
 def created_here(sub: str, opts, operands, rest) -> str | None:

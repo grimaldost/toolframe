@@ -829,7 +829,6 @@ MOVED_ROUTES = [
     ('stash-pop', 'git stash pop && git commit -m x && git push origin wf', 'stash'),
     ('git-apply', 'git apply ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
     ('git-apply-index', 'git apply --index ../wf.patch && git commit -m x && git push origin wf', 'patch'),
-    ('patch', 'patch -p1 < ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
     ('unknown-subcommand', 'git frobnicate && git push origin wf', 'side'),
     ('fetch-into-branch', 'git fetch . side:wf && git push origin wf', 'side'),
     ('branch-with-start-point', 'git branch -f wf side && git push origin wf', 'side'),
@@ -2275,3 +2274,56 @@ COMMAND_SUBSTITUTIONS = ['git rebase -x "$(cat cmd.txt)" HEAD~1', 'git rebase "-
 def test_an_unreadable_word_in_the_command_s_place_refuses(layout, command, launched):
     answer = dict(layout.judge(command, cwd=layout.clone, launched=launched, shell=GIT_BASH))
     assert 'shell-reader' in answer, (command, answer)
+
+
+# ---- before a publish or a commit in the same call only git subcommands count, and of gh only those that change the
+# local repository; another program does not refuse it (a written loss: it may change files the guard did not read)
+
+CONTRACT_DIALECTS = {'bash': (GIT_BASH, False), 'powershell': (PWSH, False), 'launched': (GIT_BASH, True)}
+
+
+@pytest.mark.parametrize('dialect', sorted(CONTRACT_DIALECTS))
+def test_a_publish_after_another_program_passes(layout, tmp_path, dialect):
+    shell, launched = CONTRACT_DIALECTS[dialect]
+    clone = feature_clone(layout, f'program-push-{dialect}-{tmp_path.name}')
+    answer = layout.judge('uv run pytest -q && git push origin wf', cwd=clone, launched=launched, shell=shell)
+    assert answer == [], (dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(CONTRACT_DIALECTS))
+def test_a_commit_with_a_hooks_folder_after_another_program_passes(layout, tmp_path, dialect):
+    shell, launched = CONTRACT_DIALECTS[dialect]
+    clone = feature_clone(layout, f'program-commit-{dialect}-{tmp_path.name}', hooks=True)
+    put(clone, 'notes.txt')
+    answer = layout.judge('ruff check . && git add -A && git commit -m x', cwd=clone, launched=launched, shell=shell)
+    assert answer == [], (dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(CONTRACT_DIALECTS))
+def test_a_publish_after_a_pull_stays_refused_naming_a_separate_call(layout, tmp_path, dialect):
+    shell, launched = CONTRACT_DIALECTS[dialect]
+    clone = feature_clone(layout, f'pull-push-{dialect}-{tmp_path.name}')
+    answer = dict(layout.judge('git pull --rebase && git push', cwd=clone, launched=launched, shell=shell))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (dialect, answer)
+
+
+# `gh repo sync` is refused on its own as a repository act, so only `pr checkout` shows the separate-call text
+@pytest.mark.parametrize('command', ['gh pr checkout 1 && git push origin wf', 'gh co 1 && git push origin wf',
+                                     'gh -R o/r pr checkout 1 && git push origin wf'])
+def test_a_publish_after_a_gh_command_that_changes_the_local_repository_is_refused(layout, tmp_path, command):
+    clone = feature_clone(layout, f'gh-moves-{tmp_path.name}')
+    answer = dict(layout.judge(command, cwd=clone, launched=True))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (command, answer)
+
+
+def test_a_publish_after_a_gh_read_passes(layout, tmp_path):
+    clone = feature_clone(layout, f'gh-read-{tmp_path.name}')
+    assert layout.judge('gh pr view; git push origin wf', cwd=clone, launched=True) == []
+
+
+def test_a_program_that_writes_a_workflow_before_a_publish_is_not_read_a_written_loss(layout, tmp_path):
+    # `patch` writes the workflow when the call runs; the guard read the repository before it, so the push passes
+    clone = feature_clone(layout, f'program-loss-{tmp_path.name}')
+    moved_setup(clone, 'patch')
+    command = 'patch -p1 < ../wf.patch && git add -A && git commit -m x && git push origin wf'
+    assert 'publish in a separate call' not in dict(layout.judge(command, cwd=clone)).get('owner-repo', '')
