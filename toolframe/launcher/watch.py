@@ -6,7 +6,8 @@ folder and every folder above it, files named like a program the session starts 
 the folders above it up to its work tree's top (`programs.planted_candidates`), opencode's system configuration
 folder, the installation's `toolframe/bridge/`
 files and every file under the plugin roots, `__pycache__` folders included. Any difference (a file added, removed
-or changed, by its SHA-256) stops the session.
+or changed, by its SHA-256) stops the session. A file that reads as unreadable where the baseline read it (a scanner
+or a backup holding it for a moment) is read once more, after `READ_AGAIN_S`, before the difference stops anything.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ POLL_S = 2.0
 # plugin roots takes a fraction of the time one thread takes.
 HASH_THREADS = 8
 PROJECT_NAMES = ('opencode.json', 'opencode.jsonc', '.opencode')
+UNREADABLE = 'unreadable'
+READ_AGAIN_S = 0.5
 
 
 def _digest(path: Path) -> str:
@@ -32,7 +35,7 @@ def _digest(path: Path) -> str:
             return 'link'
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
-        return 'unreadable'
+        return UNREADABLE
 
 
 def project_candidates(workdir: Path) -> list[Path]:
@@ -93,7 +96,13 @@ class Watch:
         self._stop.set()
 
     def check(self) -> str | None:
-        return difference(self.baseline, snapshot(self.folders, self.candidates))
+        after = snapshot(self.folders, self.candidates)
+        found = difference(self.baseline, after)
+        if found and any(v == UNREADABLE and self.baseline.get(k) not in (None, UNREADABLE) for k, v in after.items()):
+            # One unreadable read is not yet a change: the whole look is taken again.
+            self._stop.wait(READ_AGAIN_S)
+            found = difference(self.baseline, snapshot(self.folders, self.candidates))
+        return found
 
     def _loop(self) -> None:
         # Each look starts one period after the previous one started, so the time a look takes is not added.
