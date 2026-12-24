@@ -369,10 +369,10 @@ opencode's user shell, a line the person types starting with `!`, runs with no `
 judges it.
 
 A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
-such as `python -c` with an `open(..., 'w')`) is judged by the guard's shell reading of the command's text and by the
-entries listed for `shell`, never as a file tool: no `file.modify` operation is built for it, so the owner-acts
-gate's file arm does not see it, though its shell arm still reads the command. Claude Code judges such a write the
-same way.
+such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the
+command's text and by the entries listed for `shell`, never as a file tool. No `file.modify` operation is built for
+it, so the owner-acts gate's file arm does not see it, though its shell arm still reads the command. Claude Code
+judges such a write the same way.
 
 A deny or a block from a PreToolUse entry for a tool that Code Mode's `execute` runs is unmeasured: whether opencode
 2.2.5 refuses that inner tool when `execute.before` throws for it was not observed.
