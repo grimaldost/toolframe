@@ -2,7 +2,16 @@
 
 The same commands run as `toolframe <command>` (the console command, `toolframe.cli`) and as
 `python -m toolframe.launcher <command>`. Bytecode writing is turned off before anything from `toolframe.bridge` can
-be imported, so no command writes a `__pycache__` folder beside the bridge or the plugins.
+be imported, so no command writes a `__pycache__` folder beside the bridge or the plugins. Every command first sets
+`NoDefaultCurrentDirectoryInExePath` in its own environment, before it starts any process, so Windows never looks for
+a program in the current folder (`programs`).
+
+`run` and `status` default `--policy` and `--home` to what `setup` creates (`~/opencode-daily/policy/policy.toml` and
+`~/opencode-daily/home`), so from a clone under `~/opencode-daily/daily` a start is `toolframe run`.
+
+`record-policy` records the policy only after the same typed confirmation a start asks for a changed policy: the
+change is shown (the whole file when no trusted copy of the recorded policy is kept) and the person types the word at
+a terminal. Only a `test` policy is recorded without a terminal.
 """
 
 from __future__ import annotations
@@ -12,10 +21,19 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse  # noqa: E402 - after bytecode writing is off
+import hashlib
 import os  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 OPTIONS_FILE = Path('data') / 'bridge-options.json'
+DEFAULT_BASE = 'opencode-daily'
+
+
+def default_base(environ=None) -> Path:
+    """The folder `setup` works in by default: `~/opencode-daily`, `~` the profile folder."""
+    environ = os.environ if environ is None else environ
+    profile = environ.get('USERPROFILE') or environ.get('HOME') or os.path.expanduser('~')
+    return Path(profile) / DEFAULT_BASE
 
 
 def parser(prog: str = 'python -m toolframe.launcher') -> argparse.ArgumentParser:
@@ -26,15 +44,19 @@ def parser(prog: str = 'python -m toolframe.launcher') -> argparse.ArgumentParse
     setup.add_argument('--source', help="the plugins' repository: a URL or a local path (default: the pinned one)")
     setup.add_argument('--python', help='the Python interpreter the policy names (default: found by setup)')
     setup.add_argument('--opencode-bin', help='the opencode binary the policy names (default: found on PATH)')
+    base = default_base()
+    policy_file, home = base / 'policy' / 'policy.toml', base / 'home'
     run = commands.add_parser('run', help='render the home and start opencode with the adapter')
-    run.add_argument('--policy', required=True)
-    run.add_argument('--home', required=True)
+    run.add_argument('--policy', default=str(policy_file), help=f'the policy file (default: {policy_file})')
+    run.add_argument('--home', default=str(home), help=f'the home folder (default: {home})')
     run.add_argument('opencode_args', nargs=argparse.REMAINDER)
-    record = commands.add_parser('record-policy', help="record the policy's SHA-256 beside it")
+    record = commands.add_parser('record-policy', help="show the policy and record its SHA-256 after a typed "
+                                 'confirmation')
     record.add_argument('--policy', required=True)
     status = commands.add_parser('status', help="show the adapter's entries, losses and last decisions")
-    where = status.add_mutually_exclusive_group(required=True)
-    where.add_argument('--home', help='the home a start rendered (its data/bridge-options.json is read)')
+    where = status.add_mutually_exclusive_group()
+    where.add_argument('--home', default=str(home),
+                       help=f'the home a start rendered (its data/bridge-options.json is read; default: {home})')
     where.add_argument('--options', help="the adapter's options file")
     return found
 
@@ -60,7 +82,28 @@ def setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def record_policy(path: Path) -> Path | None:
+    """Record the policy after the typed confirmation (a `test` policy without it); the record written, or None when
+    the policy is already recorded as it is."""
+    from toolframe.launcher import confirm, policy
+
+    path = Path(os.path.abspath(path))
+    data = policy.read_bytes(path)
+    profile = policy.read_profile(path)
+    if policy.recorded_hash(path) == hashlib.sha256(data).hexdigest():
+        return None
+    if profile != 'test':
+        confirm.at_terminal(policy.change(path, data), record=str(policy.hash_record(path)),
+                            situation='record-policy shows the policy before it records it',
+                            intro=f'launcher: the policy {path} as it would be recorded:\n',
+                            question=f'launcher: type {confirm.WORD} to record this policy, anything else refuses: ')
+    return policy.record_bytes(path, data)
+
+
 def main(argv: list[str] | None = None, *, prog: str = 'python -m toolframe.launcher') -> int:
+    from toolframe.launcher import programs
+
+    programs.no_current_folder()
     args = parser(prog).parse_args(argv)
     if args.command == 'status':
         return status(args)
@@ -70,8 +113,8 @@ def main(argv: list[str] | None = None, *, prog: str = 'python -m toolframe.laun
 
     try:
         if args.command == 'record-policy':
-            written = policy.record(Path(args.policy))
-            print(f'launcher: recorded {written}')
+            written = record_policy(Path(args.policy))
+            print(f'launcher: recorded {written}' if written else f'launcher: {args.policy} is recorded as it is')
             return 0
         rest = list(args.opencode_args)
         if rest[:1] == ['--']:

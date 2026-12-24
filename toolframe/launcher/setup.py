@@ -5,16 +5,21 @@ Under `<base>` (by default `~/opencode-daily`) it makes `daily/` (the roots: the
 checked against the table), `home/` (the home the launcher renders), `policy/` (the policy, its hash record and the
 relay's ledger) and `secrets/` (where the provider key's file goes). A plugin that is a Python project gets its
 environment synced. Then it writes `policy/policy.toml` with what it finds itself: the owner's folders (`Documents`
-forbidden), the opencode binary, the Python interpreter the table names, the plugin roots, the global git file, and
-the secret files that exist, by path only (none is opened). An existing policy is never overwritten. The policy it
-writes is recorded, so the first start shows the owner's edits as a diff and asks for the typed confirmation. It ends
-by listing what is left to the owner: the provider, the model, the price, and the key in its file.
+forbidden), the opencode binary, the Python interpreter the table names, the plugin roots, the global git file
+(`~/.gitconfig`, else `~/.config/git/config`), the model clients the guard refuses (`fathom`, `ant`), and the secrets:
+the whole `~/.config` folder and the secret files that exist, by path only (none is opened). An existing policy is
+never overwritten, and only the text setup has just written is recorded, so the first start shows the owner's edits
+as a diff and asks for the typed confirmation. It ends by listing what is left to the owner: the provider, the model,
+the price, and the key in its file.
+
+git, uv and opencode are found on PATH by absolute entries only, never in the current folder, and never inside the
+`daily/` folder (`programs`). A plugins clone with local changes, at the pinned commit or not, is left as it is and
+setup stops.
 """
 
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -23,7 +28,7 @@ from typing import TextIO
 
 from toolframe.launcher import pins as pins_mod
 from toolframe.launcher import policy as policy_mod
-from toolframe.launcher import pyenv
+from toolframe.launcher import programs, pyenv
 
 DEFAULT_BASE = 'opencode-daily'
 CLONE = Path('tools') / 'craft-collection'
@@ -31,11 +36,16 @@ KEY_FILE = 'provider-key.txt'
 # Files and folders under the owner's profile that commonly hold credentials, beyond the launcher's own defaults
 # (`~/.claude`, `~/.claude.json`, `~/.ssh`, `~/.git-credentials`, `~/.docker`, the gh folder). Each one that exists
 # is listed in `owner_secrets` by its path; none is opened.
-SECRET_CANDIDATES = ('.npmrc', '.pypirc', '.netrc', '_netrc', '.aws', '.azure', '.kube', '.config/gcloud',
+# `~/.config` is listed whole whether or not it exists (tool settings with credentials in them: a notify file, a CLI's
+# login), so these exclude its subfolders.
+CONFIG_FOLDER = '.config'
+SECRET_CANDIDATES = ('.npmrc', '.pypirc', '.netrc', '_netrc', '.aws', '.azure', '.kube',
                      '.terraform.d', '.cargo/credentials', '.cargo/credentials.toml', '.m2/settings.xml',
                      '.gradle/gradle.properties', '.vault-token', '.pgpass', '.env')
 # Hosts the session reaches directly, outside the relay: a public fetch from GitHub and uv's package downloads.
 DEFAULT_HOSTS = ('github.com', 'pypi.org', 'files.pythonhosted.org')
+# Model clients the guard refuses beyond its built-in list: a paid model matrix runner and the account CLI.
+MODEL_CLIENTS = ('fathom', 'ant')
 FILL_IN = 'FILL-IN'
 GIT_TIMEOUT_S = 600
 
@@ -59,9 +69,27 @@ def posix(path: Path | str) -> str:
     return str(path).replace('\\', '/')
 
 
-def _git(args: list[str], env: dict, cwd: Path | None = None) -> subprocess.CompletedProcess:
+def program(name: str, environ: dict) -> str:
+    """The program `name` on PATH, by absolute entries only and outside the roots setup makes; SetupError otherwise."""
     try:
-        done = subprocess.run(['git', *args], cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True,
+        return str(programs.resolve(name, environ, _roots(environ)))
+    except policy_mod.Refused as why:
+        raise SetupError(str(why)) from None
+
+
+def _roots(environ: dict) -> tuple[Path, ...]:
+    base = environ.get(BASE_VARIABLE)
+    return (Path(base) / 'daily',) if base else ()
+
+
+# Set on the environment setup hands its own calls: the base folder, whose `daily/` no program may come from.
+BASE_VARIABLE = 'TOOLFRAME_SETUP_BASE'
+
+
+def _git(args: list[str], env: dict, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    git = program('git', env)
+    try:
+        done = subprocess.run([git, *args], cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT_S, check=False, encoding='utf-8',
                               errors='replace')
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -80,11 +108,11 @@ def clone(source: str, dest: Path, commit: str, env: dict) -> None:
     """The plugins' clone at `dest`, checked out at `commit`: cloned from `source`, or an earlier clone moved there.
     A clone with local changes is never touched."""
     if (dest / '.git').exists():
+        if _checked(['status', '--porcelain', '--untracked-files=all'], env, dest).strip():
+            raise SetupError(f'the plugins clone {posix(dest)} has local changes; setup leaves it as it is')
         head = _git(['rev-parse', 'HEAD'], env, dest).stdout.strip()
         if head == commit:
             return
-        if _checked(['status', '--porcelain'], env, dest).strip():
-            raise SetupError(f'the plugins clone {posix(dest)} has local changes; setup leaves it as it is')
         if _git(['cat-file', '-e', f'{commit}^{{commit}}'], env, dest).returncode != 0:
             _checked(['fetch', '--quiet', '--tags', source, '+refs/heads/*:refs/remotes/origin/*'], env, dest)
     else:
@@ -111,18 +139,15 @@ def check_versions(clone_dir: Path, versions: dict) -> list[Path]:
     return roots
 
 
-def _path_of(environ: dict) -> str | None:
-    return next((value for name, value in environ.items() if name.upper() == 'PATH'), None)
-
-
 def sync(roots: list[Path], environ: dict, out: TextIO) -> list[Path]:
     synced = []
     for root in roots:
         if not pyenv.is_python_plugin(root):
             continue
-        uv = shutil.which('uv', path=_path_of(environ))
-        if uv is None:
-            raise SetupError(f'the plugin {pyenv.plugin_name(root)} is a Python project and uv is not on PATH')
+        try:
+            uv = program('uv', environ)
+        except SetupError as why:
+            raise SetupError(f'the plugin {pyenv.plugin_name(root)} is a Python project: {why}') from None
         command = pyenv.sync_command(root, uv)
         done = subprocess.run(command, env=environ, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                               timeout=GIT_TIMEOUT_S, check=False, encoding='utf-8', errors='replace')
@@ -136,7 +161,10 @@ def sync(roots: list[Path], environ: dict, out: TextIO) -> list[Path]:
 def find_python(version: str | None, environ: dict) -> Path | None:
     if version and '.'.join(map(str, sys.version_info[:3])) == version:
         return Path(getattr(sys, '_base_executable', None) or sys.executable).resolve()
-    uv = shutil.which('uv', path=_path_of(environ))
+    try:
+        uv = program('uv', environ)
+    except SetupError:
+        uv = None
     if not version or uv is None:
         return None
     done = subprocess.run([uv, 'python', 'find', version], env=environ, capture_output=True, text=True,
@@ -148,10 +176,10 @@ def find_python(version: str | None, environ: dict) -> Path | None:
 def find_opencode(environ: dict) -> Path | None:
     """The opencode binary: the one on PATH, or, behind an npm shim, the binary in the shim's `node_modules`. The
     binary is never run."""
-    found = shutil.which('opencode', path=_path_of(environ))
-    if found is None:
+    try:
+        path = Path(program('opencode', environ))
+    except SetupError:
         return None
-    path = Path(found)
     if path.suffix.lower() == '.exe':
         return path
     for pattern in ('node_modules/*/*/bin/opencode.exe', 'node_modules/*/bin/opencode.exe'):
@@ -162,7 +190,17 @@ def find_opencode(environ: dict) -> Path | None:
 
 
 def owner_secrets(profile: Path) -> list[Path]:
-    return [profile / name for name in SECRET_CANDIDATES if os.path.lexists(profile / name)]
+    """`~/.config`, whole, and each secret candidate that exists, by path; none is opened."""
+    return [profile / CONFIG_FOLDER, *(profile / name for name in SECRET_CANDIDATES if os.path.lexists(profile / name))]
+
+
+def git_global_config(profile: Path) -> Path | None:
+    """The owner's global git file: `~/.gitconfig`, else git's other place for it, `~/.config/git/config` (inside the
+    closed `~/.config`: the launcher reads it and renders a copy, the session never reads it)."""
+    for path in (profile / '.gitconfig', profile / CONFIG_FOLDER / 'git' / 'config'):
+        if path.is_file():
+            return path
+    return None
 
 
 def forbidden_roots(profile: Path, environ: dict) -> list[Path]:
@@ -187,7 +225,7 @@ def _list(values: list) -> str:
 
 def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[Path], python: Path | None,
                 opencode: Path | None) -> str:
-    gitconfig = profile / '.gitconfig'
+    gitconfig = git_global_config(profile)
     lines = [
         '# The launcher\'s policy for daily use (profile "real"), written by toolframe setup.',
         '# Fill in the [relay] table below; the first start shows your changes and asks you to type "record".',
@@ -207,12 +245,15 @@ def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[
         f'owner_secrets = {_list(owner_secrets(profile))}',
         '',
     ]
-    if gitconfig.is_file():
+    if gitconfig is not None:
         lines += [f'git_global_config = {_q(gitconfig)}', '']
     lines += [
         '# Hosts the session reaches directly, outside the relay (each one is traffic the relay neither logs nor',
         '# refuses).',
         f'hosts = {_list(list(DEFAULT_HOSTS))}',
+        '',
+        '# Model clients the guard refuses beyond its own list: fathom runs paid model matrices, ant is the account CLI.',
+        f'model_clients = {_list(list(MODEL_CLIENTS))}',
         '',
         f'opencode_bin = {_q(opencode) if opencode else _q(FILL_IN + ": the opencode binary")}',
         f'python = {_q(python) if python else _q(FILL_IN + ": the Python interpreter")}',
@@ -257,6 +298,7 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
         raise SetupError('neither USERPROFILE nor HOME is set, so the owner\'s folders are unknown')
     profile = Path(profile_value)
     base = Path(os.path.abspath(base if base is not None else profile / DEFAULT_BASE))
+    environ[BASE_VARIABLE] = str(base)
     for folder in ('daily', 'home', 'policy', 'secrets', 'tools'):
         (base / folder).mkdir(parents=True, exist_ok=True)
     git_env = {**environ, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'}
@@ -283,8 +325,10 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
     policy_mod.record_bytes(policy_file, data)
     result.policy_written = True
     out.write(f'setup: wrote and recorded the policy {posix(policy_file)}\n')
-    out.write(f'setup: start a session from a clone under {posix(base / "daily")} with\n'
-              f'  toolframe run --policy "{posix(policy_file)}" --home "{posix(home)}"\n'
+    command = ('toolframe run' if base == Path(os.path.abspath(profile / DEFAULT_BASE))
+               else f'toolframe run --policy "{posix(policy_file)}" --home "{posix(home)}"')
+    out.write(f'setup: start a session from a clone: cd into it under {posix(base / "daily")}, then\n'
+              f'  {command}\n'
               '  (the first start shows your changes to the policy and asks you to type "record")\n')
     left = [
         'the provider: relay.upstream, the provider\'s base URL',

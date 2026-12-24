@@ -2,7 +2,9 @@
 
 Watched: the launched home's whole opencode configuration folder (the plugin entry and the global rules file in
 it), the project configuration names (`opencode.json`, `opencode.jsonc`, the `.opencode` folder) in the working
-folder and every folder above it, opencode's system configuration folder, the installation's `toolframe/bridge/`
+folder and every folder above it, files named like a program the session starts by name in the working folder and
+the folders above it up to its work tree's top (`programs.planted_candidates`), opencode's system configuration
+folder, the installation's `toolframe/bridge/`
 files and every file under the plugin roots, `__pycache__` folders included. Any difference (a file added, removed
 or changed, by its SHA-256) stops the session.
 """

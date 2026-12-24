@@ -2,17 +2,21 @@
 
 Unsynced, the first hook would create `.venv` inside the plugin root mid-session, which the 2 s watch reads as a
 change and stops the session. So a start refuses such a plugin, naming it and the command that syncs it, and `setup`
-runs that command. A plugin is synced when `<root>/.venv/pyvenv.cfg` exists and `uv sync --check` (offline, with
-`--frozen` when the plugin has a `uv.lock`) finds nothing to change.
+runs that command. A plugin is synced when it has a `uv.lock` (without one, uv's check passes and the first hook
+writes the lock into the plugin root), `<root>/.venv/pyvenv.cfg` exists, and `uv sync --frozen --check --offline`
+finds nothing to change. uv is found on PATH by absolute entries only, outside every root (`programs`), and the check
+runs under the session's uv variables, not the launcher's (a `UV_PROJECT_ENVIRONMENT` there would check another
+environment).
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
+from toolframe.launcher import programs
 from toolframe.launcher.policy import Refused
 
 CHECK_TIMEOUT_S = 300
@@ -46,11 +50,19 @@ def plugin_name(root: Path) -> str:
     return name if isinstance(name, str) and name else Path(root).name
 
 
-def _path_of(environ: dict) -> str | None:
-    return next((value for name, value in environ.items() if name.upper() == 'PATH'), None)
+def uv_variable(name: str) -> bool:
+    """Whether the variable `name` changes which environment or which packages uv uses."""
+    upper = name.upper()
+    return upper.startswith('UV_') or upper in ('VIRTUAL_ENV', 'CONDA_PREFIX')
 
 
-def check_synced(root: Path, environ: dict) -> None:
+def check_environment(environ: dict, session: dict) -> dict:
+    """The environment of the synced check: the launcher's, its uv variables replaced by the session's."""
+    return {**{k: v for k, v in environ.items() if not uv_variable(k)},
+            **{k: v for k, v in session.items() if uv_variable(k)}}
+
+
+def check_synced(root: Path, environ: dict, *, roots: Iterable[Path] = ()) -> None:
     """Refuse the start when a Python plugin's environment is not synced, naming the plugin and the sync command."""
     if not is_python_plugin(root):
         return
@@ -59,9 +71,13 @@ def check_synced(root: Path, environ: dict) -> None:
                f'run: {shown_command(root)}')
     if not (Path(root) / '.venv' / 'pyvenv.cfg').is_file():
         raise Refused(refusal)
-    uv = shutil.which('uv', path=_path_of(environ))
-    if uv is None:
-        raise Refused(f'{refusal}, with uv on PATH (uv is not on the launcher\'s PATH, so the check cannot run)')
+    if not (Path(root) / 'uv.lock').is_file():
+        raise Refused(f'the plugin {name} is a Python project with no uv.lock ({_posix(Path(root))}), so its '
+                      'environment cannot be checked; its first hook would write the lock into the plugin folder')
+    try:
+        uv = str(programs.resolve('uv', environ, roots))
+    except programs.NotOnPath as why:
+        raise Refused(f'{refusal}, with uv on PATH ({why})') from None
     command = sync_command(root, uv)
     command[2:2] = ['--check', '--offline']
     done = subprocess.run(command, env=environ, capture_output=True, text=True,

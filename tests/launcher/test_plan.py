@@ -54,7 +54,8 @@ class Scratch:
         daily.mkdir(exist_ok=True)
         base = {'profile': 'real', 'roots': [str(daily)], 'forbidden_roots': [str(self.tmp / 'documents')],
                 'boundary': 'same-user', 'credential': 'none', 'opencode_bin': str(self.tmp / 'bin' / 'opencode.exe'),
-                'plugin_roots': [str(r) for r in self.roots], 'hosts': ['git.example.invalid']}
+                'plugin_roots': [str(r) for r in self.roots], 'hosts': ['git.example.invalid'],
+                'python': str(self.tmp / 'python' / 'python.exe')}
         path = write_policy(self.tmp / 'policy.toml', {**base, **fields}, relay)
         if record:
             policy_mod.record(path)
@@ -1001,3 +1002,28 @@ def test_the_start_prints_each_mcp_server_left_out(s, monkeypatch, capsys):
     assert 'server one' not in err
     launch = json.loads((found.home.run / 'launch.json').read_text(encoding='utf-8'))
     assert launch['mcp_left_out'] == [{'plugin': 'alpha', 'server': 'two'}]
+
+
+# ---- the record files and the policy's python are protected
+
+
+def test_the_recorded_copy_of_the_policy_is_a_protected_path(rules, s):
+    found, permissions = rules
+    options = found.config['plugins'][0]['options']
+    assert render.posix(s.tmp / 'policy.toml.recorded') in options['protected_paths']
+    assert effect(permissions, 'edit', s.tmp / 'policy.toml.recorded') == 'deny'
+
+
+def test_the_folder_of_the_policy_s_python_is_a_protected_path(rules, s):
+    found, permissions = rules
+    options = found.config['plugins'][0]['options']
+    folder = s.tmp / 'python'
+    assert render.posix(folder) in options['protected_paths']
+    assert effect(permissions, 'edit', folder / 'python.exe') == 'deny'
+    assert effect(permissions, 'edit', folder / 'git.exe') == 'deny'
+
+
+def test_a_policy_python_inside_a_root_refuses_the_start(s):
+    with pytest.raises(Refused, match='protected path.*inside the root'):
+        s.plan(s.real_policy(python=str(s.tmp / 'daily' / 'venv' / 'Scripts' / 'python.exe')),
+               home=s.tmp / 'realhome', workdir=s.tmp / 'daily')

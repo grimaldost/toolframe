@@ -1,9 +1,10 @@
 """The typed confirmation of a changed policy: the change is shown, and the person types a word at the terminal.
 
 There is no flag or variable that skips it. A start whose standard input is not a terminal (a pipe, a file, the NUL
-device, a session with no console) is refused, since no person can confirm there. On Windows a stream is a terminal
-only when the console answers for it (`GetConsoleMode`); a character device such as NUL is not. In mintty, whose
-streams are pipes, start the command under `winpty` or from PowerShell or Windows Terminal.
+device, a session with no console) is refused, since no person can confirm there. What was typed before the
+question is discarded (`flush_pending`), so keys pressed ahead are not read as the answer. On Windows a stream is a
+terminal only when the console answers for it (`GetConsoleMode`); a character device such as NUL is not. In mintty,
+whose streams are pipes, start the command under `winpty` or from PowerShell or Windows Terminal.
 """
 
 from __future__ import annotations
@@ -41,19 +42,43 @@ def is_terminal(stream) -> bool:
     return os.isatty(fd)
 
 
-def at_terminal(diff: str, *, record: str = '', stdin=None, stdout=None) -> None:
-    """Show `diff` and return once the person types the word; refuse otherwise, and without a terminal."""
+def flush_pending(stream) -> None:
+    """Discard what was typed at the console before the question, so keys pressed ahead are never read as the
+    answer. A stream that is no console is left as it is."""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    if os.name == 'nt':
+        if not _console(fd):
+            return
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        ctypes.windll.kernel32.FlushConsoleInputBuffer(wintypes.HANDLE(msvcrt.get_osfhandle(fd)))
+        return
+    if os.isatty(fd):
+        import termios
+
+        termios.tcflush(fd, termios.TCIFLUSH)
+
+
+def at_terminal(diff: str, *, record: str = '', stdin=None, stdout=None, intro: str = '', question: str = '',
+                situation: str = 'the policy file differs from its recorded hash') -> None:
+    """Show `diff` and return once the person types the word; refuse otherwise, and without a terminal. Input typed
+    before the question is discarded first."""
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stderr if stdout is None else stdout
     where = f' ({record})' if record else ''
     if stdin is None or not is_terminal(stdin):
-        raise Refused(f'the policy file differs from its recorded hash{where}; a change is recorded only after a '
-                      'confirmation typed at a terminal, and this start has no terminal (start it from PowerShell, '
-                      'Windows Terminal or winpty)')
-    stdout.write('launcher: the policy changed since it was recorded:\n')
+        raise Refused(f'{situation}{where}; a policy is recorded only after a confirmation typed at a terminal, '
+                      'and this command has no terminal (start it from PowerShell, Windows Terminal or winpty)')
+    stdout.write(intro or 'launcher: the policy changed since it was recorded:\n')
     stdout.write(diff if diff.endswith('\n') else diff + '\n')
-    stdout.write(f'launcher: type {WORD} to record this policy and start, anything else refuses: ')
+    stdout.write(question or f'launcher: type {WORD} to record this policy and start, anything else refuses: ')
     stdout.flush()
+    flush_pending(stdin)
     answer = stdin.readline()
     if answer.strip() != WORD:
         raise Refused(f'the policy change was not confirmed{where}; nothing was recorded')

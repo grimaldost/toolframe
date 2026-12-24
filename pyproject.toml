@@ -16,6 +16,11 @@ toolframe = "toolframe.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["toolframe"]
 
+# A path configuration file at the top of site-packages: Python reads it at start, before the console command imports
+# the package, so the installed command writes no bytecode (the import of `toolframe.cli` would write it first).
+[tool.hatch.build.targets.wheel.force-include]
+"toolframe/launcher/no-bytecode.pth" = "toolframe-no-bytecode.pth"
+
 [dependency-groups]
 test = ["pytest>=8"]
 

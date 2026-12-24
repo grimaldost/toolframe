@@ -20,7 +20,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from toolframe.launcher import tree
+from toolframe.launcher import programs, tree
 from toolframe.launcher.policy import INSTALLATION, SECRET_NAME, Policy, Refused
 
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
@@ -300,8 +300,11 @@ def model_forbidden(home: Home, facts: Facts) -> list[Path]:
 
 
 def protected_paths(policy: Policy) -> list[Path]:
+    """The paths a `real` session may not write: the policy and its record files, the binaries and the folder of the
+    policy's `python` (first on the session's PATH, so a file there would shadow git, uv or bash), the installation and
+    the plugin roots, the token, key and global git files."""
     found = [policy.path, Path(str(policy.path) + '.sha256'), Path(str(policy.path) + '.recorded'),
-             policy.opencode_bin, INSTALLATION, *policy.plugin_roots]
+             policy.opencode_bin, policy.python.parent, INSTALLATION, *policy.plugin_roots]
     for extra in (policy.token_file, policy.relay.key_file, policy.git_global_config):
         if extra is not None:
             found.append(extra)
@@ -566,7 +569,8 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
     else:
         env = test_base(home, environ, proxy)
     for name in list(env):
-        if name.upper() in DROPPED or name.upper().startswith('OPENCODE_CONFIG'):
+        if (name.upper() in DROPPED or name.upper().startswith('OPENCODE_CONFIG')
+                or name.upper() == programs.VARIABLE.upper()):
             del env[name]
     xdg = home.dir / 'xdg'
     env.update({
@@ -585,6 +589,8 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
         'TMPDIR': str(home.tmp),
         'SHELL': str(facts.git_bash),
         'PYTHONDONTWRITEBYTECODE': '1',
+        # Windows never looks for a program in the session's current folder, a root the model writes.
+        programs.VARIABLE: '1',
         'HTTP_PROXY': proxy,
         'HTTPS_PROXY': proxy,
         'ALL_PROXY': proxy,
@@ -635,24 +641,36 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
     return env, exempt
 
 
-SESSION_ENV_RESERVED = ('TOOLFRAME_LAUNCH_TOKEN',)
-SESSION_ENV_RESERVED_PREFIXES = ('OPENCODE_', 'GIT_', 'TOOLFRAME_', 'XDG_')
+def session_env_names(policy: Policy) -> list[str]:
+    """The names `session_env` may list, a closed list: `<NAME>_HOME` for each plugin of `plugin_roots`, NAME its whole
+    name or its first part, upper case with `-` as `_` (`mantis-research`: `MANTIS_RESEARCH_HOME`, `MANTIS_HOME`)."""
+    from toolframe.launcher import pyenv
+
+    found = []
+    for root in policy.plugin_roots:
+        name = pyenv.plugin_name(Path(root)).upper().replace('-', '_')
+        for stem in (name, name.split('_')[0]):
+            if stem and f'{stem}_HOME' not in found:
+                found.append(f'{stem}_HOME')
+    return found
 
 
 def copy_session_env(policy: Policy, env: dict, environ: dict) -> None:
-    """Copy each name the policy's `session_env` lists from the launcher's environment into the session's. A name the
-    session's environment already carries, or one the launcher drops or reserves, refuses the start: copying it would
-    replace what the launcher set. A name the launcher's environment lacks is not set."""
+    """Copy each name the policy's `session_env` lists from the launcher's environment into the session's. Only the
+    closed list of `session_env_names` is copied: any other name refuses the start, and so does a listed name the
+    session's environment already carries. A name the launcher's environment lacks is not set."""
     carried = {name.upper() for name in env}
     given = {name.upper(): value for name, value in environ.items()}
+    allowed = session_env_names(policy)
     for name in policy.session_env:
         upper = name.upper()
         if SECRET_NAME.search(name):
             raise Refused(f'the policy field session_env names {name}, which looks like a secret')
-        if (upper in carried or upper in DROPPED or upper in SESSION_ENV_RESERVED
-                or upper.startswith(SESSION_ENV_RESERVED_PREFIXES)):
-            raise Refused(f'the policy field session_env names {name}, which the launcher sets, drops or reserves '
-                          'itself')
+        if upper not in allowed:
+            raise Refused(f'the policy field session_env names {name}, which is not the home variable of a plugin '
+                          f'of plugin_roots (allowed: {", ".join(allowed) or "none"})')
+        if upper in carried:
+            raise Refused(f'the policy field session_env names {name}, which the launcher sets itself')
         if upper in given:
             env[name] = given[upper]
 

@@ -4,10 +4,11 @@ Order: the policy and its recorded hash (a changed policy shown as a diff and re
 at a terminal); Git Bash and opencode's system configuration folder; the home folder, the
 working folder, the project configuration names; in `real`, the layout of roots, forbidden roots, protected paths
 and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
-folder), then the removal of every `__pycache__` folder there; each Python plugin's environment synced; the MCP
-servers the policy's `mcp_servers` names,
-each declared by a plugin root; the render; the repository checks under the rendered
-git configuration; the relay; the environment's secret names, then the launch token; the canary; opencode.
+folder), then the removal of every `__pycache__` folder there; the MCP servers the policy's `mcp_servers` names,
+each declared by a plugin root; the render; each Python plugin's environment synced (checked with uv found on PATH
+outside every root, under the session's uv variables); the repository checks under the rendered git configuration,
+with git found the same way; no file named like a program the session starts by name (`programs.BARE_NAMES`) in the
+working folder or a folder above it up to its work tree's top; the relay; the environment's secret names, then the launch token; the canary; opencode.
 
 `plan` does everything up to the canary and returns what the start needs, so tests can read the environment and
 the configuration a session would get without starting opencode.
@@ -26,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from toolframe.launcher import canary, gitcheck, pyenv, render, token, tree
+from toolframe.launcher import canary, gitcheck, programs, pyenv, render, token, tree
 from toolframe.launcher import confirm as confirm_mod
 from toolframe.launcher import policy as policy_mod
 from toolframe.launcher.policy import INSTALLATION, Policy, Refused
@@ -53,6 +54,8 @@ class Plan:
     repositories: list[dict] = field(default_factory=list)
     # (plugin, server) for every MCP server a plugin root declares and the policy's mcp_servers does not name.
     mcp_left_out: list[tuple[str, str]] = field(default_factory=list)
+    # The working folder and the folders above it up to its work tree's top, where opencode starts programs.
+    session_folders: list[Path] = field(default_factory=list)
 
 
 def _secrets(policy: Policy, facts: render.Facts) -> list[Path]:
@@ -169,9 +172,13 @@ def check_plugin_roots(pol: Policy, environ: dict | None = None) -> list[Path]:
     removed = []
     for folder in [*pol.plugin_roots, BRIDGE]:
         removed += tree.remove_pycache(folder)
-    for root in pol.plugin_roots:
-        pyenv.check_synced(Path(root), dict(os.environ if environ is None else environ))
     return removed
+
+
+def check_python_plugins(pol: Policy, environ: dict, session: dict) -> None:
+    """Each Python plugin's environment synced, checked with the launcher's PATH and the session's uv variables."""
+    for root in pol.plugin_roots:
+        pyenv.check_synced(Path(root), pyenv.check_environment(environ, session), roots=pol.start_roots)
 
 
 def check_mcp_servers(pol: Policy) -> list[tuple[str, str]]:
@@ -251,6 +258,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
                                              git_global=git_global)
         except render.RegistriesError as exc:
             raise Refused(f'the registries folder cannot be made fresh: {exc}') from exc
+        check_python_plugins(pol, environ, env)
         repositories = gitcheck.check(pol, workdir, env)
         render.check_secret_names(env, exempt)
         value = token.new()
@@ -258,6 +266,8 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         env[token.ENV] = value
         options = render.plugin_options(pol, home, facts, token.digest(value))
         top = gitcheck.work_tree_top(workdir, env)
+        where = programs.session_folders(workdir, top)
+        programs.check_planted(where)
         folders = [Path(workdir)] + ([top] if top is not None and not tree.within(top, workdir) else [])
         config = render.opencode_config(pol, home, facts, url, options, folders)
         render.write_config(home.config, config)
@@ -270,7 +280,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         raise
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
-                mcp_left_out=mcp_left_out)
+                mcp_left_out=mcp_left_out, session_folders=where)
 
 
 def canary_config(found: Plan) -> dict:
@@ -290,7 +300,8 @@ def canary_config(found: Plan) -> dict:
 
 def watched(found: Plan) -> Watch:
     folders = [found.home.config_dir, BRIDGE, *found.policy.plugin_roots, found.facts.program_data / 'opencode']
-    return Watch(folders, project_candidates(found.workdir))
+    return Watch(folders, [*project_candidates(found.workdir),
+                           *programs.planted_candidates(found.session_folders or [found.workdir])])
 
 
 def evidence(found: Plan, **fields) -> None:

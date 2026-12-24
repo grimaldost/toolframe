@@ -18,7 +18,8 @@ HTTPS = 'https://example.invalid/o/r.git'
 
 def load(tmp_path: Path, **fields) -> policy.Policy:
     base = {'profile': 'real', 'roots': [str(tmp_path / 'daily')], 'boundary': 'same-user', 'credential': 'none',
-            'opencode_bin': 'C:/Users/me/opencode.exe', 'plugin_roots': [str(plugin_root(tmp_path / 'plugins'))]}
+            'opencode_bin': 'C:/Users/me/opencode.exe', 'plugin_roots': [str(plugin_root(tmp_path / 'plugins'))],
+            'python': 'C:/Users/me/python/python.exe'}
     return policy.load(write_policy(tmp_path / 'policy.toml', {**base, **fields}), {})
 
 

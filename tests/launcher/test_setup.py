@@ -193,3 +193,86 @@ def test_a_python_plugin_s_environment_is_synced_by_setup(tmp_path):
     gamma = next(p for p in found.plugin_roots if p.name == 'gamma')
     assert (gamma / '.venv' / 'pyvenv.cfg').is_file()
     assert not (next(p for p in found.plugin_roots if p.name == 'alpha') / '.venv').exists()
+
+
+# ---- the policy setup writes is at least as strict as the example
+
+
+EXAMPLE = Path(setup.__file__).with_name('policy-example.toml')
+
+
+def expanded(value: str, profile: Path) -> Path:
+    return Path(str(profile) + value[1:]) if value.startswith('~') else Path(value)
+
+
+def covered(path: Path, by: list[Path]) -> bool:
+    return any(path == other or path.is_relative_to(other) for other in by)
+
+
+def test_the_setup_policy_s_protective_fields_are_at_least_the_example_s(owner):
+    (owner.profile / '.npmrc').write_text('x\n', encoding='utf-8')
+    (owner.profile / '.pypirc').write_text('x\n', encoding='utf-8')
+    owner.setup()
+    data = owner.policy()
+    example = tomllib.loads(EXAMPLE.read_text(encoding='utf-8'))
+    for key in ('profile', 'boundary', 'credential'):
+        assert data[key] == example[key], key
+    for key in ('forbidden_roots', 'owner_secrets'):
+        mine = [expanded(v, owner.profile) for v in data[key]]
+        for value in example[key]:
+            assert covered(expanded(value, owner.profile), mine), (key, value, data[key])
+    assert set(example['model_clients']) <= set(data['model_clients'])
+    assert set(data['hosts']) <= set(example['hosts'])
+
+
+def test_setup_writes_the_model_clients_and_closes_the_whole_config_folder(owner):
+    owner.setup()
+    data = owner.policy()
+    assert data['model_clients'] == ['fathom', 'ant']
+    assert setup.posix(owner.profile / '.config') in data['owner_secrets']
+
+
+def test_a_global_git_file_inside_the_config_folder_is_named_and_the_policy_starts(tmp_path):
+    from tests.launcher.helpers import repo
+    from toolframe.launcher import run
+
+    owner = Owner(tmp_path)
+    xdg_git = owner.profile / '.config' / 'git' / 'config'
+    xdg_git.parent.mkdir(parents=True)
+    xdg_git.write_text('[user]\n\tname = t\n', encoding='utf-8')
+    owner.setup()
+    data = owner.policy()
+    assert data['git_global_config'] == setup.posix(xdg_git)
+    assert setup.posix(owner.profile / '.config') in data['owner_secrets']
+    path = owner.base / 'policy' / 'policy.toml'
+    text = path.read_text(encoding='utf-8')
+    text = text.replace('upstream = "FILL-IN"', 'upstream = "none"\nendpoint = "http://127.0.0.1:9"')
+    text = text.replace('model = "FILL-IN"', 'model = "stub-model"').replace('[relay.prices.FILL-IN]\n', '')
+    text = text.replace('input_usd_per_mtok = -1\n', '').replace('output_usd_per_mtok = -1\n', '')
+    path.write_text(text, encoding='utf-8')
+    policy_mod.record(path)
+    work = repo(owner.base / 'daily' / 'r', owner.environ, remote='https://forge.invalid/r.git')
+    environ = {**owner.environ, 'PROGRAMDATA': str(tmp_path / 'programdata')}
+    found = run.plan(path, owner.base / 'home', work, [], environ)
+    assert 'name = t' in (found.home.git / 'global').read_text(encoding='utf-8')
+
+
+def test_setup_refuses_a_clone_at_the_pinned_commit_with_local_changes(owner):
+    found = owner.setup()
+    manifest = found.clone / 'plugins' / 'alpha' / '.claude-plugin' / 'plugin.json'
+    manifest.write_text(manifest.read_text(encoding='utf-8') + '\n', encoding='utf-8')
+    with pytest.raises(setup.SetupError, match='local changes'):
+        owner.setup()
+
+
+def test_setup_refuses_a_clone_at_the_pinned_commit_with_an_untracked_file(owner):
+    found = owner.setup()
+    (found.clone / 'plugins' / 'alpha' / 'hooks.py').write_text('x = 1\n', encoding='utf-8')
+    with pytest.raises(setup.SetupError, match='local changes'):
+        owner.setup()
+
+
+def test_setup_records_exactly_the_text_it_wrote(owner):
+    owner.setup()
+    path = owner.base / 'policy' / 'policy.toml'
+    assert policy_mod.recorded_copy(path).read_bytes() == path.read_bytes()

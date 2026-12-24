@@ -108,3 +108,151 @@ def test_a_launcher_run_with_a_changed_policy_and_stdin_from_nul_refuses(s):
 def test_a_nul_device_is_not_a_terminal():
     with open(os.devnull, encoding='utf-8') as nul:
         assert not confirm.is_terminal(nul)
+
+
+# ---- the diff trusts only the recorded hash
+
+
+def shown_diff(s: Scratch, path: Path) -> str:
+    shown = io.StringIO()
+    s.plan(path, confirm=lambda diff: confirm.at_terminal(diff, stdin=Terminal('record\n'), stdout=shown))
+    return shown.getvalue()
+
+
+def test_a_recorded_copy_that_does_not_match_the_recorded_hash_is_not_used_for_the_diff(s):
+    path = changed_policy(s)
+    # Something wrote the new text to the policy and to the copy alike: the hash record still names the old text.
+    policy_mod.recorded_copy(path).write_bytes(path.read_bytes())
+    out = shown_diff(s, path)
+    assert '+run_usd = 7.0' in out
+    assert '+profile = "test"' in out
+    assert 'does not match the recorded hash' in out
+
+
+def test_a_record_stopped_between_the_copy_and_the_hash_shows_the_whole_file(s):
+    path = s.test_policy()
+    policy_mod.record(path)
+    text = path.read_text(encoding='utf-8').replace('run_usd = 1.0', 'run_usd = 7.0')
+    path.write_text(text, encoding='utf-8')
+    policy_mod.recorded_copy(path).write_text(text, encoding='utf-8')
+    assert '+run_usd = 7.0' in shown_diff(s, path)
+
+
+def test_control_and_format_characters_are_escaped_in_the_diff(s):
+    path = s.test_policy()
+    original = path.read_text(encoding='utf-8')
+    old = original + '# old \x1b[2K comment\n'
+    path.write_text(old, encoding='utf-8')
+    policy_mod.record(path)
+    # TOML refuses C0 controls in the new file, and takes a C1 control (U+009B, a terminal's one-byte CSI) and a
+    # format character (U+202E, right-to-left override); the recorded copy is shown raw from its bytes.
+    path.write_text(original + '# new \u202e comment \x9b2K\n', encoding='utf-8')
+    out = shown_diff(s, path)
+    assert '\x1b' not in out and '\u202e' not in out and '\x9b' not in out
+    assert '\\x1b[2K' in out and '\\u202e' in out and '\\x9b2K' in out
+
+
+def test_the_console_s_pending_input_is_flushed_before_the_question(monkeypatch):
+    events = []
+
+    class Typed(Terminal):
+        def readline(self, *args):
+            events.append('read')
+            return super().readline(*args)
+
+    monkeypatch.setattr(confirm, 'flush_pending', lambda stream: events.append('flush'), raising=False)
+    confirm.at_terminal('a diff\n', stdin=Typed('record\n'), stdout=io.StringIO())
+    assert events == ['flush', 'read']
+
+
+def test_flushing_a_stream_that_is_no_console_does_nothing():
+    with open(os.devnull, encoding='utf-8') as nul:
+        confirm.flush_pending(nul)
+    confirm.flush_pending(Terminal('typed ahead\n'))
+
+
+# ---- record-policy goes through the same confirmation
+
+
+def record_policy(path: Path, stdin, monkeypatch, capsys) -> tuple[int, str]:
+    from toolframe.launcher.__main__ import main
+
+    monkeypatch.setattr(sys, 'stdin', stdin)
+    code = main(['record-policy', '--policy', str(path)])
+    return code, capsys.readouterr().err
+
+
+def test_record_policy_of_a_real_policy_without_a_terminal_refuses_and_records_nothing(s, monkeypatch, capsys):
+    path = s.real_policy(record=False)
+    code, err = record_policy(path, io.StringIO('record\n'), monkeypatch, capsys)
+    assert code == 3
+    assert err.startswith('launcher: refused:') and 'no terminal' in err
+    assert not policy_mod.hash_record(path).exists()
+    assert not policy_mod.recorded_copy(path).exists()
+
+
+def test_record_policy_of_a_changed_real_policy_without_a_terminal_keeps_the_old_record(s, monkeypatch, capsys):
+    path = s.real_policy()
+    before = policy_mod.hash_record(path).read_bytes()
+    path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 1.0', 'run_usd = 9.0'), encoding='utf-8')
+    code, err = record_policy(path, io.StringIO('record\n'), monkeypatch, capsys)
+    assert code == 3 and 'no terminal' in err
+    assert policy_mod.hash_record(path).read_bytes() == before
+
+
+def test_record_policy_shows_the_change_and_records_after_the_typed_word(s, monkeypatch, capsys):
+    path = s.real_policy()
+    path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 1.0', 'run_usd = 9.0'), encoding='utf-8')
+    code, err = record_policy(path, Terminal('record\n'), monkeypatch, capsys)
+    assert code == 0, err
+    assert '-run_usd = 1.0' in err and '+run_usd = 9.0' in err
+    assert policy_mod.hash_record(path).read_text(encoding='ascii').strip() == policy_mod.load(path, s.environ).sha256
+
+
+def test_record_policy_with_no_earlier_record_shows_the_whole_file(s, monkeypatch, capsys):
+    path = s.real_policy(record=False)
+    code, err = record_policy(path, Terminal('record\n'), monkeypatch, capsys)
+    assert code == 0, err
+    assert '+profile = "real"' in err and '+credential = "none"' in err
+    assert policy_mod.hash_record(path).is_file()
+
+
+def test_record_policy_with_another_answer_records_nothing(s, monkeypatch, capsys):
+    path = s.real_policy(record=False)
+    code, err = record_policy(path, Terminal('yes\n'), monkeypatch, capsys)
+    assert code == 3 and 'not confirmed' in err
+    assert not policy_mod.hash_record(path).exists()
+
+
+def test_record_policy_of_a_test_policy_records_without_a_terminal(s, monkeypatch, capsys):
+    path = s.test_policy()
+    code, err = record_policy(path, io.StringIO(''), monkeypatch, capsys)
+    assert code == 0, err
+    assert policy_mod.hash_record(path).is_file()
+
+
+def test_record_policy_has_no_option_that_skips_the_confirmation():
+    record = parser()._subparsers._group_actions[0].choices['record-policy']
+    options = {opt for action in record._actions for opt in action.option_strings}
+    assert options == {'-h', '--help', '--policy'}
+
+
+# ---- the record files
+
+
+def test_a_hash_record_that_is_not_ascii_is_refused_with_the_refusal_line(s):
+    path = s.test_policy()
+    policy_mod.hash_record(path).write_bytes('é'.encode() * 32 + b'\n')
+    with pytest.raises(Refused, match='hash record'):
+        s.plan(path, confirm=lambda diff: None)
+
+
+def test_recording_never_writes_through_a_link_left_at_a_record_file(s):
+    path = s.test_policy()
+    for record in (policy_mod.hash_record(path), policy_mod.recorded_copy(path)):
+        target = s.tmp / f'elsewhere-{record.name}'
+        target.write_text('untouched\n', encoding='utf-8')
+        os.link(target, record)
+    policy_mod.record(path)
+    for record in (policy_mod.hash_record(path), policy_mod.recorded_copy(path)):
+        assert (s.tmp / f'elsewhere-{record.name}').read_text(encoding='utf-8') == 'untouched\n'

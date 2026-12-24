@@ -207,3 +207,36 @@ def test_setup_runs_from_the_shell(installed, shell, tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert (base / 'policy' / 'policy.toml').is_file()
     assert 'left to you' in done.stdout
+
+
+# ---- the installed command writes no bytecode, with no variable set
+
+
+def test_the_installed_command_writes_no_bytecode_anywhere_in_the_package(installed, tmp_path):
+    env = {k: v for k, v in scratch_profile(tmp_path).items() if k.upper() != 'PYTHONDONTWRITEBYTECODE'}
+    home = tmp_path / 'statushome'
+    options_file(home)
+    for args in (['--help'], ['status', '--home', str(home)]):
+        done = subprocess.run([str(installed['exe']), *args], cwd=str(tmp_path), env=env, capture_output=True,
+                              text=True, timeout=120, stdin=subprocess.DEVNULL, check=False)
+        assert done.returncode == 0, done.stderr
+    package = [p for p in installed['tmp'].joinpath('tools').rglob('toolframe') if (p / 'cli.py').is_file()]
+    assert package, 'the installed package was not found'
+    assert [str(p) for p in package[0].rglob('__pycache__')] == []
+
+
+# ---- run and status default to what setup creates
+
+
+def test_run_and_status_default_to_the_folders_setup_creates(monkeypatch, tmp_path):
+    from toolframe.launcher.__main__ import parser as launcher_parser
+
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    base = tmp_path / 'opencode-daily'
+    run = launcher_parser().parse_args(['run'])
+    assert Path(run.policy) == base / 'policy' / 'policy.toml' and Path(run.home) == base / 'home'
+    status = launcher_parser().parse_args(['status'])
+    assert Path(status.home) == base / 'home' and status.options is None
+    named = launcher_parser().parse_args(['run', '--policy', 'C:/p.toml', '--home', 'C:/h', '--', 'run', 'x'])
+    assert named.policy == 'C:/p.toml' and named.home == 'C:/h' and named.opencode_args == ['--', 'run', 'x']
