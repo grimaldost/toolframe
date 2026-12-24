@@ -59,10 +59,12 @@ TEST_STUB_PRICE = (0.01, 0.01)
 COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay',
                'mcp_servers', 'session_env')
 # A variable name that looks like a secret: never carried into a session unless the credential mode sets it. The
-# endings match with or without an underscore before them (`APIKEY`, `PGPASSWORD`, `MYSQL_PWD`); `PWD` and `OLDPWD`,
-# the shells' working folders, are not secrets.
-SECRET_NAME = re.compile(r'^(?!(?:OLD)?PWD$)(?:GH_(?!CONFIG_DIR$)|.*(?:KEY|KEY_ID|TOKEN|SECRET|PASSWORD|PASSWD|PWD|'
-                         r'CREDENTIALS?|AUTH)$)', re.IGNORECASE)
+# secret words match with or without an underscore before them (`APIKEY`, `PGPASSWORD`, `MYSQL_PWD`) and with words
+# after them (`GITHUB_TOKEN_FILE`, `DB_PASSWORD_PATH`, `AWS_ACCESS_KEY_ID`), but not with a number after them
+# (`GIT_CONFIG_KEY_0`, the none mode's command-scope reset); `PWD` and `OLDPWD`, the shells' working folders, are not
+# secrets.
+SECRET_NAME = re.compile(r'^(?!(?:OLD)?PWD$)(?:GH_(?!CONFIG_DIR$)|.*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|'
+                         r'SSHPASS|PWD|CREDENTIALS?|AUTH|JWT|PEM)(?:_[A-Z][A-Z0-9]*)*$)', re.IGNORECASE)
 VARIABLE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 PROFILE_KEYS = {
     'test': COMMON_KEYS + ('test_roots',),
@@ -535,9 +537,10 @@ def check_recorded(policy: Policy) -> None:
         raise Refused(f'the policy file differs from its recorded hash ({record_path})')
 
 
-def read_profile(path: Path) -> str:
-    """The policy file's `profile`, read without the rest of its checks; Refused when it is not TOML."""
-    data = read_bytes(Path(os.path.abspath(path)))
+def read_profile(path: Path, data: bytes) -> str:
+    """The `profile` of the policy text `data` read from `path`, without the rest of its checks; Refused when it is
+    not TOML. The caller passes the bytes it read, so the profile and whatever it does with the text come from one
+    read of the file."""
     try:
         raw = tomllib.loads(data.decode('utf-8'))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:

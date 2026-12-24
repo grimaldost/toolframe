@@ -231,6 +231,30 @@ def test_record_policy_of_a_test_policy_records_without_a_terminal(s, monkeypatc
     assert policy_mod.hash_record(path).is_file()
 
 
+def test_record_policy_decides_the_profile_from_the_bytes_it_records(s, monkeypatch, capsys):
+    # A writer flips the file to the test profile right after record-policy has read it: the profile that decides
+    # whether a terminal is needed must come from the same read as the text recorded, so a real policy is still
+    # refused without a terminal and nothing is recorded.
+    path = s.real_policy(record=False)
+    real_bytes = path.read_bytes()
+    read = policy_mod.read_bytes
+    calls = []
+
+    def flip_after_first_read(target):
+        data = read(target)
+        if not calls:
+            Path(target).write_text('profile = "test"\n', encoding='utf-8')
+        calls.append(target)
+        return data
+
+    monkeypatch.setattr(policy_mod, 'read_bytes', flip_after_first_read)
+    code, err = record_policy(path, io.StringIO('record\n'), monkeypatch, capsys)
+    assert code == 3 and 'no terminal' in err, err
+    assert not policy_mod.hash_record(path).exists()
+    assert not policy_mod.recorded_copy(path).exists()
+    assert real_bytes != path.read_bytes()
+
+
 def test_record_policy_has_no_option_that_skips_the_confirmation():
     record = parser()._subparsers._group_actions[0].choices['record-policy']
     options = {opt for action in record._actions for opt in action.option_strings}

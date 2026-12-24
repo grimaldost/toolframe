@@ -89,7 +89,7 @@ def record_policy(path: Path) -> Path | None:
 
     path = Path(os.path.abspath(path))
     data = policy.read_bytes(path)
-    profile = policy.read_profile(path)
+    profile = policy.read_profile(path, data)
     if policy.recorded_hash(path) == hashlib.sha256(data).hexdigest():
         return None
     if profile != 'test':

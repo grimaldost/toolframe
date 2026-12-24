@@ -194,7 +194,10 @@ def test_a_name_outside_the_closed_list_refuses_the_start(s, name, profile):
 
 
 SECRET_NAMES = ['PGPASSWORD', 'MYSQL_PWD', 'APIKEY', 'TOKEN', 'GOOGLE_APPLICATION_CREDENTIALS', 'AWS_ACCESS_KEY_ID',
-                'NPM_CONFIG__AUTH', 'DB_PASSWD', 'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'api_key', 'GH_HOST']
+                'NPM_CONFIG__AUTH', 'DB_PASSWD', 'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'api_key', 'GH_HOST',
+                # More secret words, and names that go on after the secret word.
+                'PASSPHRASE', 'GPG_PASSPHRASE', 'SSHPASS', 'JWT', 'PRIVATE_KEY_PEM', 'PEM', 'GITHUB_TOKEN_FILE',
+                'DB_PASSWORD_PATH', 'OPENAI_API_KEY_FILE', 'HF_TOKEN_PATH', 'AWS_SESSION_TOKEN_EXPIRY']
 
 
 @pytest.mark.parametrize('name', SECRET_NAMES)
@@ -218,6 +221,14 @@ def test_the_working_folder_variables_are_not_secrets():
 
     render.check_secret_names({'PWD': '/c/Users/me', 'OLDPWD': '/c', 'GH_CONFIG_DIR': 'x', 'PATH': 'x',
                                'NUMBER_OF_PROCESSORS': '8'}, set())
+
+
+def test_names_that_only_contain_a_secret_word_inside_another_word_are_not_secrets():
+    from toolframe.launcher import render
+
+    # GIT_CONFIG_KEY_0 is the command-scope reset the none mode sets; a numbered suffix is no secret word's suffix.
+    render.check_secret_names({'GIT_CONFIG_KEY_0': 'credential.helper', 'UV_KEYRING_PROVIDER': 'disabled',
+                               'TOKENIZERS_PARALLELISM': 'false', 'GIT_AUTHOR_NAME': 'x', 'GIT_ASKPASS': 'x'}, set())
 
 
 # ---- the synced check: a lock is required, and the launcher's uv variables are not the session's
