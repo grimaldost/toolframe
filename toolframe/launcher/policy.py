@@ -24,8 +24,10 @@ interpreter),
 environment into the session's; none by default; only `<NAME>_HOME` for a plugin of `plugin_roots`, and a name that
 looks like a secret refuses the start), `mcp_servers` (a table from each plugin MCP server the session may use to the list
 of its tools it may call, `["*"]` for all of them; without it every server stays denied; an empty list, a wildcard
-other than a lone `"*"`, or a server no plugin root declares refuses the start), and, in `test`, `opencode_bin` (by
-default `$TOOLFRAME_OPENCODE_BIN`).
+other than a lone `"*"`, or a server no plugin root declares refuses the start), `ripgrep` and `ripgrep_sha256` (a
+copy of `rg.exe`, which opencode's `grep` and `glob` tools run, and its SHA-256, 64 lowercase hex digits; the two come
+together; a start checks the copy against the hash and refuses when it changed; without them opencode's search does
+not work, and the start says so in one line), and, in `test`, `opencode_bin` (by default `$TOOLFRAME_OPENCODE_BIN`).
 
 `load` raises `Refused` naming the first problem; the launcher prints it as its one refusal line.
 
@@ -57,7 +59,8 @@ DEFAULT_MAX_OUTPUT_TOKENS = 4096
 # is the loopback stub: nothing can be spent, and a positive price keeps a ceiling of 0 refusing the first request.
 TEST_STUB_PRICE = (0.01, 0.01)
 COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay',
-               'mcp_servers', 'session_env')
+               'mcp_servers', 'session_env', 'ripgrep', 'ripgrep_sha256')
+SHA256_HEX = re.compile(r'[0-9a-f]{64}')
 # A variable name that looks like a secret: never carried into a session unless the credential mode sets it. The
 # secret words match with or without an underscore before them (`APIKEY`, `PGPASSWORD`, `MYSQL_PWD`) and with words
 # after them (`GITHUB_TOKEN_FILE`, `DB_PASSWORD_PATH`, `AWS_ACCESS_KEY_ID`), but not with a number after them
@@ -124,6 +127,9 @@ class Policy:
     mcp_servers: dict = field(default_factory=dict)
     # Names of variables taken from the launcher's environment into the session's.
     session_env: tuple[str, ...] = ()
+    # The copy of ripgrep opencode's grep and glob run, and its SHA-256; None when the policy names none.
+    ripgrep: Path | None = None
+    ripgrep_sha256: str | None = None
     raw: dict = field(default_factory=dict, repr=False)
     # The policy file's bytes as read, the ones its hash is taken of.
     data: bytes = field(default=b'', repr=False)
@@ -242,6 +248,31 @@ def _session_env(value: object) -> tuple[str, ...]:
             raise Refused(f'the policy field session_env names {name}, which looks like a secret; a secret never '
                           'reaches the session')
     return tuple(value)
+
+
+def ripgrep_fields(raw: dict, base: Path) -> tuple[Path | None, str | None]:
+    """The policy's `ripgrep` and `ripgrep_sha256`: both or neither."""
+    path, digest = raw.get('ripgrep'), raw.get('ripgrep_sha256')
+    if path is None and digest is None:
+        return None, None
+    if digest is None:
+        raise Refused('the policy names ripgrep and no ripgrep_sha256 (the SHA-256 a start checks the copy against)')
+    if path is None:
+        raise Refused('the policy names ripgrep_sha256 and no ripgrep')
+    if not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
+        raise Refused('the policy field ripgrep_sha256 is not a SHA-256 (64 lowercase hex digits)')
+    return _path(path, 'ripgrep', base), digest
+
+
+def ripgrep_problem(path: Path, digest: str) -> str | None:
+    """Why the ripgrep copy at `path` is not the one whose SHA-256 is `digest`, or None when it is."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        return f'the ripgrep copy {path} the policy names cannot be read: {type(error).__name__}'
+    if hashlib.sha256(data).hexdigest() != digest:
+        return f'the ripgrep copy {path} differs from the SHA-256 the policy records (ripgrep_sha256)'
+    return None
 
 
 def _usd(table: dict, key: str) -> float:
@@ -363,6 +394,7 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
     plugin_roots = _paths(raw, 'plugin_roots', base) or default_plugin_roots(environ)
     allowed = raw.get('allowed_list')
     python = raw.get('python') or environ.get('TOOLFRAME_PYTHON') or sys.executable
+    ripgrep, ripgrep_sha256 = ripgrep_fields(raw, base)
     common = dict(
         path=path,
         sha256=hashlib.sha256(data).hexdigest(),
@@ -375,6 +407,8 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
                    else path.parent / f'{path.stem}.relay-state'),
         mcp_servers=_mcp_servers(raw.get('mcp_servers')),
         session_env=_session_env(raw.get('session_env')),
+        ripgrep=ripgrep,
+        ripgrep_sha256=ripgrep_sha256,
         raw=raw,
         data=data,
     )

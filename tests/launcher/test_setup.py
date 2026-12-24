@@ -39,6 +39,9 @@ def fixture_source(tmp: Path, versions: dict, *, python_plugin: str | None = Non
     return source, git(['rev-parse', 'HEAD'], source, env).strip()
 
 
+RG_BYTES = b'ripgrep stand-in, never run\n'
+
+
 class Owner:
     """A scratch owner: profile, environment, and a fixture plugin source pinned by a table built for it."""
 
@@ -57,9 +60,18 @@ class Owner:
         self.base = self.profile / 'daily-use'
         self.python = tmp / 'py' / 'python.exe'
         self.opencode = tmp / 'bin' / 'opencode.exe'
+        # No ripgrep on PATH unless a test puts one there, and a stand-in in a scratch copy of opencode's cache.
+        self.environ['PATH'] = os.pathsep.join(p for p in self.environ.get('PATH', '').split(os.pathsep)
+                                               if p and not any((Path(p) / f'rg{e}').is_file()
+                                                                for e in ('.exe', '.cmd', '.bat', '.com')))
+        self.environ.pop('XDG_CACHE_HOME', None)
+        self.ripgrep_cache = tmp / 'opencode-cache' / 'opencode' / 'bin' / 'rg.exe'
+        self.ripgrep_cache.parent.mkdir(parents=True)
+        self.ripgrep_cache.write_bytes(RG_BYTES)
 
     def setup(self, **kwargs) -> setup.Result:
         kwargs.setdefault('source', str(self.source))
+        kwargs.setdefault('ripgrep_cache', self.ripgrep_cache)
         return setup.run(self.base, environ=self.environ, pins=self.pins, python=self.python,
                          opencode_bin=self.opencode, out=io.StringIO(), **kwargs)
 
@@ -129,7 +141,7 @@ def test_the_written_policy_is_recorded_and_refused_until_the_owner_fills_the_re
 def test_setup_ends_by_listing_only_what_is_left_to_the_owner(owner):
     out = io.StringIO()
     setup.run(owner.base, environ=owner.environ, pins=owner.pins, python=owner.python, opencode_bin=owner.opencode,
-              out=out, source=str(owner.source))
+              out=out, source=str(owner.source), ripgrep_cache=owner.ripgrep_cache)
     text = out.getvalue()
     tail = text[text.index('left to you'):]
     items = [line for line in tail.splitlines()[1:] if line.strip()]
@@ -255,6 +267,11 @@ def test_a_global_git_file_inside_the_config_folder_is_named_and_the_policy_star
     environ = {**owner.environ, 'PROGRAMDATA': str(tmp_path / 'programdata')}
     found = run.plan(path, owner.base / 'home', work, [], environ)
     assert 'name = t' in (found.home.git / 'global').read_text(encoding='utf-8')
+    # The ripgrep setup copied: checked against its hash, its folder on the session's PATH and protected.
+    rg = owner.base / 'tools' / 'ripgrep' / 'rg.exe'
+    assert found.policy.ripgrep == rg
+    assert str(rg.parent) in found.env['PATH'].split(os.pathsep)
+    assert setup.posix(rg.parent) in found.config['plugins'][0]['options']['protected_paths']
 
 
 def test_setup_refuses_a_clone_at_the_pinned_commit_with_local_changes(owner):
@@ -276,3 +293,79 @@ def test_setup_records_exactly_the_text_it_wrote(owner):
     owner.setup()
     path = owner.base / 'policy' / 'policy.toml'
     assert policy_mod.recorded_copy(path).read_bytes() == path.read_bytes()
+
+
+# ---- ripgrep for opencode's grep and glob: copied, never downloaded
+
+
+def test_setup_copies_ripgrep_from_opencode_s_cache_into_its_tools_folder(owner):
+    before = owner.ripgrep_cache.stat().st_mtime_ns
+    owner.setup()
+    copy = owner.base / 'tools' / 'ripgrep' / 'rg.exe'
+    assert copy.read_bytes() == RG_BYTES
+    data = owner.policy()
+    assert data['ripgrep'] == setup.posix(copy)
+    assert data['ripgrep_sha256'] == hashlib.sha256(RG_BYTES).hexdigest()
+    # The owner's cache is only read.
+    assert owner.ripgrep_cache.read_bytes() == RG_BYTES and owner.ripgrep_cache.stat().st_mtime_ns == before
+
+
+def test_the_default_cache_is_opencode_s_under_the_owner_s_profile(owner):
+    cached = owner.profile / '.cache' / 'opencode' / 'bin' / 'rg.exe'
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b'from the profile cache\n')
+    setup.run(owner.base, environ=owner.environ, pins=owner.pins, python=owner.python, opencode_bin=owner.opencode,
+              out=io.StringIO(), source=str(owner.source))
+    assert (owner.base / 'tools' / 'ripgrep' / 'rg.exe').read_bytes() == b'from the profile cache\n'
+
+
+def test_without_the_cache_ripgrep_is_taken_from_path_by_absolute_entries_only(owner, tmp_path, monkeypatch):
+    current = tmp_path / 'current'
+    current.mkdir()
+    (current / 'rg.exe').write_bytes(b'planted in the current folder\n')
+    on_path = tmp_path / 'ripgrep-on-path'
+    on_path.mkdir()
+    (on_path / 'rg.exe').write_bytes(b'ripgrep on PATH\n')
+    monkeypatch.chdir(current)
+    owner.environ['PATH'] = os.pathsep.join(['.', str(on_path), owner.environ['PATH']])
+    owner.environ.pop('NoDefaultCurrentDirectoryInExePath', None)
+    owner.setup(ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
+    assert (owner.base / 'tools' / 'ripgrep' / 'rg.exe').read_bytes() == b'ripgrep on PATH\n'
+    assert owner.policy()['ripgrep_sha256'] == hashlib.sha256(b'ripgrep on PATH\n').hexdigest()
+
+
+def test_with_no_ripgrep_found_setup_lists_it_as_left_and_names_none(owner, tmp_path):
+    out = io.StringIO()
+    found = setup.run(owner.base, environ=owner.environ, pins=owner.pins, python=owner.python,
+                      opencode_bin=owner.opencode, out=out, source=str(owner.source),
+                      ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
+    assert not (owner.base / 'tools' / 'ripgrep' / 'rg.exe').exists()
+    data = owner.policy()
+    assert 'ripgrep' not in data and 'ripgrep_sha256' not in data
+    (item,) = [line for line in found.left if line.startswith('ripgrep:')]
+    assert 'grep and glob' in item and 'toolframe setup' in item
+    assert 'ripgrep: opencode' in out.getvalue()[out.getvalue().index('left to you'):]
+
+
+def test_a_ripgrep_on_path_inside_the_daily_roots_is_not_taken(owner, tmp_path):
+    planted = owner.base / 'daily' / 'bin'
+    planted.mkdir(parents=True)
+    (planted / 'rg.exe').write_bytes(b'planted in a root\n')
+    owner.environ['PATH'] = os.pathsep.join([str(planted), owner.environ['PATH']])
+    found = owner.setup(ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
+    assert not (owner.base / 'tools' / 'ripgrep' / 'rg.exe').exists()
+    assert any(line.startswith('ripgrep:') for line in found.left)
+
+
+def test_setup_with_an_existing_policy_prints_the_ripgrep_lines_to_add(owner):
+    path = owner.base / 'policy' / 'policy.toml'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'profile = "real"\n')
+    out = io.StringIO()
+    setup.run(owner.base, environ=owner.environ, pins=owner.pins, python=owner.python, opencode_bin=owner.opencode,
+              out=out, source=str(owner.source), ripgrep_cache=owner.ripgrep_cache)
+    copy = owner.base / 'tools' / 'ripgrep' / 'rg.exe'
+    text = out.getvalue()
+    assert f'ripgrep = "{setup.posix(copy)}"' in text
+    assert f'ripgrep_sha256 = "{hashlib.sha256(RG_BYTES).hexdigest()}"' in text
+    assert path.read_bytes() == b'profile = "real"\n'

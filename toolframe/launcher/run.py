@@ -1,12 +1,14 @@
 """`run`: every start check in order, the render, the canary, the relay, then opencode under the 2 s watch.
 
 Order: the policy and its recorded hash (a changed policy shown as a diff and recorded only after a confirmation typed
-at a terminal); Git Bash and opencode's system configuration folder; the home folder, the
-working folder, the project configuration names; in `real`, the layout of roots, forbidden roots, protected paths
+at a terminal); Git Bash and opencode's system configuration folder; the home folder, the working folder; the
+policy's ripgrep (its SHA-256 the recorded one, outside every root and the home); the project configuration names; in
+`real`, the layout of roots, forbidden roots, protected paths
 and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
 folder), then the removal of every `__pycache__` folder there; the MCP servers the policy's `mcp_servers` names,
-each declared by a plugin root; the render; each Python plugin's environment synced (checked with uv found on PATH
-outside every root, under the session's uv variables); the repository checks under the rendered git configuration,
+each declared by a plugin root; the home's folders, and a ripgrep left in the home's own cache removed; the render;
+each Python plugin's environment synced (checked with uv found on PATH outside every root, under the session's uv
+variables); the repository checks under the rendered git configuration,
 with git found the same way; no file named like a program the session starts by name (`programs.BARE_NAMES`) in the
 working folder or a folder above it up to its work tree's top; the relay; the environment's secret names, then the launch token; the canary; opencode.
 
@@ -175,6 +177,36 @@ def check_plugin_roots(pol: Policy, environ: dict | None = None) -> list[Path]:
     return removed
 
 
+def check_ripgrep(pol: Policy, home_dir: Path) -> None:
+    """The policy's ripgrep: the copy whose SHA-256 the policy records, outside every root and outside the home."""
+    if pol.ripgrep is None:
+        return
+    problem = policy_mod.ripgrep_problem(pol.ripgrep, pol.ripgrep_sha256)
+    if problem:
+        raise Refused(problem)
+    for root in pol.start_roots:
+        if tree.within(pol.ripgrep, root):
+            raise Refused(f'the ripgrep copy {pol.ripgrep} lies inside the root {root}, where a session can write it')
+    if tree.within(pol.ripgrep, home_dir):
+        raise Refused(f'the ripgrep copy {pol.ripgrep} lies inside the home {home_dir}, which a session can change')
+
+
+# opencode looks for `rg` here when PATH holds none; a session can write the home's cache.
+SESSION_RIPGREP = Path('xdg') / 'cache' / 'opencode' / 'bin'
+
+
+def clear_session_ripgrep(home: render.Home) -> list[Path]:
+    """Remove a ripgrep left in the session's own cache, so a session never runs one the launcher did not check."""
+    folder = home.dir / SESSION_RIPGREP
+    removed = []
+    for name in ('rg', *(f'rg{ext}' for ext in programs.RUNNABLE)):
+        path = folder / name
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            removed.append(path)
+    return removed
+
+
 def check_python_plugins(pol: Policy, environ: dict, session: dict) -> None:
     """Each Python plugin's environment synced, checked with the launcher's PATH and the session's uv variables."""
     for root in pol.plugin_roots:
@@ -229,6 +261,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     home_dir = Path(os.path.abspath(home_dir))
     workdir = Path(os.path.realpath(workdir))
     check_folders(pol, home_dir, workdir, facts)
+    check_ripgrep(pol, home_dir)
     if not pol.real:
         check_test_environment(pol, environ)
     check_project_layer(workdir)
@@ -240,6 +273,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     removed = check_plugin_roots(pol, environ)
     mcp_left_out = check_mcp_servers(pol)
     home = render.Home(home_dir, new_run_id()).create()
+    clear_session_ripgrep(home)
     git_global = render.write_git(pol, home, facts)
     relay = None
     if pol.relay.upstream is not None:
@@ -283,6 +317,16 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
                 mcp_left_out=mcp_left_out, session_folders=where)
 
 
+def notices(found: Plan) -> list[str]:
+    """The lines a start prints before the canary: each MCP server left out, and opencode's search without ripgrep."""
+    lines = [f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does not '
+             'name it' for plugin, server in found.mcp_left_out]
+    search = programs.ripgrep_notice(found.policy.ripgrep, found.env)
+    if search:
+        lines.append(search)
+    return lines
+
+
 def canary_config(found: Plan) -> dict:
     """The canary's copy of the session's configuration: its own data folder, its folders in `allowed_roots`."""
     config = json.loads(json.dumps(found.config))
@@ -318,10 +362,10 @@ def start(found: Plan) -> int:
     evidence(found, run_id=found.home.run_id, profile=found.policy.profile, workdir=str(found.workdir),
              env_names=sorted(found.env), removed_pycache=[str(p) for p in found.removed],
              repositories=found.repositories, argv=found.argv,
-             mcp_left_out=[{'plugin': plugin, 'server': server} for plugin, server in found.mcp_left_out])
-    for plugin, server in found.mcp_left_out:
-        print(f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does '
-              'not name it', file=sys.stderr, flush=True)
+             mcp_left_out=[{'plugin': plugin, 'server': server} for plugin, server in found.mcp_left_out],
+             ripgrep=str(found.policy.ripgrep) if found.policy.ripgrep else None)
+    for line in notices(found):
+        print(line, file=sys.stderr, flush=True)
     # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
     # runs stops the start as one made during the session does.
     watch = watched(found).start()

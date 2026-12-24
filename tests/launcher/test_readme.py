@@ -116,3 +116,28 @@ def test_the_owner_guide_keeps_the_earlier_guide_s_steps(phrase):
 ])
 def test_the_readme_states_the_re_check_s_limits(phrase):
     assert phrase in ' '.join(README.read_text(encoding='utf-8').split())
+
+
+@pytest.mark.parametrize('phrase', [
+    # what opencode looks for, and the policy's two fields
+    'looks for `rg.exe` on PATH, then in `<cache>/opencode/bin/rg.exe`',
+    '`ripgrep_sha256`',
+    # setup copies, never downloads, and lists it as left when none is found
+    'from opencode\'s own cache (`~/.cache/opencode/bin/rg.exe`, only read), else from PATH by absolute entries',
+    'downloads nothing',
+    # the start's checks and the one line without it
+    'A start refuses a copy whose SHA-256 is not the recorded one',
+    'ahead of the system folders',
+    'removes an `rg` left in the home\'s own cache',
+    "opencode's grep and glob will not work",
+    # the planted-below case, as measured with ripgrep working
+    'Measured with 2.2.5 and the policy\'s ripgrep on the session\'s PATH',
+    'ran none of the plants',
+])
+def test_the_readme_states_how_the_launcher_gives_opencode_s_search_its_ripgrep(phrase):
+    assert phrase in ' '.join(README.read_text(encoding='utf-8').split())
+
+
+def test_the_readme_no_longer_says_a_home_with_ripgrep_was_not_measured():
+    text = ' '.join(README.read_text(encoding='utf-8').split())
+    assert 'a home with ripgrep on PATH was not measured' not in text

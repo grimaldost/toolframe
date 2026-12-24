@@ -8,7 +8,7 @@ the relay that holds the provider key, and starts opencode, watching what the se
 toolframe setup [--base <dir>] [--source <url or path>] [--python <file>] [--opencode-bin <file>]
 toolframe run [--policy <file>] [--home <dir>] [--] [<opencode arguments>]
 toolframe record-policy --policy <file>
-toolframe status [--home <dir> | --options <file>]
+toolframe status [--home <dir> | --options <file>] [--policy <file>]
 ```
 
 `toolframe` is the package's console command, installed with `uv tool install` from a tag or a commit (for example
@@ -21,7 +21,24 @@ builds the test homes.
 `--policy` and `--home` to what `setup` creates, `~/opencode-daily/policy/policy.toml` and `~/opencode-daily/home`, so
 a daily start is `cd` into a clone under `~/opencode-daily/daily`, then `toolframe run`. `status` prints the adapter's
 entries, losses, unknown tools, MCP servers left out and the last decision of each entry, from the options file of a
-rendered home (`<home>/data/bridge-options.json`), and writes no bytecode.
+rendered home (`<home>/data/bridge-options.json`), and writes no bytecode. Before them it says what the policy's ripgrep
+is (see "ripgrep" below).
+
+## ripgrep
+
+opencode's `grep` and `glob` tools run ripgrep. opencode 2.2.5 looks for `rg.exe` on PATH, then in
+`<cache>/opencode/bin/rg.exe`, then downloads it from GitHub (read in its binary): in a launched session the cache is
+the home's and the relay refuses the download, so without a copy on the session's PATH both tools fail ("ripgrep
+execution failed"). The policy names the copy a session runs, `ripgrep`, and its SHA-256, `ripgrep_sha256` (both
+or neither, in either profile). `toolframe setup` copies `rg.exe` into `~/opencode-daily/tools/ripgrep/`, outside the
+roots: from opencode's own cache (`~/.cache/opencode/bin/rg.exe`, only read), else from PATH by absolute entries; it
+downloads nothing, and with none found it lists ripgrep among what is left to the owner. A start refuses a copy whose
+SHA-256 is not the recorded one, a copy inside a root and a copy inside the home; puts its folder on the session's
+PATH ahead of the system folders (in `real`, right after the policy's `python`); protects that folder in `real`; and
+removes an `rg` left in the home's own cache, so the session never runs a ripgrep nobody checked. A policy that
+names no ripgrep still starts, with one line on standard error, `launcher: loss: opencode's grep and glob will not
+work: the policy names no ripgrep (...)`, and `toolframe status` prints the same line (or, when an `rg.exe` is on
+PATH, that the search runs that unchecked copy).
 
 `run` starts opencode from the current folder with the arguments given (`run ...`, `serve ...`, or none for the
 interface). A refused start exits 3 and prints one line on standard error, `launcher: refused: <reason>`. A session
@@ -104,7 +121,8 @@ adapter's README and in the section "What the launcher does not hold" below.
    `npm`, `npx`, `bun`, `python`, `py`, `cmd`, `powershell`, `pwsh`, `code`, with `.exe`, `.com`, `.bat` or `.cmd`)
    in the working folder or a folder above it up to its work tree's top: opencode's own runtime looks for such a
    program in the folder it starts it in before PATH, whatever the variable says (measured with 2.2.5: its
-   repository discovery ran a planted `git.exe` at the work tree's top, its glob tool a planted `rg.exe`).
+   repository discovery ran a planted `git.exe` at the work tree's top, and, in a session whose PATH held no ripgrep,
+   its glob tool a planted `rg.exe`).
 9. Starts the relay when the policy names an upstream, checks that the session's environment carries no secret-shaped
    name other than the ones its credential mode sets, then sets the launch token.
 10. Hashes what the watch covers (step 11), then runs the load canary in the same home: opencode with a private
@@ -226,6 +244,7 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok` and `output_usd_per_mtok`; required for the relay model when an upstream is set) |
 | `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
 | `python` | required in `real`: the interpreter the adapter's runner uses; its folder comes first on the session's PATH and is a protected path (a file the session wrote there would shadow git, uv or bash), so it may not lie inside a root |
+| `ripgrep`, `ripgrep_sha256` | optional, in both profiles, together: the copy of `rg.exe` opencode's `grep` and `glob` run, and its SHA-256 (64 lowercase hex digits); a start refuses a copy that changed, or lies inside a root or the home; its folder goes on the session's PATH and is a protected path; without them the search does not work (see "ripgrep") |
 | `session_env` | optional, in both profiles: names of variables taken from the launcher's environment into the session's; none by default; only `<NAME>_HOME` for a plugin of `plugin_roots`; a secret-looking name, or any other name, refuses the start |
 | `mcp_servers` | optional, in both profiles: a table from each plugin MCP server the session may use to the list of its tools it may call, for example `convoy = ["convoy_gate", "convoy_status"]`; `["*"]`, written out, allows all of a server's tools; without it every server stays denied; an empty list, any other wildcard, a server or tool name with a character outside `A-Za-z0-9_-`, two server names equal up to case, a server name that followed by `_` begins another, or a server no plugin root declares refuses the start, naming it |
 
@@ -311,7 +330,9 @@ Work in a real repository with a push credential waits for the separate-user wav
    `policy/`, `secrets/` and `tools/craft-collection/`: the plugins cloned (from `--source`, by default the public
    repository) at the commit the package's `pins.toml` names, each plugin's version checked against that table, and
    the environment of each plugin that is a Python project synced. The plugins land under one parent folder, outside
-   the roots, the forbidden roots and `~/.claude`.
+   the roots, the forbidden roots and `~/.claude`. It copies `rg.exe` into `tools/ripgrep/` from opencode's cache,
+   else from PATH (see "ripgrep"); with none found it lists it as left: install ripgrep so `rg.exe` is on PATH, run
+   `toolframe setup` again, and add to the policy the two lines it prints.
 3. Launcher act: setup writes `policy/policy.toml`, a daily policy with `profile = "real"`, `boundary = "same-user"`
    and `credential = "none"`, and with what it finds itself: `roots` (the `daily/` folder),
    `forbidden_roots` (`Documents/`, so a daily session reads none of the repositories or notes kept there, and
@@ -319,8 +340,8 @@ Work in a real repository with a push credential waits for the separate-user wav
    hold credentials, and the credential files that exist under the profile, by path; none is opened),
    `git_global_config` (`~/.gitconfig`, else `~/.config/git/config`, which the launcher reads and renders while the
    session cannot read it), `hosts`, `model_clients` (`fathom`, which runs paid model matrices, and `ant`, the account
-   CLI), `plugin_roots`, `python` and `opencode_bin`, so the policy says where the launcher finds the opencode binary
-   (the `opencode` on PATH, or `--opencode-bin`; when none is found, setup leaves the field for the owner to fill in).
+   CLI), `plugin_roots`, `python`, `ripgrep` with `ripgrep_sha256`, and `opencode_bin`, so the policy says where the
+   launcher finds the opencode binary (the `opencode` on PATH, or `--opencode-bin`; when none is found, setup leaves the field for the owner to fill in).
    It writes no `git_system_config`: in `none` git reads no system file (`GIT_CONFIG_NOSYSTEM`), and only `owner`, a
    loopback-only test path, needs one. git, uv and opencode are found on PATH by absolute entries only. It never
    overwrites an existing policy, it records only the text it has just written, and it stops at a plugins clone with
@@ -391,9 +412,10 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
   credential stores, rewriting the ledger, or clearing the environment settings of the credential mode.
 - A write restored within one poll of the 2 s watch.
 - A program planted below the working folder: the start refuses such files only in the working folder and the
-  folders above it up to the work tree's top. A `grep` pointed at a subfolder holding a planted `rg.exe` did not run
-  it in a test home with no ripgrep on PATH (measured with 2.2.5: it answered "ripgrep execution failed"); a home
-  with ripgrep on PATH was not measured, so a program planted below stays a written limit.
+  folders above it up to the work tree's top. Measured with 2.2.5 and the policy's ripgrep on the session's PATH: a
+  `grep` and a `glob` pointed at a subfolder holding a planted `rg.exe`, `rg.cmd` and `rg.bat` each found a file in
+  that subfolder and ran none of the plants (they ran the `rg` on PATH). Only these two tools were measured from a
+  subfolder; another program opencode might start there by bare name is not fenced.
 - The planted-program fence beyond that: a program the model writes at the working folder during the session and
   starts at once (a `rg.exe`, then a `glob`) runs before the watch's next look, within one poll. Step 8's names are
   a fixed list taken from opencode 2.2.5's strings, with `.exe`, `.com`, `.bat` or `.cmd`: a program outside that

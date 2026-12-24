@@ -108,3 +108,22 @@ def check_planted(folders: Iterable[Path]) -> None:
         if os.path.lexists(path):
             raise Refused(f'{path} is named like {path.stem}, a program the session starts by name; opencode would run '
                           'it from this folder instead of the one on PATH (remove or rename it)')
+
+
+# opencode's grep and glob run ripgrep: `rg` on PATH, else `<cache>/opencode/bin/rg.exe`, else a download the session
+# cannot make (read in opencode 2.2.5's binary, not run). The policy names the copy a session runs.
+NO_RIPGREP = ("launcher: loss: opencode's grep and glob will not work: the policy names no ripgrep (toolframe setup "
+              'copies rg.exe and names it)')
+
+
+def ripgrep_notice(ripgrep: Path | None, environ: dict) -> str | None:
+    """The one line a start (and `status`) prints when the policy names no ripgrep, given the session's environment:
+    search will not work, or it runs an `rg` found on that PATH that no hash checks. None when the policy names one."""
+    if ripgrep is not None:
+        return None
+    try:
+        found = resolve('rg', environ)
+    except Refused:
+        return NO_RIPGREP
+    return (f"launcher: loss: the policy names no ripgrep, so opencode's grep and glob run {found}, found on the "
+            "session's PATH, which no recorded hash checks")

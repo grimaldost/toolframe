@@ -9,6 +9,9 @@ a program in the current folder (`programs`).
 `run` and `status` default `--policy` and `--home` to what `setup` creates (`~/opencode-daily/policy/policy.toml` and
 `~/opencode-daily/home`), so from a clone under `~/opencode-daily/daily` a start is `toolframe run`.
 
+`status` first says what the policy's ripgrep is (the copy, or that a start would refuse it), or, when the policy
+names none, the same one line a start prints: opencode's search will not work.
+
 `record-policy` records the policy only after the same typed confirmation a start asks for a changed policy: the
 change is shown (the whole file when no trusted copy of the recorded policy is kept) and the person types the word at
 a terminal. Only a `test` policy is recorded without a terminal.
@@ -58,11 +61,37 @@ def parser(prog: str = 'python -m toolframe.launcher') -> argparse.ArgumentParse
     where.add_argument('--home', default=str(home),
                        help=f'the home a start rendered (its data/bridge-options.json is read; default: {home})')
     where.add_argument('--options', help="the adapter's options file")
+    status.add_argument('--policy', default=str(policy_file),
+                        help=f"the policy whose ripgrep is shown (default: {policy_file})")
     return found
+
+
+def search_status(path: Path) -> str | None:
+    """The line `status` prints about the policy's ripgrep; None when there is no policy file."""
+    import tomllib
+
+    from toolframe.launcher import policy, programs
+
+    if not (path.exists() or path.is_symlink()):
+        return None
+    try:
+        raw = tomllib.loads(policy.read_bytes(path).decode('utf-8'))
+        ripgrep, digest = policy.ripgrep_fields(raw, path.parent)
+    except (policy.Refused, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return f'launcher: the policy {path} cannot be read for its ripgrep: {error}'
+    if ripgrep is None:
+        return programs.ripgrep_notice(None, dict(os.environ))
+    problem = policy.ripgrep_problem(ripgrep, digest)
+    if problem:
+        return f'launcher: ripgrep: {problem}; a start refuses'
+    return f'launcher: ripgrep: {ripgrep} (its SHA-256 is the one the policy records)'
 
 
 def status(args: argparse.Namespace) -> int:
     options = args.options or str(Path(args.home) / OPTIONS_FILE)
+    line = search_status(Path(os.path.abspath(args.policy)))
+    if line:
+        print(line, flush=True)
     # Imported only now: bytecode writing is already off.
     from toolframe.bridge import runner
 

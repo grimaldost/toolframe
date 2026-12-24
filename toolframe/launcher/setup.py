@@ -3,14 +3,16 @@
 Under `<base>` (by default `~/opencode-daily`) it makes `daily/` (the roots: the clones a session starts in),
 `tools/craft-collection/` (the plugins, cloned from the source at the commit `pins.toml` names, each plugin's version
 checked against the table), `home/` (the home the launcher renders), `policy/` (the policy, its hash record and the
-relay's ledger) and `secrets/` (where the provider key's file goes). A plugin that is a Python project gets its
-environment synced. Then it writes `policy/policy.toml` with what it finds itself: the owner's folders (`Documents`
-forbidden), the opencode binary, the Python interpreter the table names, the plugin roots, the global git file
-(`~/.gitconfig`, else `~/.config/git/config`), the model clients the guard refuses (`fathom`, `ant`), and the secrets:
-the whole `~/.config` folder and the secret files that exist, by path only (none is opened). An existing policy is
-never overwritten, and only the text setup has just written is recorded, so the first start shows the owner's edits
-as a diff and asks for the typed confirmation. It ends by listing what is left to the owner: the provider, the model,
-the price, and the key in its file.
+relay's ledger), `secrets/` (where the provider key's file goes) and `tools/ripgrep/` (the copy of `rg.exe` opencode's
+`grep` and `glob` tools run: taken from opencode's own cache, `~/.cache/opencode/bin/rg.exe`, which is only read, else
+from PATH; nothing is downloaded, and with none found it is listed as left to the owner). A plugin that is a Python
+project gets its environment synced. Then it writes `policy/policy.toml` with what it finds itself: the owner's folders
+(`Documents` forbidden), the opencode binary, the Python interpreter the table names, the plugin roots, the global git
+file (`~/.gitconfig`, else `~/.config/git/config`), the model clients the guard refuses (`fathom`, `ant`), and the
+secrets: the whole `~/.config` folder and the secret files that exist, by path only (none is opened), and the ripgrep
+copy with its SHA-256. An existing policy is never overwritten, and only the text setup has just written is recorded, so
+the first start shows the owner's edits as a diff and asks for the typed confirmation. It ends by listing what is left
+to the owner: the provider, the model, the price, and the key in its file.
 
 git, uv and opencode are found on PATH by absolute entries only, never in the current folder, and never inside the
 `daily/` folder (`programs`). A plugins clone with local changes, at the pinned commit or not, is left as it is and
@@ -19,7 +21,9 @@ setup stops.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -47,6 +51,7 @@ DEFAULT_HOSTS = ('github.com', 'pypi.org', 'files.pythonhosted.org')
 # Model clients the guard refuses beyond its built-in list: a paid model matrix runner and the account CLI.
 MODEL_CLIENTS = ('fathom', 'ant')
 FILL_IN = 'FILL-IN'
+RIPGREP = Path('tools') / 'ripgrep' / 'rg.exe'
 GIT_TIMEOUT_S = 600
 
 
@@ -63,6 +68,9 @@ class Result:
     policy_written: bool
     synced: list[Path] = field(default_factory=list)
     left: list[str] = field(default_factory=list)
+    # The ripgrep copy and its SHA-256, or None when none was found.
+    ripgrep: Path | None = None
+    ripgrep_sha256: str | None = None
 
 
 def posix(path: Path | str) -> str:
@@ -189,6 +197,41 @@ def find_opencode(environ: dict) -> Path | None:
     return None
 
 
+def opencode_cache_ripgrep(profile: Path, environ: dict) -> Path:
+    """Where opencode keeps the ripgrep it downloaded: `<cache>/opencode/bin/rg.exe`, the cache `XDG_CACHE_HOME` or
+    `~/.cache`."""
+    cache = environ.get('XDG_CACHE_HOME')
+    return (Path(cache) if cache else profile / '.cache') / 'opencode' / 'bin' / 'rg.exe'
+
+
+def copy_ripgrep(base: Path, cache: Path, environ: dict) -> tuple[Path | None, str | None, str]:
+    """The ripgrep copy under `base` and its SHA-256, and where it came from; a copy already there is kept. Taken from
+    opencode's cache `cache` (only read), else from PATH by absolute entries only, outside the roots setup makes.
+    `(None, None, why)` when none is found; nothing is downloaded."""
+    dest = base / RIPGREP
+    if dest.is_file() and not dest.is_symlink():
+        return dest, hashlib.sha256(dest.read_bytes()).hexdigest(), 'kept'
+    source: Path | None = Path(cache) if Path(cache).is_file() else None
+    why = f'none in opencode\'s cache ({posix(cache)})'
+    if source is None:
+        try:
+            source = programs.resolve('rg', environ, _roots(environ))
+        except policy_mod.Refused as refusal:
+            why += f' and {refusal}'
+    if source is None:
+        return None, None, why
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + '.partial')
+    partial.unlink(missing_ok=True)
+    shutil.copyfile(source, partial)
+    os.replace(partial, dest)
+    return dest, hashlib.sha256(dest.read_bytes()).hexdigest(), posix(source)
+
+
+def ripgrep_lines(path: Path, digest: str) -> list[str]:
+    return [f'ripgrep = {_q(path)}', f'ripgrep_sha256 = "{digest}"']
+
+
 def owner_secrets(profile: Path) -> list[Path]:
     """`~/.config`, whole, and each secret candidate that exists, by path; none is opened."""
     return [profile / CONFIG_FOLDER, *(profile / name for name in SECRET_CANDIDATES if os.path.lexists(profile / name))]
@@ -211,6 +254,13 @@ def forbidden_roots(profile: Path, environ: dict) -> list[Path]:
     return found
 
 
+def _read(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b''
+
+
 def _q(value: Path | str) -> str:
     import json
 
@@ -224,7 +274,7 @@ def _list(values: list) -> str:
 
 
 def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[Path], python: Path | None,
-                opencode: Path | None) -> str:
+                opencode: Path | None, ripgrep: tuple[Path, str] | None = None) -> str:
     gitconfig = git_global_config(profile)
     lines = [
         '# The launcher\'s policy for daily use (profile "real"), written by toolframe setup.',
@@ -258,6 +308,9 @@ def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[
         f'opencode_bin = {_q(opencode) if opencode else _q(FILL_IN + ": the opencode binary")}',
         f'python = {_q(python) if python else _q(FILL_IN + ": the Python interpreter")}',
         '',
+        '# The copy of ripgrep opencode\'s grep and glob run, and its SHA-256; a start refuses when the copy changed.',
+        *(ripgrep_lines(*ripgrep) if ripgrep else ['# (no ripgrep was found: see what setup lists as left to you)']),
+        '',
         f'plugin_roots = {_list(plugin_roots)}',
         '',
         '# Variables taken from your environment into the session, for plugins that need them; none by default.',
@@ -288,7 +341,8 @@ def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[
 
 
 def run(base: Path | None = None, *, source: str | None = None, environ: dict | None = None, pins: dict | None = None,
-        python: Path | None = None, opencode_bin: Path | None = None, out: TextIO | None = None) -> Result:
+        python: Path | None = None, opencode_bin: Path | None = None, out: TextIO | None = None,
+        ripgrep_cache: Path | None = None) -> Result:
     environ = dict(os.environ if environ is None else environ)
     out = sys.stdout if out is None else out
     pins = pins_mod.load() if pins is None else pins
@@ -310,15 +364,25 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
     synced = sync(roots, environ, out)
     python = Path(python) if python else find_python(pins.get('python'), environ)
     opencode = Path(opencode_bin) if opencode_bin else find_opencode(environ)
+    cache = Path(ripgrep_cache) if ripgrep_cache else opencode_cache_ripgrep(profile, environ)
+    rg, rg_sha256, rg_from = copy_ripgrep(base, cache, environ)
+    if rg is not None:
+        origin = 'kept' if rg_from == 'kept' else f'taken from {rg_from}'
+        out.write(f'setup: ripgrep for opencode\'s grep and glob: {posix(rg)} ({origin})\n')
     policy_file = base / 'policy' / 'policy.toml'
     home = base / 'home'
     result = Result(base=base, clone=dest, plugin_roots=roots, policy=policy_file, policy_written=False,
-                    synced=synced)
+                    synced=synced, ripgrep=rg, ripgrep_sha256=rg_sha256)
     if policy_file.exists() or policy_file.is_symlink():
         out.write(f'setup: the policy {posix(policy_file)} exists; left as it is\n')
+        if rg is not None and b'ripgrep' not in _read(policy_file):
+            out.write('setup: add these two lines to it, so opencode\'s grep and glob work (the next start shows '
+                      'the change and asks you to type "record"):\n')
+            for line in ripgrep_lines(rg, rg_sha256):
+                out.write(f'  {line}\n')
         return result
     text = policy_text(base=base, profile=profile, environ=environ, plugin_roots=roots, python=python,
-                       opencode=opencode)
+                       opencode=opencode, ripgrep=(rg, rg_sha256) if rg is not None else None)
     data = text.encode('utf-8')
     with open(policy_file, 'xb') as handle:  # never over a file that appeared meanwhile
         handle.write(data)
@@ -341,6 +405,10 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
         left.append('the opencode binary: opencode_bin (none was found on PATH)')
     if python is None:
         left.append(f'the Python interpreter: python (no Python {pins.get("python")} was found)')
+    if rg is None:
+        left.append(f'ripgrep: opencode\'s grep and glob need rg.exe, and setup found {rg_from}; install ripgrep '
+                    'so rg.exe is on PATH (for example winget install BurntSushi.ripgrep.MSVC), then run toolframe '
+                    'setup again and add the two lines it prints to the policy')
     result.left = left
     out.write(f'setup: what is left to you, in {posix(policy_file)}:\n')
     for number, item in enumerate(left, 1):

@@ -301,10 +301,12 @@ def model_forbidden(home: Home, facts: Facts) -> list[Path]:
 
 def protected_paths(policy: Policy) -> list[Path]:
     """The paths a `real` session may not write: the policy and its record files, the binaries and the folder of the
-    policy's `python` (first on the session's PATH, so a file there would shadow git, uv or bash), the installation and
-    the plugin roots, the token, key and global git files."""
+    policy's `python` (first on the session's PATH, so a file there would shadow git, uv or bash), the folder of the
+    policy's ripgrep (next on that PATH), the installation and the plugin roots, the token, key and global git files."""
     found = [policy.path, Path(str(policy.path) + '.sha256'), Path(str(policy.path) + '.recorded'),
              policy.opencode_bin, policy.python.parent, INSTALLATION, *policy.plugin_roots]
+    if policy.ripgrep is not None:
+        found.append(policy.ripgrep.parent)
     for extra in (policy.token_file, policy.relay.key_file, policy.git_global_config):
         if extra is not None:
             found.append(extra)
@@ -632,11 +634,17 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
                 env['GIT_CONFIG_SYSTEM'] = str(policy.git_system_config)
         for name in ('GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'GIT_SSH'):
             env.pop(name, None)
-        # The policy's interpreter first, so the session's uv, which reads the home's folders and none of the
-        # owner's interpreters, finds it before any other python on PATH.
+    # In `real` the policy's interpreter first, so the session's uv, which reads the home's folders and none of the
+    # owner's interpreters, finds it before any other python on PATH; then, in both profiles, the folder of the
+    # policy's ripgrep, so opencode's grep and glob find that copy before any other and never fall back on the
+    # session's cache.
+    front = [str(policy.python.parent)] if policy.real else []
+    if policy.ripgrep is not None:
+        front.append(str(policy.ripgrep.parent))
+    if front:
         path_name = next((name for name in env if name.upper() == 'PATH'), 'PATH')
         rest = env.get(path_name, '')
-        env[path_name] = os.pathsep.join([str(policy.python.parent), *([rest] if rest else [])])
+        env[path_name] = os.pathsep.join([*front, *([rest] if rest else [])])
     copy_session_env(policy, env, environ)
     return env, exempt
 
