@@ -16,9 +16,12 @@ false: a record made from uncommitted code does not name the code it measured.
 `python -m probes.record judge <folder> [--candidate SHA] [--reps N] [--path NAME]` judges a whole records folder of
 the typed bridge's acceptance: every record valid and passing; every refusal cell, case, row and rep (reps 1 to N, 3
 by default), every guard cell (reps 1 to k, none missing), every end-to-end step and its mutation, the real-profile
-step and the bytecode case present, once each; the refusal reps agreeing; one toolframe commit across them, which,
-with `--candidate`, has the candidate's `toolframe/` and `probes/`. It prints what is missing, extra or wrong, and
-exits 1 when anything is, 0 when the folder holds the whole set.
+step and the bytecode case present, once each; the refusal reps agreeing; every refusal case and rep covered by a
+passing refusal run record that names no real opencode database file written; one toolframe commit and one
+craft-collection commit across them, the toolframe one, with `--candidate` (a full 40-hex SHA of a commit, else exit
+2), having the candidate's `toolframe/` and `probes/`. A failed run record left beside reps made again with
+`--first-rep` keeps the folder failing until it is moved to `superseded/`. It prints what is missing, extra or wrong,
+and exits 1 when anything is, 0 when the folder holds the whole set.
 """
 
 from __future__ import annotations
@@ -657,10 +660,21 @@ def validate(
 
 @dataclass(frozen=True)
 class Wanted:
-    """A probe the folder must hold: its kind, and its reps (`exact`, or 1 to k with none missing when None)."""
+    """A probe the folder must hold: its kind, and its reps (`exact`, or 1 to k with none missing when None). A
+    refusal case also names the probe id of the run record that must cover it (`run`, which a narrowed run extends
+    with `-<part>`), its cell and its case label."""
 
     kind: str
     exact: tuple[int, ...] | None
+    run: str | None = None
+    cell: str | None = None
+    label: str | None = None
+
+
+FULL_SHA = re.compile(r'[0-9a-f]{40}')
+CASE3_ROW = re.compile(r'case3-row(\d+)(?:-control)?')
+SUPERSEDED = ('; a run record whose reps were made again with --first-rep stays failing here: move the older record '
+              'to superseded/ (the cases it alone covered then need a passing run record of their own)')
 
 
 def expected_records(prefix: str, *, reps: int, refusal_labels: Mapping[str, list[str]], path: str,
@@ -672,7 +686,9 @@ def expected_records(prefix: str, *, reps: int, refusal_labels: Mapping[str, lis
     for harness, labels in refusal_labels.items():
         for cell in cells(harness):
             for label in labels:
-                wanted[f'{prefix}-refusal-{harness}-{path}-{cell}-{label}'] = Wanted('refusal', tuple(range(1, reps + 1)))
+                wanted[f'{prefix}-refusal-{harness}-{path}-{cell}-{label}'] = Wanted(
+                    'refusal', tuple(range(1, reps + 1)), run=f'{prefix}-refusal-{harness}-{path}-run', cell=cell,
+                    label=label)
     for cell in GUARD_CELLS:
         for harness in (HARNESSES if cell in GUARD_CELLS_BOTH else ('opencode',)):
             wanted[prefix + guard_probe_tail(cell, harness)] = Wanted('guard', None)
@@ -694,6 +710,32 @@ def _agreement(data: Mapping) -> object:
     return data.get('verdict')
 
 
+def _run_shape(data: Mapping) -> str | None:
+    """Why a refusal run record does not say what it covers; None when its cells, rows, first rep and reps are
+    there."""
+    cells_, rows, first, reps = (data.get(name) for name in ('cells', 'rows', 'first_rep', 'reps'))
+
+    def count(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+    if not (isinstance(cells_, list) and all(isinstance(c, str) for c in cells_)
+            and isinstance(rows, list) and all(count(r) for r in rows) and count(first) and count(reps)):
+        return 'a run record needs cells, rows, first_rep and reps to say what it covers'
+    return None
+
+
+def _covers(data: Mapping, probe: str, want: Wanted, rep: int) -> bool:
+    """Whether the run record `data` (probe id `probe`) ran the refusal case `want` at `rep`."""
+    if want.run is None or not (probe == want.run or probe.startswith(want.run + '-')):
+        return False
+    if want.cell not in data['cells'] or not data['first_rep'] <= rep < data['first_rep'] + data['reps']:
+        return False
+    if want.label in ('case1', 'case2'):
+        return True
+    row = CASE3_ROW.fullmatch(want.label or '')
+    return row is not None and int(row.group(1)) in data['rows']
+
+
 def judge_folder(folder: Path, *, records_root: Path, wanted: Mapping[str, Wanted], prefix: str,
                  candidate: str | None = None, differs: Callable[[str, str], bool] | None = None,
                  version_of: Callable[[str], str | None] | None = None,
@@ -702,12 +744,16 @@ def judge_folder(folder: Path, *, records_root: Path, wanted: Mapping[str, Wante
     set does not name), `problems` (an invalid or non-passing record, reps that disagree, more than one toolframe
     commit, a commit whose code differs from the candidate's), `not_judged` (records of other kinds) and `shas`.
     `differs(sha, candidate)` answers whether `toolframe/` or `probes/` differ between the two commits; `check` is
-    the check of one record (`validate`)."""
+    the check of one record (`validate`). Every refusal case and rep of the set needs a refusal run record that ran
+    it, passed, and names no real opencode database file written (`observed.real_opencode_db_written` empty), since
+    only the run record holds that check; a case no such record covers is missing under its run record's id. The
+    records name one craft-collection commit, and `candidate`, when given, is a full 40-hex commit SHA."""
     found: dict[str, dict[int, dict]] = {}
     out: dict[str, list[str]] = {'missing': [], 'extra': [], 'problems': [], 'not_judged': [], 'shas': []}
     kinds = (f'{prefix}-refusal-', f'{prefix}-guard-', f'{prefix}-e2e-', f'{prefix}-bytecode-',
              *(f'{prefix}-{cell}' for cell in GUARD_CELLS_OWN_ID))
     judged: list[tuple[str, dict]] = []
+    runs: list[tuple[str, dict]] = []
     for path in sorted(Path(folder).glob('*--*.json')):
         probe, _, rep_text = path.name[:-5].rpartition('--')
         try:
@@ -723,7 +769,16 @@ def judge_folder(folder: Path, *, records_root: Path, wanted: Mapping[str, Wante
         if isinstance(data, dict) and (data.get('probe_id') != probe or str(data.get('rep_id')) != rep_text):
             problems.append(f'file name: not {data.get("probe_id")}--{data.get("rep_id")}.json')
         if isinstance(data, dict) and data.get('verdict') != 'pass':
-            problems.append(f'verdict: {data.get("verdict")}, not pass')
+            problems.append(f'verdict: {data.get("verdict")}, not pass' + (SUPERSEDED if run_record else ''))
+        if run_record and isinstance(data, dict):
+            shape = _run_shape(data)
+            written = (data.get('observed') or {}).get('real_opencode_db_written') \
+                if isinstance(data.get('observed'), dict) else None
+            if shape:
+                problems.append(shape)
+            if written != []:
+                problems.append(f'real_opencode_db_written: {written!r}, not []: the run must name no real opencode '
+                                'database file written')
         if isinstance(data, dict):
             problems += [f'{name}: {data.get(name)!r}, not false: every record of the set names a clean tree'
                          for name in DIRTY_FLAGS if data.get(name) is not False
@@ -733,11 +788,14 @@ def judge_folder(folder: Path, *, records_root: Path, wanted: Mapping[str, Wante
             continue
         judged.append((path.name, data))
         if run_record:
+            if not problems:
+                runs.append((probe, data))
             continue
         if not rep_text.isdigit():
             out['problems'].append(f'{path.name}: rep {rep_text!r} is not a number')
             continue
         found.setdefault(probe, {})[int(rep_text)] = data
+    uncovered: dict[str, list[str]] = {}
     for probe, want in wanted.items():
         reps = found.get(probe, {})
         if want.exact is not None:
@@ -747,18 +805,31 @@ def judge_folder(folder: Path, *, records_root: Path, wanted: Mapping[str, Wante
             out['missing'].append(f'{probe} rep 1')
         else:
             out['missing'] += [f'{probe} rep {rep}' for rep in range(1, max(reps)) if rep not in reps]
+        if want.run is not None:
+            for rep in sorted(reps):
+                if not any(_covers(data, run_probe, want, rep) for run_probe, data in runs):
+                    uncovered.setdefault(want.run, []).append(f'{probe} rep {rep}')
         seen = {repr(_agreement(data)) for data in reps.values()}
         if len(seen) > 1:
             out['problems'].append(f'{probe}: its reps disagree ({", ".join(sorted(seen))})')
-    shas = sorted({data.get('toolframe_sha') for _, data in judged if isinstance(data.get('toolframe_sha'), str)})
+    for run, cases in uncovered.items():
+        out['missing'].append(f'{run} (a passing refusal run record with real_opencode_db_written empty): '
+                              f'{len(cases)} refusal case record(s) no such record covers, '
+                              f'from {cases[0]} to {cases[-1]}')
+    for name in ('toolframe_sha', 'craft_collection_sha'):
+        named = sorted({data.get(name) for _, data in judged if isinstance(data.get(name), str)})
+        if name == 'toolframe_sha':
+            shas = named
+        if len(named) > 1:
+            counts = {sha: sum(1 for _, data in judged if data.get(name) == sha) for sha in named}
+            out['problems'].append(f'{name}: the records name more than one commit: '
+                                   + ', '.join(f'{sha} ({n})' for sha, n in counts.items()))
     out['shas'] = shas
-    if len(shas) > 1:
-        counts = {sha: sum(1 for _, data in judged if data.get('toolframe_sha') == sha) for sha in shas}
-        out['problems'].append('toolframe_sha: the records name more than one commit: '
-                               + ', '.join(f'{sha} ({n})' for sha, n in counts.items()))
-    if candidate:
+    if candidate is not None and not FULL_SHA.fullmatch(candidate):
+        out['problems'].append(f'candidate: {candidate!r} is not a full commit SHA of 40 lowercase hex digits')
+    elif candidate:
         for sha in shas:
-            same = sha.startswith(candidate) or candidate.startswith(sha)
+            same = sha == candidate
             if not same and (differs is None or differs(sha, candidate)):
                 out['problems'].append(f'toolframe_sha: {sha} differs from the candidate {candidate} in toolframe/ '
                                        'or probes/, so its records did not measure the candidate\'s code')
@@ -791,14 +862,27 @@ def default_expected(prefix: str, *, reps: int, path: str) -> dict[str, Wanted]:
                             real_step=e2e_session.REAL_STEP, bytecode_probe=e2e_session.BYTECODE_PROBE)
 
 
+def resolves_to_commit(repo: Path, sha: str) -> bool:
+    """Whether `sha` is a full 40-hex SHA that names a commit of `repo`."""
+    import subprocess
+
+    if not FULL_SHA.fullmatch(sha):
+        return False
+    proc = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}'],
+                          capture_output=True, text=True, check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == sha
+
+
 def judge_main(argv: list[str] | None = None) -> int:
     import argparse
     import os
+    import sys
 
     parser = argparse.ArgumentParser(prog='python -m probes.record judge',
                                      description="Judge a whole records folder of the typed bridge's acceptance.")
     parser.add_argument('folder', type=Path)
-    parser.add_argument('--candidate', help='the candidate toolframe commit the records must have measured')
+    parser.add_argument('--candidate', help='the candidate toolframe commit the records must have measured, as a '
+                        'full 40-hex SHA')
     parser.add_argument('--reps', type=int, default=3, help='the refusal reps of every case (default 3)')
     parser.add_argument('--path', default='typed', help='the refusal path (default typed)')
     parser.add_argument('--pinned-head', help='the craft-collection commit every record names (default: not checked)')
@@ -806,10 +890,13 @@ def judge_main(argv: list[str] | None = None) -> int:
     from probes import homes
 
     folder = args.folder
+    repo = Path(__file__).resolve().parents[1]
+    if args.candidate is not None and not resolves_to_commit(repo, args.candidate):
+        print(f'--candidate: {args.candidate!r} is not a full 40-hex SHA of a commit of {repo.name}', file=sys.stderr)
+        return 2
     env = os.environ.get('TOOLFRAME_RECORDS')
     root = Path(env) if env else folder.resolve().parent
     prefix = homes.probe_prefix(folder.name)
-    repo = Path(__file__).resolve().parents[1]
     out = judge_folder(folder, records_root=root, wanted=default_expected(prefix, reps=args.reps, path=args.path),
                        prefix=prefix, candidate=args.candidate, differs=git_differs(repo),
                        pinned_head=args.pinned_head)
