@@ -25,12 +25,14 @@ from . import code, gitread
 from .gitread import unread
 from .shell import (
     CD_NAMES,
+    MODEL_CLIENTS,
     NON_PATHS,
     PS_SHELLS,
     Arg,
     Inv,
     cd_operands,
     is_cmdlet,
+    judged_pattern,
     msys_convert,
     program_name,
     slash_token,
@@ -66,7 +68,7 @@ STILL = {None, 'cd', 'pushd', 'popd', 'chdir', 'set-location', 'sl', 'push-locat
          'write-host', 'sleep', 'start-sleep'}
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
-CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
+CLIENTS = MODEL_CLIENTS
 CLIENT_PACKAGES = {'claude-code', 'opencode-ai', 'mantis-research'}
 HELP_FLAGS = {'--version', '--help', '-h'}
 READERS = {'cat', 'type', 'gc', 'get-content', 'ls', 'dir', 'gci', 'get-childitem', 'grep', 'rg', 'head', 'tail',
@@ -136,10 +138,15 @@ class Judge:
         # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
         self.moved = False
         # the branches an earlier invocation of the reading created at the current position, which do not exist
-        # before the call: a publish of one of them sends what HEAD holds
-        self.created: set[str] = set()
-        # the branch such an invocation also switched to, which a later publish of HEAD sends
-        self.switched_to: str | None = None
+        # before the call, each with its repository and whether it surely ran (`Inv.sure`, a valid name): a publish
+        # of one of them sends what HEAD holds
+        self.created: list[tuple[str, object, bool]] = []
+        # the branches such an invocation also switched to, the same way: a later publish of HEAD sends the last
+        # one that surely ran in its repository, and is judged for each one that may have run as well
+        self.switches: list[tuple[str, object, bool]] = []
+        # the publish being judged and its repository, which `push_files` reads the created branches against
+        self.push_inv: Inv | None = None
+        self.push_top: object = None
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
@@ -168,8 +175,8 @@ class Judge:
             if reader.problems:
                 self.refuse('shell-reader')
             self.staging = False
-            self.created = set()
-            self.switched_to = None
+            self.created = []
+            self.switches = []
             moved = False
             # a loop's body is read once however often it runs: what any of its invocations does counts before each
             loops: dict = {}
@@ -198,6 +205,7 @@ class Judge:
             return
         args = inv.args
         values = [a.value for a in args]
+        self.forwarding(inv, name, values)
         self.model_clients(inv, name, values)
         self.launcher(inv, name, values)
         self.program_position(inv)
@@ -218,6 +226,34 @@ class Judge:
             self.refuse('owner-credential')
         self.paths(inv, reader)
         self.code(inv, reader)
+
+    def forwarding(self, inv: Inv, name: str, values: list) -> None:
+        """`shell-reader` for an alias or a function defined in PowerShell or cmd that forwards to a program the rules
+        judge by its name (`Set-Alias g git`, `function g { git @args }`, `doskey g=git $*`): the calls made through
+        it name another program, so they would not be judged."""
+        if inv.dialect not in ('powershell', 'cmd'):
+            return
+        pattern = judged_pattern(self.ctx)
+
+        def judged(word: str | None) -> bool:
+            return word is not None and pattern.fullmatch(program_name(word) or '') is not None
+
+        target = None
+        if name in ('set-alias', 'new-alias', 'sal', 'nal'):
+            target = next((v for v in values if judged(v)), None)
+        elif name in ('function', 'filter') and inv.dialect == 'powershell':
+            body = ' '.join(a.raw for a in inv.args)
+            hit = pattern.search(body)
+            if hit and re.search(r'[$@](?:args|input)\b|\bparam\s*\(|\[cmdletbinding', body, re.IGNORECASE):
+                target = hit.group(0)
+        elif name == 'doskey':
+            for v in values:
+                macro = (v or '').split('=', 1)[1].split() if '=' in (v or '') else []
+                if macro and judged(macro[0]):
+                    target = macro[0]
+        if target is not None:
+            self.refuse_naming('shell-reader', f'{TAG} an alias or a function that forwards to {target} hides the '
+                                               f'calls made through it from the guard: call {target} by its name')
 
     def code(self, inv: Inv, reader) -> None:
         """`protected-folders` over the text an interpreter runs as code (`code.py`)."""
@@ -463,9 +499,12 @@ class Judge:
             made = created_here(sub, opts, operands, rest)
             # git refuses to create a branch that exists, and HEAD then stays where it was
             if made is not None and self.ctx.repos.rev(folder, f'refs/heads/{made}') is None:
-                self.created.add(made)
+                top = self.ctx.repos.top(folder)
+                top = None if unread(top) else top
+                made_here = (made, top, inv.sure and top is not None and valid_branch(made))
+                self.created.append(made_here)
                 if sub != 'branch':
-                    self.switched_to = made
+                    self.switches.append(made_here)
         elif sub == 'tag':
             if names & {'-d', '--delete', '-f', '--force'}:
                 self.refuse('owner-repo')
@@ -475,13 +514,13 @@ class Judge:
             # a refspec or a repository held in a variable or a substitution counts as unreadable
             literal = [a.value if a.literal else None for a in inv.args][g.index + 1:]
             opts, operands = gitread.sub_options(sub, literal)
-            self.push(inv, sub, opts, operands, folder, configs)
+            self.push_readings(inv, sub, opts, operands, folder, configs)
         elif sub == 'subtree' and operands and operands[0] == 'push':
             if self.moved:
                 self.separate()
             sub_opts, sub_operands = gitread.sub_options('push', [v for v in operands[1:] if not (
                 v or '').startswith('--prefix')])
-            self.push(inv, 'push', sub_opts, sub_operands, folder, configs)
+            self.push_readings(inv, 'push', sub_opts, sub_operands, folder, configs)
         if sub in ('rm', 'mv', 'checkout', 'restore', 'apply', 'am', 'checkout-index', 'read-tree',
                    'sparse-checkout', 'update-index'):
             self.hooks_pathspec(inv, sub, opts, operands, folder)
@@ -616,12 +655,20 @@ class Judge:
         rel = relative(hooks, top) if top else None
         if rel is None:
             return False
-        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$', text, re.MULTILINE):
-            found = header_names(m.group(1), 1) if m.group(1) is not None else header_names(m.group(2), 2)
+        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$|^(?:rename|copy) to (.*)$', text,
+                             re.MULTILINE):
+            if m.group(3) is not None:
+                # a rename's or a copy's destination carries no `a/` or `b/`: git strips one part less from it
+                line = m.group(3).rstrip('\r')
+                found = header_names(line, 1) if line.startswith('"') else [line]
+                count = max(strip - 1, 0)
+            else:
+                found = header_names(m.group(1), 1) if m.group(1) is not None else header_names(m.group(2), 2)
+                count = strip
             if found is None:
                 return True
             for name in found:
-                written = strip_parts(name, strip)
+                written = strip_parts(name, count)
                 if written is None:
                     continue  # git refuses a header with fewer parts than it strips
                 if directory:
@@ -630,7 +677,32 @@ class Judge:
                     return True
         return False
 
-    def push(self, inv, sub, opts, operands, folder, configs) -> None:
+    def made_here(self, made: tuple, inv: Inv, top) -> str:
+        """'sure' when a branch the call created (`created`, `switches`) surely exists when the publish `inv` runs in
+        the repository `top`: both joined by `&&` from the start of the call, in that same repository, under a valid
+        name; 'other' when it was made in another repository; 'maybe' otherwise."""
+        _, made_top, sure = made
+        if made_top is not None and top is not None and made_top != top:
+            return 'other'
+        return 'sure' if sure and inv.sure and top is not None else 'maybe'
+
+    def push_readings(self, inv, sub, opts, operands, folder, configs) -> None:
+        """A publish judged once per branch HEAD may be on when it runs: the current one, or a branch the call
+        switched to; a refusal by any reading refuses."""
+        top = self.ctx.repos.top(folder)
+        self.push_top = None if unread(top) else top
+        currents: list[str | None] = [None]  # None: the branch git reads now
+        for made in self.switches:
+            how = self.made_here(made, inv, self.push_top)
+            if how == 'sure':
+                currents = [made[0]]
+            elif how == 'maybe':
+                currents.append(made[0])
+        self.push_inv = inv
+        for switched in dict.fromkeys(currents):
+            self.push(inv, sub, opts, operands, folder, configs, switched)
+
+    def push(self, inv, sub, opts, operands, folder, configs, switched: str | None = None) -> None:
         repos = self.ctx.repos
         names = {o.name for o in opts}
         if names & {'--force', '--force-with-lease', '--force-if-includes', '-f'}:
@@ -673,8 +745,8 @@ class Judge:
         current_unread = unread(current)
         if current_unread:
             current = None
-        elif self.switched_to is not None:
-            current = self.switched_to  # a branch the call created and switched to, at what HEAD holds now
+        elif switched is not None:
+            current = switched  # a branch the call created and switched to, at what HEAD holds now
         remote = None
         if repo_arg is None:
             remote = repos.get(folder, f'branch.{current}.pushremote', configs) or repos.get(
@@ -764,9 +836,22 @@ class Judge:
             self.push_files(folder, commit, remote or 'origin', dst, defaults)
 
     def push_files(self, folder, commit, remote, dst, defaults) -> None:
+        readings = [commit]
+        for made in self.created:
+            if made[0] != commit:
+                continue
+            how = self.made_here(made, self.push_inv, self.push_top)
+            if how == 'sure':
+                readings = ['HEAD']  # created at the current position in this call: it sends what HEAD holds
+            elif how == 'maybe':
+                # if the branch was made, it sends what HEAD holds; if not, what the name names before the call, and
+                # nothing when it names nothing (git refuses the publish)
+                readings = ['HEAD'] + ([commit] if self.ctx.repos.rev(folder, commit) is not None else [])
+        for source in dict.fromkeys(readings):
+            self.push_source(folder, source, remote, dst, defaults)
+
+    def push_source(self, folder, commit, remote, dst, defaults) -> None:
         repos = self.ctx.repos
-        if commit in self.created and repos.rev(folder, commit) is None:
-            commit = 'HEAD'  # created at the current position in this call: it sends what HEAD holds
         files = repos.changed(folder, commit, remote, dst, defaults)
         if unread(files):
             self.refuse('owner-repo')  # what the push changes cannot be read, a workflow among it perhaps
@@ -1330,6 +1415,17 @@ def created_here(sub: str, opts, operands, rest) -> str | None:
     if sub == 'branch' and not names and len(operands) == 1:
         return operands[0]
     return None
+
+
+def valid_branch(name: str) -> bool:
+    """Whether git accepts `name` as a new branch's name (`git check-ref-format --branch`): no `..`, `@{`, `//`, space,
+    control character or `~ ^ : ? * [ \\`, no part that starts with `.` or ends with `.lock`, no leading `-`, no
+    trailing `/` or `.`, and not `@` or `HEAD`."""
+    if not name or name in ('@', 'HEAD') or name.startswith('-') or name.endswith(('/', '.')):
+        return False
+    if '..' in name or '@{' in name or '//' in name or re.search(r'[\x00-\x20\x7f~^:?*\[\\]', name):
+        return False
+    return not any(part.startswith('.') or part.endswith('.lock') for part in name.split('/'))
 
 
 def strip_parts(name: str, count: int) -> str | None:
