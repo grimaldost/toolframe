@@ -462,9 +462,14 @@ class Run:
             problems.append(f'a {event_name} call of the core tests reaches no listed entry ({entry})')
             return
         tool = payload.get('tool_name')
-        if tool in convert.FILE_TOOLS and not convert.matcher_covers(self.entry_matcher(entry), tool):
-            skips['skip_foreign_tool'] += 1  # a unit test's direct call that Claude Code would never send
-            return
+        if tool in convert.FILE_TOOLS:
+            covered, problem = self.entries_module.matcher_covers(self.entry_matcher(entry), tool)
+            if problem:
+                problems.append(f'{entry}: {problem}')
+                return
+            if not covered:
+                skips['skip_foreign_tool'] += 1  # a unit test's direct call that Claude Code would never send
+                return
         self.replay_payload(corpus, key, payload, env, {entry: (code, stdout, stderr)})
 
     def entry_matcher(self, entry_id: str) -> str | None:
@@ -550,13 +555,15 @@ class Run:
                 directs = {}
                 for plugin in self.plugins.values():
                     for entry in plugin.entries:
-                        if entry.id in self.targets and self._matches(entry, payload):
+                        if entry.id in self.targets and self._matches(entry, payload,
+                                                                      self.problems.setdefault(corpus.name, [])):
                             directs[entry.id] = self._direct(plugin, entry, payload, direct_data, folder)
                 self.recorded[corpus.name] = self.recorded.get(corpus.name, 0) + 1
                 self.replay_payload(corpus, ('session', session['name']), payload, dict(os.environ), directs)
 
-    @staticmethod
-    def _matches(entry, payload: dict) -> bool:
+    def _matches(self, entry, payload: dict, problems: list) -> bool:
+        """Whether a fixture call reaches the entry, by the adapter's own matcher function; a matcher it cannot read
+        is a problem of the replay."""
         if entry.event != payload.get('hook_event_name'):
             return False
         if entry.event in ('PreToolUse', 'PostToolUse'):
@@ -565,7 +572,10 @@ class Run:
             subject = payload.get('source')
         else:
             return True
-        return convert.matcher_covers(entry.matcher, subject)
+        covered, problem = self.entries_module.matcher_covers(entry.matcher, subject)
+        if problem:
+            problems.append(f'{entry.id}: {problem}')
+        return covered and problem is None
 
     def _direct(self, plugin, entry, payload: dict, data: Path, folder: Path) -> tuple:
         module = self.entries_module

@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import tomllib
 
+import pytest
+
 from tests.bridge.helpers import (BRIDGE, REPO, Bridge, envelope, hooks_digest, make_plugin, recording, rows_for,
                                   shell_event, standin)
 
@@ -232,3 +234,38 @@ def test_a_bridge_folder_outside_a_repository_records_no_commit(tmp_path):
     bridge.pre('echo x')
     [seen] = bridge.recorded('gates', 'gate')
     assert seen['payload']['toolframe']['adapter'] is None
+
+
+# ---- a SessionStart entry's matcher read as Claude Code reads it, by the function the parity replay uses
+
+def _plan_module():
+    import sys
+
+    if str(BRIDGE) not in sys.path:
+        sys.path.insert(0, str(BRIDGE))
+    import bridge_plan
+
+    return bridge_plan
+
+
+@pytest.mark.parametrize(('matcher', 'source', 'runs'), [
+    ('startup, resume', 'resume', True), ('startup , resume', 'startup', True), ('^start', 'startup', True),
+    ('comp.*', 'compact', True), ('compact|resume', 'startup', False), ('resume', 'resumed', False),
+    ('', 'clear', True), ('*', 'compact', True),
+])
+def test_a_session_start_entry_runs_for_the_sources_its_matcher_covers_as_claude_code_reads_it(matcher, source, runs):
+    bridge_plan = _plan_module()
+    assert bridge_plan.picks('SessionStart', matcher, [], 'SessionStart', None, source) is runs
+
+
+@pytest.mark.parametrize('matcher', ['(?<n>startup)', '[^]', r'\p{L}+', '(unclosed'])
+def test_a_session_start_matcher_the_adapter_cannot_read_never_runs_and_is_named_with_its_reason(tmp_path, matcher):
+    bridge_plan = _plan_module()
+    assert bridge_plan.picks('SessionStart', matcher, [], 'SessionStart', None, 'startup') is False
+    root = make_plugin(tmp_path / 'roots', 'demo', {'SessionStart': [{'matcher': matcher,
+                                                                      'hooks': [standin('start')]}]})
+    plan = Bridge(tmp_path, [root], rows_for(root, {'SessionStart': []}), test_no_launcher=None).plan()
+    assert plan['ok'] is True, plan
+    assert plan['entries'] == [], plan
+    [loss] = plan['losses']
+    assert loss['entry'] == 'demo/start-session-start' and 'matcher' in loss['why'] and matcher in loss['why'], loss

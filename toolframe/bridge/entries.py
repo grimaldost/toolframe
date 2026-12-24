@@ -295,6 +295,28 @@ def row_matches(row: dict, entry: Entry) -> bool:
 # ---- running entries
 
 
+# a matcher of these characters only is a list of exact names, as Claude Code reads it
+EXACT_MATCHER = re.compile(r'[A-Za-z0-9_\- ,|]*')
+
+
+def matcher_covers(matcher: object, subject: object) -> tuple[bool, str | None]:
+    """Whether a hook entry's `matcher` covers `subject` (a tool's name, a session start's source) as Claude Code's
+    hooks documentation states the rule, and why not when it cannot be read: no matcher, an empty one or `*` covers
+    everything; one of letters, digits, `_`, `-`, spaces, `,` and `|` only is a list of exact names separated by `|`
+    or `,`, spaces around them dropped; any other is a regular expression that may match anywhere in the name. An
+    expression Python's `re` cannot read (a JavaScript-only form among them) covers nothing, with its reason. The
+    runner's plan and the parity replay both read matchers through this function."""
+    if matcher is None or str(matcher).strip() in ('', '*'):
+        return True, None
+    text = str(matcher)
+    if EXACT_MATCHER.fullmatch(text):
+        return str(subject) in {name.strip() for name in re.split(r'[|,]', text)}, None
+    try:
+        return re.search(text, str(subject)) is not None, None
+    except re.error as error:
+        return False, f'the matcher {text!r} is not a regular expression the adapter can read ({error})'
+
+
 def expand(value: str, root: str, data: str) -> str:
     return str(value).replace('${CLAUDE_PLUGIN_ROOT}', root).replace('${CLAUDE_PLUGIN_DATA}', data)
 
