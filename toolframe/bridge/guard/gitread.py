@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 
@@ -150,19 +151,43 @@ def long_named(runner: Runner, name: str) -> bool:
     return False
 
 
-def run_commands(sub: str, values: list[str | None]) -> tuple[list[tuple[int, int]], bool] | None:
+def names_command(runner: Runner, raw: str) -> bool:
+    """Whether a word whose value cannot be read stands in the command's place: its literal start, up to the first
+    expansion, is an option that takes the command (`--exec=$(...)`, `-x$X`) or may still become one. A word in an
+    operand's place (`$(git merge-base HEAD main)`) does not; a variable that hides a whole option is not read."""
+    literal = re.split(r'[$`%]', raw.lstrip('"\''), maxsplit=1)[0]
+    cut = len(literal) < len(raw.lstrip('"\''))
+    if literal.startswith('--'):
+        name, eq, _ = literal.partition('=')
+        if eq:
+            return long_named(runner, name)
+        return cut and any(option.startswith(name) for option in runner.long)
+    if literal.startswith('-') and not runner.every_value:
+        for letter in literal[1:]:
+            if letter == runner.short:
+                return True
+            if letter in runner.short_values or letter in runner.short_optional:
+                return False
+        return cut and runner.short is not None
+    return False
+
+
+def run_commands(sub: str, values: list[str | None],
+                 raws: list[str] | None = None) -> tuple[list[tuple[int, int]], bool] | None:
     """Where the command a subcommand runs stands among the words after the subcommand, None for a subcommand that runs
     none: each as (index, cut), the words from `index` on when `cut` is -1, else the one word at `index` from its
-    character `cut` on; and whether a word that may name such a command cannot be read."""
+    character `cut` on; and whether a word whose value cannot be read stands in the command's place (`raws`, the
+    words as written, tell it from an operand)."""
     runner = RUNS_COMMAND.get(sub)
     if runner is None:
         return None
+    raws = raws if raws is not None else ['' for _ in values]
     found: list[tuple[int, int]] = []
     if runner.word is not None:
         k = 0
         while k < len(values) and values[k] != runner.word:
             if values[k] is None:
-                return found, True
+                return found, False  # in the subcommand's place: a variable that hides `foreach` is not read
             if values[k] not in runner.before_word:
                 return found, False  # another command of the subcommand, or a word git refuses
             k += 1
@@ -177,7 +202,10 @@ def run_commands(sub: str, values: list[str | None]) -> tuple[list[tuple[int, in
     while k < len(values):
         v = values[k]
         if v is None:
-            unread = True
+            if names_command(runner, raws[k]):
+                unread = True
+            elif runner.every_value and not raws[k].lstrip('"\'').startswith('-'):
+                break  # an operand ends the options of a subcommand that reads options first
         elif v == '--' or runner.every_value and not v.startswith('-'):
             break  # the options end: at `--`, or at the first operand of a subcommand that reads options first
         elif v.startswith('--'):

@@ -2249,3 +2249,29 @@ def test_the_file_arm_names_the_path_and_its_cause(layout, place):
         assert text.startswith("[toolframe bridge] the adapter's own folders are not writable by the model: "), text
     else:
         assert 'not writable' not in text, text
+
+
+# ---- an unreadable word refuses only where it stands in the command's place, not in an operand's
+
+OPERAND_SUBSTITUTIONS = ['git rebase $(git merge-base HEAD main)', 'git rebase "$(git merge-base HEAD origin/main)"',
+                         'git grep "$(cat pattern.txt)"', 'git difftool $(git merge-base HEAD main)']
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['bash', 'launched'])
+@pytest.mark.parametrize('command', OPERAND_SUBSTITUTIONS)
+def test_an_unreadable_operand_of_a_command_running_git_subcommand_passes(layout, command, launched):
+    answer = layout.judge(command, cwd=layout.clone, launched=launched, shell=GIT_BASH)
+    assert answer == [], (command, answer)
+
+
+COMMAND_SUBSTITUTIONS = ['git rebase -x "$(cat cmd.txt)" HEAD~1', 'git rebase "--exec=$(cat cmd.txt)" HEAD~1',
+                         'git rebase --exec=$(cat cmd.txt) HEAD~1', 'git difftool -x "$(cat cmd.txt)" HEAD',
+                         'git grep "-O$(cat cmd.txt)" x', 'git submodule foreach "$(cat cmd.txt)"',
+                         'git bisect run $(cat cmd.txt)', 'git filter-branch --tree-filter "$(cat cmd.txt)" HEAD']
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['bash', 'launched'])
+@pytest.mark.parametrize('command', COMMAND_SUBSTITUTIONS)
+def test_an_unreadable_word_in_the_command_s_place_refuses(layout, command, launched):
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched, shell=GIT_BASH))
+    assert 'shell-reader' in answer, (command, answer)

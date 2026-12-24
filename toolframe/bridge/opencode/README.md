@@ -348,8 +348,11 @@ arguments. So `git rebase -x "git push --force origin main" HEAD~1` is refused, 
 -q" HEAD~3`, `git bisect run uv run pytest -q` and `git submodule foreach git status` pass. A publish inside `git
 submodule foreach` is always refused, telling the model to publish in each repository on its own, since it runs in
 repositories the guard does not read. `rebase -x`, `bisect run`, `submodule foreach` and `filter-branch` repeat their
-command, so it counts as a loop's body for the separate-call rule. A word of these subcommands that may name such a
-command and cannot be read refuses the call.
+command, so it counts as a loop's body for the separate-call rule. A word that cannot be read refuses the call only
+where it stands in the command's place (`-x "$(...)"`, `--exec=$(...)`, after `foreach` or `run`); in an operand's
+place it passes, so `git rebase "$(git merge-base HEAD origin/main)"` and `git grep "$(cat pattern.txt)"` pass. A
+written loss: a variable that hides a whole option (`git rebase $OPTS HEAD~3`, with `OPTS` holding `--exec=...`) is not
+read.
 
 The shell reader reads each command in the dialect the copied shell rule names: Git Bash in a session the launcher
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as

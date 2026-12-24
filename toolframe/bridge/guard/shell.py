@@ -1281,7 +1281,7 @@ class Reader:
         if parsed is None or parsed.sub is None:
             return
         rest = args[parsed.index + 1:]
-        answer = gitread.run_commands(parsed.sub, [a.value for a in rest])
+        answer = gitread.run_commands(parsed.sub, [a.value for a in rest], [a.raw for a in rest])
         if answer is None:
             return
         found, unreadable = answer
