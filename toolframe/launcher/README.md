@@ -43,14 +43,19 @@ adapter's README and in the section "What the launcher does not hold" below.
    host. A policy key outside the profile's fields or the relay table's is refused in both profiles.
 6. Requires the plugin roots under one parent folder (so humblepowers' router finds its sibling plugins), refuses a
    symbolic link, junction or other reparse point under a plugin root or the bridge folder, then removes every
-   `__pycache__` folder there, never descending into a link.
+   `__pycache__` folder there, never descending into a link. Then reads the MCP servers the plugin roots declare
+   (`.mcp.json` and the manifest's `mcpServers`, as the adapter reads them) and refuses a server in the policy's
+   `mcp_servers` that no plugin root declares, naming it. Tool names are not checked: a server says its tools only
+   once it runs, so a misspelt tool name is never allowed, and nothing says so at the start.
 7. Renders the home under `<dir>`: `xdg/config/opencode/opencode.json` (the configuration and the adapter's plugin
    entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file, written empty at every start),
    `xdg/config/opencode/service.json` (opencode's background-service settings, `{"disabled": true}`, with any
    registration an earlier session left in `xdg/state/opencode/service.json` removed), each of the three unlinked
    before it is written so a link left in the home is replaced, never written through (a link or junction at the
    home or at any folder on the way to one it renders into refuses the start, and so does a file that appears
-   between the removal and the write); `registries/` (copies
+   between the removal and the write); any other file or folder in `xdg/config/opencode/` of a reused home (an
+   `opencode.jsonc`, a `plugin/` folder) refuses the start and is named in the reason, never removed, since opencode
+   would read it and the watch would take it into its baseline; `registries/` (copies
    of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`; a link or junction at `registries/`,
    or earlier copies that cannot be cleared, refuse the start), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
@@ -162,6 +167,27 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `opencode_bin` | the opencode 2.2.5 binary |
 | `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok` and `output_usd_per_mtok`; required for the relay model when an upstream is set) |
 | `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
+| `mcp_servers` | optional, in both profiles: a table from each plugin MCP server the session may use to the list of its tools it may call, for example `convoy = ["convoy_gate", "convoy_status"]`; `["*"]`, written out, allows all of a server's tools; without it every server stays denied; an empty list, any other wildcard, a server or tool name with a character outside `A-Za-z0-9_-`, two server names equal up to case, a server name that followed by `_` begins another, or a server no plugin root declares refuses the start, naming it |
+
+MCP servers: the rendered policies deny every MCP server (`mcp.use *`), then allow each server `mcp_servers` names,
+and the plugin entry's option `mcp_servers` carries the server names, so the adapter registers only those servers.
+Each other server a plugin declares is a loss: the start prints `launcher: loss: the MCP server <name> of <plugin>
+is left out ...` on stderr for it, `launch.json` lists it under `mcp_left_out`, and the adapter writes it in the log,
+where the adapter's `status` lists it under "MCP servers left out". For a server whose list is not `["*"]`, opencode
+names its tools `<server>_<tool>`, and the launcher renders `<server>_*` denied, then each listed tool allowed, twice:
+as a `tool.use` policy statement, which refuses the call ("Blocked by configuration policy"), and as a permission,
+which keeps the tool out of the list the model sees (both measured on opencode 2.2.5: an unlisted tool of an allowed
+server was refused and the server received no call for it). Some servers carry tools that spend money; list only the
+tools a session may call unjudged. Tool names cannot be checked at the start (see step 6). A server allowed with
+`["*"]` adds no tool rule. opencode turns every character outside `A-Za-z0-9_-` in either part into `_` and matches
+the names case-blind, so the policy refuses a name outside that set (whose rules would not match), two server names
+equal up to case, and a server name that followed by `_` begins another (whose rules would match the other's tools).
+opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource` read any allowed server's resources
+whatever its tool list, so every home denies both, in the policy statements and in the permissions; these names and
+the naming rule were read in opencode 2.2.5's binary, not measured. Adding a server or a tool is the owner's act, in
+the owner's policy: calls to an
+allowed tool are not judged by the guard (the adapter types no MCP tool, so such a call passes as an unknown tool
+and is only logged).
 
 In `real` the plugin entry also carries `real_guard`, `forbidden_roots` (with the session's database folder and the
 owner's real opencode data folder, whose database keeps provider and login secrets in plain text), `allowed_roots`
@@ -255,7 +281,7 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 | `plugin-load-failure-silent` | carried | the canary at each start refuses a start whose adapter did not load or does not run its entries |
 | `config-write-drops-plugin-in-process` | changed | the file watcher is off; the rendered permissions deny writes under the home, its configuration included; a shell write is found by the 2 s watch, which stops the session |
 | `later-plugin-rewrites-input` | carried | the rendered `plugin.use` statements load the adapter's plugin alone |
-| `fetch-inside-execute` | carried | Code Mode's `execute` is switched off and MCP servers are denied; `webfetch` and `websearch` still make requests the hooks do not judge |
+| `fetch-inside-execute` | carried | Code Mode's `execute` is switched off; every MCP server the policy's `mcp_servers` does not name is denied, and of a server it names, every tool its list does not name; a listed tool runs, and its calls are not judged by the guard (they pass as unknown tools and are only logged); `webfetch` and `websearch` still make requests the hooks do not judge |
 | `no-origin-field` | not carried | the event still names no prompt's source; the launcher adds nothing here |
 | `bare-start-without-plugin` | changed | a bare start of the rendered home loads the adapter, whose launch check refuses every call without the launcher's token; a configuration that does not list the adapter at all is still not caught |
 | `prompt-origin-unproved` | not carried | as `no-origin-field` |

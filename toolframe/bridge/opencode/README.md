@@ -194,7 +194,22 @@ own text:
   force push, deleting or moving a ref or a tag, `--no-verify` and `--no-gpg-sign`, `-n` on `git commit`, skipping
   the hooks by `SKIP`, `HUSKY`, `PRE_COMMIT_*` and the like, a bot merge command in a comment, and a
   write under `.github/workflows/`, `.git/hooks/` or the folder `core.hooksPath` names, or a push or commit that
-  changes a file there.
+  changes a file there. When a call adds or commits before it commits or pushes (`git add -A && git commit -m x &&
+  git push origin feature`), the working tree's changes count too (staged, unstaged, and untracked files that are
+  not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
+  Under `.github/workflows/` and the hooks folder, ignored untracked files count as well, since a forced add or a
+  `.gitignore` the call changes takes them. In a call of more than one part, a push (or a commit while a hooks folder
+  is set) is judged only when every invocation before it is a git read (`status`, `log`, `diff`, `show`,
+  `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
+  `add`, `commit`, a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
+  start point), or a program that writes nothing (`cd`, `echo`, `ls`, `cat` and the like); anything else before it,
+  a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
+  the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
+  working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
+  same two in two calls pass.
+  git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
+  (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
+  name in a patch header is read back, and one that cannot be read refuses the patch.
 - `owner-credential`, `[toolframe bridge] the session's credential and configuration are the owner's`: credential
   reads and writes (`git credential`, a credential helper, `gh auth` but `gh auth status`, `cmdkey /list`, the
   PowerShell credential store), the remote's URL and `HEAD`, `gh alias`, the launcher itself, a `git config` write
@@ -397,8 +412,12 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
 - commands, each as `<plugin>:<command>`, and under its bare name when no other loaded plugin has a command of that
   name, its `argument-hint` folded into the description. Running one expands its arguments by Claude Code's rules
   (`$ARGUMENTS` as typed, quotes kept; `$0`, `$1` and `$ARGUMENTS[0]`, `$ARGUMENTS[1]` the words counted from 0,
-  double quotes grouping words; a placeholder with no word stays as written; a template with no placeholder gets a
-  final line `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
+  double quotes grouping words; a placeholder with no word stays as written; `$<name>` for a name the frontmatter's
+  `arguments` declares is the word at its position, or nothing (a name is letters, digits and `_`, not starting with a
+  digit, and ends where no such character follows); a single backslash before any of these placeholders keeps it as
+  text with a plain `$`, with or without arguments; a backslash before any other `$` stays, and two backslashes both
+  stay with the placeholder expanded; a template with no unescaped placeholder gets a final line
+  `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
   command line as the person wrote it. That is the only way content reaches a hook entry;
 - agents, each as a subagent named by its `name`, its body as the system prompt, and its tool list as permissions:
   everything denied, then each mapped tool allowed (Read `read`, Grep `grep`, Glob `glob`, Bash `shell`, Edit `edit`,
@@ -406,7 +425,11 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
   option `agent_models` (`{"<alias>": "<provider>/<model>"}`), and a `temperature` is set on the agent's own requests
   from the `context` hook. An agent name that two loaded plugins share fails setup, naming both;
 - MCP servers from `.mcp.json` and from the `mcpServers` field of `.claude-plugin/plugin.json`, with Code Mode off for
-  them, so each tool is offered to the model directly;
+  them, so each tool is offered to the model directly. With the launcher's option `mcp_servers` (the server names of
+  the policy's table of the same name), only the servers it names are registered, and each other server is a loss
+  written in the log and listed by `status` under "MCP servers left out"; without the option (a test session without
+  the launcher) every server is registered. Which tools of a registered server may run is the launcher's rendered
+  policy and permissions, not the adapter's;
 - each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
   agent and of subagents;
 - `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the
@@ -434,6 +457,12 @@ Losses of content delivery:
 - opencode names an MCP tool `<server>_<tool>`, not Claude Code's name for it, so a hook matcher that names an MCP
   tool by Claude Code's name does not match. A server that starts slowly misses the first model request. Variables in
   an MCP server's settings other than the two plugin variables are not expanded.
+- Calls to an MCP server are not judged by the guard: the type table types no MCP tool, so such a call passes as an
+  unknown tool and is only logged (`unknown-tool`). Under the launcher a server runs only when the owner's policy
+  names it in `mcp_servers`, and only the tools its list names can be called (opencode refuses any other and keeps
+  it out of the model's list); a server it leaves out is denied by opencode and written as a loss. The launcher also
+  denies opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource`, which would read an allowed
+  server's resources whatever its tool list; these names were read in opencode 2.2.5's binary, not measured.
 
 ## Losses against harness-kit's opencode contract
 
@@ -446,7 +475,7 @@ differently, as the line says.
 - plugin-load-failure-silent: not carried in this phase — a plugin that fails to load still leaves exit 0 and one warning line; the launch canary that catches it runs in the launcher, and this adapter carries only the canary's deny and allow rule.
 - config-write-drops-plugin-in-process: not carried in this phase — the protected config, the config check during the run and the file watcher switched off come with the launcher.
 - later-plugin-rewrites-input: not carried in this phase — the rendered statements that load only the bridge's plugin come with the launcher.
-- fetch-inside-execute: not carried in this phase — a request made inside a tool's execute step still goes past `execute.before`; the rendered permissions that narrow it come with the launcher, and the test homes switch Code Mode off.
+- fetch-inside-execute: changed under C — under the launcher, Code Mode's `execute` is switched off, every MCP server is denied unless the owner's policy names it in `mcp_servers`, and of a named server only the tools its list names run; calls to a listed tool are not judged by the guard: they pass as unknown tools and are only logged. Without the launcher a request made inside a tool's execute step still goes past `execute.before`, and the test homes switch Code Mode off.
 - no-origin-field: carried — the event still does not say who wrote a prompt; as in harness-kit, a child session is told apart only through its `parentID`, by the lookup.
 - bare-start-without-plugin: not carried in this phase — opencode started from a configuration that does not list the plugin reaches no check; the home wiring that denies such a start comes with the launcher.
 - prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; only the filter that judges a root session's prompt moved, to `owner_acts_gate`'s own `prompt_kind.is_owner_typed`, as in Claude Code, rather than a note of the shell.

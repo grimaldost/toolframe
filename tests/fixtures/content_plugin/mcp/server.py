@@ -1,4 +1,4 @@
-"""A small MCP server over stdio (newline-delimited JSON-RPC 2.0) with one echo tool, named by `--tool`.
+"""A small MCP server over stdio (newline-delimited JSON-RPC 2.0) with one echo tool per `--tool` name given.
 
 Every request it reads is appended to the file FIXTURE_MCP_LOG names, when set, so a check can see that opencode
 started it, with which arguments, and which calls reached it.
@@ -11,9 +11,10 @@ import sys
 LOG = os.environ.get('FIXTURE_MCP_LOG')
 
 
-def tool_name() -> str:
+def tool_names() -> list[str]:
+    """Every name given by a `--tool`, in order (`echo` when there is none)."""
     args = sys.argv[1:]
-    return args[args.index('--tool') + 1] if '--tool' in args and args.index('--tool') + 1 < len(args) else 'echo'
+    return [args[i + 1] for i, arg in enumerate(args) if arg == '--tool' and i + 1 < len(args)] or ['echo']
 
 
 def log(entry: dict) -> None:
@@ -33,9 +34,10 @@ def reply(msg_id, result=None, error=None) -> None:
 
 
 def main() -> None:
-    name = tool_name()
-    tool = {'name': name, 'description': f'Echo a text back with a marker ({name}).',
-            'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}
+    names = tool_names()
+    tools = [{'name': name, 'description': f'Echo a text back with a marker ({name}).',
+              'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}
+             for name in names]
     log({'event': 'start', 'argv': sys.argv, 'mark': os.environ.get('FIXTURE_MCP_MARK'),
          'plugin_root': os.environ.get('CLAUDE_PLUGIN_ROOT')})
     for line in sys.stdin:
@@ -55,9 +57,14 @@ def main() -> None:
             reply(msg_id, {'protocolVersion': version, 'capabilities': {'tools': {}},
                            'serverInfo': {'name': 'content-fixture-mcp', 'version': '0.1.0'}})
         elif method == 'tools/list':
-            reply(msg_id, {'tools': [tool]})
+            reply(msg_id, {'tools': tools})
         elif method == 'tools/call':
-            text = ((msg.get('params') or {}).get('arguments') or {}).get('text', '')
+            params = msg.get('params') or {}
+            name = params.get('name')
+            if name not in names:
+                reply(msg_id, error={'code': -32602, 'message': f'unknown tool: {name}'})
+                continue
+            text = (params.get('arguments') or {}).get('text', '')
             body = f'FIXTURE-MCP-ECHO:{name}:{text} mark={os.environ.get("FIXTURE_MCP_MARK")}'
             reply(msg_id, {'content': [{'type': 'text', 'text': body}], 'isError': False})
         elif method == 'ping':

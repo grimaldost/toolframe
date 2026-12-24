@@ -175,6 +175,8 @@ class Inv:
     # a word whose value is not known and that the shell may drop or split, standing before the program: in the
     # program position or among the words of a wrapper it runs inside
     lead: str | None = None
+    # the loop it sits in, read once however often it runs: (the script, the loop's number), or None
+    loop: tuple | None = None
 
 
 class State:
@@ -623,6 +625,10 @@ class Reader:
                 feed = group_feed(script.commands, spans, simple.fed_by, self.invs, depth)
             self.simple(simple, dialect, active, depth, via, wrapped, line, key, feed)
             spans.append((first_inv, len(self.invs)))
+            if simple.in_loop:
+                for made in self.invs[first_inv:]:
+                    if made.loop is None:
+                        made.loop = (id(script), simple.in_loop)
             if inner and apart is not None:
                 change = changes(inner, before, active)
                 if change is not None:
