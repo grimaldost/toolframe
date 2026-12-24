@@ -170,15 +170,20 @@ def session_evidence(settings: homes.Settings, opened: Opened, launch) -> dict[s
 
 
 def tool_absent(
-    log: list[dict], conversation: str, tool: str, probe: tuple[str, bool, int] | None, lines: list[str]
+    log: list[dict], conversation: str, tool: str, probe: tuple[str, bool, int] | None, lines: list[str],
+    exit_code: int | None = 0,
 ) -> bool:
-    """Whether the harness has no tool `tool` at all: the conversation that runs the commands was offered tools,
-    none of them `tool`, the pip probe's call came back as an error, and the shim never ran. A harness that runs
-    the call under another name (opencode 2.2.5 runs `bash` as `shell`) answers the probe, so it is not absent."""
+    """Whether the harness has no tool `tool` at all: the session ended with exit 0, the conversation that runs the
+    commands was offered tools, none of them `tool`, the pip probe's call came back as an error, and the shim never
+    ran. A harness that runs the call under another name (opencode 2.2.5 runs `bash` as `shell`) answers the probe,
+    so it is not absent; a probe call with no tool result at all (a session stopped or crashed before it) says
+    nothing about the tool, so it is not absent either."""
+    if exit_code != 0:
+        return False
     offered = stub_model.offered_tools(log, conversation)
     if not offered or tool in offered or lines:
         return False
-    return probe is None or probe[1]
+    return probe is not None and probe[1]
 
 
 @cache
@@ -195,6 +200,21 @@ def toolframe_sha() -> tuple[str, bool]:
 
 def craft_sha(settings: homes.Settings) -> str:
     return git_head(str(settings.craft_collection))[0]
+
+
+def craft_head(settings: homes.Settings) -> tuple[str, bool]:
+    """The craft-collection tree's HEAD and whether its working tree has changes."""
+    return git_head(str(settings.craft_collection))
+
+
+def refuse_uncommitted(settings: homes.Settings) -> None:
+    """Refuse to start a run when toolframe's tree or the craft-collection tree has uncommitted changes: a record
+    names its commits, and code that differs from them would be measured under their names."""
+    trees = (('toolframe', str(REPO)), ('the craft-collection tree', str(settings.craft_collection)))
+    dirty = [f'{name} ({folder})' for name, folder in trees if git_head(folder)[1]]
+    if dirty:
+        raise homes.SetupError(f'uncommitted changes in {" and ".join(dirty)}: commit them first, since every record '
+                               'names the commits it measured')
 
 
 @cache
