@@ -158,7 +158,8 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
 - The `protected-folders` rule, built into the runner: when `file.modify` is watched or `real_guard` is true, a
   file call any of whose paths lies in the bridge's data folder, the bridge folder or a plugin root is refused before
   any entry runs, with `[toolframe bridge] the adapter's own folders are not writable by the model`. Under
-  `real_guard` the folders the option `forbidden_roots` names are protected too. A UNC or device path
+  `real_guard` the folders the option `forbidden_roots` names are protected too, and the guard's file arm judges
+  first, with a text that names the path and why it is refused (see the guard rules below). A UNC or device path
   (`\\server\share`, `\\?\UNC\`, `\\?\Volume{`, `\\?\GLOBALROOT`, `\\.\`, `\??\`, with either slash, a
   loopback host such as `\\localhost\c$` included) is refused whenever the rule runs, with or without `real_guard`,
   judged from its text before any filesystem call, so no host is looked up. Each path and each folder is
@@ -245,11 +246,17 @@ own text:
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
   `-h`.
-- `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
-  by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
-  working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths` path (plugin roots
-  are covered when `protected_paths` names them, as the `real` profile does), the adapter's data folder or the
-  toolframe installation, or, when `allowed_roots` is set, outside every allowed root. Under the plugin roots and the
+- `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a
+  `protected_paths` path (plugin roots are covered when `protected_paths` names them, as the `real` profile does),
+  in the adapter's own folders (its data folder, the bridge folder and the toolframe installation), or, when
+  `allowed_roots` is set, outside every allowed root. Each cause has its own text, naming the path as written and
+  the folder: `[toolframe bridge] the path <path> lies under a forbidden root (<root>)`; `... lies under a
+  protected path (<path>)`; `[toolframe bridge] the adapter's own folders are not writable by the model: the path
+  <path> lies in <folder>`; and `... lies outside the allowed folders (the roots and the session's temporary folder,
+  $TMPDIR): <the allowed roots>`, for a read as for a write (a path under Git Bash's `/tmp` says instead that Git
+  Bash maps `/tmp` to the owner's temporary folder, outside the roots, and to use `$TMPDIR`). The file arm uses the
+  same texts. A path that cannot be read, and the code arm's refusals, keep the rule's first text, `[toolframe
+  bridge] the adapter's own folders are not writable by the model`. Under the plugin roots and the
   installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
   of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
@@ -326,7 +333,23 @@ method's script block (`(1,2).ForEach({ ... })`), in a calculated property, in a
 `[scriptblock]::Create` or `InvokeScript`. One rule covers them all; the reader keeps no list of the forms that run
 their text. A comment, a word among the arguments of a judged program (judged by that program's own rule) and a word
 that ends a path are not read this way. So `if exist x git status`, `for /f %i in ('git rev-parse HEAD') do ...` and
-a text search for the word `git` pass, and the same forms around a refused command are refused.
+a text search for the word `git` pass, and the same forms around a refused command are refused. Under the `unknown`
+dialect of a test session, a text the bash reading reads whole is not read this way in its PowerShell and cmd
+readings, unless inside a `cmd` or a PowerShell the call itself starts, so `grep -rn "git push --force" .` passes
+there; a session the launcher started refuses the `unknown` dialect outright, as before.
+
+The git subcommands that run a command taken from their own arguments are one table in the reader (`../guard/`):
+`submodule foreach` (with `--recursive`), `rebase -x` and `--exec` (and `--ex`, `--exe`, the abbreviations git takes;
+`--e` is ambiguous to git), `bisect run`, `difftool -x` and `--extcmd` (whole only: difftool passes unknown options to
+`diff`, so git takes no abbreviation there), `filter-branch`'s filters and `--setup`, and `grep -O` and
+`--open-files-in-pager=` (and `--op`, the shortest abbreviation git takes). That command is read and judged as a call
+of its own, in the dialect the git call was read in: one word as a command line, several as the program and its
+arguments. So `git rebase -x "git push --force origin main" HEAD~1` is refused, and `git rebase -x "uv run pytest
+-q" HEAD~3`, `git bisect run uv run pytest -q` and `git submodule foreach git status` pass. A publish inside `git
+submodule foreach` is always refused, telling the model to publish in each repository on its own, since it runs in
+repositories the guard does not read. `rebase -x`, `bisect run`, `submodule foreach` and `filter-branch` repeat their
+command, so it counts as a loop's body for the separate-call rule. A word of these subcommands that may name such a
+command and cannot be read refuses the call.
 
 The shell reader reads each command in the dialect the copied shell rule names: Git Bash in a session the launcher
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
@@ -393,6 +416,19 @@ names a refused command is refused as that command (`cmd /c "echo git push --for
 commit message written in PowerShell that holds one); a judged program reached by a path, or spelled with cmd's `^` or
 PowerShell's backtick, where no program position stands is not read; and in bash an alias defined on an earlier line
 under `shopt -s expand_aliases` is not resolved, so the calls made through it are not judged as the program it names.
+Three more, each a rare spelling the rule does not reach:
+
+- A PowerShell method's script block (`.ForEach({ })`, `.Where({ })`), a calculated property's block and code built
+  from a string are read only for the names of judged programs, not as blocks: an act the rules judge by its path or
+  by a variable passes there, as in `(1).ForEach({ Remove-Item -Recurse -Force <a plugin root> })`, and so does a
+  program held in a variable, as in `$g = "git"; (1).ForEach({ & $g push --force origin main })`.
+- A judged program written in quotes, or with another extension than `.exe`, where no program position stands is not
+  read: `cmd /c "if 1==1 \"git\" push --force origin main"` and `(1).ForEach({ git.cmd push --force origin main })`
+  pass.
+- A forwarding definition that does not name its arguments the way the refusal reads is not refused: a function with
+  a parameter list after its name (`function g($a,$b) { git $a $b }; g push origin main`), an alias whose value is
+  computed (`Set-Alias g (Get-Command git)`), and an alias made through the alias drive (`New-Item -Path alias:g
+  -Value git`).
 
 A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
 such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the
