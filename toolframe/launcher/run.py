@@ -1,11 +1,16 @@
 """`run`: every start check in order, the render, the canary, the relay, then opencode under the 2 s watch.
 
-Order: the policy and its recorded hash; Git Bash and opencode's system configuration folder; the home folder, the
-working folder, the project configuration names; in `real`, the layout of roots, forbidden roots, protected paths
+Order: the policy and its recorded hash (a changed policy shown as a diff and recorded only after a confirmation typed
+at a terminal); Git Bash and opencode's system configuration folder; the home folder, the working folder; the
+policy's ripgrep (its SHA-256 the recorded one, outside every root and the home); the project configuration names; in
+`real`, the layout of roots, forbidden roots, protected paths
 and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
 folder), then the removal of every `__pycache__` folder there; the MCP servers the policy's `mcp_servers` names,
-each declared by a plugin root; the render; the repository checks under the rendered
-git configuration; the relay; the environment's secret names, then the launch token; the canary; opencode.
+each declared by a plugin root; the home's folders, and a ripgrep left in the home's own cache removed; the render;
+each Python plugin's environment synced (checked with uv found on PATH outside every root, under the session's uv
+variables); the repository checks under the rendered git configuration,
+with git found the same way; no file named like a program the session starts by name (`programs.BARE_NAMES`) in the
+working folder or a folder above it up to its work tree's top; the relay; the environment's secret names, then the launch token; the canary; opencode.
 
 `plan` does everything up to the canary and returns what the start needs, so tests can read the environment and
 the configuration a session would get without starting opencode.
@@ -13,6 +18,7 @@ the configuration a session would get without starting opencode.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import stat
@@ -20,10 +26,22 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from toolframe.launcher import canary, gitcheck, policy as policy_mod, render, token, tree
+from toolframe.launcher import (
+    canary,
+    gitcheck,
+    homewrite,
+    programs,
+    pyenv,
+    render,
+    token,
+    tree,
+)
+from toolframe.launcher import confirm as confirm_mod
+from toolframe.launcher import policy as policy_mod
 from toolframe.launcher.policy import INSTALLATION, Policy, Refused
 from toolframe.launcher.relay import Relay, read_key
 from toolframe.launcher.watch import Watch, project_candidates
@@ -48,6 +66,8 @@ class Plan:
     repositories: list[dict] = field(default_factory=list)
     # (plugin, server) for every MCP server a plugin root declares and the policy's mcp_servers does not name.
     mcp_left_out: list[tuple[str, str]] = field(default_factory=list)
+    # The working folder and the folders above it up to its work tree's top, where opencode starts programs.
+    session_folders: list[Path] = field(default_factory=list)
 
 
 def _secrets(policy: Policy, facts: render.Facts) -> list[Path]:
@@ -150,7 +170,7 @@ def check_real_layout(pol: Policy, facts: render.Facts) -> None:
                               'a loopback host')
 
 
-def check_plugin_roots(pol: Policy) -> list[Path]:
+def check_plugin_roots(pol: Policy, environ: dict | None = None) -> list[Path]:
     parents = {tree.norm(Path(r).parent) for r in pol.plugin_roots}
     if len(parents) != 1:
         raise Refused('the plugin roots do not lie under one parent folder')
@@ -165,6 +185,51 @@ def check_plugin_roots(pol: Policy) -> list[Path]:
     for folder in [*pol.plugin_roots, BRIDGE]:
         removed += tree.remove_pycache(folder)
     return removed
+
+
+def ripgrep_refusal(ripgrep: Path, digest: str, roots: tuple[Path, ...], home_dir: Path) -> str | None:
+    """Why a start refuses the ripgrep copy `ripgrep` (its SHA-256 not `digest`, inside one of `roots`, inside the
+    home), or None. The start and `status` both ask this."""
+    problem = policy_mod.ripgrep_problem(ripgrep, digest)
+    if problem:
+        return problem
+    for root in roots:
+        if tree.within(ripgrep, root):
+            return f'the ripgrep copy {ripgrep} lies inside the root {root}, where a session can write it'
+    if tree.within(ripgrep, home_dir):
+        return f'the ripgrep copy {ripgrep} lies inside the home {home_dir}, which a session can change'
+    return None
+
+
+def check_ripgrep(pol: Policy, home_dir: Path) -> None:
+    """The policy's ripgrep: the copy whose SHA-256 the policy records, outside every root and outside the home."""
+    if pol.ripgrep is None:
+        return
+    refusal = ripgrep_refusal(pol.ripgrep, pol.ripgrep_sha256, pol.start_roots, home_dir)
+    if refusal:
+        raise Refused(refusal)
+
+
+# opencode looks for `rg` here when PATH holds none; a session can write the home's cache.
+SESSION_RIPGREP = Path('xdg') / 'cache' / 'opencode' / 'bin'
+
+
+def clear_session_ripgrep(home: render.Home) -> list[Path]:
+    """Remove a ripgrep left in the session's own cache, so a session never runs one the launcher did not check. A
+    link, junction or other reparse point on the way to it refuses the start (`homewrite`)."""
+    folder = home.dir / SESSION_RIPGREP
+    removed = []
+    for name in ('rg', *(f'rg{ext}' for ext in programs.RUNNABLE)):
+        path = folder / name
+        if homewrite.unlink(home.dir, path):
+            removed.append(path)
+    return removed
+
+
+def check_python_plugins(pol: Policy, environ: dict, session: dict) -> None:
+    """Each Python plugin's environment synced, checked with the launcher's PATH and the session's uv variables."""
+    for root in pol.plugin_roots:
+        pyenv.check_synced(Path(root), pyenv.check_environment(environ, session), roots=pol.start_roots)
 
 
 def check_mcp_servers(pol: Policy) -> list[tuple[str, str]]:
@@ -191,16 +256,31 @@ def new_run_id() -> str:
     return f'{time.strftime("%Y%m%dT%H%M%S")}-{uuid.uuid4().hex[:6]}'
 
 
+def check_policy_record(pol: Policy, confirm: Callable[[str], None] | None = None) -> None:
+    """The policy's hash against its record. A changed policy is shown as a diff of what changed and recorded only
+    after the person confirms it at a terminal (`confirm` refuses otherwise); the bytes recorded are the ones read."""
+    if not policy_mod.changed(pol):
+        policy_mod.check_recorded(pol)
+        return
+    diff = policy_mod.change(pol.path, pol.data)
+    if confirm is None:
+        confirm_mod.at_terminal(diff, record=str(policy_mod.hash_record(pol.path)))
+    else:
+        confirm(diff)
+    policy_mod.record_bytes(pol.path, pol.data)
+
+
 def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], environ: dict,
-         *, git_bash: Path = GIT_BASH, start_relay: bool = True) -> Plan:
+         *, git_bash: Path = GIT_BASH, start_relay: bool = True, confirm: Callable[[str], None] | None = None) -> Plan:
     pol = policy_mod.load(policy_file, environ)
-    policy_mod.check_recorded(pol)
+    check_policy_record(pol, confirm)
     check_bash(git_bash)
     facts = render.owner_facts(environ, git_bash)
     check_system_folder(facts)
     home_dir = Path(os.path.abspath(home_dir))
     workdir = Path(os.path.realpath(workdir))
     check_folders(pol, home_dir, workdir, facts)
+    check_ripgrep(pol, home_dir)
     if not pol.real:
         check_test_environment(pol, environ)
     check_project_layer(workdir)
@@ -209,9 +289,12 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         for folder in render.model_forbidden(render.Home(home_dir, 'x'), facts):
             if tree.within(workdir, folder):
                 raise Refused(f'the working folder {workdir} is under the forbidden root {folder}')
-    removed = check_plugin_roots(pol)
+    removed = check_plugin_roots(pol, environ)
     mcp_left_out = check_mcp_servers(pol)
     home = render.Home(home_dir, new_run_id()).create()
+    clear_session_ripgrep(home)
+    # The adapter writes its options file at its setup; an earlier one is removed, so that write is always new.
+    homewrite.unlink(home.dir, home.options)
     git_global = render.write_git(pol, home, facts)
     relay = None
     if pol.relay.upstream is not None:
@@ -230,26 +313,39 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
                                              git_global=git_global)
         except render.RegistriesError as exc:
             raise Refused(f'the registries folder cannot be made fresh: {exc}') from exc
+        check_python_plugins(pol, environ, env)
         repositories = gitcheck.check(pol, workdir, env)
         render.check_secret_names(env, exempt)
         value = token.new()
-        token.write(home.data, value)
+        token.write(home.data, value, home=home.dir)
         env[token.ENV] = value
         options = render.plugin_options(pol, home, facts, token.digest(value))
         top = gitcheck.work_tree_top(workdir, env)
+        where = programs.session_folders(workdir, top)
+        programs.check_planted(where)
         folders = [Path(workdir)] + ([top] if top is not None and not tree.within(top, workdir) else [])
         config = render.opencode_config(pol, home, facts, url, options, folders)
-        render.write_config(home.config, config)
+        render.write_config(home.config, config, home=home.dir)
         render.write_service_settings(home)
         # Rendered fresh at every start, so the watch's baseline is the rendered state.
-        render.write_fresh(home.rules, '')
+        render.write_fresh(home.rules, '', home=home.dir)
     except BaseException:
         if relay is not None:
             relay.stop()
         raise
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
-                mcp_left_out=mcp_left_out)
+                mcp_left_out=mcp_left_out, session_folders=where)
+
+
+def notices(found: Plan) -> list[str]:
+    """The lines a start prints before the canary: each MCP server left out, and opencode's search without ripgrep."""
+    lines = [f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does not '
+             'name it' for plugin, server in found.mcp_left_out]
+    search = programs.ripgrep_notice(found.policy.ripgrep, found.env)
+    if search:
+        lines.append(search)
+    return lines
 
 
 def canary_config(found: Plan) -> dict:
@@ -257,7 +353,7 @@ def canary_config(found: Plan) -> dict:
     config = json.loads(json.dumps(found.config))
     options = config['plugins'][0]['options']
     data = found.home.canary / 'data'
-    token.write(data, found.env[token.ENV])
+    token.write(data, found.env[token.ENV], home=found.home.dir)
     options['data_folder'] = render.posix(data)
     # The canary rule lives in the runner; the guarded routing sends the canary's calls there even when no listed
     # entry watches `shell` (a test start whose plugins have no rows on the list).
@@ -269,7 +365,8 @@ def canary_config(found: Plan) -> dict:
 
 def watched(found: Plan) -> Watch:
     folders = [found.home.config_dir, BRIDGE, *found.policy.plugin_roots, found.facts.program_data / 'opencode']
-    return Watch(folders, project_candidates(found.workdir))
+    return Watch(folders, [*project_candidates(found.workdir),
+                           *programs.planted_candidates(found.session_folders or [found.workdir])])
 
 
 def evidence(found: Plan, **fields) -> None:
@@ -279,22 +376,25 @@ def evidence(found: Plan, **fields) -> None:
     except (OSError, ValueError):
         current = {}
     current.update(fields)
-    path.write_text(json.dumps(current, indent=2, default=str) + '\n', encoding='utf-8')
+    homewrite.write(found.home.dir, path, json.dumps(current, indent=2, default=str) + '\n')
 
 
 def start(found: Plan) -> int:
     evidence(found, run_id=found.home.run_id, profile=found.policy.profile, workdir=str(found.workdir),
              env_names=sorted(found.env), removed_pycache=[str(p) for p in found.removed],
              repositories=found.repositories, argv=found.argv,
-             mcp_left_out=[{'plugin': plugin, 'server': server} for plugin, server in found.mcp_left_out])
-    for plugin, server in found.mcp_left_out:
-        print(f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does '
-              'not name it', file=sys.stderr, flush=True)
+             mcp_left_out=[{'plugin': plugin, 'server': server} for plugin, server in found.mcp_left_out],
+             ripgrep=str(found.policy.ripgrep) if found.policy.ripgrep else None)
+    for line in notices(found):
+        print(line, file=sys.stderr, flush=True)
     # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
     # runs stops the start as one made during the session does.
     watch = watched(found).start()
+    # The canary writes its folders, configuration, stub log and output under its own folder of the home.
+    homewrite.check_tree(found.home.dir, found.home.canary)
     result = canary.run(binary=found.policy.opencode_bin, config=canary_config(found), folder=found.home.canary,
-                        env=found.env, model=found.policy.relay.model, write_config=render.write_config,
+                        env=found.env, model=found.policy.relay.model,
+                        write_config=functools.partial(render.write_config, home=found.home.dir),
                         abort=watch.changed)
     evidence(found, canary=result)
     if watch.changed.is_set():

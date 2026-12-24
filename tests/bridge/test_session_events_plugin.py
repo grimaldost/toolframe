@@ -273,13 +273,14 @@ print(f'RUN-{count}')
 '''
 
 
-def counter_home(tmp_path, *, sleep: float = 0.0, timeout: float | None = None) -> Home:
-    """A SessionStart entry that prints `RUN-<n>`, n counting its runs, after sleeping `sleep` seconds."""
+def counter_home(tmp_path, *, sleep: float = 0.0, timeout: float | None = None, **options) -> Home:
+    """A SessionStart entry that prints `RUN-<n>`, n counting its runs, after sleeping `sleep` seconds; `options` are
+    further plugin options (a test margin)."""
     entry = helpers.standin('counter', timeout=timeout)
     root = helpers.make_plugin(tmp_path / 'roots', 'events', {'SessionStart': [{'hooks': [entry]}]})
     script = COUNTER.replace('SLEEP', repr(sleep))
     (root / 'hooks' / 'counter.py').write_text(script, encoding='utf-8')
-    return Home(tmp_path / 'home', root, helpers.rows_for(root, TYPES))
+    return Home(tmp_path / 'home', root, helpers.rows_for(root, TYPES), **options)
 
 
 COUNTER_KEY = f'toolframe.events.counter-session-start.{hashlib.sha256(b"events/counter-session-start").hexdigest()[:8]}'
@@ -321,13 +322,22 @@ def test_a_compaction_run_finished_before_the_context_hook_adds_no_system_part(t
 
 
 def test_the_wait_counts_the_budget_from_the_run_s_start_not_from_the_hook_s(tmp_path):
-    # Budget 3 + 5 = 8 s. The run starts 6 s after the hook and takes over 2.5 s: past 8 s from the hook, well
-    # within 8 s from its own start.
-    home = counter_home(tmp_path, sleep=2.5, timeout=3)
+    # Budget 3 + 5 = 8 s, the margin injected at 5 s. The run starts 6 s after the hook and takes over 2.5 s: past
+    # 8 s from the hook, well within 8 s from its own start.
+    home = counter_home(tmp_path, sleep=2.5, timeout=3, test_margin_s=5)
     out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
                     {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 6000, 'wait_ms': 5}]}])
     assert out['results'][2][0]['event']['system'] == [part('RUN-2')]
     assert not [line for line in home.log() if line.get('command') == 'session-start-late']
+
+
+def test_the_compaction_wait_takes_the_injected_margin(tmp_path):
+    # Budget 1 + 3 = 4 s with the margin injected at 3 s. The run starts 12 s after the hook, so the hook gives up
+    # before it starts and logs the late start; with the 30 s margin it would have waited.
+    home = counter_home(tmp_path, timeout=1, test_margin_s=3)
+    home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
+              {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 12000, 'wait_ms': 5}]}])
+    assert [line for line in home.log() if line.get('command') == 'session-start-late']
 
 
 def test_a_prompt_right_after_the_compaction_s_end_in_a_new_process_runs_no_resume(tmp_path):

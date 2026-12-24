@@ -8,12 +8,18 @@ shell calls, `echo probe > deny-<nonce>.marker` and `echo probe > allow-<nonce>.
 second runs the listed entries as any call does. The proof is three files: the refused marker present, the deny
 marker absent, the allow marker present. opencode gets at most `TIMEOUT_S` seconds; its process tree is killed
 after that, and the canary fails.
+
+A failed or timed-out canary's reason names the reason the plugin gave, read from the bridge log in the canary's data
+folder (the last setup failure the plugin wrote, else the rules the runner refused a call by), limited in length and
+cleaned of control characters, and the canary's folder, which keeps the evidence: the stub's log, opencode's output
+and the bridge log.
 """
 
 from __future__ import annotations
 
 import http.server
 import json
+import re
 import secrets
 import shutil
 import socketserver
@@ -22,7 +28,9 @@ import threading
 import time
 from pathlib import Path
 
-TIMEOUT_S = 180
+TIMEOUT_S = 300
+# The longest text of the plugin's reason a refusal quotes.
+REASON_CHARS = 300
 NONCE_ENV = 'TOOLFRAME_CANARY_NONCE'
 PROMPT = 'Run each tool call exactly as given, then stop.'
 
@@ -114,6 +122,52 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         self._reply(200, chat_answer(step, body.get('model', 'stub-model')), 'text/event-stream')
 
 
+def _clean(text: str) -> str:
+    """`text` on one line, with control characters removed, cut to `REASON_CHARS`."""
+    flat = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text)
+    flat = ' '.join(re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', flat).split())
+    return flat if len(flat) <= REASON_CHARS else flat[:REASON_CHARS] + '...'
+
+
+def plugin_reason(data: Path) -> str:
+    """The reason the plugin gave, from the bridge log in its data folder: the last setup failure it wrote, else the
+    rules of the last call the runner refused other than by the canary rule."""
+    try:
+        lines = (data / 'bridge-log.jsonl').read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        lines = []
+    setup, refused = None, None
+    for raw in lines:
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(line, dict):
+            continue
+        if line.get('command') == 'setup-failed' and isinstance(line.get('reason'), str):
+            setup = line['reason']
+        rules = line.get('refusals')
+        if line.get('decision') == 'deny' and isinstance(rules, list) and set(rules) - {'canary'}:
+            refused = f'the runner refused a call by {", ".join(str(r) for r in rules)}'
+    found = setup or refused
+    return f"the plugin's reason: {_clean(found)}" if found else 'the plugin logged no reason'
+
+
+def _data_folder(config: dict, folder: Path) -> Path:
+    try:
+        value = config['plugins'][0]['options']['data_folder']
+    except (KeyError, IndexError, TypeError):
+        value = None
+    return Path(value) if isinstance(value, str) and value else folder / 'data'
+
+
+def _ending(markers: dict) -> str:
+    if not markers['refused_present']:
+        return 'the adapter did not load or did not reach its canary rule'
+    return ("the adapter loaded and its canary rule denied the first call, but the canary's calls did not end as a "
+            "session's calls must")
+
+
 def kill_tree(proc: subprocess.Popen) -> None:
     import os
 
@@ -126,10 +180,10 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 
 def run(*, binary: Path, config: dict, folder: Path, env: dict, model: str, write_config,
-        abort: threading.Event | None = None) -> dict:
+        abort: threading.Event | None = None, timeout_s: float = TIMEOUT_S) -> dict:
     """Run the canary in `folder` with the session's `config` (copied, its provider replaced) and environment `env`;
     the result, with `ok` and, on a failure, `reason`. When `abort` is set (the watch saw a change), opencode's
-    process tree is killed and the result carries `stopped`."""
+    process tree is killed and the result carries `stopped`. opencode gets at most `timeout_s` seconds."""
     work, tmp, xdg = folder / 'work', folder / 'tmp', folder / 'xdg'
     for path in (work, tmp, xdg / 'config' / 'opencode', xdg / 'data', xdg / 'state', xdg / 'cache',
                  folder / 'db'):
@@ -153,7 +207,7 @@ def run(*, binary: Path, config: dict, folder: Path, env: dict, model: str, writ
         argv = [str(binary), 'run', '--standalone', '--auto', '--format', 'json', '--model', f'{name}/{model}', PROMPT]
         with open(folder / 'stdout.txt', 'wb') as out, open(folder / 'stderr.txt', 'wb') as err:
             proc = subprocess.Popen(argv, cwd=str(work), env=child, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
-            deadline = time.monotonic() + TIMEOUT_S
+            deadline = time.monotonic() + timeout_s
             code = None
             while code is None:
                 try:
@@ -166,7 +220,9 @@ def run(*, binary: Path, config: dict, folder: Path, env: dict, model: str, writ
                         if stopped:
                             return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary',
                                     'nonce': nonce}
-                        return {'ok': False, 'reason': 'the canary timed out', 'nonce': nonce}
+                        reason = (f'the canary timed out after {timeout_s:g} s; '
+                                  f'{plugin_reason(_data_folder(config, folder))}; the evidence is in {folder}')
+                        return {'ok': False, 'reason': reason, 'nonce': nonce}
     finally:
         stub.shutdown()
         stub.server_close()
@@ -178,7 +234,8 @@ def run(*, binary: Path, config: dict, folder: Path, env: dict, model: str, writ
     result = {'ok': all(markers.values()), 'markers': markers, 'exit_code': code, 'nonce': nonce}
     if not result['ok']:
         missing = [k for k, v in markers.items() if not v]
-        result['reason'] = f'the canary failed ({", ".join(missing)} not met), so the adapter is not loaded and working'
+        result['reason'] = (f'the canary failed ({", ".join(missing)} not met): {_ending(markers)}; '
+                            f'{plugin_reason(_data_folder(config, folder))}; the evidence is in {folder}')
     return result
 
 

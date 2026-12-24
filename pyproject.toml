@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "toolframe"
 version = "0.1.0"
@@ -5,6 +9,17 @@ description = "Experimental: probes of coding-agent harness hooks, and a uv deny
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
+
+[project.scripts]
+toolframe = "toolframe.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["toolframe"]
+
+# A path configuration file at the top of site-packages: Python reads it at start, before the console command imports
+# the package, so the installed command writes no bytecode (the import of `toolframe.cli` would write it first).
+[tool.hatch.build.targets.wheel.force-include]
+"toolframe/launcher/no-bytecode.pth" = "toolframe-no-bytecode.pth"
 
 [dependency-groups]
 test = ["pytest>=8"]

@@ -33,6 +33,18 @@ def real(path: Path | str) -> Path:
     return Path(os.path.realpath(str(path)))
 
 
+def is_reparse(path: Path | str) -> bool:
+    """Whether `path` is a symbolic link, a junction or any other reparse point, by its file attributes read without
+    following it. False when nothing is there; true when it cannot be read."""
+    try:
+        found = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(found.st_mode) or bool(getattr(found, 'st_file_attributes', 0) & REPARSE)
+
+
 def _is_reparse(entry: os.DirEntry) -> bool:
     try:
         if entry.is_symlink() or entry.is_junction():

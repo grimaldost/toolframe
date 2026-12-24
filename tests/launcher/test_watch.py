@@ -204,3 +204,48 @@ def test_an_error_in_the_watch_loop_is_recorded_as_the_change_and_stops_the_sess
         assert 'PermissionError' in watch.change and 'scratch failure' in watch.change
     finally:
         watch.stop()
+
+
+def flaky_digest(monkeypatch, target: Path, unreadable_reads: int) -> list[int]:
+    """Make the watch read `target` as unreadable `unreadable_reads` times from now on, then as it is; returns the
+    count of reads of `target`, as a one-item list."""
+    real = watch_module._digest
+    reads = [0]
+
+    def digest(path):
+        if Path(path) == target:
+            reads[0] += 1
+            if reads[0] <= unreadable_reads:
+                return 'unreadable'
+        return real(path)
+
+    monkeypatch.setattr(watch_module, '_digest', digest)
+    return reads
+
+
+def test_a_file_unreadable_during_one_read_is_read_again_and_is_no_change(tmp_path, monkeypatch):
+    # A scanner or a backup can hold a watched file for a moment: one unreadable read does not end the session.
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    target = tmp_path / 'plugins' / 'demo' / 'hooks' / 'gate.py'
+    reads = flaky_digest(monkeypatch, target, unreadable_reads=1)
+    assert watch.check() is None
+    assert reads[0] == 2, f'the file was read {reads[0]} times'
+
+
+def test_a_file_still_unreadable_when_read_again_is_a_change(tmp_path, monkeypatch):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    target = tmp_path / 'plugins' / 'demo' / 'hooks' / 'gate.py'
+    flaky_digest(monkeypatch, target, unreadable_reads=2)
+    found = watch.check()
+    assert found is not None and found.endswith('gate.py changed'), found
+
+
+def test_a_changed_file_is_still_a_change_when_another_file_reads_unreadable_once(tmp_path, monkeypatch):
+    folders, names = layout(tmp_path)
+    watch = Watch(folders, names)
+    flaky_digest(monkeypatch, tmp_path / 'plugins' / 'demo' / 'hooks' / 'gate.py', unreadable_reads=1)
+    (folders[0] / 'opencode.json').write_text('{"changed": true}', encoding='utf-8')
+    found = watch.check()
+    assert found is not None and found.endswith('opencode.json changed'), found

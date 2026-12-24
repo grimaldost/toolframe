@@ -23,7 +23,7 @@
 //   awaits it (`awaitCompaction`). On opencode 2.2.5 the bus delivers `ended` after the next request's `context`
 //   hook has fired, and `session.compaction.started` before it (measured), so the wait opens at `started` and settles
 //   when the run ends or at `session.compaction.failed`; each compaction opens its own wait. The hook waits for the
-//   run to start within the largest SessionStart timeout plus 5 s, then for the run within that budget plus 2 s from
+//   run to start within the largest SessionStart timeout plus 30 s, then for the run within that budget plus 2 s from
 //   the run's own start. An instruction entry put while a `context` hook runs reaches the request after that hook's
 //   own (measured), so a hook that found the run still open also adds each of its contexts to its own request's
 //   system parts, written as opencode renders an instruction entry (`<context key="...">`); the requests after it
@@ -67,13 +67,13 @@ export const planned = (bridge, eventName) => Array.isArray(bridge.state.plan?.e
   && bridge.state.plan.entries.some((entry) => entry.event === eventName);
 
 // The plugin's wait for a runner call of `eventName`: the largest timeout of the plan's entries of that event, plus
-// 5 s (5 s with none).
+// the plugin's margin (30 s, or the test option `test_margin_s`; the margin alone with no entry).
 export const budgetMs = (bridge, eventName) => {
   let largest = 0;
   for (const entry of bridge.state.plan?.entries ?? []) {
     if (entry.event === eventName) largest = Math.max(largest, entry.timeout_s);
   }
-  return Math.round((largest + MARGIN_S) * 1000);
+  return Math.round((largest + (bridge.marginS ?? MARGIN_S)) * 1000);
 };
 
 const sessionState = (bridge) => {
@@ -222,7 +222,7 @@ const timer = (ms) => {
 };
 
 // At a session's `context` hook: wait for the session's compaction run. Before the run starts, the wait is bounded by
-// the largest SessionStart timeout plus 5 s from the hook's start; once it starts, by the same budget plus 2 s from
+// the largest SessionStart timeout plus 30 s from the hook's start; once it starts, by the same budget plus 2 s from
 // the run's own start, so an entry near its timeout is not cut short. When the run was still open as the hook arrived,
 // its contexts are added to the hook's system parts: a run that ended before the hook already reached this request as
 // the checkpoint's update message.

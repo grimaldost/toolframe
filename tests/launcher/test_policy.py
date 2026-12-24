@@ -28,7 +28,7 @@ def make_test_policy(tmp_path: Path, **fields) -> Path:
 def real_policy(tmp_path: Path, relay: dict | None = None, **fields) -> Path:
     base = {'profile': 'real', 'roots': [str(tmp_path / 'daily')], 'forbidden_roots': [str(tmp_path / 'docs')],
             'boundary': 'same-user', 'credential': 'none', 'opencode_bin': 'C:/Users/me/bin/opencode.exe',
-            'plugin_roots': roots(tmp_path)}
+            'plugin_roots': roots(tmp_path), 'python': 'C:/Users/me/python/python.exe'}
     return write_policy(tmp_path / 'policy.toml', {**base, **fields}, relay)
 
 
@@ -292,3 +292,12 @@ def test_plain_server_and_tool_names_that_do_not_overlap_load(tmp_path):
     table = {'a': ['b_c'], 'ab': ['x'], 'a-b': ['y'], 'convoy_2': ['gate-1', 'status_x'], 'b_a': ['*']}
     found = policy.load(make_test_policy(tmp_path, mcp_servers=table), ENV).mcp_servers
     assert found == {k: tuple(v) for k, v in table.items()}
+
+
+def test_a_real_policy_without_python_is_refused(tmp_path):
+    with pytest.raises(Refused, match='python'):
+        policy.load(real_policy(tmp_path, python=None), ENV)
+
+
+def test_a_test_policy_without_python_takes_the_variable(tmp_path):
+    assert policy.load(make_test_policy(tmp_path), ENV).python == Path('C:/Users/me/python.exe')

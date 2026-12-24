@@ -574,7 +574,7 @@ def test_a_stand_in_child_of_the_launcher_s_test_profile_gets_the_allow_list_and
     if not os.environ.get('TOOLFRAME_PYTHON'):
         pytest.skip('TOOLFRAME_PYTHON is unset')
     from tests.launcher.helpers import plugin_root, write_policy
-    from toolframe.launcher import render, run, token
+    from toolframe.launcher import programs, render, run, token
 
     if not run.GIT_BASH.is_file():
         pytest.skip('Git Bash is not installed where the launcher fixes it')
@@ -588,7 +588,7 @@ def test_a_stand_in_child_of_the_launcher_s_test_profile_gets_the_allow_list_and
     stand_in = homes.TestHome(tmp_path / 'home' / 'test-home')
     allow = set(homes.harness_env(stand_in, harness='opencode', stub_url='http://127.0.0.1:9', path='x'))
     launcher = {token.ENV, 'SHELL', 'TMPDIR', 'PYTHONDONTWRITEBYTECODE', *render.LAYERS_OFF, *render.WATCHER_OFF,
-                *render.OPENCODE_SWITCHES}
+                *render.OPENCODE_SWITCHES, programs.VARIABLE.upper()}
     assert set(received) - {'SYSTEMROOT'} == (allow | launcher) - {'OPENCODE_CONFIG_DIR'} - {'SYSTEMROOT'}
     assert {k for k in received if k.upper().startswith('CLAUDE_')} <= CLAUDE_NAMES
     assert homes.environment_problems(received) == []

@@ -676,21 +676,25 @@ def test_a_deny_with_no_reason_still_throws_with_the_bridge_tag(fake):
 
 
 def test_a_runner_past_the_plugin_s_timeout_is_killed_with_its_tree_and_the_call_throws(fake):
-    # The plan's PreToolUse entry for shell has timeout_s 1, so the plugin's timeout is 6000 ms, which its refusal
-    # names. The runner and its child each sleep 10 s and only then leave their trace (the runner's `woke` note, the
-    # child's marker); once both have ended, neither trace exists.
+    # The plan's PreToolUse entry for shell has timeout_s 1 and the test margin is 4 s, so the plugin's timeout is
+    # 5000 ms, which its refusal names. The plan answers at once (the margin bounds it too). The runner and its child
+    # each sleep 20 s and only then leave their trace (the runner's `woke` note, the child's marker); once both have
+    # ended, neither trace exists.
     marker = fake.folder / 'child-woke.txt'
-    fake.control(pre={'sleep': 10, 'child_marker': str(marker), 'child_sleep': 10, 'answer': NONE_ANSWER})
+    entries = [{'entry': 'demo/gate_pre-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 1}]
+    fake.options['test_margin_s'] = 4
+    fake.control(plan={'answer': plan_answer(entries)},
+                 pre={'sleep': 20, 'child_marker': str(marker), 'child_sleep': 20, 'answer': NONE_ANSWER})
     (result,) = fake.run([before(shell_call())])['results']
     assert result['thrown'] is True and result['message'].startswith(TAG)
-    assert "the runner's pre did not answer within 6000 ms (the plugin's timeout)" in result['message'], \
+    assert "the runner's pre did not answer within 5000 ms (the plugin's timeout)" in result['message'], \
         result['message']
     (runner,) = fake.starts('pre')
     (child,) = [line for line in fake.notes() if line['event'] == 'child']
     for what, pid in (('the runner', runner['pid']), ("the runner's child", child['child_pid'])):
         assert process_gone(pid), f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the call threw'
     assert not marker.exists(), "the runner's child was not killed"
-    woke = [line for line in fake.notes() if line['event'] == 'woke']
+    woke = [line for line in fake.notes() if line['event'] == 'woke' and line['command'] == 'pre']
     assert woke == [], 'the runner was not killed'
 
 
@@ -698,10 +702,42 @@ def test_the_plugin_s_timeout_is_the_largest_entry_timeout_of_the_call_plus_5_s(
     entries = [{'entry': 'demo/a-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 0.5},
                {'entry': 'demo/b-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 2},
                {'entry': 'demo/c-post', 'event': 'PostToolUse', 'types': ['shell'], 'timeout_s': 30}]
-    fake.control(plan={'answer': plan_answer(entries)}, pre={'sleep': 6, 'answer': NONE_ANSWER})
+    # The margin is injected at 5 s, the test option a test home uses where a test needs a short deadline. The
+    # runner never answers in time (it sleeps 60 s), so the plugin stops it, and its refusal names the timeout it
+    # computed: the largest PreToolUse timeout for shell (2 s) plus the margin, not 0.5 + 5, 5 or 30 + 5. The
+    # verdict is the refusal's text, not how much time the runner had left.
+    fake.options['test_margin_s'] = 5
+    fake.control(plan={'answer': plan_answer(entries)}, pre={'sleep': 60, 'answer': NONE_ANSWER})
     (result,) = fake.run([before(shell_call())])['results']
-    # 6 s is past 5 s and past 0.5 + 5 s, and within 2 + 5 s.
-    assert result['thrown'] is False, result['message']
+    assert result['thrown'] is True, result
+    assert "the runner's pre did not answer within 7000 ms (the plugin's timeout)" in result['message'], \
+        result['message']
+    assert [n for n in fake.notes() if n['event'] == 'woke' and n['command'] == 'pre'] == [], 'the runner was not stopped'
+
+
+MARGIN_PROBE = r'''
+import { pathToFileURL } from "node:url";
+const module = await import(pathToFileURL(process.argv[2]).href);
+console.log(JSON.stringify({
+  margin: module.MARGIN_S,
+  none: module.marginOf({}),
+  absent: module.marginOf(undefined),
+  injected: module.marginOf({ test_margin_s: 2 }),
+  zero: module.marginOf({ test_margin_s: 0 }),
+  negative: module.marginOf({ test_margin_s: -1 }),
+  text: module.marginOf({ test_margin_s: "2" }),
+}));
+'''
+
+
+def test_the_plugin_s_margin_is_30_s_unless_a_test_home_injects_a_positive_one(tmp_path):
+    probe = tmp_path / 'margin.mjs'
+    probe.write_text(MARGIN_PROBE, encoding='utf-8')
+    done = subprocess.run([node(), str(probe), str(BRIDGE / 'opencode' / 'lib' / 'runner_call.js')],
+                          capture_output=True, text=True, encoding='utf-8', timeout=120, check=False)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {'margin': 30, 'none': 30, 'absent': 30, 'injected': 2, 'zero': 30,
+                                       'negative': 30, 'text': 30}
 
 
 def test_a_call_whose_event_names_no_tool_throws(fake):
@@ -814,14 +850,50 @@ def test_a_type_table_the_plugin_cannot_read_makes_every_call_throw(fake, table)
     {'stdout': 'not json'},
     {'answer': {'ok': True}},
     {'sleep': 8, 'answer': {'ok': True}},
-], ids=['ok-false', 'exit-1', 'not-json', 'missing-keys', 'past-5-s'])
+], ids=['ok-false', 'exit-1', 'not-json', 'missing-keys', 'past-the-margin'])
 def test_a_failed_plan_makes_every_call_throw(fake, mode):
+    if mode.get('sleep'):
+        # A plan past the margin, injected at 2 s so the test does not wait out the plugin's 30 s.
+        fake.options['test_margin_s'] = 2
     fake.control(plan=mode)
     event_u = {'tool': 'my_plugin_tool', 'sessionID': 'ses_root', 'id': 'c3'}
     out = fake.run([before(shell_call()), before({'tool': 'read', 'sessionID': 'ses_root', 'id': 'c2'}),
                     before(event_u), a_root_prompt()])
     assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 4)
     assert fake.starts('pre') == [] and fake.starts('prompt') == []
+
+
+def test_a_failed_setup_writes_its_reason_to_the_bridge_log(fake):
+    fake.control(plan={'exit': 1, 'stdout': ''})
+    fake.run([before(shell_call())])
+    (line,) = fake.plugin_lines('setup-failed')
+    assert set(line) == LOG_KEYS | {'reason'}
+    assert "the runner's plan exited 1" in line['reason'], line['reason']
+    assert not line['reason'].startswith(TAG)
+
+
+def test_a_setup_that_succeeds_writes_no_setup_failure(fake):
+    fake.control(pre={'answer': NONE_ANSWER})
+    fake.run([before(shell_call())])
+    assert fake.plugin_lines('setup-failed') == []
+
+
+def test_the_content_read_waits_for_the_plan_so_it_does_not_spend_the_plan_s_deadline(fake):
+    # The content read is synchronous: while it runs, no timer of the plugin can see the plan's answer. The plan
+    # answers at once; the content read takes 25 s, past the plan's injected 20 s margin. The plan must have answered
+    # before the content read started, and setup must succeed.
+    entries = [{'entry': 'demo/gate_pre-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 1}]
+    fake.options['test_margin_s'] = 20
+    fake.control(plan={'answer': plan_answer(entries)}, pre={'answer': NONE_ANSWER},
+                 content={'sleep': 25, 'answer': {'ok': True, 'plugins': []}})
+    out = fake.run([before(shell_call())], full=True)
+    (result,) = out['results']
+    assert result['thrown'] is False, result['message']
+    assert out['transforms'] == ['skill', 'command', 'agent', 'mcp']
+    notes = fake.notes()
+    (plan_woke,) = [n for n in notes if n['command'] == 'plan' and n['event'] == 'woke']
+    (content_start,) = [n for n in notes if n['command'] == 'content' and n['event'] == 'start']
+    assert plan_woke['time'] < content_start['time'], 'the content read started before the plan answered'
 
 
 def test_a_plan_the_real_runner_refuses_makes_every_call_throw(home):
@@ -868,10 +940,10 @@ def test_a_child_s_lookup_is_cached_per_session(fake):
 @pytest.mark.parametrize('sessions', [
     {'ses_child': 'throw'},
     {'ses_child': 'null'},
-    {'ses_child': {'parentID': 'ses_root', 'delay_ms': 1500}},
+    {'ses_child': {'parentID': 'ses_root', 'delay_ms': 10500}},
     {'ses_child': {'parentID': 's1'}, 's1': {'parentID': 's2'}, 's2': {'parentID': 's3'}, 's3': {'parentID': 's4'},
      's4': {'parentID': 's5'}},
-], ids=['get-throws', 'get-null', 'past-1-s', 'deeper-than-4-levels'])
+], ids=['get-throws', 'get-null', 'past-10-s', 'deeper-than-4-levels'])
 def test_a_failed_lookup_is_marked_and_the_call_judged_under_its_own_id(fake, sessions):
     fake.control(pre={'answer': NONE_ANSWER})
     (result,) = fake.run([before(shell_call(session='ses_child', call='c9'))], sessions=sessions)['results']
@@ -882,6 +954,16 @@ def test_a_failed_lookup_is_marked_and_the_call_judged_under_its_own_id(fake, se
     assert set(line) == LOG_KEYS
     assert (line['native_session_id'], line['root_session_id'], line['root_lookup'], line['call_id']) == \
         ('ses_child', 'ses_child', 'failed', 'c9')
+
+
+def test_a_lookup_answering_after_1_5_s_finds_the_root(fake):
+    # The lookup's limit is 10 s: a session store slowed by a busy machine still finds the root.
+    fake.control(pre={'answer': NONE_ANSWER})
+    sessions = {'ses_child': {'parentID': 'ses_root', 'delay_ms': 1500}}
+    fake.run([before(shell_call(session='ses_child'))], sessions=sessions)
+    (envelope,) = fake.envelopes('pre')
+    assert (envelope['root_session_id'], envelope['root_lookup']) == ('ses_root', 'ok')
+    assert fake.plugin_lines('lookup-failed') == []
 
 
 def test_a_lookup_four_levels_deep_finds_the_root(fake):
@@ -945,6 +1027,25 @@ def test_a_failed_post_does_not_throw_since_opencode_cannot_refuse_there(fake):
     (result,) = fake.run([after(helpers.after_event('exit 0', session='ses_root'))])['results']
     assert result['thrown'] is False
     assert len(fake.starts('post')) == 1
+    (line,) = fake.plugin_lines('post-failed')
+    assert set(line) == LOG_KEYS | {'error'}
+    assert "the runner's post exited 1" in line['error'], line['error']
+
+
+def test_a_post_past_its_deadline_writes_a_log_line_instead_of_disappearing(fake):
+    # The post entry's timeout is 2 s and the margin is injected at 15 s: the plugin stops the runner after 17 s, of
+    # the 60 s it sleeps. The plan answers at once (the margin bounds it too).
+    entries = [{'entry': 'demo/gate_post-post', 'event': 'PostToolUse', 'types': ['shell'], 'timeout_s': 2}]
+    fake.options['test_margin_s'] = 15
+    fake.control(plan={'answer': plan_answer(entries)},
+                 post={'sleep': 60, 'answer': {'entries': [], 'clean': True}})
+    event = helpers.after_event('exit 0', session='ses_root', call='c_late')
+    (result,) = fake.run([after(event)])['results']
+    assert result['thrown'] is False
+    (line,) = fake.plugin_lines('post-failed')
+    assert line['call_id'] == 'c_late' and line['tool'] == event['tool']
+    assert "the runner's post did not answer within 17000 ms" in line['error'], line['error']
+    assert [n for n in fake.notes() if n['event'] == 'woke' and n['command'] == 'post'] == [], 'the runner was not stopped'
 
 
 # ---- the prompt hook
@@ -1009,7 +1110,7 @@ PROMPT_B_FAILURES = {
     'lookup-failed': None,
     'runner-exit-1': {'exit': 1, 'stdout': ''},
     'runner-not-json': {'stdout': 'nope'},
-    'runner-past-timeout': {'sleep': 12, 'answer': {'entries': [], 'clean': True}},
+    'runner-past-timeout': {'sleep': 60, 'answer': {'entries': [], 'clean': True}},
     'answer-clean-false': {'answer': {'entries': [], 'clean': False}},
     'answer-without-clean': {'answer': {'entries': []}},
     'answer-clean-not-true': {'answer': {'entries': [], 'clean': 'true'}},
@@ -1019,7 +1120,8 @@ PROMPT_B_FAILURES = {
 @pytest.mark.parametrize('failure', list(PROMPT_B_FAILURES))
 def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp_path, failure):
     # The entry's deadline is injected wide (60 s), so a loaded machine does not fire it in the runs that must pass;
-    # the runner-past-timeout case narrows it to 2 s (the plugin waits 7 s) for prompt B alone.
+    # the runner-past-timeout case narrows it to 2 s and the margin to 20 s (the plugin waits 22 s, of the runner's
+    # 60 s) for prompt B alone; the margin also bounds that process's plan, which runs the real runner.
     root, rows = gate_plugin(tmp_path, timeout=None)
     home = FakeHome(tmp_path / 'home', [root], rows, test_default_timeout_s=60)
     session = 'ses_main'
@@ -1036,9 +1138,11 @@ def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp
         home.control(prompt=PROMPT_B_FAILURES[failure])
     if failure == 'runner-past-timeout':
         home.options['test_default_timeout_s'] = 2
+        home.options['test_margin_s'] = 20
     second = home.run([prompt(helpers.prompt_event('something else', session=session, message='m_b'))],
                       sessions=sessions)
     home.options['test_default_timeout_s'] = 60
+    home.options.pop('test_margin_s', None)
     assert second['results'][0]['thrown'] is False
     assert home.mark(session).exists()
     # The act, in another fresh process, is refused, though the gate's record still holds prompt A.
@@ -1364,7 +1468,7 @@ def test_the_readme_s_own_losses_name_each_written_loss(phrase):
 
 @pytest.mark.parametrize('phrase', [
     'plugin_roots', 'data_folder', 'python', 'allowed_list', 'test_default_timeout_s', 'test_control',
-    '"package"', '"options"', 'bridge folder', "agent's folder", '-I',
+    'test_margin_s', '"package"', '"options"', 'bridge folder', "agent's folder", '-I',
 ])
 def test_the_readme_states_the_install_shape_options_and_folders(phrase):
     assert phrase in README.read_text(encoding='utf-8')
@@ -1457,7 +1561,7 @@ def test_the_readme_says_the_list_is_held_to_its_parity_records_as_a_gate_not_at
 
 
 @pytest.mark.parametrize('phrase', [
-    'some were lost', 'loaded and judging shell', 'no listed entry for shell', 'about 20 s',
+    'some were lost', 'loaded and judging shell', 'no listed entry for shell', 'about 70 s',
     'bounds a plugin\'s setup is unmeasured',
 ])
 def test_the_readme_names_the_log_lines_the_canary_s_reach_and_the_setup_time(phrase):

@@ -1,0 +1,268 @@
+"""What a start adds to the session: the policy's Python first on PATH, the variables the policy's `session_env`
+names, and the start refused when a Python plugin's environment is not synced."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from tests.launcher.helpers import repo
+from tests.launcher.test_plan import GIT_BASH, Scratch
+from toolframe.launcher import policy as policy_mod
+from toolframe.launcher import pyenv
+from toolframe.launcher.policy import Refused
+
+pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
+
+
+@pytest.fixture
+def s(tmp_path):
+    return Scratch(tmp_path)
+
+
+def real_plan(s: Scratch, **fields):
+    work = repo(s.tmp / 'daily' / 'r', s.environ, remote='http://127.0.0.1:9/r.git')
+    return s.plan(s.real_policy(**fields), home=s.tmp / 'realhome', workdir=work)
+
+
+def path_entries(env: dict) -> list[str]:
+    value = next(v for k, v in env.items() if k.upper() == 'PATH')
+    return value.split(os.pathsep)
+
+
+# ---- the policy's python first on the session's PATH
+
+
+def test_the_folder_of_the_policy_s_python_comes_first_on_the_real_session_s_path(s):
+    python = s.tmp / 'py' / 'python.exe'
+    found = real_plan(s, python=str(python))
+    assert path_entries(found.env)[0] == str(python.parent)
+
+
+def test_the_rest_of_the_real_session_s_path_is_the_launcher_s(s):
+    git = str(Path(shutil.which('git', path=s.environ['PATH'])).parent)
+    s.environ['PATH'] = os.pathsep.join(['C:/one', 'C:/two', git])
+    found = real_plan(s, python=str(s.tmp / 'py' / 'python.exe'))
+    assert path_entries(found.env)[1:] == ['C:/one', 'C:/two', git]
+
+
+# ---- session_env
+
+
+def test_without_session_env_no_extra_variable_is_copied(s):
+    s.environ['ALPHA_HOME'] = 'C:/Users/me/alpha'
+    found = real_plan(s)
+    assert 'ALPHA_HOME' not in found.env
+
+
+def test_a_name_session_env_lists_is_copied_from_the_launcher_s_environment(s):
+    s.environ['ALPHA_HOME'] = 'C:/Users/me/alpha'
+    found = real_plan(s, session_env=['ALPHA_HOME'])
+    assert found.env['ALPHA_HOME'] == 'C:/Users/me/alpha'
+
+
+def test_session_env_is_read_in_the_test_profile_too(s):
+    s.environ['ALPHA_HOME'] = 'C:/Users/me/alpha'
+    found = s.plan(s.test_policy(session_env=['ALPHA_HOME']))
+    assert found.env['ALPHA_HOME'] == 'C:/Users/me/alpha'
+
+
+def test_a_listed_name_the_launcher_s_environment_lacks_is_not_set(s):
+    found = real_plan(s, session_env=['BETA_HOME'])
+    assert 'BETA_HOME' not in found.env
+
+
+@pytest.mark.parametrize('name', ['OPENAI_API_KEY', 'GH_TOKEN', 'SOME_SECRET', 'DB_PASSWORD', 'GITHUB_TOKEN'])
+def test_a_secret_looking_name_in_session_env_refuses_the_start(s, name):
+    s.environ[name] = 'scratch-not-a-secret'
+    with pytest.raises(Refused, match=f'session_env names {name}.*secret'):
+        real_plan(s, session_env=[name])
+
+
+@pytest.mark.parametrize('name', ['PATH', 'HOME', 'OPENCODE_DB', 'PYTHONPYCACHEPREFIX', 'GIT_CONFIG_GLOBAL',
+                                  'TOOLFRAME_LAUNCH_TOKEN', 'OPENCODE_CONFIG_CONTENT'])
+def test_a_name_the_launcher_sets_or_drops_in_session_env_refuses_the_start(s, name):
+    s.environ[name] = 'C:/Users/me/x'
+    with pytest.raises(Refused, match=f'session_env names {name}'):
+        real_plan(s, session_env=[name])
+
+
+@pytest.mark.parametrize('value', [['1BAD'], ['A B'], 'ALPHA_HOME', [''], [3]])
+def test_session_env_that_is_not_a_list_of_variable_names_is_refused(tmp_path, value):
+    from tests.launcher.test_policy import ENV, make_test_policy
+
+    with pytest.raises(Refused, match='session_env'):
+        policy_mod.load(make_test_policy(tmp_path, session_env=value), ENV)
+
+
+# ---- a Python plugin whose environment is not synced
+
+
+def python_plugin(root: Path) -> Path:
+    (root / 'pyproject.toml').write_text('[project]\nname = "%s"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+                                         'dependencies = []\n\n[tool.uv]\npackage = false\n' % root.name,
+                                         encoding='utf-8')
+    return root
+
+
+def needs_uv():
+    if shutil.which('uv') is None:
+        pytest.skip('uv is not on PATH')
+
+
+def test_a_python_plugin_with_no_environment_refuses_the_start_naming_it_and_the_sync_command(s):
+    root = python_plugin(s.roots[0])
+    with pytest.raises(Refused) as caught:
+        s.plan(s.test_policy())
+    text = str(caught.value)
+    assert 'alpha' in text and 'not synced' in text
+    assert pyenv.shown_command(root) in text
+    assert not (root / '.venv').exists()
+
+
+def test_a_python_plugin_synced_by_the_shown_command_is_accepted(s):
+    needs_uv()
+    root = python_plugin(s.roots[0])
+    env = {**s.environ, 'UV_PYTHON_DOWNLOADS': 'never'}
+    done = subprocess.run(pyenv.sync_command(root), env=env, capture_output=True, text=True, timeout=300,
+                          stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    s.plan(s.test_policy())
+
+
+def test_a_python_plugin_whose_environment_lags_its_lock_refuses_the_start(s):
+    needs_uv()
+    root = python_plugin(s.roots[0])
+    env = {**s.environ, 'UV_PYTHON_DOWNLOADS': 'never'}
+    subprocess.run(pyenv.sync_command(root), env=env, capture_output=True, timeout=300, check=True,
+                   stdin=subprocess.DEVNULL)
+    # The environment's Python no longer satisfies the project: uv's check reports it out of date.
+    text = (root / 'pyproject.toml').read_text(encoding='utf-8').replace('>=3.12', '>=3.99')
+    (root / 'pyproject.toml').write_text(text, encoding='utf-8')
+    with pytest.raises(Refused, match='not synced'):
+        s.plan(s.test_policy())
+
+
+def test_a_plugin_without_a_pyproject_needs_no_environment(s):
+    s.plan(s.test_policy())
+    assert not (s.roots[0] / '.venv').exists()
+
+
+# ---- session_env is a closed list: <NAME>_HOME of a plugin of plugin_roots
+
+
+def named_plugins(s: Scratch, *names: str) -> None:
+    from tests.launcher.helpers import plugin_root
+
+    s.roots = [plugin_root(s.plugins, name) for name in names]
+
+
+@pytest.mark.parametrize('name', ['FATHOM_HOME', 'CONVOY_HOME', 'MANTIS_HOME', 'MANTIS_RESEARCH_HOME'])
+def test_the_home_variable_of_a_listed_plugin_is_copied(s, name):
+    named_plugins(s, 'fathom', 'convoy', 'mantis-research')
+    s.environ[name] = 'C:/Users/me/x'
+    assert real_plan(s, session_env=[name]).env[name] == 'C:/Users/me/x'
+
+
+@pytest.mark.parametrize('name', ['FATHOM_HOME', 'RESEARCH_HOME', 'MANTIS_RESEARCH_X_HOME', 'ALPHA_HOMES'])
+def test_a_home_variable_of_no_listed_plugin_refuses_the_start(s, name):
+    named_plugins(s, 'alpha', 'mantis-research')
+    s.environ[name] = 'C:/Users/me/x'
+    with pytest.raises(Refused, match=f'session_env names {name}'):
+        real_plan(s, session_env=[name])
+
+
+@pytest.mark.parametrize('name', ['SSH_AUTH_SOCK', 'PYTHONPATH', 'PYTHONHOME', 'UV_PROJECT_ENVIRONMENT',
+                                  'UV_PYTHON_INSTALL_DIR', 'UV_INDEX_URL', 'SESSION_WORKFLOW_OWNER_ACTS_GATE',
+                                  'SESSION_WORKFLOW_SERIES_GUARD', 'GCM_CREDENTIAL_STORE', 'NODE_OPTIONS',
+                                  'NODE_TLS_REJECT_UNAUTHORIZED', 'SSL_CERT_FILE', 'GIT_SSH'])
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_a_name_outside_the_closed_list_refuses_the_start(s, name, profile):
+    s.environ[name] = 'C:/Users/me/x'
+    with pytest.raises(Refused, match=f'session_env names {name}'):
+        if profile == 'real':
+            real_plan(s, session_env=[name])
+        else:
+            s.plan(s.test_policy(session_env=[name]))
+
+
+# ---- the secret-name pattern, for session_env and for the environment check
+
+
+SECRET_NAMES = ['PGPASSWORD', 'MYSQL_PWD', 'APIKEY', 'TOKEN', 'GOOGLE_APPLICATION_CREDENTIALS', 'AWS_ACCESS_KEY_ID',
+                'NPM_CONFIG__AUTH', 'DB_PASSWD', 'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'api_key', 'GH_HOST',
+                # More secret words, and names that go on after the secret word.
+                'PASSPHRASE', 'GPG_PASSPHRASE', 'SSHPASS', 'JWT', 'PRIVATE_KEY_PEM', 'PEM', 'GITHUB_TOKEN_FILE',
+                'DB_PASSWORD_PATH', 'OPENAI_API_KEY_FILE', 'HF_TOKEN_PATH', 'AWS_SESSION_TOKEN_EXPIRY']
+
+
+@pytest.mark.parametrize('name', SECRET_NAMES)
+def test_a_secret_name_is_refused_by_the_environment_check(name):
+    from toolframe.launcher import render
+
+    with pytest.raises(Refused, match=name):
+        render.check_secret_names({name: 'x'}, set())
+
+
+@pytest.mark.parametrize('name', SECRET_NAMES)
+def test_a_secret_name_in_session_env_is_refused_at_load(tmp_path, name):
+    from tests.launcher.test_policy import ENV, make_test_policy
+
+    with pytest.raises(Refused, match=f'session_env names {name}.*secret'):
+        policy_mod.load(make_test_policy(tmp_path, session_env=[name]), ENV)
+
+
+def test_the_working_folder_variables_are_not_secrets():
+    from toolframe.launcher import render
+
+    render.check_secret_names({'PWD': '/c/Users/me', 'OLDPWD': '/c', 'GH_CONFIG_DIR': 'x', 'PATH': 'x',
+                               'NUMBER_OF_PROCESSORS': '8'}, set())
+
+
+def test_names_that_only_contain_a_secret_word_inside_another_word_are_not_secrets():
+    from toolframe.launcher import render
+
+    # GIT_CONFIG_KEY_0 is the command-scope reset the none mode sets; a numbered suffix is no secret word's suffix.
+    render.check_secret_names({'GIT_CONFIG_KEY_0': 'credential.helper', 'UV_KEYRING_PROVIDER': 'disabled',
+                               'TOKENIZERS_PARALLELISM': 'false', 'GIT_AUTHOR_NAME': 'x', 'GIT_ASKPASS': 'x'}, set())
+
+
+# ---- the synced check: a lock is required, and the launcher's uv variables are not the session's
+
+
+def test_a_python_plugin_with_no_lock_refuses_the_start(s):
+    needs_uv()
+    root = python_plugin(s.roots[0])
+    env = {**s.environ, 'UV_PYTHON_DOWNLOADS': 'never'}
+    subprocess.run(pyenv.sync_command(root), env=env, capture_output=True, timeout=300, check=True,
+                   stdin=subprocess.DEVNULL)
+    (root / 'uv.lock').unlink()
+    with pytest.raises(Refused, match=r'alpha.*uv\.lock'):
+        s.plan(s.test_policy())
+    assert not (root / 'uv.lock').exists()
+
+
+def test_the_synced_check_runs_without_the_launcher_s_uv_variables(s, monkeypatch):
+    needs_uv()
+    root = python_plugin(s.roots[0])
+    env = {**s.environ, 'UV_PYTHON_DOWNLOADS': 'never'}
+    subprocess.run(pyenv.sync_command(root), env=env, capture_output=True, timeout=300, check=True,
+                   stdin=subprocess.DEVNULL)
+    s.environ.update(UV_PROJECT_ENVIRONMENT=str(s.tmp / 'another-venv'), VIRTUAL_ENV=str(s.tmp / 'another-venv'))
+    seen = []
+    real_run = subprocess.run
+
+    def spy(command, *args, **kwargs):
+        if '--check' in command:
+            seen.append(kwargs.get('env') or {})
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(pyenv.subprocess, 'run', spy)
+    real_plan(s)
+    assert seen, 'the synced check did not run'
+    for env in seen:
+        assert not [k for k in env if k.upper() in ('UV_PROJECT_ENVIRONMENT', 'VIRTUAL_ENV')], sorted(env)

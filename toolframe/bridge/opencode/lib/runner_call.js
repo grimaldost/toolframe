@@ -18,7 +18,9 @@ export const TAG = "[toolframe bridge]";
 export const BRIDGE = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 export const RUNNER = join(BRIDGE, "runner.py");
 export const TABLE = join(BRIDGE, "tables", "opencode.toml");
-export const MARGIN_S = 5;
+// The plugin's wait beyond an entry's own timeout: the interpreter's start, the plan's building, the guard's git reads,
+// the log lock's wait and the ending of a timed-out entry all come out of it.
+export const MARGIN_S = 30;
 // The interpreter's flags for every process the plugin starts: isolated, and no bytecode written.
 export const PYTHON_FLAGS = ["-I", "-B"];
 const KILL_WAIT_MS = 5000;
@@ -136,10 +138,17 @@ export const readObject = (result, label) => {
   return answer;
 };
 
-// The type table, read by the interpreter the runner runs under.
-export const readTable = async (python) => {
+// The margin a plugin instance uses: `MARGIN_S`, or the test option `test_margin_s` when the options give a positive
+// number (test homes only, so a test of a deadline need not wait out the real one).
+export const marginOf = (options) => {
+  const value = isObject(options) ? options.test_margin_s : undefined;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : MARGIN_S;
+};
+
+// The type table, read by the interpreter the runner runs under, within `marginS` seconds.
+export const readTable = async (python, marginS = MARGIN_S) => {
   const label = "the type table reader";
-  return readObject(await runProcess(python, [...PYTHON_FLAGS, "-c", TABLE_READER, TABLE], "", MARGIN_S * 1000,
+  return readObject(await runProcess(python, [...PYTHON_FLAGS, "-c", TABLE_READER, TABLE], "", marginS * 1000,
     label), label);
 };
 
