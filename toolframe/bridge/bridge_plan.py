@@ -64,6 +64,9 @@ def test_options(options: dict) -> dict:
         found['test_control'] = True
     if options.get('test_no_launcher') is True:
         found['test_no_launcher'] = True
+    margin = options.get('test_margin_s')
+    if isinstance(margin, (int, float)) and not isinstance(margin, bool) and 0 < margin < float('inf'):
+        found['test_margin_s'] = margin
     return found
 
 
