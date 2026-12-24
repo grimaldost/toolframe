@@ -166,13 +166,25 @@ class Home:
 
     def create(self) -> Home:
         """Make the home's folders. Refused when the home or any folder on the way to one it renders into is a link
-        or a junction, so no rendered file lands in the folder a link names."""
+        or a junction, so no rendered file lands in the folder a link names, and when opencode's configuration
+        folder holds an entry the launcher does not render."""
         self.check_links()
         for folder in self.folders():
             folder.mkdir(parents=True, exist_ok=True)
         self.check_links()
+        self.check_config_dir()
         self.tmp.mkdir(parents=True, exist_ok=False)
         return self
+
+    def check_config_dir(self) -> None:
+        """Refused when opencode's configuration folder of a reused home holds a file or folder other than the three
+        the launcher renders: opencode would read it, and the watch would take it into its baseline. The entry is
+        named and kept, never removed."""
+        rendered = {self.config.name.lower(), self.rules.name.lower(), self.service.name.lower()}
+        for entry in sorted(self.config_dir.iterdir()):
+            if entry.name.lower() not in rendered:
+                raise Refused(f'{entry} in the home\'s opencode configuration folder was not rendered by the '
+                              'launcher; remove it to start')
 
     def check_links(self) -> None:
         seen: set[Path] = set()

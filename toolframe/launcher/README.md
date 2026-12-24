@@ -50,7 +50,9 @@ adapter's README and in the section "What the launcher does not hold" below.
    registration an earlier session left in `xdg/state/opencode/service.json` removed), each of the three unlinked
    before it is written so a link left in the home is replaced, never written through (a link or junction at the
    home or at any folder on the way to one it renders into refuses the start, and so does a file that appears
-   between the removal and the write); `registries/` (copies
+   between the removal and the write); any other file or folder in `xdg/config/opencode/` of a reused home (an
+   `opencode.jsonc`, a `plugin/` folder) refuses the start and is named in the reason, never removed, since opencode
+   would read it and the watch would take it into its baseline; `registries/` (copies
    of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`; a link or junction at `registries/`,
    or earlier copies that cannot be cleared, refuse the start), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the

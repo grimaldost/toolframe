@@ -256,6 +256,26 @@ def test_the_rules_file_is_rendered_fresh_at_every_start(s):
     assert again.home.rules.read_text(encoding='utf-8') == ''
 
 
+@pytest.mark.parametrize('extra', ['opencode.jsonc', 'plugin/x.js', 'config.json'])
+def test_an_extra_entry_in_a_reused_home_s_configuration_folder_refuses_the_start_and_is_kept(s, extra):
+    # opencode reads every configuration file and plugin in that folder; one the launcher did not render must not
+    # enter the next session, nor the watch's baseline, unseen.
+    found = s.plan(s.test_policy())
+    left = found.home.config_dir / extra
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text('{"plugins": []}', encoding='utf-8')
+    with pytest.raises(Refused, match=re.escape(extra.split('/')[0])):
+        s.plan(s.test_policy())
+    assert left.read_text(encoding='utf-8') == '{"plugins": []}'
+
+
+def test_a_second_normal_start_over_one_home_is_accepted(s):
+    first = s.plan(s.test_policy())
+    second = s.plan(s.test_policy())
+    assert first.home.dir == second.home.dir and first.home.run_id != second.home.run_id
+    assert sorted(p.name for p in second.home.config_dir.iterdir()) == ['AGENTS.md', 'opencode.json', 'service.json']
+
+
 def test_a_home_outside_the_test_roots_is_accepted(s):
     # The test roots bound working folders and roots, not the launcher's rendered home.
     found = s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
