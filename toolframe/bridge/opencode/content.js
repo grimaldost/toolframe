@@ -19,7 +19,8 @@
 //   option `agent_models` (`{"<alias>": "<provider>/<model>"}`); a temperature is set on the agent's requests from
 //   the `context` hook; effort and unmapped tools are written losses. An agent name two plugins share fails setup.
 // - MCP servers: set by name with `codemode: false`, a command server as `local` (its command and arguments, its
-//   environment plus the two plugin variables), a URL server as `remote`.
+//   environment plus the two plugin variables), a URL server as `remote`. With the launcher's option `mcp_servers`,
+//   only the servers it names are set, and each other server is a written loss; without it, every server is set.
 // - Output styles: a style with `keep-coding-instructions: true` is pushed as a system part on every request, the
 //   main agent's and subagents'; any other style is a written loss.
 // - Shells: with exactly one plugin root, the two variables are set in `shell.create.before`; with several, neither,
@@ -197,6 +198,11 @@ const build = (plugins, bridge) => {
   }
   const agentOwner = new Map();
   const serverOwner = new Map();
+  // The launcher's option `mcp_servers` names the servers the session may use; a value that is not a list names
+  // none. Without the option (a test session without the launcher) every server is registered.
+  const options = isObject(bridge.options) ? bridge.options : {};
+  const allowedServers = !("mcp_servers" in options) ? null
+    : Array.isArray(options.mcp_servers) ? options.mcp_servers : [];
   for (const plugin of plugins) {
     const root = slashed(plugin.root);
     const data = slashed(plugin.data);
@@ -241,6 +247,11 @@ const build = (plugins, bridge) => {
         tools: tools ? mapped : null, model, temperature: agent.temperature });
     }
     for (const server of plugin.mcp_servers) {
+      if (allowedServers && !allowedServers.includes(server.name)) {
+        losses.push(`the MCP server ${server.name} of ${plugin.name} is left out: the launcher's option mcp_servers `
+          + "does not name it, so opencode denies it");
+        continue;
+      }
       if (serverOwner.has(server.name)) {
         losses.push(`the MCP server ${server.name} of ${plugin.name} is left out: ${serverOwner.get(server.name)} `
           + "declares one of that name");

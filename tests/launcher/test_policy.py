@@ -221,3 +221,26 @@ def test_prices_and_the_output_cap_load(tmp_path):
 def test_the_state_folder_defaults_beside_the_policy(tmp_path):
     found = policy.load(make_test_policy(tmp_path), ENV)
     assert found.state_dir == tmp_path / 'policy.relay-state'
+
+
+# ---- the MCP servers a policy allows
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_without_mcp_servers_no_server_is_allowed(tmp_path, profile):
+    path = make_test_policy(tmp_path) if profile == 'test' else real_policy(tmp_path)
+    assert policy.load(path, ENV).mcp_servers == ()
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_mcp_servers_names_the_allowed_servers_in_each_profile(tmp_path, profile):
+    names = ['fixture-file', 'other']
+    path = make_test_policy(tmp_path, mcp_servers=names) if profile == 'test' else real_policy(tmp_path,
+                                                                                             mcp_servers=names)
+    assert policy.load(path, ENV).mcp_servers == ('fixture-file', 'other')
+
+
+@pytest.mark.parametrize('value', ['fixture-file', [''], [1]])
+def test_mcp_servers_that_is_not_a_list_of_names_is_refused(tmp_path, value):
+    with pytest.raises(Refused, match='mcp_servers is not a list'):
+        policy.load(make_test_policy(tmp_path, mcp_servers=value), ENV)

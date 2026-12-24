@@ -3,7 +3,8 @@
 Order: the policy and its recorded hash; Git Bash and opencode's system configuration folder; the home folder, the
 working folder, the project configuration names; in `real`, the layout of roots, forbidden roots, protected paths
 and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
-folder), then the removal of every `__pycache__` folder there; the render; the repository checks under the rendered
+folder), then the removal of every `__pycache__` folder there; the MCP servers the policy's `mcp_servers` names,
+each declared by a plugin root; the render; the repository checks under the rendered
 git configuration; the relay; the environment's secret names, then the launch token; the canary; opencode.
 
 `plan` does everything up to the canary and returns what the start needs, so tests can read the environment and
@@ -45,6 +46,8 @@ class Plan:
     relay: Relay | None = None
     removed: list[Path] = field(default_factory=list)
     repositories: list[dict] = field(default_factory=list)
+    # (plugin, server) for every MCP server a plugin root declares and the policy's mcp_servers does not name.
+    mcp_left_out: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _secrets(policy: Policy, facts: render.Facts) -> list[Path]:
@@ -164,6 +167,26 @@ def check_plugin_roots(pol: Policy) -> list[Path]:
     return removed
 
 
+def check_mcp_servers(pol: Policy) -> list[tuple[str, str]]:
+    """The MCP servers the plugin roots declare that the policy's `mcp_servers` leaves out, as (plugin, server);
+    refused when the policy names a server no plugin root declares. The roots are read as the adapter reads them."""
+    # Imported here, after the command line has turned bytecode writing off.
+    from toolframe.bridge import content
+
+    declared: list[tuple[str, str]] = []
+    for root in pol.plugin_roots:
+        try:
+            plugin = content.read_plugin(Path(root))
+        except content.ContentError:
+            continue
+        declared += [(plugin['name'], server['name']) for server in plugin['mcp_servers']]
+    names = {server for _, server in declared}
+    for name in pol.mcp_servers:
+        if name not in names:
+            raise Refused(f'the policy field mcp_servers names {name}, an MCP server no plugin root declares')
+    return [(plugin, server) for plugin, server in declared if server not in pol.mcp_servers]
+
+
 def new_run_id() -> str:
     return f'{time.strftime("%Y%m%dT%H%M%S")}-{uuid.uuid4().hex[:6]}'
 
@@ -187,6 +210,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
             if tree.within(workdir, folder):
                 raise Refused(f'the working folder {workdir} is under the forbidden root {folder}')
     removed = check_plugin_roots(pol)
+    mcp_left_out = check_mcp_servers(pol)
     home = render.Home(home_dir, new_run_id()).create()
     git_global = render.write_git(pol, home, facts)
     relay = None
@@ -224,7 +248,8 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
             relay.stop()
         raise
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
-                argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories)
+                argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
+                mcp_left_out=mcp_left_out)
 
 
 def canary_config(found: Plan) -> dict:
@@ -260,7 +285,11 @@ def evidence(found: Plan, **fields) -> None:
 def start(found: Plan) -> int:
     evidence(found, run_id=found.home.run_id, profile=found.policy.profile, workdir=str(found.workdir),
              env_names=sorted(found.env), removed_pycache=[str(p) for p in found.removed],
-             repositories=found.repositories, argv=found.argv)
+             repositories=found.repositories, argv=found.argv,
+             mcp_left_out=[{'plugin': plugin, 'server': server} for plugin, server in found.mcp_left_out])
+    for plugin, server in found.mcp_left_out:
+        print(f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does '
+              'not name it', file=sys.stderr, flush=True)
     # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
     # runs stops the start as one made during the session does.
     watch = watched(found).start()

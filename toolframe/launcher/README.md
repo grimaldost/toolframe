@@ -43,7 +43,9 @@ adapter's README and in the section "What the launcher does not hold" below.
    host. A policy key outside the profile's fields or the relay table's is refused in both profiles.
 6. Requires the plugin roots under one parent folder (so humblepowers' router finds its sibling plugins), refuses a
    symbolic link, junction or other reparse point under a plugin root or the bridge folder, then removes every
-   `__pycache__` folder there, never descending into a link.
+   `__pycache__` folder there, never descending into a link. Then reads the MCP servers the plugin roots declare
+   (`.mcp.json` and the manifest's `mcpServers`, as the adapter reads them) and refuses a name in the policy's
+   `mcp_servers` that no plugin root declares, naming it.
 7. Renders the home under `<dir>`: `xdg/config/opencode/opencode.json` (the configuration and the adapter's plugin
    entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file, written empty at every start),
    `xdg/config/opencode/service.json` (opencode's background-service settings, `{"disabled": true}`, with any
@@ -164,6 +166,14 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `opencode_bin` | the opencode 2.2.5 binary |
 | `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok` and `output_usd_per_mtok`; required for the relay model when an upstream is set) |
 | `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
+| `mcp_servers` | optional, in both profiles: the names of the plugins' MCP servers the session may use; without it every server stays denied |
+
+MCP servers: the rendered policies deny every MCP server (`mcp.use *`), then allow each name `mcp_servers` lists, and
+the plugin entry's option `mcp_servers` carries the same list, so the adapter registers only those servers. Each
+other server a plugin declares is a loss: the start prints `launcher: loss: the MCP server <name> of <plugin> is left
+out ...` on stderr for it, `launch.json` lists it under `mcp_left_out`, and the adapter writes it in the log. Adding a
+name is the owner's act, in the owner's policy: calls to an allowed server are not judged by the guard (the adapter
+types no MCP tool, so such a call passes as an unknown tool and is only logged).
 
 In `real` the plugin entry also carries `real_guard`, `forbidden_roots` (with the session's database folder and the
 owner's real opencode data folder, whose database keeps provider and login secrets in plain text), `allowed_roots`
@@ -257,7 +267,7 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 | `plugin-load-failure-silent` | carried | the canary at each start refuses a start whose adapter did not load or does not run its entries |
 | `config-write-drops-plugin-in-process` | changed | the file watcher is off; the rendered permissions deny writes under the home, its configuration included; a shell write is found by the 2 s watch, which stops the session |
 | `later-plugin-rewrites-input` | carried | the rendered `plugin.use` statements load the adapter's plugin alone |
-| `fetch-inside-execute` | carried | Code Mode's `execute` is switched off and MCP servers are denied; `webfetch` and `websearch` still make requests the hooks do not judge |
+| `fetch-inside-execute` | carried | Code Mode's `execute` is switched off and every MCP server the policy's `mcp_servers` does not name is denied; a server it names runs, and its calls are not judged by the guard (they pass as unknown tools and are only logged); `webfetch` and `websearch` still make requests the hooks do not judge |
 | `no-origin-field` | not carried | the event still names no prompt's source; the launcher adds nothing here |
 | `bare-start-without-plugin` | changed | a bare start of the rendered home loads the adapter, whose launch check refuses every call without the launcher's token; a configuration that does not list the adapter at all is still not caught |
 | `prompt-origin-unproved` | not carried | as `no-origin-field` |

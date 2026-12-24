@@ -891,3 +891,66 @@ def test_a_state_folder_inside_a_root_is_refused(s):
     with pytest.raises(Refused, match='state'):
         s.plan(s.real_policy(state_dir=str(s.tmp / 'daily' / 'state')), home=s.tmp / 'realhome',
                workdir=s.tmp / 'daily')
+
+
+# ---- the MCP servers of the plugins: denied unless the policy's mcp_servers names them
+
+
+def with_servers(s, **declared) -> None:
+    """Declare MCP servers in the scratch plugins: `alpha=['one', 'two']` writes alpha's `.mcp.json`."""
+    for plugin, names in declared.items():
+        servers = {name: {'command': 'uv', 'args': ['run', 'server.py', name]} for name in names}
+        (s.plugins / plugin / '.mcp.json').write_text(json.dumps({'mcpServers': servers}), encoding='utf-8')
+
+
+def plan_in(s, profile: str, **fields):
+    if profile == 'test':
+        return s.plan(s.test_policy(**fields))
+    return s.plan(s.real_policy(**fields), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+
+
+def mcp_statements(found) -> list[tuple[str, str]]:
+    return [(item['resource'], item['effect']) for item in found.config['policies'] if item['action'] == 'mcp.use']
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_without_mcp_servers_every_server_stays_denied_and_the_adapter_gets_an_empty_list(s, profile):
+    with_servers(s, alpha=['one', 'two'])
+    found = plan_in(s, profile)
+    assert mcp_statements(found) == [('*', 'deny')]
+    assert found.config['plugins'][0]['options']['mcp_servers'] == []
+    assert found.mcp_left_out == [('alpha', 'one'), ('alpha', 'two')]
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_each_listed_mcp_server_is_allowed_after_the_deny_and_handed_to_the_adapter(s, profile):
+    with_servers(s, alpha=['one', 'two'], beta=['three'])
+    names = ['three', 'one']
+    found = plan_in(s, profile, mcp_servers=names)
+    assert mcp_statements(found) == [('*', 'deny'), ('three', 'allow'), ('one', 'allow')]
+    assert found.config['plugins'][0]['options']['mcp_servers'] == ['three', 'one']
+    assert found.mcp_left_out == [('alpha', 'two')]
+
+
+def test_a_listed_mcp_server_no_plugin_declares_refuses_the_start_naming_it(s):
+    with_servers(s, alpha=['one'])
+    with pytest.raises(Refused, match='typo-server'):
+        s.plan(s.test_policy(mcp_servers=['one', 'typo-server']))
+
+
+def test_the_start_prints_each_mcp_server_left_out(s, monkeypatch, capsys):
+    with_servers(s, alpha=['one', 'two'])
+    found = s.plan(s.test_policy(mcp_servers=['one']))
+
+    class Done:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+    monkeypatch.setattr(run.subprocess, 'Popen', lambda *a, **kw: Done())
+    assert run.start(found) == 0
+    err = capsys.readouterr().err
+    assert 'MCP server two of alpha is left out' in err and 'mcp_servers' in err
+    assert 'server one' not in err
+    launch = json.loads((found.home.run / 'launch.json').read_text(encoding='utf-8'))
+    assert launch['mcp_left_out'] == [{'plugin': 'alpha', 'server': 'two'}]

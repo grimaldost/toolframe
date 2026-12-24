@@ -19,7 +19,9 @@ in the profile's fields or the relay table, is refused. `state_dir` (the relay's
 Optional in both: `plugin_roots` (the plugin folders, all under one parent; by default every plugin folder of
 `$TOOLFRAME_CRAFT_COLLECTION/plugins`), `allowed_list` (the adapter's list, by default the committed one),
 `python` (the interpreter the adapter's runner uses, by default `$TOOLFRAME_PYTHON`, else this interpreter),
-`state_dir` (the relay's ledger), and, in `test`, `opencode_bin` (by default `$TOOLFRAME_OPENCODE_BIN`).
+`state_dir` (the relay's ledger), `mcp_servers` (the names of the plugins' MCP servers the session may use; without
+it every server stays denied, and a name no plugin root declares refuses the start), and, in `test`, `opencode_bin`
+(by default `$TOOLFRAME_OPENCODE_BIN`).
 
 `load` raises `Refused` naming the first problem; the launcher prints it as its one refusal line.
 """
@@ -43,7 +45,8 @@ DEFAULT_MAX_OUTPUT_TOKENS = 4096
 # The price (USD per million input and output tokens) of an unpriced model in the test profile, whose only upstream
 # is the loopback stub: nothing can be spent, and a positive price keeps a ceiling of 0 refusing the first request.
 TEST_STUB_PRICE = (0.01, 0.01)
-COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay')
+COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay',
+               'mcp_servers')
 PROFILE_KEYS = {
     'test': COMMON_KEYS + ('test_roots',),
     'real': COMMON_KEYS + ('roots', 'forbidden_roots', 'boundary', 'owner_secrets', 'credential', 'token_file',
@@ -97,6 +100,8 @@ class Policy:
     hosts: tuple[str, ...] = ()
     model_clients: tuple[str, ...] = ()
     feedback_targets_file: Path | None = None
+    # The plugins' MCP servers the session may use, by name; empty when the policy names none (all denied).
+    mcp_servers: tuple[str, ...] = ()
     raw: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -284,6 +289,7 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         python=_path(str(python), 'python', base),
         state_dir=(_path(raw['state_dir'], 'state_dir', base) if 'state_dir' in raw
                    else path.parent / f'{path.stem}.relay-state'),
+        mcp_servers=_strings(raw, 'mcp_servers'),
         raw=raw,
     )
     if profile == 'test':

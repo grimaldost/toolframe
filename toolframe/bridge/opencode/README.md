@@ -413,7 +413,9 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
   option `agent_models` (`{"<alias>": "<provider>/<model>"}`), and a `temperature` is set on the agent's own requests
   from the `context` hook. An agent name that two loaded plugins share fails setup, naming both;
 - MCP servers from `.mcp.json` and from the `mcpServers` field of `.claude-plugin/plugin.json`, with Code Mode off for
-  them, so each tool is offered to the model directly;
+  them, so each tool is offered to the model directly. With the launcher's option `mcp_servers` (a list of names,
+  from the policy's key of the same name), only the servers it names are registered, and each other server is a
+  loss written in the log; without the option (a test session without the launcher) every server is registered;
 - each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
   agent and of subagents;
 - `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the
@@ -441,6 +443,9 @@ Losses of content delivery:
 - opencode names an MCP tool `<server>_<tool>`, not Claude Code's name for it, so a hook matcher that names an MCP
   tool by Claude Code's name does not match. A server that starts slowly misses the first model request. Variables in
   an MCP server's settings other than the two plugin variables are not expanded.
+- Calls to an MCP server are not judged by the guard: the type table types no MCP tool, so such a call passes as an
+  unknown tool and is only logged (`unknown-tool`). Under the launcher a server runs only when the owner's policy
+  names it in `mcp_servers`; a server it leaves out is denied by opencode and written as a loss.
 
 ## Losses against harness-kit's opencode contract
 
@@ -453,7 +458,7 @@ differently, as the line says.
 - plugin-load-failure-silent: not carried in this phase — a plugin that fails to load still leaves exit 0 and one warning line; the launch canary that catches it runs in the launcher, and this adapter carries only the canary's deny and allow rule.
 - config-write-drops-plugin-in-process: not carried in this phase — the protected config, the config check during the run and the file watcher switched off come with the launcher.
 - later-plugin-rewrites-input: not carried in this phase — the rendered statements that load only the bridge's plugin come with the launcher.
-- fetch-inside-execute: not carried in this phase — a request made inside a tool's execute step still goes past `execute.before`; the rendered permissions that narrow it come with the launcher, and the test homes switch Code Mode off.
+- fetch-inside-execute: changed under C — under the launcher, Code Mode's `execute` is switched off and every MCP server is denied unless the owner's policy names it in `mcp_servers`; a server it names runs, and calls to it are not judged by the guard: they pass as unknown tools and are only logged. Without the launcher a request made inside a tool's execute step still goes past `execute.before`, and the test homes switch Code Mode off.
 - no-origin-field: carried — the event still does not say who wrote a prompt; as in harness-kit, a child session is told apart only through its `parentID`, by the lookup.
 - bare-start-without-plugin: not carried in this phase — opencode started from a configuration that does not list the plugin reaches no check; the home wiring that denies such a start comes with the launcher.
 - prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; only the filter that judges a root session's prompt moved, to `owner_acts_gate`'s own `prompt_kind.is_owner_typed`, as in Claude Code, rather than a note of the shell.

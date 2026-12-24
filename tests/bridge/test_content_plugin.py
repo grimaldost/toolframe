@@ -308,6 +308,23 @@ def test_both_mcp_servers_are_set_with_their_variables_expanded_and_code_mode_of
                                          'CLAUDE_PLUGIN_DATA': data}
 
 
+def test_with_the_launcher_s_mcp_servers_only_the_listed_servers_are_set_and_the_rest_are_losses(tmp_path):
+    out = run_content(tmp_path, [FIXTURE], options={'mcp_servers': ['fixture-inline']})
+    assert [name for name, _ in out['mcp']] == ['fixture-inline']
+    losses = content_losses(out)
+    assert any('fixture-file' in loss and 'content-fixture' in loss and 'mcp_servers' in loss
+               for loss in losses), losses
+    assert not any('fixture-inline' in loss for loss in losses), losses
+
+
+def test_an_empty_mcp_servers_sets_no_server_and_writes_a_loss_for_each(tmp_path):
+    out = run_content(tmp_path, [FIXTURE], options={'mcp_servers': []})
+    assert out['mcp'] == []
+    losses = content_losses(out)
+    for name in ('fixture-file', 'fixture-inline'):
+        assert any(name in loss and 'mcp_servers' in loss for loss in losses), losses
+
+
 def test_the_output_style_is_pushed_on_every_request_and_a_replacing_style_is_a_written_loss(tmp_path):
     out = run_content(tmp_path, [FIXTURE], contexts=[
         {'sessionID': 'main', 'agent': {'id': 'build'}, 'options': {}, 'system': [{'type': 'text', 'text': 'core'}]},

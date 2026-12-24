@@ -364,11 +364,14 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     return rules
 
 
-def policies(provider: str, permission_rules: list[dict]) -> list[dict]:
+def policies(provider: str, permission_rules: list[dict], mcp_servers: tuple[str, ...] = ()) -> list[dict]:
+    """opencode's `policies`: only the adapter's plugin, no MCP server but those `mcp_servers` names (each allowed
+    after the deny, the last match winning), only the provider."""
     out = [
         statement('plugin.use', '*', 'deny'),
         statement('plugin.use', posix(PACKAGE), 'allow'),
         statement('mcp.use', '*', 'deny'),
+        *(statement('mcp.use', name, 'allow') for name in mcp_servers),
         statement('provider.use', '*', 'deny'),
         statement('provider.use', provider, 'allow'),
         statement('integration.connect', '*', 'deny'),
@@ -388,6 +391,8 @@ def plugin_options(policy: Policy, home: Home, facts: Facts, digest: str, *, all
         'python': posix(policy.python),
         'allowed_list': posix(policy.allowed_list),
         'launch_token': digest,
+        # The adapter registers only these MCP servers and writes a loss for each other server a plugin declares.
+        'mcp_servers': list(policy.mcp_servers),
         'config_shell': '',
         'env_shell': str(facts.git_bash),
     }
@@ -425,7 +430,7 @@ def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options:
         'small_model': f'{name}/{policy.relay.model}',
         'providers': {name: entry},
         'plugins': [{'package': posix(PACKAGE), 'options': options}],
-        'policies': policies(name, rules),
+        'policies': policies(name, rules, policy.mcp_servers),
         'permissions': rules,
         'experimental': {'image_generate': False},
     }
