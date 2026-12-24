@@ -150,12 +150,15 @@ adapter's README and in the section "What the launcher does not hold" below.
     adapter must deny the first with its canary rule, writing a marker, and run the second. The canary proves that
     the adapter loaded and that the `real_guard` route reaches the runner. In `test`, whose session entry has no
     `real_guard`, it does not prove the listed-entry route the session uses. The watch already runs: a change while
-    the canary runs stops the start.
+    the canary runs stops the start. opencode gets at most 300 s. A failed or timed-out canary's refusal names the
+    reason the plugin wrote in the canary's bridge log (its setup failure, else the rules the runner refused a call
+    by), on one line and cut to length, and the canary's folder `canary/<run>/`, which keeps the evidence.
 11. Starts opencode and hashes, every 2 s (each look starts 2 s after the previous one started), the home's opencode
     configuration folder (the global rules file in it), the project configuration names in the working folder and
     above it, the program names of step 8 in the working folder and above it up to the work tree's top, the system
     configuration folder, the installation's `toolframe/bridge/` files and every file under the
-    plugin roots, `__pycache__` folders included. Any change stops the session.
+    plugin roots, `__pycache__` folders included. Any change stops the session. A file that reads as unreadable
+    where it was read before (a scanner or a backup holding it for a moment) is read once more before that.
 
 ## The session
 
