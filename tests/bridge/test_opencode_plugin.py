@@ -676,15 +676,18 @@ def test_a_deny_with_no_reason_still_throws_with_the_bridge_tag(fake):
 
 
 def test_a_runner_past_the_plugin_s_timeout_is_killed_with_its_tree_and_the_call_throws(fake):
-    # The plan's PreToolUse entry for shell has timeout_s 1 and the test margin is 2 s, so the plugin's timeout is
-    # 3000 ms, which its refusal names. The runner and its child each sleep 10 s and only then leave their trace (the
-    # runner's `woke` note, the child's marker); once both have ended, neither trace exists.
+    # The plan's PreToolUse entry for shell has timeout_s 1 and the test margin is 4 s, so the plugin's timeout is
+    # 5000 ms, which its refusal names. The plan answers at once (the margin bounds it too). The runner and its child
+    # each sleep 20 s and only then leave their trace (the runner's `woke` note, the child's marker); once both have
+    # ended, neither trace exists.
     marker = fake.folder / 'child-woke.txt'
-    fake.options['test_margin_s'] = 2
-    fake.control(pre={'sleep': 10, 'child_marker': str(marker), 'child_sleep': 10, 'answer': NONE_ANSWER})
+    entries = [{'entry': 'demo/gate_pre-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 1}]
+    fake.options['test_margin_s'] = 4
+    fake.control(plan={'answer': plan_answer(entries)},
+                 pre={'sleep': 20, 'child_marker': str(marker), 'child_sleep': 20, 'answer': NONE_ANSWER})
     (result,) = fake.run([before(shell_call())])['results']
     assert result['thrown'] is True and result['message'].startswith(TAG)
-    assert "the runner's pre did not answer within 3000 ms (the plugin's timeout)" in result['message'], \
+    assert "the runner's pre did not answer within 5000 ms (the plugin's timeout)" in result['message'], \
         result['message']
     (runner,) = fake.starts('pre')
     (child,) = [line for line in fake.notes() if line['event'] == 'child']
@@ -863,12 +866,12 @@ def test_a_setup_that_succeeds_writes_no_setup_failure(fake):
 
 def test_the_content_read_waits_for_the_plan_so_it_does_not_spend_the_plan_s_deadline(fake):
     # The content read is synchronous: while it runs, no timer of the plugin can see the plan's answer. The plan
-    # answers at once; the content read takes 4 s, past the plan's injected 2 s margin. The plan must have answered
+    # answers at once; the content read takes 10 s, past the plan's injected 6 s margin. The plan must have answered
     # before the content read started, and setup must succeed.
     entries = [{'entry': 'demo/gate_pre-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 1}]
-    fake.options['test_margin_s'] = 2
+    fake.options['test_margin_s'] = 6
     fake.control(plan={'answer': plan_answer(entries)}, pre={'answer': NONE_ANSWER},
-                 content={'sleep': 4, 'answer': {'ok': True, 'plugins': []}})
+                 content={'sleep': 10, 'answer': {'ok': True, 'plugins': []}})
     out = fake.run([before(shell_call())], full=True)
     (result,) = out['results']
     assert result['thrown'] is False, result['message']
@@ -1016,15 +1019,18 @@ def test_a_failed_post_does_not_throw_since_opencode_cannot_refuse_there(fake):
 
 
 def test_a_post_past_its_deadline_writes_a_log_line_instead_of_disappearing(fake):
-    # The post entry's timeout is 2 s and the margin is injected at 1 s: the plugin stops the runner after 3 s.
-    fake.options['test_margin_s'] = 1
-    fake.control(post={'sleep': 10, 'answer': {'entries': [], 'clean': True}})
+    # The post entry's timeout is 2 s and the margin is injected at 8 s: the plugin stops the runner after 10 s, of
+    # the 40 s it sleeps. The plan answers at once (the margin bounds it too).
+    entries = [{'entry': 'demo/gate_post-post', 'event': 'PostToolUse', 'types': ['shell'], 'timeout_s': 2}]
+    fake.options['test_margin_s'] = 8
+    fake.control(plan={'answer': plan_answer(entries)},
+                 post={'sleep': 40, 'answer': {'entries': [], 'clean': True}})
     event = helpers.after_event('exit 0', session='ses_root', call='c_late')
     (result,) = fake.run([after(event)])['results']
     assert result['thrown'] is False
     (line,) = fake.plugin_lines('post-failed')
     assert line['call_id'] == 'c_late' and line['tool'] == event['tool']
-    assert "the runner's post did not answer within 3000 ms" in line['error'], line['error']
+    assert "the runner's post did not answer within 10000 ms" in line['error'], line['error']
     assert [n for n in fake.notes() if n['event'] == 'woke'] == [], 'the runner was not stopped'
 
 
@@ -1090,7 +1096,7 @@ PROMPT_B_FAILURES = {
     'lookup-failed': None,
     'runner-exit-1': {'exit': 1, 'stdout': ''},
     'runner-not-json': {'stdout': 'nope'},
-    'runner-past-timeout': {'sleep': 12, 'answer': {'entries': [], 'clean': True}},
+    'runner-past-timeout': {'sleep': 25, 'answer': {'entries': [], 'clean': True}},
     'answer-clean-false': {'answer': {'entries': [], 'clean': False}},
     'answer-without-clean': {'answer': {'entries': []}},
     'answer-clean-not-true': {'answer': {'entries': [], 'clean': 'true'}},
@@ -1100,7 +1106,8 @@ PROMPT_B_FAILURES = {
 @pytest.mark.parametrize('failure', list(PROMPT_B_FAILURES))
 def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp_path, failure):
     # The entry's deadline is injected wide (60 s), so a loaded machine does not fire it in the runs that must pass;
-    # the runner-past-timeout case narrows it to 2 s and the margin to 5 s (the plugin waits 7 s) for prompt B alone.
+    # the runner-past-timeout case narrows it to 2 s and the margin to 8 s (the plugin waits 10 s, of the runner's
+    # 25 s) for prompt B alone.
     root, rows = gate_plugin(tmp_path, timeout=None)
     home = FakeHome(tmp_path / 'home', [root], rows, test_default_timeout_s=60)
     session = 'ses_main'
@@ -1117,7 +1124,7 @@ def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp
         home.control(prompt=PROMPT_B_FAILURES[failure])
     if failure == 'runner-past-timeout':
         home.options['test_default_timeout_s'] = 2
-        home.options['test_margin_s'] = 5
+        home.options['test_margin_s'] = 8
     second = home.run([prompt(helpers.prompt_event('something else', session=session, message='m_b'))],
                       sessions=sessions)
     home.options['test_default_timeout_s'] = 60
