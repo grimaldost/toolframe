@@ -79,6 +79,10 @@ runner command. `status` and every log line show a test-only option whenever it 
   event and type (for `prompt`, the UserPromptSubmit entries), plus 5 s; with no such entry, as for `plan`, 5 s. Past
   that it kills the runner's process tree (`taskkill /F /T` on Windows, the process group elsewhere) and throws; no
   call is left waiting.
+- The runner starts each entry in its own process tree: on Windows a job object the entry is put in before its first
+  instruction, so every process it starts belongs to it, through `uv` or a virtual environment's `python.exe`
+  between them; elsewhere its process group. An entry past its timeout, or one that exits while a process it started
+  still holds its output, has that whole tree ended and counts as a failure.
 - An answer counts only when the runner exited 0 and its stdout is exactly one JSON object. For `pre`, `decision`
   `none` lets the call through, `deny` throws with the runner's reasons, and any other shape throws with
   `[toolframe bridge]`. A `post` or `prompt` answer is clean only when its `clean` is exactly `true`; the plugin reads
@@ -212,7 +216,13 @@ own text:
   a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
   the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
   working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
-  same two in two calls pass.
+  same two in two calls pass. A PowerShell loop (`foreach`, `for`, `while`, `do`, a `ForEach-Object` or `%` stage)
+  and a cmd `for` loop count as repeated in the same way, and the command after cmd's `do` is read as the program.
+  A branch created at the current position and published under its new name in the same call (`git switch -c x &&
+  git push -u origin x`) is judged as HEAD, which it points at; any other push source that names no commit before the
+  call refuses the push, since what it sends cannot be read.
+  `git apply` and `git am` are judged by the paths the patch writes: each header's name less the `-p<n>` leading parts
+  (one by default), under the `--directory` folder; a strip level or a folder that cannot be read refuses.
   git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
   (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
   name in a patch header is read back, and one that cannot be read refuses the patch.
@@ -293,8 +303,9 @@ own text:
   '...' | (python)`, `if ...; then echo '...'; fi | python`, `for ...; do echo '...'; done | python`), which the
   reader does not link to the stage it feeds; and code that reaches an interpreter through `xargs` (`echo '...' |
   xargs -0 python -c`) or through cmd's own pipe inside `cmd /c "echo ... | python"`.
-- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash lexer cannot move past
-  (every pass of its loop must consume a character, so no input makes it loop without end), a script fed to a shell
+- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash, PowerShell or cmd reader
+  cannot move past (every pass of each reader's loop must consume a character, so no input makes it loop without end),
+  a script fed to a shell
   from a file or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
   deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
   call whose shell dialect is still unknown.
@@ -347,16 +358,21 @@ it; either reading under a forbidden root or a protected path refuses, and the a
 
 The entries that run are the rows of the list the options name whose plugin version and hooks digest match the
 plugin's. The committed list is held to its parity records by `python -m toolframe.bridge.allowed --check`
-as a gate, not at run time: the runner does not read the parity records.
+as a gate, not at run time: the runner does not read the parity records. The parity replay reads a hook
+matcher as Claude Code's hooks documentation states it (a list of exact names, or else a regular expression that may
+match anywhere in the tool name), and at a new plugin release it fails when the replayed calls drop or a skip class
+grows beside the previous record, unless `--accept-count-change` accepts it and the record names the previous counts.
 
 ## Written losses of the adapter
 
 opencode's user shell, a line the person types starting with `!`, runs with no `execute.before` event, so no entry
 judges it.
 
-A file written through `shell` (a redirection, `cp`, `sed -i`) is judged as a shell call, by the command's text, and
-not as `file.modify`: the owner-acts gate's file arm does not see it, though its shell arm still reads the command.
-Claude Code judges such a write the same way.
+A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
+such as `python -c` with an `open(..., 'w')`) is judged by the guard's shell reading of the command's text and by the
+entries listed for `shell`, never as a file tool: no `file.modify` operation is built for it, so the owner-acts
+gate's file arm does not see it, though its shell arm still reads the command. Claude Code judges such a write the
+same way.
 
 A deny or a block from a PreToolUse entry for a tool that Code Mode's `execute` runs is unmeasured: whether opencode
 2.2.5 refuses that inner tool when `execute.before` throws for it was not observed.
