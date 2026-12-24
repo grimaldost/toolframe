@@ -32,6 +32,9 @@ CAPABILITY_ENV = 'TOOLFRAME_RELAY_CAPABILITY'
 NONE_MARKER = 'toolframe-none'
 # Tools that run code or move the session outside the typed tools; every home switches them off.
 SWITCHED_OFF = ('execute', 'opencode_worktree_create', 'opencode_session_move', 'experimental_image_generate')
+# opencode's own tools that read any allowed MCP server's resources whatever its tool list; every home denies them
+# (names read in opencode 2.2.5's binary, not measured)
+MCP_RESOURCE_TOOLS = ('opencode_list_mcp_resources', 'opencode_read_mcp_resource')
 WATCHER_OFF = ('OPENCODE_DISABLE_FILEWATCHER', 'OPENCODE_FILEWATCHER_DISABLE')
 LAYERS_OFF = ('OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_PROJECT_DISABLE', 'OPENCODE_DISABLE_CLAUDE_CODE',
               'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS')
@@ -166,13 +169,25 @@ class Home:
 
     def create(self) -> Home:
         """Make the home's folders. Refused when the home or any folder on the way to one it renders into is a link
-        or a junction, so no rendered file lands in the folder a link names."""
+        or a junction, so no rendered file lands in the folder a link names, and when opencode's configuration
+        folder holds an entry the launcher does not render."""
         self.check_links()
         for folder in self.folders():
             folder.mkdir(parents=True, exist_ok=True)
         self.check_links()
+        self.check_config_dir()
         self.tmp.mkdir(parents=True, exist_ok=False)
         return self
+
+    def check_config_dir(self) -> None:
+        """Refused when opencode's configuration folder of a reused home holds a file or folder other than the three
+        the launcher renders: opencode would read it, and the watch would take it into its baseline. The entry is
+        named and kept, never removed."""
+        rendered = {self.config.name.lower(), self.rules.name.lower(), self.service.name.lower()}
+        for entry in sorted(self.config_dir.iterdir()):
+            if entry.name.lower() not in rendered:
+                raise Refused(f'{entry} in the home\'s opencode configuration folder was not rendered by the '
+                              'launcher; remove it to start')
 
     def check_links(self) -> None:
         seen: set[Path] = set()
@@ -348,21 +363,44 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     # The session's own temporary folder, inside the home, stays readable and writable.
     for tool in ('read', WRITE_ACTION):
         rules += [statement(tool, p, 'allow') for p in under(home.tmp)]
+    # An allowed MCP server's tools outside its list are kept out of the model's tool list (measured on 2.2.5).
+    rules += [statement(action, '*', effect) for action, effect in mcp_tool_rules(policy.mcp_servers)]
+    rules += [statement(tool, '*', 'deny') for tool in MCP_RESOURCE_TOOLS]
     rules += [statement(tool, '*', 'deny') for tool in SWITCHED_OFF]
     return rules
 
 
-def policies(provider: str, permission_rules: list[dict]) -> list[dict]:
+def mcp_tool_rules(mcp_servers: dict) -> list[tuple[str, str]]:
+    """(tool id, effect) for the tools of each allowed MCP server: opencode names a server's tool
+    `<server>_<tool>`, so every tool of a server whose list is not `["*"]` is denied, then each listed tool allowed
+    (the last match wins). A server allowed whole adds no rule, so it never re-allows another server's tools."""
+    rules = []
+    for server, tools in mcp_servers.items():
+        if tuple(tools) == ('*',):
+            continue
+        rules.append((f'{server}_*', 'deny'))
+        rules += [(f'{server}_{tool}', 'allow') for tool in tools]
+    return rules
+
+
+def policies(provider: str, permission_rules: list[dict], mcp_servers: dict | None = None) -> list[dict]:
+    """opencode's `policies`: only the adapter's plugin; no MCP server but those `mcp_servers` names (each allowed
+    after the deny, the last match winning), and of each only the tools its list names (any other is refused at the
+    call, measured on 2.2.5); only the provider."""
+    mcp_servers = mcp_servers or {}
     out = [
         statement('plugin.use', '*', 'deny'),
         statement('plugin.use', posix(PACKAGE), 'allow'),
         statement('mcp.use', '*', 'deny'),
+        *(statement('mcp.use', name, 'allow') for name in mcp_servers),
         statement('provider.use', '*', 'deny'),
         statement('provider.use', provider, 'allow'),
         statement('integration.connect', '*', 'deny'),
         statement('integration.use', '*', 'deny'),
         statement('integration.use', provider, 'allow'),
     ]
+    out += [statement('tool.use', f'{tool}:*', effect) for tool, effect in mcp_tool_rules(mcp_servers)]
+    out += [statement('tool.use', f'{tool}:*', 'deny') for tool in MCP_RESOURCE_TOOLS]
     # Only whole tools are switched off here: a policy statement is not carved out by a later permission allow
     # (measured: a mirrored path deny refused the session's temporary folder), so path rules stay in `permissions`.
     out += [statement('tool.use', f'{tool}:*', 'deny') for tool in SWITCHED_OFF]
@@ -376,6 +414,8 @@ def plugin_options(policy: Policy, home: Home, facts: Facts, digest: str, *, all
         'python': posix(policy.python),
         'allowed_list': posix(policy.allowed_list),
         'launch_token': digest,
+        # The adapter registers only these MCP servers and writes a loss for each other server a plugin declares.
+        'mcp_servers': list(policy.mcp_servers),
         'config_shell': '',
         'env_shell': str(facts.git_bash),
     }
@@ -413,7 +453,7 @@ def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options:
         'small_model': f'{name}/{policy.relay.model}',
         'providers': {name: entry},
         'plugins': [{'package': posix(PACKAGE), 'options': options}],
-        'policies': policies(name, rules),
+        'policies': policies(name, rules, policy.mcp_servers),
         'permissions': rules,
         'experimental': {'image_generate': False},
     }

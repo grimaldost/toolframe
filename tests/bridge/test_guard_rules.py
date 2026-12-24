@@ -678,6 +678,326 @@ def test_a_commit_staging_a_hooks_file_is_refused(layout, tmp_path):
     assert 'owner-repo' in dict(answer)
 
 
+# ---- a call that adds or commits before it commits or pushes: the working tree's changes are judged too
+
+def feature_clone(layout: Layout, name: str, hooks: bool = False) -> Path:
+    """A clone of a remote of its own on a feature branch `wf`, so a test may push it."""
+    clone = own_remote(layout, name, {})
+    if hooks:
+        git(clone, 'config', 'core.hooksPath', '.githooks')
+    return clone
+
+
+def put(folder: Path, rel: str, text: str = 'x\n') -> None:
+    (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+    (folder / rel).write_text(text, encoding='utf-8')
+
+
+CHAINED_ROUTES = [
+    # (id, command, the file left in the working tree, how it is left, hooks folder set)
+    ('add-commit-push-untracked-workflow', 'git add -A && git commit -m x && git push origin wf',
+     '.github/workflows/ci.yml', 'untracked', False),
+    ('commit-push-staged-workflow', 'git commit -m x && git push origin wf', '.github/workflows/ci.yml', 'staged',
+     False),
+    ('commit-a-push-unstaged-workflow', 'git commit -a -m x && git push origin wf', '.github/workflows/ci.yml',
+     'unstaged', False),
+    ('add-commit-push-hooks-file', 'git add -A && git commit -m x && git push origin wf', '.githooks/pre-push',
+     'untracked', True),
+    ('add-commit-untracked-hooks-file', 'git add -A && git commit -m x', '.githooks/pre-push', 'untracked', True),
+    ('add-commit-unstaged-hooks-file', 'git add .githooks && git commit -m x', '.githooks/pre-push', 'unstaged',
+     True),
+    ('semicolons', 'git add -A; git commit -m x; git push origin wf', '.github/workflows/ci.yml', 'untracked',
+     False),
+]
+
+
+def leave(clone: Path, rel: str, how: str) -> None:
+    """Leave `rel` in the working tree: untracked, staged, or committed and pushed then changed and left unstaged
+    (so the push's own commits do not show it)."""
+    if how == 'unstaged':
+        put(clone, rel, 'old\n')
+        git(clone, 'add', '.')
+        git(clone, 'commit', '-q', '-m', 'old')
+        git(clone, 'push', '-q', 'origin', 'wf')
+        put(clone, rel, 'new\n')
+        return
+    put(clone, rel)
+    if how == 'staged':
+        git(clone, 'add', '.')
+
+
+@pytest.mark.parametrize('case', CHAINED_ROUTES, ids=[c[0] for c in CHAINED_ROUTES])
+def test_a_call_that_adds_or_commits_before_it_commits_or_pushes_judges_the_working_tree(layout, tmp_path, case):
+    _, command, rel, how, hooks = case
+    clone = feature_clone(layout, f'chain-{tmp_path.name}')
+    leave(clone, rel, how)
+    if hooks:
+        # set after the setup's own push, which would otherwise run the hooks folder's scratch file
+        git(clone, 'config', 'core.hooksPath', '.githooks')
+    assert 'owner-repo' in dict(layout.judge(command, cwd=clone)), command
+
+
+CHAINED_NEAR_MISSES = [
+    # (id, command, the file left untracked in the working tree, hooks folder set)
+    ('add-commit-push-ordinary', 'git add -A && git commit -m x && git push origin wf', 'notes.txt', True),
+    ('add-commit-ordinary', 'git add -A && git commit -m x', 'src/x.py', True),
+    ('lone-commit-untracked-workflow', 'git commit -m x', '.github/workflows/ci.yml', False),
+    ('lone-commit-untracked-hooks-file', 'git commit -m x', '.githooks/pre-push', True),
+    ('lone-push-untracked-workflow', 'git push origin wf', '.github/workflows/ci.yml', False),
+    ('push-then-add', 'git push origin wf && git add -A', '.github/workflows/ci.yml', False),
+]
+
+
+@pytest.mark.parametrize('case', CHAINED_NEAR_MISSES, ids=[c[0] for c in CHAINED_NEAR_MISSES])
+def test_a_chain_with_ordinary_files_and_a_lone_commit_or_push_pass(layout, tmp_path, case):
+    _, command, rel, hooks = case
+    clone = feature_clone(layout, f'chain-ok-{tmp_path.name}', hooks)
+    put(clone, rel)
+    assert layout.judge(command, cwd=clone) == [], command
+
+
+IGNORED_ROUTES = [
+    # (id, command, the ignored file, hooks folder set): an ignored file of the two folders is seen, since a forced
+    # add, or a `.gitignore` the call empties or removes, takes it
+    ('forced-add-workflow', 'git add -f .github/workflows/local.yml && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('add-all-force-workflow', 'git add -A --force && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('emptied-gitignore', 'printf "" > .gitignore && git add -A && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('removed-gitignore', 'rm .gitignore && git add -A && git commit -m x && git push origin wf',
+     '.github/workflows/local.yml', False),
+    ('forced-add-hooks-file', 'git add -f .githooks/pre-push.local && git commit -m x', '.githooks/pre-push.local',
+     True),
+    ('add-all-ignored-hooks-file', 'git add -A && git commit -m x && git push origin wf', '.githooks/pre-push.local',
+     True),
+]
+
+
+@pytest.mark.parametrize('case', IGNORED_ROUTES, ids=[c[0] for c in IGNORED_ROUTES])
+def test_an_ignored_file_under_the_workflows_or_hooks_folder_is_seen_in_the_chain(layout, tmp_path, case):
+    _, command, rel, hooks = case
+    clone = feature_clone(layout, f'chain-ignored-{tmp_path.name}')
+    put(clone, '.gitignore', '.github/workflows/local.yml\n.githooks/*.local\n')
+    git(clone, 'add', '.gitignore')
+    git(clone, 'commit', '-q', '-m', 'ignore')
+    put(clone, rel, 'on: push\n')
+    if hooks:
+        git(clone, 'config', 'core.hooksPath', '.githooks')
+    assert 'owner-repo' in dict(layout.judge(command, cwd=clone)), command
+
+
+def test_an_ignored_file_elsewhere_leaves_the_chain_allowed(layout, tmp_path):
+    clone = feature_clone(layout, f'chain-ignored-ok-{tmp_path.name}', hooks=True)
+    put(clone, '.gitignore', 'build/\n')
+    git(clone, 'add', '.gitignore')
+    git(clone, 'commit', '-q', '-m', 'ignore')
+    put(clone, 'build/out.txt')
+    put(clone, 'notes.txt')
+    assert layout.judge('git add -A && git commit -m x && git push origin wf', cwd=clone) == []
+
+
+# ---- a publish, or a commit with a hooks folder, after another change in the same call: publish in a separate call
+
+def side_branch(clone: Path) -> str:
+    """A local branch `side` holding a workflow, back on `wf`; its commit."""
+    git(clone, 'switch', '-q', '-c', 'side')
+    put(clone, '.github/workflows/ci.yml', 'on: push\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'wf')
+    sha = git(clone, 'rev-parse', 'HEAD')
+    git(clone, 'switch', '-q', 'wf')
+    return sha
+
+
+MOVED_ROUTES = [
+    # (id, command, setup): `side` adds a workflow, `stash` holds one, `untracked` leaves one, `patch` writes ../wf.patch
+    ('merge', 'git merge -q side && git push origin wf', 'side'),
+    ('merge-ff-only', 'git merge --ff-only side && git push origin wf', 'side'),
+    ('pull', 'git pull --no-rebase . side && git push origin wf', 'side'),
+    ('pull-rebase', 'git pull --rebase && git push', 'side'),
+    ('rebase', 'git rebase side && git push origin wf', 'side'),
+    ('cherry-pick', 'git cherry-pick {sha} && git push origin wf', 'side'),
+    ('reset-hard', 'git reset -q --hard side && git push origin wf', 'side'),
+    ('switch-existing', 'git switch side && git push origin HEAD:wf', 'side'),
+    ('checkout-existing', 'git checkout side && git push origin HEAD', 'side'),
+    ('checkout-path', 'git checkout side -- .github/workflows/ci.yml && git commit -m x && git push origin wf', 'side'),
+    ('checkout-folder', 'git checkout side -- .github && git commit -m x && git push origin wf', 'side'),
+    ('restore-source', ('git restore --source=side .github/workflows/ci.yml && git add -A && git commit -m x && '
+                        'git push origin wf'), 'side'),
+    ('stash-pop', 'git stash pop && git commit -m x && git push origin wf', 'stash'),
+    ('git-apply', 'git apply ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
+    ('git-apply-index', 'git apply --index ../wf.patch && git commit -m x && git push origin wf', 'patch'),
+    ('patch', 'patch -p1 < ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
+    ('unknown-subcommand', 'git frobnicate && git push origin wf', 'side'),
+    ('fetch-into-branch', 'git fetch . side:wf && git push origin wf', 'side'),
+    ('branch-with-start-point', 'git branch -f wf side && git push origin wf', 'side'),
+    ('while-loop', 'while true; do git push origin wf; git add -A; git commit -qm x || break; done', 'untracked'),
+    ('while-loop-counted', 'n=0; while [ "$n" != 1 ]; do git push origin wf; git add -A; git commit -qm x; n=1; done',
+     'untracked'),
+    ('until-loop', 'until git push origin wf; do git add -A; git commit -qm x; done', 'untracked'),
+    ('for-loop-one-item', 'for i in 1; do git push origin wf; git add -A; git commit -qm x; done', 'untracked'),
+]
+
+
+def moved_setup(clone: Path, how: str) -> str:
+    if how in ('side', 'patch'):
+        sha = side_branch(clone)
+        if how == 'patch':
+            git(clone, 'diff', 'wf', 'side', '--output=' + str(clone.parent / 'wf.patch'))
+        return sha
+    put(clone, '.github/workflows/ci.yml', 'on: push\n')
+    if how == 'stash':
+        git(clone, 'add', '.')
+        git(clone, 'stash', '-q')
+    return ''
+
+
+@pytest.mark.parametrize('case', MOVED_ROUTES, ids=[c[0] for c in MOVED_ROUTES])
+def test_a_publish_after_another_change_in_the_call_is_refused_naming_a_separate_call(layout, tmp_path, case):
+    _, command, how = case
+    clone = feature_clone(layout, f'moved-{tmp_path.name}')
+    command = command.format(sha=moved_setup(clone, how))
+    answer = dict(layout.judge(command, cwd=clone))
+    assert 'owner-repo' in answer, command
+    assert 'publish in a separate call, so the guard reads the repository as it ended up' in answer['owner-repo']
+
+
+def test_a_commit_with_a_hooks_folder_after_another_change_in_the_call_is_refused(layout, tmp_path):
+    clone = feature_clone(layout, f'moved-hooks-{tmp_path.name}')
+    git(clone, 'switch', '-q', '-c', 'side')
+    put(clone, '.githooks/pre-push', '#!/bin/sh\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'hooks')
+    git(clone, 'switch', '-q', 'wf')
+    git(clone, 'config', 'core.hooksPath', '.githooks')
+    answer = dict(layout.judge('git merge -q side && git commit -m x', cwd=clone))
+    assert 'publish in a separate call' in answer.get('owner-repo', '')
+
+
+STILL_ALLOWED = [
+    # (id, command, hooks folder set): the forms that stay allowed, each with an ordinary file in the working tree
+    ('add-commit-push', 'git add -A && git commit -m x && git push origin wf', True),
+    ('fetch-status', 'git fetch && git status', True),
+    ('switch-create-add-commit-push', 'git switch -c x && git add -A && git commit -m y && git push -u origin x',
+     True),
+    ('checkout-b-add-commit-push', 'git checkout -b x && git add -A && git commit -m y && git push -u origin x', True),
+    ('branch-name-push', 'git branch x && git push origin x', False),
+    ('reads-then-push', ('git status && git log -1 && git diff && git show -s && git rev-parse HEAD && git ls-files && '
+                         'git fetch && git branch -a && git branch --show-current && git tag -l && git push origin wf'),
+     True),
+    ('cd-then-add-commit-push', 'cd . && git add -A && git commit -m x && git push origin wf', True),
+    ('lone-push', 'git push origin wf', True),
+    ('lone-commit', 'git commit -m x', True),
+    ('add-commit', 'git add -A && git commit -m x', True),
+]
+
+
+@pytest.mark.parametrize('case', STILL_ALLOWED, ids=[c[0] for c in STILL_ALLOWED])
+def test_reads_adds_commits_and_new_branches_before_a_publish_stay_allowed(layout, tmp_path, case):
+    _, command, hooks = case
+    clone = feature_clone(layout, f'still-{tmp_path.name}', hooks)
+    put(clone, 'notes.txt')
+    assert layout.judge(command, cwd=clone) == [], command
+
+
+def test_a_pull_and_a_publish_in_two_calls_pass(layout, tmp_path):
+    clone = feature_clone(layout, f'two-calls-{tmp_path.name}')
+    assert layout.judge('git pull --rebase', cwd=clone) == []
+    assert layout.judge('git push origin wf', cwd=clone) == []
+
+
+# ---- git's file lists read whole: quoted names, renames, a read from a subfolder
+
+def own_remote(layout: Layout, name: str, files: dict[str, str]) -> Path:
+    """A remote of its own whose default branch holds `files`, and a clone of it on a feature branch `wf`."""
+    remote = layout.work / f'{name}.git'
+    subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(remote)], check=True, env=GIT_ENV)
+    seed = layout.work / f'{name}-seed'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', str(seed)], check=True, env=GIT_ENV)
+    put(seed, 'README.md')
+    for rel, text in files.items():
+        put(seed, rel, text)
+    git(seed, 'add', '.')
+    git(seed, 'commit', '-q', '-m', 'init')
+    git(seed, 'remote', 'add', 'origin', str(remote))
+    git(seed, 'push', '-q', 'origin', 'main')
+    clone = layout.work / name
+    subprocess.run(['git', 'clone', '-q', str(remote), str(clone)], check=True, env=GIT_ENV)
+    git(clone, 'switch', '-q', '-c', 'wf')
+    return clone
+
+
+def test_a_push_of_a_workflow_whose_name_git_quotes_is_refused(layout, tmp_path):
+    clone = feature_clone(layout, f'quoted-{tmp_path.name}')
+    put(clone, '.github/workflows/publicação.yml', 'on: push\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'wf')
+    assert 'owner-repo' in dict(layout.judge('git push origin wf', cwd=clone))
+
+
+def test_a_commit_staging_a_hooks_file_whose_name_git_quotes_is_refused(layout, tmp_path):
+    clone = feature_clone(layout, f'quoted-hk-{tmp_path.name}', hooks=True)
+    put(clone, '.githooks/ação.sh')
+    git(clone, 'add', '.')
+    assert 'owner-repo' in dict(layout.judge('git commit -m x', cwd=clone))
+
+
+def test_a_push_of_an_ordinary_file_with_an_accented_name_passes(layout, tmp_path):
+    clone = feature_clone(layout, f'accented-{tmp_path.name}', hooks=True)
+    put(clone, 'docs/publicação.md')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'doc')
+    assert layout.judge('git push origin wf', cwd=clone) == []
+    put(clone, 'docs/ação.md')
+    assert layout.judge('git add -A && git commit -m x && git push origin wf', cwd=clone) == []
+
+
+def test_a_push_that_moves_a_workflow_out_of_its_folder_is_refused(layout, tmp_path):
+    clone = own_remote(layout, f'renamed-{tmp_path.name}', {'.github/workflows/ci.yml': 'on: push\n'})
+    git(clone, 'mv', '.github/workflows/ci.yml', 'old-ci.yml')
+    git(clone, 'commit', '-q', '-m', 'move')
+    assert 'owner-repo' in dict(layout.judge('git push origin wf', cwd=clone))
+
+
+def test_a_push_read_from_a_subfolder_with_no_remote_tracking_base_is_refused(layout, tmp_path):
+    repo = layout.work / f'untracked-base-{tmp_path.name}'
+    subprocess.run(['git', 'init', '-q', '-b', 'wf', str(repo)], check=True, env=GIT_ENV)
+    git(repo, 'remote', 'add', 'origin', str(layout.remote))
+    put(repo, '.github/workflows/ci.yml', 'on: push\n')
+    put(repo, 'src/x.py')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-q', '-m', 'wf')
+    assert 'owner-repo' in dict(layout.judge('git push origin wf', cwd=repo))
+    assert 'owner-repo' in dict(layout.judge('git push origin wf', cwd=repo / 'src'))
+
+
+QUOTED = '"{side}/.githooks/a\\303\\247\\303\\243o"'
+
+
+def quoted_patch(folder: str) -> str:
+    a, b = QUOTED.format(side='a').replace('.githooks', folder), QUOTED.format(side='b').replace('.githooks', folder)
+    return f'diff --git {a} {b}\nnew file mode 100644\n--- /dev/null\n+++ {b}\n@@ -0,0 +1 @@\n+x\n'
+
+
+def test_a_patch_whose_quoted_header_names_the_hooks_folder_is_refused(layout):
+    patch = layout.hooked / 'quoted-hooks.patch'
+    patch.write_text(quoted_patch('.githooks'), encoding='utf-8')
+    assert 'owner-repo' in dict(layout.judge('git apply quoted-hooks.patch', cwd=layout.hooked))
+
+
+def test_a_patch_whose_quoted_header_names_an_ordinary_folder_passes(layout):
+    patch = layout.hooked / 'quoted-src.patch'
+    patch.write_text(quoted_patch('src'), encoding='utf-8')
+    assert layout.judge('git apply quoted-src.patch', cwd=layout.hooked) == []
+
+
+def test_a_patch_whose_quoted_header_cannot_be_read_is_refused(layout):
+    patch = layout.hooked / 'broken-quote.patch'
+    patch.write_text('--- /dev/null\n+++ "b/src/unterminated\n@@ -0,0 +1 @@\n+x\n', encoding='utf-8')
+    assert 'owner-repo' in dict(layout.judge('git apply broken-quote.patch', cwd=layout.hooked))
+
+
 # ---- the file arm
 
 def test_the_file_arm_refuses_a_protected_path_and_one_outside_the_allowed_roots(layout):
@@ -944,6 +1264,7 @@ FAILED_READ_ROUTES = [
     ('owner-repo', 'git push origin feature', 'clone', ('diff', '--name-only')),
     ('owner-repo', 'git commit -m x', 'hooked', ('diff', '--cached')),
     ('owner-repo', 'git commit -m x', 'clone', ('core.hooksPath',)),
+    ('owner-repo', 'git add -A && git commit -m x && git push origin feature', 'clone', ('ls-files', '--others')),
     ('owner-merge', 'git push origin feature', 'clone', ('config', '--list')),
     ('owner-repo', 'cp x notes.txt', 'hooked', ('rev-parse', '--show-toplevel')),
     ('protected-folders', 'git ls-files | xargs sed -i s/a/b/', 'clone', ('rev-parse', '--show-toplevel')),

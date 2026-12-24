@@ -85,6 +85,7 @@ class Simple:
     inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
     fed_by: tuple[int, int] | None = None  # bash: the commands of the group or subshell piped into it
     loop: tuple[str, list[Word]] | None = None  # bash: a `for NAME in WORDS` loop's variable and its words
+    in_loop: int = 0  # bash: the outermost `while`, `until`, `for` or `select` loop it sits in (numbered from 1), or 0
 
 
 @dataclass
@@ -504,10 +505,13 @@ def parse_bash(text: str) -> Script:
     groups: list[int] = []  # the list starts saved at each `{` or `(`
     group_starts: list[int] = []  # the first command of each open `{` or `(`
     closed: tuple[int, int] | None = None  # the commands of the group or subshell that just closed
+    loops: list[int] = []  # the loops open from their keyword to their `done`, outermost first
+    loop_count = 0
 
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage, pending_scope
         if current.words or current.assigns or current.redirs or current.nonliteral or current.arith is not None:
+            current.in_loop = loops[0] if loops else 0
             current.opens += pending_scope
             pending_scope = 0
             script.commands.append(current)
@@ -584,18 +588,25 @@ def parse_bash(text: str) -> Script:
         if not current.words:
             raw = word.raw
             if raw in RESERVED_PREFIX and not word.quoted:
+                if raw in ('while', 'until'):
+                    loop_count += 1
+                    loops.append(loop_count)
                 if raw == '{':
                     groups.append(list_start)
                     list_start = len(script.commands)
                     group_starts.append(len(script.commands))
                 continue
             if raw in RESERVED_END and not word.quoted:
+                if raw == 'done' and loops:
+                    loops.pop()
                 if raw == '}' and groups:
                     list_start = groups.pop()
                 if raw == '}' and group_starts:
                     closed = (group_starts.pop(), len(script.commands))
                 continue
             if raw in ('for', 'select') and not word.quoted:
+                loop_count += 1
+                loops.append(loop_count)
                 if k < len(tokens) and tokens[k][0] == 'word':
                     name = tokens[k][1].raw  # type: ignore[union-attr]
                     current.nonliteral.append(name)

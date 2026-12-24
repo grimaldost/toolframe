@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -221,3 +222,73 @@ def test_prices_and_the_output_cap_load(tmp_path):
 def test_the_state_folder_defaults_beside_the_policy(tmp_path):
     found = policy.load(make_test_policy(tmp_path), ENV)
     assert found.state_dir == tmp_path / 'policy.relay-state'
+
+
+# ---- the MCP servers a policy allows, each with the tools it may use
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_without_mcp_servers_no_server_is_allowed(tmp_path, profile):
+    path = make_test_policy(tmp_path) if profile == 'test' else real_policy(tmp_path)
+    assert policy.load(path, ENV).mcp_servers == {}
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_mcp_servers_maps_each_allowed_server_to_its_allowed_tools_in_each_profile(tmp_path, profile):
+    table = {'convoy': ['convoy_gate', 'convoy_status'], 'fathom': ['*']}
+    path = make_test_policy(tmp_path, mcp_servers=table) if profile == 'test' else real_policy(tmp_path,
+                                                                                             mcp_servers=table)
+    assert policy.load(path, ENV).mcp_servers == {'convoy': ('convoy_gate', 'convoy_status'), 'fathom': ('*',)}
+
+
+@pytest.mark.parametrize('value', [['convoy'], 'convoy', {'convoy': 'convoy_gate'}, {'convoy': [1]},
+                                   {'convoy': ['']}])
+def test_mcp_servers_that_is_not_a_table_of_tool_lists_is_refused(tmp_path, value):
+    with pytest.raises(Refused, match=r'mcp_servers(\.\S+)? is not a (table|list of tool names)'):
+        policy.load(make_test_policy(tmp_path, mcp_servers=value), ENV)
+
+
+def test_an_mcp_server_with_an_empty_tool_list_is_refused_naming_it(tmp_path):
+    with pytest.raises(Refused, match='convoy.*no tool'):
+        policy.load(make_test_policy(tmp_path, mcp_servers={'convoy': []}), ENV)
+
+
+@pytest.mark.parametrize('tools', [['*', 'convoy_gate'], ['convoy_*'], ['convoy?']])
+def test_a_wildcard_other_than_a_lone_star_is_refused(tmp_path, tools):
+    with pytest.raises(Refused, match='convoy'):
+        policy.load(make_test_policy(tmp_path, mcp_servers={'convoy': tools}), ENV)
+
+
+# ---- names opencode would rewrite, or whose rules would overlap another server's (opencode names a server's tool
+# `<server>_<tool>`, each part with every character outside [A-Za-z0-9_-] turned into `_`, and matches case-blind)
+
+@pytest.mark.parametrize('server', ['my.server', 'my server', 'my/srv', 'srv:1', 'ação'])
+def test_a_server_name_outside_the_plain_characters_is_refused_naming_it(tmp_path, server):
+    with pytest.raises(Refused, match=re.escape(repr(server)) + '.*A-Za-z0-9_-'):
+        policy.load(make_test_policy(tmp_path, mcp_servers={server: ['echo']}), ENV)
+
+
+@pytest.mark.parametrize('tool', ['echo.x', 'echo x', 'echo/x'])
+def test_a_tool_name_outside_the_plain_characters_is_refused_naming_it(tmp_path, tool):
+    with pytest.raises(Refused, match=re.escape(repr(tool)) + '.*A-Za-z0-9_-'):
+        policy.load(make_test_policy(tmp_path, mcp_servers={'convoy': [tool]}), ENV)
+
+
+@pytest.mark.parametrize('table', [{'a': ['b_c'], 'a_b': ['x']}, {'a_b': ['x'], 'a': ['*']}, {'A': ['*'], 'a_b': ['x']},
+                                   {'a': ['*'], 'A_B': ['x']}])
+def test_a_server_name_that_with_an_underscore_prefixes_another_is_refused_naming_both(tmp_path, table):
+    short, long = sorted(table, key=len)
+    with pytest.raises(Refused, match=f'{re.escape(repr(short))}.*{re.escape(repr(long))}|'
+                                      f'{re.escape(repr(long))}.*{re.escape(repr(short))}'):
+        policy.load(make_test_policy(tmp_path, mcp_servers=table), ENV)
+
+
+def test_two_server_names_equal_up_to_case_are_refused_naming_both(tmp_path):
+    with pytest.raises(Refused, match="'Convoy'.*'convoy'|'convoy'.*'Convoy'"):
+        policy.load(make_test_policy(tmp_path, mcp_servers={'Convoy': ['*'], 'convoy': ['convoy_gate']}), ENV)
+
+
+def test_plain_server_and_tool_names_that_do_not_overlap_load(tmp_path):
+    table = {'a': ['b_c'], 'ab': ['x'], 'a-b': ['y'], 'convoy_2': ['gate-1', 'status_x'], 'b_a': ['*']}
+    found = policy.load(make_test_policy(tmp_path, mcp_servers=table), ENV).mcp_servers
+    assert found == {k: tuple(v) for k, v in table.items()}

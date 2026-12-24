@@ -256,6 +256,26 @@ def test_the_rules_file_is_rendered_fresh_at_every_start(s):
     assert again.home.rules.read_text(encoding='utf-8') == ''
 
 
+@pytest.mark.parametrize('extra', ['opencode.jsonc', 'plugin/x.js', 'config.json'])
+def test_an_extra_entry_in_a_reused_home_s_configuration_folder_refuses_the_start_and_is_kept(s, extra):
+    # opencode reads every configuration file and plugin in that folder; one the launcher did not render must not
+    # enter the next session, nor the watch's baseline, unseen.
+    found = s.plan(s.test_policy())
+    left = found.home.config_dir / extra
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text('{"plugins": []}', encoding='utf-8')
+    with pytest.raises(Refused, match=re.escape(extra.split('/')[0])):
+        s.plan(s.test_policy())
+    assert left.read_text(encoding='utf-8') == '{"plugins": []}'
+
+
+def test_a_second_normal_start_over_one_home_is_accepted(s):
+    first = s.plan(s.test_policy())
+    second = s.plan(s.test_policy())
+    assert first.home.dir == second.home.dir and first.home.run_id != second.home.run_id
+    assert sorted(p.name for p in second.home.config_dir.iterdir()) == ['AGENTS.md', 'opencode.json', 'service.json']
+
+
 def test_a_home_outside_the_test_roots_is_accepted(s):
     # The test roots bound working folders and roots, not the launcher's rendered home.
     found = s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
@@ -577,7 +597,7 @@ def test_the_policy_statements_carry_no_path_rule(rules):
     found, _ = rules
     for item in found.config['policies']:
         if item['action'] == 'tool.use':
-            assert item['resource'] in {f'{t}:*' for t in render.SWITCHED_OFF}, item
+            assert item['resource'] in {f'{t}:*' for t in (*render.MCP_RESOURCE_TOOLS, *render.SWITCHED_OFF)}, item
 
 
 def test_a_path_inside_the_session_folder_is_rendered_in_its_relative_form(s):
@@ -872,3 +892,112 @@ def test_a_state_folder_inside_a_root_is_refused(s):
     with pytest.raises(Refused, match='state'):
         s.plan(s.real_policy(state_dir=str(s.tmp / 'daily' / 'state')), home=s.tmp / 'realhome',
                workdir=s.tmp / 'daily')
+
+
+# ---- the MCP servers of the plugins: denied unless the policy's mcp_servers names them, each with its allowed tools
+
+
+def with_servers(s, **declared) -> None:
+    """Declare MCP servers in the scratch plugins: `alpha=['one', 'two']` writes alpha's `.mcp.json`."""
+    for plugin, names in declared.items():
+        servers = {name: {'command': 'uv', 'args': ['run', 'server.py', name]} for name in names}
+        (s.plugins / plugin / '.mcp.json').write_text(json.dumps({'mcpServers': servers}), encoding='utf-8')
+
+
+def plan_in(s, profile: str, **fields):
+    if profile == 'test':
+        return s.plan(s.test_policy(**fields))
+    return s.plan(s.real_policy(**fields), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+
+
+def mcp_statements(found) -> list[tuple[str, str]]:
+    return [(item['resource'], item['effect']) for item in found.config['policies'] if item['action'] == 'mcp.use']
+
+
+def mcp_tool_statements(found) -> list[tuple[str, str]]:
+    switched_off = {f'{tool}:*' for tool in (*render.MCP_RESOURCE_TOOLS, *render.SWITCHED_OFF)}
+    return [(item['resource'], item['effect']) for item in found.config['policies']
+            if item['action'] == 'tool.use' and item['resource'] not in switched_off]
+
+
+def mcp_permissions(found, servers: tuple[str, ...]) -> list[tuple[str, str]]:
+    return [(item['action'], item['effect']) for item in found.config['permissions']
+            if item['action'].startswith(tuple(f'{server}_' for server in servers))]
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_without_mcp_servers_every_server_stays_denied_and_the_adapter_gets_an_empty_list(s, profile):
+    with_servers(s, alpha=['one', 'two'])
+    found = plan_in(s, profile)
+    assert mcp_statements(found) == [('*', 'deny')]
+    assert mcp_tool_statements(found) == []
+    assert found.config['plugins'][0]['options']['mcp_servers'] == []
+    assert found.mcp_left_out == [('alpha', 'one'), ('alpha', 'two')]
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_each_listed_mcp_server_is_allowed_with_only_its_listed_tools(s, profile):
+    with_servers(s, alpha=['one', 'two'], beta=['three'])
+    found = plan_in(s, profile, mcp_servers={'three': ['gate', 'status'], 'one': ['*']})
+    assert mcp_statements(found) == [('*', 'deny'), ('three', 'allow'), ('one', 'allow')]
+    # The policy refuses any other tool of the server at the call; the permissions keep it out of the model's list.
+    assert mcp_tool_statements(found) == [('three_*:*', 'deny'), ('three_gate:*', 'allow'),
+                                          ('three_status:*', 'allow')]
+    assert mcp_permissions(found, ('three', 'one')) == [('three_*', 'deny'), ('three_gate', 'allow'),
+                                                       ('three_status', 'allow')]
+    assert found.config['plugins'][0]['options']['mcp_servers'] == ['three', 'one']
+    assert found.mcp_left_out == [('alpha', 'two')]
+
+
+def test_the_switched_off_tools_stay_denied_after_the_mcp_tool_rules(s):
+    with_servers(s, alpha=['experimental'])
+    found = s.plan(s.test_policy(mcp_servers={'experimental': ['image_generate']}))
+    tool_rules = [(i['resource'], i['effect']) for i in found.config['policies'] if i['action'] == 'tool.use']
+    assert tool_rules[-len(render.SWITCHED_OFF):] == [(f'{t}:*', 'deny') for t in render.SWITCHED_OFF]
+    assert found.config['permissions'][-len(render.SWITCHED_OFF):] == [
+        render.statement(t, '*', 'deny') for t in render.SWITCHED_OFF]
+
+
+RESOURCE_TOOLS = ('opencode_list_mcp_resources', 'opencode_read_mcp_resource')
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+@pytest.mark.parametrize('servers', [None, {'three': ['gate']}, {'one': ['*']}])
+def test_opencode_s_mcp_resource_tools_are_always_denied_in_both_layers(s, profile, servers):
+    # opencode 2.2.5 offers both whatever a server's tool list (names read in its binary, not measured)
+    with_servers(s, alpha=['one', 'two'], beta=['three'])
+    found = plan_in(s, profile, **({'mcp_servers': servers} if servers else {}))
+    tool_rules = [(i['resource'], i['effect']) for i in found.config['policies'] if i['action'] == 'tool.use']
+    permissions = found.config['permissions']
+    for tool in RESOURCE_TOOLS:
+        assert (f'{tool}:*', 'deny') in tool_rules
+        assert tool_rules.index((f'{tool}:*', 'deny')) > max(
+            [k for k, (_, effect) in enumerate(tool_rules) if effect == 'allow'], default=-1)
+        assert render.statement(tool, '*', 'deny') in permissions
+        assert permissions.index(render.statement(tool, '*', 'deny')) > max(
+            [k for k, item in enumerate(permissions) if item['effect'] == 'allow'
+             and item['action'].startswith(('three_', 'one_', 'opencode_'))], default=-1)
+
+
+def test_a_listed_mcp_server_no_plugin_declares_refuses_the_start_naming_it(s):
+    with_servers(s, alpha=['one'])
+    with pytest.raises(Refused, match='typo-server'):
+        s.plan(s.test_policy(mcp_servers={'one': ['*'], 'typo-server': ['x']}))
+
+
+def test_the_start_prints_each_mcp_server_left_out(s, monkeypatch, capsys):
+    with_servers(s, alpha=['one', 'two'])
+    found = s.plan(s.test_policy(mcp_servers={'one': ['x']}))
+
+    class Done:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+    monkeypatch.setattr(run.subprocess, 'Popen', lambda *a, **kw: Done())
+    assert run.start(found) == 0
+    err = capsys.readouterr().err
+    assert 'MCP server two of alpha is left out' in err and 'mcp_servers' in err
+    assert 'server one' not in err
+    launch = json.loads((found.home.run / 'launch.json').read_text(encoding='utf-8'))
+    assert launch['mcp_left_out'] == [{'plugin': 'alpha', 'server': 'two'}]

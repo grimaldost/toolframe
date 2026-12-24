@@ -109,8 +109,9 @@ def main(argv: list[str]) -> int:
 
 
 def _write(text: str) -> None:
-    """Write `text` to stdout as UTF-8, which the plugin reads, whatever the locale's code page."""
-    sys.stdout.buffer.write(text.encode('utf-8'))
+    """Write `text` to stdout as UTF-8, which the plugin reads, whatever the locale's code page; a character that
+    cannot be encoded (a lone surrogate in a logged tool name) is written as its backslash escape, never a crash."""
+    sys.stdout.buffer.write(text.encode('utf-8', errors='backslashreplace'))
     sys.stdout.buffer.flush()
 
 
