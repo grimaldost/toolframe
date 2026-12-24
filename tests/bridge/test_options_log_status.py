@@ -152,6 +152,19 @@ def test_status_reports_entries_losses_unknown_tools_failures_and_the_last_decis
     assert last, text
 
 
+def test_status_writes_a_logged_lone_surrogate_escaped_instead_of_crashing(tmp_path):
+    # the plugin logs an unknown tool's name as given, and a name holding a lone surrogate reads back as one
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge.plan()
+    with open(bridge.data / 'bridge-log.jsonl', 'a', encoding='utf-8') as handle:
+        handle.write(json.dumps({'time': '2026-12-08T00:00:00+00:00', 'source': 'plugin', 'command': 'unknown-tool',
+                                 'tool': 'odd\ud800tool', 'call_id': 'call_x'}) + '\n')
+    text, done, _ = bridge.run('status')
+    assert done.returncode == 0, done.stderr
+    assert 'odd\\ud800tool' in text
+
+
 def test_status_reads_nothing_on_stdin_and_exits_0_with_plain_text(tmp_path):
     root = plugin(tmp_path, standin('gate'))
     bridge = Bridge(tmp_path, [root], rows_for(root))

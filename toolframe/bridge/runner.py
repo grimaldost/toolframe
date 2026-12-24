@@ -92,7 +92,7 @@ def main(argv: list[str]) -> int:
     # No command search of this process, or of an entry it starts, looks in the current folder.
     os.environ[entries.NO_CWD_SEARCH] = '1'
     if command == 'status':
-        sys.stdout.write(status.run(options_path))
+        _write(status.run(options_path))
         return 0
     try:
         options = bridge_plan.load_options(options_path)
@@ -104,6 +104,13 @@ def main(argv: list[str]) -> int:
         answer = FAILED_ANSWERS[command](f'{type(error).__name__}: {error}')
     sys.stdout.write(json.dumps(answer) + '\n')
     return 0
+
+
+def _write(text: str) -> None:
+    """Write the status report to stdout as UTF-8, whatever the locale's code page; a character that cannot be
+    encoded (a lone surrogate in a logged tool name) is written as its backslash escape, never a crash."""
+    sys.stdout.buffer.write(text.encode('utf-8', errors='backslashreplace'))
+    sys.stdout.buffer.flush()
 
 
 if __name__ == '__main__':
