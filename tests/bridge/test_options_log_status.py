@@ -152,6 +152,46 @@ def test_status_reports_entries_losses_unknown_tools_failures_and_the_last_decis
     assert last, text
 
 
+MCP_HEADER = 'MCP servers left out'
+
+
+def mcp_section(text: str) -> list[str]:
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(MCP_HEADER))
+    section = []
+    for line in lines[start + 1:]:
+        if not line.startswith('  '):
+            break
+        section.append(line.strip())
+    return section
+
+
+def content_line(losses: list[str], time_text: str) -> str:
+    return json.dumps({'time': time_text, 'source': 'plugin', 'command': 'content', 'losses': losses,
+                       'content': {'mcp_servers': 0}}) + '\n'
+
+
+def test_status_lists_the_mcp_servers_the_last_content_line_leaves_out(tmp_path):
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge.plan()
+    left_out = ("the MCP server {} of {} is left out: the launcher's option mcp_servers does not name it, so opencode "
+                'denies it')
+    with open(bridge.data / 'bridge-log.jsonl', 'a', encoding='utf-8') as handle:
+        handle.write(content_line([left_out.format('old-server', 'old-plugin')], '2026-12-08T00:00:00Z'))
+        handle.write(content_line(["the agent a's effort high is not delivered",
+                                   left_out.format('fixture-file', 'content-fixture'),
+                                   left_out.format('fixture-inline', 'content-fixture')], '2026-12-08T00:00:01Z'))
+    assert mcp_section(bridge.status()) == ['fixture-file (content-fixture)', 'fixture-inline (content-fixture)']
+
+
+def test_status_lists_no_mcp_server_left_out_without_a_content_line(tmp_path):
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge.plan()
+    assert mcp_section(bridge.status()) == ['none']
+
+
 def test_status_writes_a_logged_lone_surrogate_escaped_instead_of_crashing(tmp_path):
     # the plugin logs an unknown tool's name as given, and a name holding a lone surrogate reads back as one
     root = plugin(tmp_path, standin('gate'))

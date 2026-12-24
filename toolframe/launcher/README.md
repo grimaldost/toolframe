@@ -171,8 +171,8 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 MCP servers: the rendered policies deny every MCP server (`mcp.use *`), then allow each name `mcp_servers` lists, and
 the plugin entry's option `mcp_servers` carries the same list, so the adapter registers only those servers. Each
 other server a plugin declares is a loss: the start prints `launcher: loss: the MCP server <name> of <plugin> is left
-out ...` on stderr for it, `launch.json` lists it under `mcp_left_out`, and the adapter writes it in the log. Adding a
-name is the owner's act, in the owner's policy: calls to an allowed server are not judged by the guard (the adapter
+out ...` on stderr for it, `launch.json` lists it under `mcp_left_out`, and the adapter writes it in the log, where
+the adapter's `status` lists it under "MCP servers left out". Adding a name is the owner's act, in the owner's policy: calls to an allowed server are not judged by the guard (the adapter
 types no MCP tool, so such a call passes as an unknown tool and is only logged).
 
 In `real` the plugin entry also carries `real_guard`, `forbidden_roots` (with the session's database folder and the

@@ -403,9 +403,11 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
   name, its `argument-hint` folded into the description. Running one expands its arguments by Claude Code's rules
   (`$ARGUMENTS` as typed, quotes kept; `$0`, `$1` and `$ARGUMENTS[0]`, `$ARGUMENTS[1]` the words counted from 0,
   double quotes grouping words; a placeholder with no word stays as written; `$<name>` for a name the frontmatter's
-  `arguments` declares is the word at its position, or nothing; a single backslash before any of these placeholders
-  keeps it as text with a plain `$`, a backslash before any other `$` stays, and two backslashes both stay with the
-  placeholder expanded; a template with no unescaped placeholder gets a final line `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
+  `arguments` declares is the word at its position, or nothing (a name is letters, digits and `_`, not starting with a
+  digit, and ends where no such character follows); a single backslash before any of these placeholders keeps it as
+  text with a plain `$`, with or without arguments; a backslash before any other `$` stays, and two backslashes both
+  stay with the placeholder expanded; a template with no unescaped placeholder gets a final line
+  `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
   command line as the person wrote it. That is the only way content reaches a hook entry;
 - agents, each as a subagent named by its `name`, its body as the system prompt, and its tool list as permissions:
   everything denied, then each mapped tool allowed (Read `read`, Grep `grep`, Glob `glob`, Bash `shell`, Edit `edit`,
@@ -415,7 +417,7 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
 - MCP servers from `.mcp.json` and from the `mcpServers` field of `.claude-plugin/plugin.json`, with Code Mode off for
   them, so each tool is offered to the model directly. With the launcher's option `mcp_servers` (a list of names,
   from the policy's key of the same name), only the servers it names are registered, and each other server is a
-  loss written in the log; without the option (a test session without the launcher) every server is registered;
+  loss written in the log and listed by `status` under "MCP servers left out"; without the option (a test session without the launcher) every server is registered;
 - each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
   agent and of subagents;
 - `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the
