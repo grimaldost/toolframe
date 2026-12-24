@@ -402,8 +402,10 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
 - commands, each as `<plugin>:<command>`, and under its bare name when no other loaded plugin has a command of that
   name, its `argument-hint` folded into the description. Running one expands its arguments by Claude Code's rules
   (`$ARGUMENTS` as typed, quotes kept; `$0`, `$1` and `$ARGUMENTS[0]`, `$ARGUMENTS[1]` the words counted from 0,
-  double quotes grouping words; a placeholder with no word stays as written; a template with no placeholder gets a
-  final line `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
+  double quotes grouping words; a placeholder with no word stays as written; `$<name>` for a name the frontmatter's
+  `arguments` declares is the word at its position, or nothing; a single backslash before any of these placeholders
+  keeps it as text with a plain `$`, a backslash before any other `$` stays, and two backslashes both stay with the
+  placeholder expanded; a template with no unescaped placeholder gets a final line `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
   command line as the person wrote it. That is the only way content reaches a hook entry;
 - agents, each as a subagent named by its `name`, its body as the system prompt, and its tool list as permissions:
   everything denied, then each mapped tool allowed (Read `read`, Grep `grep`, Glob `glob`, Bash `shell`, Edit `edit`,
