@@ -220,7 +220,9 @@ own text:
   not read, below). A loop's body counts whole before each of its invocations, as if repeated, and its
   working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
   same two in two calls pass. A PowerShell loop (`foreach`, `for`, `while`, `do`, a `ForEach-Object` or `%` stage,
-  with or without a label such as `:outer`) and a cmd `for` loop count as repeated in the same way, and the command
+  with or without a label such as `:outer`) and a cmd `for` loop count as repeated in the same way (a written loss: a
+  method loop, `.ForEach({ })` or `.Where({ })`, is not read as a loop, so `pwsh -c '(1,2).ForEach({ git push origin
+  wf; git merge -q side })'` passes, as it did before), and the command
   after cmd's `do` is read as the program.
   A branch created at the current position and published under its new name in the same call (`git switch -c x &&
   git push -u origin x`) is judged as HEAD, which it points at, even when the name named another commit before the
@@ -264,11 +266,11 @@ own text:
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
   source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
   outside the allowed roots. Through the runner, a file call's path with no drive letter is first joined to the agent
-  folder, so a PowerShell drive or provider form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`, `FileSystem::C:\x`)
-  is judged as the path under the agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive or
-  the provider: it passes inside an allowed root whatever the drive names, and is refused as a relative path when the
-  agent folder is unknown. The arm itself refuses those forms as written, but through the runner none reaches it
-  unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters
+  folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the
+  agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root
+  whatever the drive names, and is refused as a relative path when the agent folder is unknown. A provider form
+  (`FileSystem::C:\x`) is refused even once joined. The arm itself refuses the drive forms as written, but through the
+  runner none reaches it unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters
   such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
   `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
   `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
@@ -452,7 +454,9 @@ Written losses of the reading of the commands git runs from its own arguments:
 A program run earlier in the same call than a publish or a commit can change files the guard did not read: only git
 subcommands and the `gh` commands that change the local repository ask for a separate call, so in `patch -p1 <
 ../ci.patch && git add -A && git commit -m x && git push origin <branch>` a workflow the patch writes is not seen,
-since the guard read the repository before the call ran.
+since the guard read the repository before the call ran. A gh alias the owner defined beforehand that expands to
+`pr checkout` (any but gh's own `co`) is read as a gh command that changes nothing, so a publish after it in the same
+call is not asked to go in a separate call.
 
 A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
 such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the
