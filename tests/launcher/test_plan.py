@@ -893,7 +893,7 @@ def test_a_state_folder_inside_a_root_is_refused(s):
                workdir=s.tmp / 'daily')
 
 
-# ---- the MCP servers of the plugins: denied unless the policy's mcp_servers names them
+# ---- the MCP servers of the plugins: denied unless the policy's mcp_servers names them, each with its allowed tools
 
 
 def with_servers(s, **declared) -> None:
@@ -913,34 +913,59 @@ def mcp_statements(found) -> list[tuple[str, str]]:
     return [(item['resource'], item['effect']) for item in found.config['policies'] if item['action'] == 'mcp.use']
 
 
+def mcp_tool_statements(found) -> list[tuple[str, str]]:
+    switched_off = {f'{tool}:*' for tool in render.SWITCHED_OFF}
+    return [(item['resource'], item['effect']) for item in found.config['policies']
+            if item['action'] == 'tool.use' and item['resource'] not in switched_off]
+
+
+def mcp_permissions(found, servers: tuple[str, ...]) -> list[tuple[str, str]]:
+    return [(item['action'], item['effect']) for item in found.config['permissions']
+            if item['action'].startswith(tuple(f'{server}_' for server in servers))]
+
+
 @pytest.mark.parametrize('profile', ['test', 'real'])
 def test_without_mcp_servers_every_server_stays_denied_and_the_adapter_gets_an_empty_list(s, profile):
     with_servers(s, alpha=['one', 'two'])
     found = plan_in(s, profile)
     assert mcp_statements(found) == [('*', 'deny')]
+    assert mcp_tool_statements(found) == []
     assert found.config['plugins'][0]['options']['mcp_servers'] == []
     assert found.mcp_left_out == [('alpha', 'one'), ('alpha', 'two')]
 
 
 @pytest.mark.parametrize('profile', ['test', 'real'])
-def test_each_listed_mcp_server_is_allowed_after_the_deny_and_handed_to_the_adapter(s, profile):
+def test_each_listed_mcp_server_is_allowed_with_only_its_listed_tools(s, profile):
     with_servers(s, alpha=['one', 'two'], beta=['three'])
-    names = ['three', 'one']
-    found = plan_in(s, profile, mcp_servers=names)
+    found = plan_in(s, profile, mcp_servers={'three': ['gate', 'status'], 'one': ['*']})
     assert mcp_statements(found) == [('*', 'deny'), ('three', 'allow'), ('one', 'allow')]
+    # The policy refuses any other tool of the server at the call; the permissions keep it out of the model's list.
+    assert mcp_tool_statements(found) == [('three_*:*', 'deny'), ('three_gate:*', 'allow'),
+                                          ('three_status:*', 'allow')]
+    assert mcp_permissions(found, ('three', 'one')) == [('three_*', 'deny'), ('three_gate', 'allow'),
+                                                       ('three_status', 'allow')]
     assert found.config['plugins'][0]['options']['mcp_servers'] == ['three', 'one']
     assert found.mcp_left_out == [('alpha', 'two')]
+
+
+def test_the_switched_off_tools_stay_denied_after_the_mcp_tool_rules(s):
+    with_servers(s, alpha=['experimental'])
+    found = s.plan(s.test_policy(mcp_servers={'experimental': ['image_generate']}))
+    tool_rules = [(i['resource'], i['effect']) for i in found.config['policies'] if i['action'] == 'tool.use']
+    assert tool_rules[-len(render.SWITCHED_OFF):] == [(f'{t}:*', 'deny') for t in render.SWITCHED_OFF]
+    assert found.config['permissions'][-len(render.SWITCHED_OFF):] == [
+        render.statement(t, '*', 'deny') for t in render.SWITCHED_OFF]
 
 
 def test_a_listed_mcp_server_no_plugin_declares_refuses_the_start_naming_it(s):
     with_servers(s, alpha=['one'])
     with pytest.raises(Refused, match='typo-server'):
-        s.plan(s.test_policy(mcp_servers=['one', 'typo-server']))
+        s.plan(s.test_policy(mcp_servers={'one': ['*'], 'typo-server': ['x']}))
 
 
 def test_the_start_prints_each_mcp_server_left_out(s, monkeypatch, capsys):
     with_servers(s, alpha=['one', 'two'])
-    found = s.plan(s.test_policy(mcp_servers=['one']))
+    found = s.plan(s.test_policy(mcp_servers={'one': ['x']}))
 
     class Done:
         def wait(self, timeout=None):

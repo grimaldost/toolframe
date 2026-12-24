@@ -360,13 +360,30 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
     # The session's own temporary folder, inside the home, stays readable and writable.
     for tool in ('read', WRITE_ACTION):
         rules += [statement(tool, p, 'allow') for p in under(home.tmp)]
+    # An allowed MCP server's tools outside its list are kept out of the model's tool list (measured on 2.2.5).
+    rules += [statement(action, '*', effect) for action, effect in mcp_tool_rules(policy.mcp_servers)]
     rules += [statement(tool, '*', 'deny') for tool in SWITCHED_OFF]
     return rules
 
 
-def policies(provider: str, permission_rules: list[dict], mcp_servers: tuple[str, ...] = ()) -> list[dict]:
-    """opencode's `policies`: only the adapter's plugin, no MCP server but those `mcp_servers` names (each allowed
-    after the deny, the last match winning), only the provider."""
+def mcp_tool_rules(mcp_servers: dict) -> list[tuple[str, str]]:
+    """(tool id, effect) for the tools of each allowed MCP server: opencode names a server's tool
+    `<server>_<tool>`, so every tool of a server whose list is not `["*"]` is denied, then each listed tool allowed
+    (the last match wins). A server allowed whole adds no rule, so it never re-allows another server's tools."""
+    rules = []
+    for server, tools in mcp_servers.items():
+        if tuple(tools) == ('*',):
+            continue
+        rules.append((f'{server}_*', 'deny'))
+        rules += [(f'{server}_{tool}', 'allow') for tool in tools]
+    return rules
+
+
+def policies(provider: str, permission_rules: list[dict], mcp_servers: dict | None = None) -> list[dict]:
+    """opencode's `policies`: only the adapter's plugin; no MCP server but those `mcp_servers` names (each allowed
+    after the deny, the last match winning), and of each only the tools its list names (any other is refused at the
+    call, measured on 2.2.5); only the provider."""
+    mcp_servers = mcp_servers or {}
     out = [
         statement('plugin.use', '*', 'deny'),
         statement('plugin.use', posix(PACKAGE), 'allow'),
@@ -378,6 +395,7 @@ def policies(provider: str, permission_rules: list[dict], mcp_servers: tuple[str
         statement('integration.use', '*', 'deny'),
         statement('integration.use', provider, 'allow'),
     ]
+    out += [statement('tool.use', f'{tool}:*', effect) for tool, effect in mcp_tool_rules(mcp_servers)]
     # Only whole tools are switched off here: a policy statement is not carved out by a later permission allow
     # (measured: a mirrored path deny refused the session's temporary folder), so path rules stay in `permissions`.
     out += [statement('tool.use', f'{tool}:*', 'deny') for tool in SWITCHED_OFF]

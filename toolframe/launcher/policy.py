@@ -19,9 +19,10 @@ in the profile's fields or the relay table, is refused. `state_dir` (the relay's
 Optional in both: `plugin_roots` (the plugin folders, all under one parent; by default every plugin folder of
 `$TOOLFRAME_CRAFT_COLLECTION/plugins`), `allowed_list` (the adapter's list, by default the committed one),
 `python` (the interpreter the adapter's runner uses, by default `$TOOLFRAME_PYTHON`, else this interpreter),
-`state_dir` (the relay's ledger), `mcp_servers` (the names of the plugins' MCP servers the session may use; without
-it every server stays denied, and a name no plugin root declares refuses the start), and, in `test`, `opencode_bin`
-(by default `$TOOLFRAME_OPENCODE_BIN`).
+`state_dir` (the relay's ledger), `mcp_servers` (a table from each plugin MCP server the session may use to the list
+of its tools it may call, `["*"]` for all of them; without it every server stays denied; an empty list, a wildcard
+other than a lone `"*"`, or a server no plugin root declares refuses the start), and, in `test`, `opencode_bin` (by
+default `$TOOLFRAME_OPENCODE_BIN`).
 
 `load` raises `Refused` naming the first problem; the launcher prints it as its one refusal line.
 """
@@ -100,8 +101,9 @@ class Policy:
     hosts: tuple[str, ...] = ()
     model_clients: tuple[str, ...] = ()
     feedback_targets_file: Path | None = None
-    # The plugins' MCP servers the session may use, by name; empty when the policy names none (all denied).
-    mcp_servers: tuple[str, ...] = ()
+    # The plugins' MCP servers the session may use, each with the tools it may call (`('*',)` for all of them);
+    # empty when the policy names none (all denied).
+    mcp_servers: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -158,6 +160,31 @@ def _strings(raw: dict, key: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
         raise Refused(f'the policy field {key} is not a list of strings')
     return tuple(value)
+
+
+ALL_TOOLS = '*'
+WILDCARDS = ('*', '?', '[', ']')
+
+
+def _mcp_servers(value: object) -> dict:
+    """The policy's `mcp_servers`: a table from server name to the list of its tools the session may call."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise Refused('the policy field mcp_servers is not a table of MCP server names to lists of tool names')
+    found = {}
+    for server, tools in value.items():
+        if not server or any(mark in server for mark in WILDCARDS):
+            raise Refused(f'the policy field mcp_servers names the server {server!r}, which is not a server name')
+        if not isinstance(tools, list) or not all(isinstance(tool, str) and tool for tool in tools):
+            raise Refused(f'the policy field mcp_servers.{server} is not a list of tool names')
+        if not tools:
+            raise Refused(f'the policy field mcp_servers.{server} lists no tool; write ["*"] to allow all of them')
+        if tools != [ALL_TOOLS] and any(mark in tool for tool in tools for mark in WILDCARDS):
+            raise Refused(f'the policy field mcp_servers.{server} holds a wildcard; only a lone "*" allows all of '
+                          "the server's tools")
+        found[server] = tuple(tools)
+    return found
 
 
 def _usd(table: dict, key: str) -> float:
@@ -289,7 +316,7 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         python=_path(str(python), 'python', base),
         state_dir=(_path(raw['state_dir'], 'state_dir', base) if 'state_dir' in raw
                    else path.parent / f'{path.stem}.relay-state'),
-        mcp_servers=_strings(raw, 'mcp_servers'),
+        mcp_servers=_mcp_servers(raw.get('mcp_servers')),
         raw=raw,
     )
     if profile == 'test':
