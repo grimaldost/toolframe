@@ -447,3 +447,66 @@ def test_a_malformed_envelope_is_answered_with_a_refusal_not_a_crash(tmp_path):
     assert done.returncode == 0, done.stderr
     answer = json.loads(done.stdout)
     assert answer['decision'] == 'deny' and answer['reasons'][0].startswith(TAG)
+
+
+def main_thread_suspend_count(pid: int) -> int:
+    """How many times the first thread of process `pid` is suspended, read without changing it: suspended once more,
+    the previous count noted, then resumed."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ThreadID', wintypes.DWORD),
+                    ('th32OwnerProcessID', wintypes.DWORD), ('tpBasePri', wintypes.LONG),
+                    ('tpDeltaPri', wintypes.LONG), ('dwFlags', wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.SuspendThread.restype = wintypes.DWORD
+    kernel32.SuspendThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    entry = ThreadEntry()
+    entry.dwSize = ctypes.sizeof(ThreadEntry)
+    try:
+        more = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == pid:
+                thread = kernel32.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                assert thread, ctypes.get_last_error()
+                try:
+                    count = kernel32.SuspendThread(thread)
+                    kernel32.ResumeThread(thread)
+                    return count
+                finally:
+                    kernel32.CloseHandle(thread)
+            more = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    raise AssertionError(f'no thread of process {pid} was found')
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='the job object is the Windows way of holding an entry\'s tree')
+def test_an_entry_is_still_suspended_when_it_is_put_in_its_job(monkeypatch):
+    # Nothing the entry starts may run before the entry is in its job: the process is created suspended and resumed
+    # only once assigned. Its first thread's suspend count, read at the assignment, shows it never ran before.
+    from toolframe.bridge import entries
+
+    seen = []
+
+    class Watching(entries._Job):
+        def __init__(self, pid: int) -> None:
+            seen.append(main_thread_suspend_count(pid))
+            super().__init__(pid)
+
+    monkeypatch.setattr(entries, '_Job', Watching)
+    result = entries.run_one([python(), '-I', '-c', 'print("ran")'], b'', env=dict(os.environ), cwd=None,
+                             timeout_s=HANG_GUARD_S)
+    assert result.get('code') == 0 and result['stdout'].strip() == 'ran', result
+    assert seen == [1], seen
