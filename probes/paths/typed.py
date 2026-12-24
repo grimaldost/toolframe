@@ -10,7 +10,8 @@ alone and the tree never:
   rule-alone: engineering-discipline alone, so its uv entry is the only one that runs. The session starts through the
   launcher's `test` profile, with a policy whose test root is the session's working folder, whose plugin roots are
   the copies and whose model endpoint is the session's stub; the launcher renders the home beside the working folder
-  (outside the test root), and the launch reports the runner's log in its data folder as `bridge_log`.
+  (outside the test root), and the launch reports the runner's log in its data folder, by its absolute path, as
+  `bridge_log` (the data folder lies in the launcher's home, not the test home).
 - Claude Code: the same copies loaded by `--plugin-dir`; rule-alone loads engineering-discipline alone.
 - Both reference homes are the plain test home.
 
@@ -263,7 +264,8 @@ class Typed:
         invocation = typed_setup.launcher_invocation(self.settings.python, Path(spec['policy']),
                                                      Path(spec['launcher_home']), list(session.argv_tail))
         tests = {k: spec['options'][k] for k in ('test_default_timeout_s', 'test_control') if k in spec['options']}
-        facts.update(hook_timeout_s=uv_timeout(tests), test_options=tests, bridge_log=f'{DATA}/{typed_setup.LOG}',
+        log = Path(spec['data_folder']) / typed_setup.LOG
+        facts.update(hook_timeout_s=uv_timeout(tests), test_options=tests, bridge_log=log.as_posix(),
                      start=START_AFTER_CANARY if changed(spec) else START_LAUNCHER, code_mode='off',
                      list_path=Path(spec['listing']).as_posix(), list_sha256=typed_setup.list_sha256(spec['listing']))
         kept = read_launch_facts(session.evidence / LAUNCH_FACTS)
@@ -282,7 +284,6 @@ class Typed:
             copy = session.evidence / 'launcher-launch.json'
             shutil.copyfile(launch_json, copy)
             evidence['launcher_launch'] = copy
-        log = Path(spec['data_folder']) / typed_setup.LOG
         if log.is_file():
             copy = session.evidence / typed_setup.LOG
             shutil.copyfile(log, copy)
