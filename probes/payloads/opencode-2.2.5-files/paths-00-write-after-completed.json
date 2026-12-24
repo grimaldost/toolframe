@@ -1,0 +1,34 @@
+{
+  "payload": {
+    "tool": "write",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_0",
+    "input": {
+      "path": "rel.txt",
+      "content": "relative\n"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "operation": "write",
+        "target": "<case>\\work\\sub\\rel.txt",
+        "resource": "rel.txt",
+        "existed": false
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Created file successfully: rel.txt"
+        }
+      ]
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "write",
+  "agent_folder": "<case>\\work\\sub",
+  "source": "files/sessions/20261219T165225-paths-7340cd/recordings/1797709952572-0003-execute.after.json"
+}

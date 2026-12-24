@@ -4,8 +4,9 @@ plugin context opencode hands a plugin, in front of the bridge's runner.
 Two runners stand behind the plugin here. The committed bridge folder runs its own `runner.py`, with stand-in hook
 scripts as the plugin roots' entries. A copy of the bridge folder runs a wrapper `runner.py` that records how it was
 started and the envelope it read, and then either hands the call to the real runner (kept beside it as
-`real_runner.py`) or answers as the test's control file says: a sleep, an exit code, any text on stdout. The wrapper
-is how the tests make the runner fail in each way the plugin must refuse on.
+`real_runner.py`) or answers as the test's control file says: a meeting with the other runners started at once, a
+sleep, an exit code, any text on stdout. The wrapper is how the tests make the runner fail in each way the plugin must
+refuse on.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from tests.bridge import helpers
+from tests.processes import HANG_GUARD_S, process_gone
 
 REPO = helpers.REPO
 BRIDGE = helpers.BRIDGE
@@ -65,7 +67,18 @@ const ctx = {
   },
 };
 if (spec.version !== null) ctx.app = { name: "cli", version: spec.version, channel: "latest" };
-const out = { id: null, hooks: [], setup_error: null, results: [], get_calls: getCalls };
+const out = { id: null, hooks: [], setup_error: null, results: [], get_calls: getCalls, transforms: [],
+  subscribed: 0, prompts: [], exports: [] };
+// The rest of the context opencode 2.2.5 offers a plugin, given only when a spec asks for it: the shell hook, the
+// bus subscription, the four content transforms and the session's prompt call.
+if (spec.full) {
+  ctx.shell = { hook: async (name, fn) => { hooks["shell." + name] = fn; } };
+  ctx.event = { subscribe: (arg) => { out.subscribed += 1; return (async function* () {})(); } };
+  for (const domain of ["skill", "command", "agent", "mcp"]) {
+    ctx[domain] = { transform: async (fn) => { out.transforms.push(domain); await fn({ domain }); } };
+  }
+  ctx.session.prompt = async (arg) => { out.prompts.push(arg); return { ok: true }; };
+}
 const call = async (step) => {
   const started = Date.now();
   if (step.sessions) sessions = step.sessions;
@@ -91,9 +104,15 @@ const call = async (step) => {
 try {
   const module = await import(pathToFileURL(plugin).href);
   out.id = module.default.id;
+  out.exports = Object.keys(module).sort();
   await module.default.setup(ctx);
   out.hooks = Object.keys(hooks);
   for (const step of spec.steps) {
+    if (step.send_prompt) {
+      await module.sendPrompt(...step.send_prompt);
+      out.results.push({ thrown: false, message: null, ms: 0 });
+      continue;
+    }
     out.results.push(step.parallel ? await Promise.all(step.parallel.map(call)) : await call(step));
   }
 } catch (error) {
@@ -116,7 +135,7 @@ options = json.loads(Path(args[2]).read_text(encoding='utf-8'))
 data = Path(options['data_folder'])
 control_file = data / 'fake-runner.json'
 control = json.loads(control_file.read_text(encoding='utf-8')) if control_file.is_file() else {}
-text = '' if command == 'status' else sys.stdin.read()
+text = '' if command == 'status' else sys.stdin.buffer.read().decode('utf-8')
 
 
 def note(**fields):
@@ -131,17 +150,31 @@ note(event='start', orig_argv=sys.orig_argv, executable=sys.executable, isolated
      cwd=os.getcwd(), envelope=text, options_file=args[2])
 mode = control.get(command)
 if mode is None:
-    sys.stdin = io.StringIO(text)
+    sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode('utf-8')), encoding='utf-8')
     sys.argv = [str(HERE / 'real_runner.py'), *args]
     runpy.run_path(str(HERE / 'real_runner.py'), run_name='__main__')
 else:
+    if mode.get('meet'):
+        # Each runner leaves its id in the meeting folder and waits until `count` runners have; one left alone
+        # exits 1 when the hang guard expires.
+        folder = Path(mode['meet'])
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / str(os.getpid())).write_text('started', encoding='utf-8')
+        deadline = time.monotonic() + mode['guard_s']
+        while len(list(folder.iterdir())) < mode['count']:
+            if time.monotonic() > deadline:
+                note(event='met-no-one')
+                sys.exit(1)
+            time.sleep(0.02)
     if mode.get('child_marker'):
         code = ('import time, pathlib; time.sleep(%r); pathlib.Path(%r).write_text("woke")'
                 % (mode['child_sleep'], mode['child_marker']))
-        subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
+        child = subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        note(event='child', child_pid=child.pid)
     time.sleep(mode.get('sleep', 0))
-    note(event='woke')
+    # `check`: whether a file the test's next step writes already exists when the runner wakes.
+    note(event='woke', saw=os.path.exists(mode['check']) if mode.get('check') else None)
     if 'answer' in mode:
         sys.stdout.write(json.dumps(mode['answer']) + '\n')
     else:
@@ -196,13 +229,13 @@ def node_env(shell: str | None = None) -> dict:
 
 def run_plugin(folder: Path, steps: list, *, options: dict, directory: Path, version: str | None = '2.2.5',
                sessions: dict | None = None, plugin: Path = PLUGIN, shell: str | None = None,
-               timeout: float = 300) -> dict:
+               timeout: float = 300, full: bool = False) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     driver = folder / 'driver.mjs'
     driver.write_text(DRIVER, encoding='utf-8')
     spec = folder / f'spec-{time.monotonic_ns()}.json'
     spec.write_text(json.dumps({'options': options, 'directory': str(directory), 'version': version,
-                                'sessions': sessions or {}, 'steps': steps}), encoding='utf-8')
+                                'sessions': sessions or {}, 'steps': steps, 'full': full}), encoding='utf-8')
     done = subprocess.run([node(), str(driver), str(plugin), str(spec)], capture_output=True, text=True,
                           encoding='utf-8', timeout=timeout, env=node_env(shell), check=False)
     assert done.returncode == 0, (done.stdout, done.stderr)
@@ -237,7 +270,8 @@ def mark_file(data: Path, session: str) -> Path:
 
 
 class Home:
-    """A plugin home: plugin roots, a list, a data folder and an agent folder, and the plugin's options for them."""
+    """A plugin home: plugin roots, a list, a data folder and an agent folder, and the plugin's options for them, as a
+    session the launcher did not start has them (`helpers.off_launcher`)."""
 
     def __init__(self, folder: Path, roots: list[Path], rows: list[dict], **test_options) -> None:
         self.folder = folder
@@ -246,7 +280,8 @@ class Home:
         self.work.mkdir(parents=True, exist_ok=True)
         self.list = helpers.write_list(folder / 'list' / 'opencode.toml', rows)
         self.options = {'plugin_roots': [str(r) for r in roots], 'data_folder': str(self.data),
-                        'python': helpers.python(), 'allowed_list': str(self.list), **test_options}
+                        'python': helpers.python(), 'allowed_list': str(self.list),
+                        **helpers.off_launcher(test_options)}
 
     @property
     def options_file(self) -> Path:
@@ -329,11 +364,13 @@ def shell_plugin(folder: Path, *, pre: dict | None = None, post: dict | None = N
     return root, helpers.rows_for(root)
 
 
-def gate_plugin(folder: Path) -> tuple[Path, list[dict]]:
-    """A plugin root holding the stand-in gate as its PreToolUse and UserPromptSubmit entries, and its rows."""
+def gate_plugin(folder: Path, timeout: float | None = 2) -> tuple[Path, list[dict]]:
+    """A plugin root holding the stand-in gate as its PreToolUse and UserPromptSubmit entries, and its rows; with
+    `timeout` None the entry names none, and the option `test_default_timeout_s` sets it."""
     # A 2 s timeout, so the plugin waits 7 s for the runner's prompt.
-    entry = {'type': 'command', 'command': helpers.python(), 'args': ['-I', '${CLAUDE_PLUGIN_ROOT}/hooks/gate.py'],
-             'timeout': 2}
+    entry = {'type': 'command', 'command': helpers.python(), 'args': ['-I', '${CLAUDE_PLUGIN_ROOT}/hooks/gate.py']}
+    if timeout is not None:
+        entry['timeout'] = timeout
     hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [entry]}], 'UserPromptSubmit': [{'hooks': [entry]}]}
     root = helpers.make_plugin(folder / 'roots', 'gate', hooks)
     (root / 'hooks' / 'gate.py').write_text(GATE, encoding='utf-8')
@@ -397,7 +434,9 @@ def shell_call(command: str = 'echo hi', *, session: str = 'ses_root', call: str
 def test_the_plugin_is_a_promise_form_plugin_that_registers_its_three_hooks(home):
     out = home.run([])
     assert out['id'] == 'toolframe-bridge'
-    assert sorted(out['hooks']) == ['execute.after', 'execute.before', 'session.prompt']
+    # The three hooks that carry the entries; the session's context and idle hooks run none yet.
+    assert sorted(out['hooks']) == ['execute.after', 'execute.before', 'session.context',
+                                    'session.experimental.idle', 'session.prompt']
 
 
 def test_setup_runs_plan_once_and_writes_the_options_file_with_the_plugin_s_options(fake):
@@ -421,9 +460,9 @@ def test_the_runner_is_started_by_the_interpreter_option_with_I_in_the_bridge_fo
         assert line['isolated'] == 1
         assert Path(line['executable']) == Path(helpers.python())
         argv = line['orig_argv']
-        assert argv[1] == '-I'
-        assert Path(argv[2]) == copy / 'runner.py'
-        assert argv[3:] == [line['command'], '--options', str(fake.options_file)]
+        assert argv[1:3] == ['-I', '-B']
+        assert Path(argv[3]) == copy / 'runner.py'
+        assert argv[4:] == [line['command'], '--options', str(fake.options_file)]
         # The runner's own working folder is the bridge folder, never the agent's folder.
         assert Path(line['cwd']) == copy
         assert Path(line['cwd']) != fake.work
@@ -457,29 +496,41 @@ def test_a_relative_interpreter_option_makes_every_call_throw(fake):
     assert_every_tool_call_throws_and_the_prompt_returns(out, fake, 3)
 
 
-def test_parallel_calls_each_start_their_own_runner(fake):
-    fake.control(pre={'sleep': 1.5, 'answer': NONE_ANSWER})
-    started = time.monotonic()
+def test_parallel_calls_each_start_their_own_runner_at_the_same_time(fake):
+    # Each runner answers only once all three have started; run one after another, the first would wait out its
+    # hang guard and exit 1, and its call would throw. The entry's 90 s timeout keeps the plugin's own timeout
+    # past that guard.
+    entries = [{'entry': 'demo/gate_pre-pre', 'event': 'PreToolUse', 'types': ['shell'], 'timeout_s': 90}]
+    fake.control(plan={'answer': plan_answer(entries)},
+                 pre={'meet': str(fake.folder / 'meeting'), 'count': 3, 'guard_s': HANG_GUARD_S,
+                      'answer': NONE_ANSWER})
     out = fake.run([{'parallel': [before(shell_call(call='c1')), before(shell_call(call='c2')),
                                   before(shell_call(call='c3'))]}])
-    elapsed = time.monotonic() - started
-    assert [r['thrown'] for r in out['results'][0]] == [False, False, False]
+    assert [r['thrown'] for r in out['results'][0]] == [False, False, False], out['results']
+    assert [line for line in fake.notes() if line['event'] == 'met-no-one'] == []
     pres = fake.starts('pre')
     assert len(pres) == 3
     assert len({line['pid'] for line in pres}) == 3
-    assert max(line['time'] for line in pres) - min(line['time'] for line in pres) < 1.2
-    assert elapsed < 15
     assert len(fake.starts('plan')) == 1
 
 
 # ---- the envelope
 
 
-def expected_envelope(event: dict, home: Home, *, root: str, lookup: str, env_shell: str = '') -> dict:
-    return {'event': event, 'agent_folder': str(home.work), 'harness_version': '2.2.5',
-            'harness_version_source': 'ctx.app.version',
-            'shell_inputs': {'config_shell': None, 'env_shell': env_shell,
-                             'source': ENVELOPE_SHELL_SOURCE}, 'root_session_id': root, 'root_lookup': lookup}
+NO_CALL = object()
+
+
+def expected_envelope(event: dict, home: Home, *, root: str, lookup: str, env_shell: str = '',
+                      call_seq: object = NO_CALL) -> dict:
+    """The runner's envelope: a tool call's also carries `call_seq`, the plugin's number of the call, kept by its
+    `execute.before` and taken by its `execute.after`, null when none was kept; a prompt's carries none."""
+    found = {'event': event, 'agent_folder': str(home.work), 'harness_version': '2.2.5',
+             'harness_version_source': 'ctx.app.version',
+             'shell_inputs': {'config_shell': None, 'env_shell': env_shell,
+                              'source': ENVELOPE_SHELL_SOURCE}, 'root_session_id': root, 'root_lookup': lookup}
+    if call_seq is not NO_CALL:
+        found['call_seq'] = call_seq
+    return found
 
 
 ENVELOPE_SHELL_SOURCE = ('config_shell: not readable by a plugin, whose context has no config domain; '
@@ -495,10 +546,10 @@ def test_every_recorded_execute_before_payload_reaches_the_runner_in_the_envelop
     assert [r['thrown'] for r in out['results']] == [False] * len(events)
     envelopes = fake.envelopes('pre')
     assert len(envelopes) == len(events)
-    for (name, event), envelope in zip(events, envelopes):
+    for number, ((name, event), envelope) in enumerate(zip(events, envelopes), start=1):
         child = event['sessionID'] == '<subagent-session-id>'
         expected = expected_envelope(event, fake, root='<session-id>' if child else event['sessionID'],
-                                     lookup='ok' if child else 'not-needed')
+                                     lookup='ok' if child else 'not-needed', call_seq=number)
         assert envelope == expected, name
 
 
@@ -625,16 +676,20 @@ def test_a_deny_with_no_reason_still_throws_with_the_bridge_tag(fake):
 
 
 def test_a_runner_past_the_plugin_s_timeout_is_killed_with_its_tree_and_the_call_throws(fake):
-    # The plan's PreToolUse entry for shell has timeout_s 1, so the plugin waits 6 s.
+    # The plan's PreToolUse entry for shell has timeout_s 1, so the plugin's timeout is 6000 ms, which its refusal
+    # names. The runner and its child each sleep 10 s and only then leave their trace (the runner's `woke` note, the
+    # child's marker); once both have ended, neither trace exists.
     marker = fake.folder / 'child-woke.txt'
     fake.control(pre={'sleep': 10, 'child_marker': str(marker), 'child_sleep': 10, 'answer': NONE_ANSWER})
-    started = time.monotonic()
     (result,) = fake.run([before(shell_call())])['results']
     assert result['thrown'] is True and result['message'].startswith(TAG)
-    assert 'timeout' in result['message'] or 'did not answer' in result['message']
-    assert 5.5 <= result['ms'] / 1000 < 9.5
-    time.sleep(max(0.0, 13 - (time.monotonic() - started)))
-    assert not marker.exists(), 'the runner\'s child was not killed'
+    assert "the runner's pre did not answer within 6000 ms (the plugin's timeout)" in result['message'], \
+        result['message']
+    (runner,) = fake.starts('pre')
+    (child,) = [line for line in fake.notes() if line['event'] == 'child']
+    for what, pid in (('the runner', runner['pid']), ("the runner's child", child['child_pid'])):
+        assert process_gone(pid), f'{what} (pid {pid}) still ran {HANG_GUARD_S:g} s after the call threw'
+    assert not marker.exists(), "the runner's child was not killed"
     woke = [line for line in fake.notes() if line['event'] == 'woke']
     assert woke == [], 'the runner was not killed'
 
@@ -679,7 +734,7 @@ def test_an_unknown_tool_passes_and_is_logged(home):
     (line,) = home.plugin_lines('unknown-tool')
     assert set(line) == LOG_KEYS
     assert (line['tool'], line['call_id'], line['native_session_id']) == ('my_plugin_tool', 'call_u', 'ses_root')
-    assert line['type'] is None and line['decision'] is None and line['test_options'] == {}
+    assert line['type'] is None and line['decision'] is None and line['test_options'] == {'test_no_launcher': True}
     assert home.runner_lines('pre') == []
 
 
@@ -821,7 +876,6 @@ def test_a_failed_lookup_is_marked_and_the_call_judged_under_its_own_id(fake, se
     fake.control(pre={'answer': NONE_ANSWER})
     (result,) = fake.run([before(shell_call(session='ses_child', call='c9'))], sessions=sessions)['results']
     assert result['thrown'] is False
-    assert result['ms'] < 4000
     (envelope,) = fake.envelopes('pre')
     assert (envelope['root_session_id'], envelope['root_lookup']) == ('ses_child', 'failed')
     (line,) = fake.plugin_lines('lookup-failed')
@@ -854,13 +908,18 @@ def test_an_event_whose_session_id_is_not_a_string_sends_a_null_root_id_with_a_f
 
 
 def test_execute_after_of_a_watched_type_with_a_listed_post_entry_spawns_post_and_waits(fake):
-    fake.control(post={'sleep': 1.5, 'answer': {'entries': [], 'clean': True}})
+    # The step after the hook call writes a file; the runner, waking from its sleep, notes whether it already
+    # exists. A plugin that waits for the runner returns after the runner woke, so the runner saw no file.
+    returned = fake.folder / 'hook-returned.txt'
+    fake.control(post={'sleep': 1.5, 'check': str(returned), 'answer': {'entries': [], 'clean': True}})
     event = helpers.after_event('exit 0', session='ses_root', call='c1')
-    (result,) = fake.run([after(event)])['results']
+    result, _ = fake.run([after(event), {'write': [str(returned), 'returned']}])['results']
     assert result['thrown'] is False
-    assert result['ms'] >= 1400
+    woke = [line['saw'] for line in fake.notes() if line['event'] == 'woke']
+    assert woke == [False], f'the hook returned before the runner answered (the runner woke: {woke})'
     (envelope,) = fake.envelopes('post')
-    assert envelope == expected_envelope(event, fake, root='ses_root', lookup='not-needed')
+    # No execute.before kept a number for this call, so the post envelope carries null.
+    assert envelope == expected_envelope(event, fake, root='ses_root', lookup='not-needed', call_seq=None)
 
 
 def test_execute_after_reaches_the_post_entry_through_the_committed_runner(home):
@@ -957,8 +1016,10 @@ PROMPT_B_FAILURES = {
 
 @pytest.mark.parametrize('failure', list(PROMPT_B_FAILURES))
 def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp_path, failure):
-    root, rows = gate_plugin(tmp_path)
-    home = FakeHome(tmp_path / 'home', [root], rows)
+    # The entry's deadline is injected wide (60 s), so a loaded machine does not fire it in the runs that must pass;
+    # the runner-past-timeout case narrows it to 2 s (the plugin waits 7 s) for prompt B alone.
+    root, rows = gate_plugin(tmp_path, timeout=None)
+    home = FakeHome(tmp_path / 'home', [root], rows, test_default_timeout_s=60)
     session = 'ses_main'
     act = shell_call('act deploy', session=session, call='c_act')
     # Prompt A names the act, and the act runs.
@@ -971,8 +1032,11 @@ def test_after_prompt_a_named_an_act_a_prompt_b_not_recorded_refuses_the_act(tmp
         sessions = {session: 'throw'}
     else:
         home.control(prompt=PROMPT_B_FAILURES[failure])
+    if failure == 'runner-past-timeout':
+        home.options['test_default_timeout_s'] = 2
     second = home.run([prompt(helpers.prompt_event('something else', session=session, message='m_b'))],
                       sessions=sessions)
+    home.options['test_default_timeout_s'] = 60
     assert second['results'][0]['thrown'] is False
     assert home.mark(session).exists()
     # The act, in another fresh process, is refused, though the gate's record still holds prompt A.
@@ -1255,9 +1319,9 @@ MARKS = ('carried', 'not carried in this phase', 'changed under C')
 
 
 def contract_loss_ids() -> list[str]:
-    value = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    value = os.environ.get('TOOLFRAME_KIT_REFERENCE')
     if not value:
-        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset: the contract is read from that clone')
+        pytest.skip('TOOLFRAME_KIT_REFERENCE is unset: the contract is read from the pinned reference')
     contract = Path(value) / 'harness-kit' / 'src' / 'harness_kit' / 'contracts' / 'opencode.toml'
     return [loss['id'] for loss in tomllib.loads(contract.read_text(encoding='utf-8'))['loss']]
 

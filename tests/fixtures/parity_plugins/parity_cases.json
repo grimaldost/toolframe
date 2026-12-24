@@ -1,0 +1,50 @@
+{
+  "entries": {
+    "parity-gate/decide-pre": {"event": "PreToolUse", "types": ["shell"], "classes": ["decision"]},
+    "parity-gate/note-post": {"event": "PostToolUse", "types": ["shell"], "classes": ["state"]},
+    "parity-gate/hint-prompt": {"event": "UserPromptSubmit", "types": [], "classes": ["output"]},
+    "parity-gate/start-session-start": {"event": "SessionStart", "types": [], "classes": ["output"]},
+    "parity-gate/stop-stop": {"event": "Stop", "types": [], "classes": ["output"]},
+    "parity-gate/batch-post-tool-batch": {"event": "PostToolBatch", "types": [], "classes": ["state"],
+                                          "acceptance_check": "fixture-batch"}
+  },
+  "sessions": [
+    {
+      "name": "one",
+      "calls": [
+        {"session_id": "ses_one", "hook_event_name": "SessionStart", "cwd": "<agent>", "source": "startup"},
+        {"session_id": "ses_one", "hook_event_name": "UserPromptSubmit", "cwd": "<agent>", "prompt": "give me a hint"},
+        {"session_id": "ses_one", "hook_event_name": "UserPromptSubmit", "cwd": "<agent>", "prompt": "plain words"},
+        {"session_id": "ses_one", "hook_event_name": "UserPromptSubmit", "cwd": "<agent>", "prompt": "nothing here"},
+        {"session_id": "ses_one", "hook_event_name": "PreToolUse", "cwd": "<agent>", "tool_name": "Bash",
+         "tool_input": {"command": "ls"}},
+        {"session_id": "ses_one", "hook_event_name": "PreToolUse", "cwd": "<agent>", "tool_name": "Bash",
+         "tool_input": {"command": "rm -rf build"}},
+        {"session_id": "ses_one", "hook_event_name": "PostToolUse", "cwd": "<agent>", "tool_name": "Bash",
+         "tool_input": {"command": "lock"}, "tool_response": {"stdout": ""}},
+        {"session_id": "ses_one", "hook_event_name": "PreToolUse", "cwd": "<agent>", "tool_name": "Bash",
+         "tool_input": {"command": "ls"}},
+        {"session_id": "ses_one", "hook_event_name": "PostToolUse", "cwd": "<agent>", "tool_name": "Bash",
+         "tool_input": {"command": "unlock"}, "tool_response": {"stdout": ""}},
+        {"session_id": "ses_one", "hook_event_name": "PreToolUse", "cwd": "<agent>", "tool_name": "Bash",
+         "tool_input": {"command": "ls"}},
+        {"session_id": "ses_one", "hook_event_name": "PostToolBatch", "cwd": "<agent>", "tool_calls": [
+          {"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "t1", "tool_response": "a.txt"}]},
+        {"session_id": "ses_one", "hook_event_name": "Stop", "cwd": "<agent>",
+         "last_assistant_message": "Shall I go on? ASK", "stop_hook_active": false, "background_tasks": []},
+        {"session_id": "ses_one", "hook_event_name": "SessionStart", "cwd": "<agent>", "source": "compact"},
+        {"session_id": "ses_one", "hook_event_name": "Stop", "cwd": "<agent>", "last_assistant_message": "Done.",
+         "stop_hook_active": false, "background_tasks": []}
+      ]
+    },
+    {
+      "name": "two",
+      "calls": [
+        {"session_id": "ses_two", "hook_event_name": "SessionStart", "cwd": "<agent>", "source": "resume"},
+        {"session_id": "ses_two", "hook_event_name": "SessionStart", "cwd": "<agent>", "source": "clear"},
+        {"session_id": "ses_two", "hook_event_name": "PreToolUse", "cwd": "<agent>", "tool_name": "NotebookEdit",
+         "tool_input": {"notebook_path": "n.ipynb"}}
+      ]
+    }
+  ]
+}

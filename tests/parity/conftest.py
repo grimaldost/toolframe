@@ -35,12 +35,19 @@ def craft_root() -> Path:
     return Path(value)
 
 
-def run_parity(craft: Path, adapter: Path, out: Path, *extra: str, timeout: float = 5400) -> dict:
+def parity_command(craft: Path, adapter: Path, out: Path, *extra: str, cache: bool = False) -> list[str]:
+    """The replay's arguments after the interpreter's: `--no-cache` unless the test opts in to the cache, so a warm
+    cache in the shared records folder never stands in for the fresh replay a test reads."""
+    return ['--craft', str(craft), '--adapter', str(adapter), '--out', str(out), *([] if cache else ['--no-cache']),
+            *extra]
+
+
+def run_parity(craft: Path, adapter: Path, out: Path, *extra: str, timeout: float = 5400, cache: bool = False) -> dict:
     """Run the replay's entry point; its exit code, output, wall time and the records it wrote, by file name."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     started = time.monotonic()
-    done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.bridge.parity', '--craft', str(craft),
-                           '--adapter', str(adapter), '--out', str(out), *extra],
+    done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.bridge.parity',
+                           *parity_command(craft, adapter, out, *extra, cache=cache)],
                           cwd=REPO, capture_output=True, text=True, encoding='utf-8', env=env, timeout=timeout,
                           check=False)
     records = {path.name: json.loads(path.read_text(encoding='utf-8')) for path in sorted(out.glob('*.json'))}
@@ -57,13 +64,13 @@ sys.exit(parity.main(sys.argv[1:]))
 
 
 def run_parity_patched(patch: str, craft: Path, adapter: Path, out: Path, *extra: str,
-                       timeout: float = 5400) -> dict:
+                       timeout: float = 5400, cache: bool = False) -> dict:
     """Run the replay's entry point with `patch` (Python source run after `parity` is imported) applied first, in a
     process of its own; the same result as `run_parity`."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     started = time.monotonic()
-    done = subprocess.run([sys.executable, '-B', '-c', PATCHED_MAIN.format(patch=patch), '--craft', str(craft),
-                           '--adapter', str(adapter), '--out', str(out), *extra],
+    done = subprocess.run([sys.executable, '-B', '-c', PATCHED_MAIN.format(patch=patch),
+                           *parity_command(craft, adapter, out, *extra, cache=cache)],
                           cwd=REPO, capture_output=True, text=True, encoding='utf-8', env=env, timeout=timeout,
                           check=False)
     records = {path.name: json.loads(path.read_text(encoding='utf-8')) for path in sorted(out.glob('*.json'))}

@@ -1,0 +1,56 @@
+{
+  "payload": {
+    "tool": "patch",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_2",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Delete File: gone.txt\n*** End Patch"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "applied": [
+          {
+            "type": "delete",
+            "resource": "gone.txt",
+            "target": "<case>\\work\\gone.txt"
+          }
+        ],
+        "files": [
+          {
+            "file": "gone.txt",
+            "patch": "Index: <case>\\work\\gone.txt\n===================================================================\n--- <case>\\work\\gone.txt\n+++ <case>\\work\\gone.txt\n@@ -1,1 +0,0 @@\n-delete me\n",
+            "additions": 0,
+            "deletions": 1,
+            "status": "deleted"
+          }
+        ]
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Success. Updated the following files:\nD gone.txt"
+        }
+      ],
+      "metadata": {
+        "files": [
+          {
+            "file": "gone.txt",
+            "patch": "Index: <case>\\work\\gone.txt\n===================================================================\n--- <case>\\work\\gone.txt\n+++ <case>\\work\\gone.txt\n@@ -1,1 +0,0 @@\n-delete me\n",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 1
+          }
+        ]
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "patch",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165050-files-patch-46982c/recordings/1797709856995-0007-execute.after.json"
+}

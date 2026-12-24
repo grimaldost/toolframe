@@ -1,15 +1,56 @@
 """The adapter's status report, for a person to read: `runner.py status --options <file>`.
 
-It prints the plan's entries and losses, the digest refusals, the unknown tools the log holds, the refusals by
-failure, and the last decision of each entry (its ending on the last call it ran); each test-only option that is set
-appears on its own line as `test option: <name> = <value>`.
+It prints the plan's entries and losses, the digest refusals, the unknown tools the log holds, the MCP servers the
+last content delivery left out, the refusals by failure, and the last decision of each entry (its ending on the last
+call it ran); each test-only option that is set appears on its own line as `test option: <name> = <value>`,
+`test_no_launcher` among them.
 
-Standard library only; imported by the runner as a sibling module.
+`run` builds the report from the options file, the last plan's version, the log and the kept adapter commit, and
+appends its own log line. Standard library only; imported by the runner as a sibling module.
 """
 
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
+
+import bridge_plan
+import datafolder
+import entries
+
+
+def run(options_path: str) -> str:
+    try:
+        options = bridge_plan.load_options(options_path)
+    except entries.ReadError as error:
+        return f'toolframe bridge status\nthe options cannot be read: {error}\n'
+    data = Path(options['data_folder'])
+    last = datafolder.read_last_plan(data)
+    plan = bridge_plan.build_plan(options, last.get('harness_version'), last.get('harness_version_source'))
+    text = render(plan.answer(), datafolder.read_log(data), options_path=options_path, planned=bool(last),
+                  adapter=datafolder.read_adapter(data))
+    datafolder.append_log(data, {'time': datafolder.now(), 'source': 'runner', 'command': 'status',
+                                 'native_session_id': None, 'root_session_id': None, 'root_lookup': None,
+                                 'call_id': None, 'tool': None, 'type': None, 'entries': [], 'decision': None,
+                                 'losses': plan.losses, 'refusals': [], 'test_options': plan.tests})
+    return text
+
+
+# The loss the plugin's content delivery writes for each MCP server the launcher's option leaves out.
+MCP_LEFT_OUT = re.compile(r"^the MCP server (\S+) of (\S+) is left out: the launcher's option mcp_servers ")
+
+
+def mcp_left_out(log: list[dict]) -> list[tuple[str, str]]:
+    """(server, plugin) for each MCP server the last plugin `content` line of the log records as left out."""
+    last = next((line for line in reversed(log)
+                 if line.get('source') == 'plugin' and line.get('command') == 'content'), None)
+    found = []
+    for loss in (last or {}).get('losses') or []:
+        match = MCP_LEFT_OUT.match(loss) if isinstance(loss, str) else None
+        if match:
+            found.append((match.group(1), match.group(2)))
+    return found
 
 
 def render(plan: dict, log: list[dict], *, options_path: str, planned: bool, adapter: str | None) -> str:
@@ -69,6 +110,14 @@ def render(plan: dict, log: list[dict], *, options_path: str, planned: bool, ada
     for tool, count in sorted(unknown.items()):
         out.append(f'  {tool}: {count} call{"s" if count != 1 else ""}')
     if not unknown:
+        out.append('  none')
+
+    out.append('')
+    out.append("MCP servers left out (the launcher's option mcp_servers does not name them, so opencode denies them):")
+    left_out = mcp_left_out(log)
+    for server, plugin in left_out:
+        out.append(f'  {server} ({plugin})')
+    if not left_out:
         out.append('  none')
 
     out.append('')

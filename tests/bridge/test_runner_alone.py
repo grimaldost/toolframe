@@ -9,7 +9,8 @@ import sys
 
 from tests.bridge.helpers import BRIDGE, Bridge, make_plugin, recording, rows_for
 
-SIBLINGS = {'runner', 'payload', 'entries', 'shell_rule', 'canary', 'status', 'allowed'}
+SIBLINGS = {'runner', 'payload', 'entries', 'shell_rule', 'canary', 'status', 'allowed', 'bridge_plan',
+            'datafolder', 'events', 'guard', 'patch_text', 'paths', 'content'}
 
 
 def imported(path) -> set[str]:
@@ -22,7 +23,7 @@ def imported(path) -> set[str]:
 
 def test_every_bridge_module_imports_the_standard_library_or_a_sibling_only():
     allowed = set(sys.stdlib_module_names) | {'__future__'} | SIBLINGS
-    for path in sorted(BRIDGE.glob('*.py')):
+    for path in sorted(p for p in BRIDGE.rglob('*.py') if '__pycache__' not in p.parts):
         assert imported(path) <= allowed, (path.name, imported(path) - allowed)
 
 

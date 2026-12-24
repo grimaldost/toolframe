@@ -347,3 +347,54 @@ def test_a_baseline_single_run_marks_only_its_cold_arm_line_cold_after_canary(tm
     reference, _launch = run.one_session(tmp_path / 'run', 'r1', 'reference')
     assert [x['cold_after_canary'] for x in arm] == [True] + [False] * 7
     assert [x['cold_after_canary'] for x in reference] == [False] * 8
+
+
+# ---- the watched set: what a sample's code is
+
+
+def git_repo(folder: Path) -> Path:
+    import subprocess
+    for args in (['init', '-q'], ['config', 'user.email', 't@example.invalid'], ['config', 'user.name', 't']):
+        subprocess.run(['git', '-C', str(folder), *args], check=True, capture_output=True)
+    for rel in ('probes/latency.py', 'probes/plugins/a.json', 'probes/paths/typed.py', 'toolframe/bridge/runner.py',
+                'probes/homes/__init__.py', 'probes/shims/__init__.py', 'README.md'):
+        (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / rel).write_text('one\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(folder), 'add', '-A'], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(folder), 'commit', '-q', '-m', 'base'], check=True, capture_output=True)
+    return folder
+
+
+def test_the_watched_set_holds_the_harness_the_probe_plugins_the_bridge_the_paths_the_launcher_and_the_stub():
+    # The homes and the shims build the measured session's environment (the launcher's test base imports both).
+    assert set(latency.WATCHED) == {'probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/',
+                                    'toolframe/launcher/', 'probes/stub_model/', 'probes/homes/', 'probes/shims/'}
+
+
+@pytest.mark.parametrize('rel', ['toolframe/bridge/runner.py', 'probes/paths/typed.py', 'probes/latency.py',
+                                 'probes/homes/__init__.py', 'probes/shims/__init__.py'])
+def test_a_resumed_run_refuses_an_uncommitted_change_under_the_watched_set(tmp_path, monkeypatch, rel):
+    repo = git_repo(tmp_path)
+    monkeypatch.setattr(latency, 'REPO', repo)
+    (repo / rel).write_text('two\n', encoding='utf-8')
+    with pytest.raises(latency.homes.SetupError, match='uncommitted changes under'):
+        latency.refuse_uncommitted(dirty=True, allow_dirty=False)
+    latency.refuse_uncommitted(dirty=True, allow_dirty=True)
+
+
+def test_a_change_outside_the_watched_set_is_not_refused(tmp_path, monkeypatch):
+    repo = git_repo(tmp_path)
+    monkeypatch.setattr(latency, 'REPO', repo)
+    (repo / 'README.md').write_text('two\n', encoding='utf-8')
+    latency.refuse_uncommitted(dirty=True, allow_dirty=False)
+
+
+def test_a_resume_drops_the_lines_of_a_commit_whose_bridge_differs(tmp_path, monkeypatch):
+    import subprocess
+    repo = git_repo(tmp_path)
+    monkeypatch.setattr(latency, 'REPO', repo)
+    first = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                           check=True).stdout.strip()
+    (repo / 'toolframe' / 'bridge' / 'runner.py').write_text('two\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-am', 'bridge'], check=True, capture_output=True)
+    assert latency.tree_matches(first) is False

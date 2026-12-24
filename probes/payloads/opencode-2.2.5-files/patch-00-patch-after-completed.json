@@ -1,0 +1,56 @@
+{
+  "payload": {
+    "tool": "patch",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_0",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Add File: new.txt\n+hello\n*** End Patch"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "applied": [
+          {
+            "type": "add",
+            "resource": "new.txt",
+            "target": "<case>\\work\\new.txt"
+          }
+        ],
+        "files": [
+          {
+            "file": "new.txt",
+            "patch": "Index: <case>\\work\\new.txt\n===================================================================\n--- <case>\\work\\new.txt\n+++ <case>\\work\\new.txt\n@@ -0,0 +1,1 @@\n+hello\n",
+            "additions": 1,
+            "deletions": 0,
+            "status": "added"
+          }
+        ]
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Success. Updated the following files:\nA new.txt"
+        }
+      ],
+      "metadata": {
+        "files": [
+          {
+            "file": "new.txt",
+            "patch": "Index: <case>\\work\\new.txt\n===================================================================\n--- <case>\\work\\new.txt\n+++ <case>\\work\\new.txt\n@@ -0,0 +1,1 @@\n+hello\n",
+            "status": "added",
+            "additions": 1,
+            "deletions": 0
+          }
+        ]
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "patch",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165050-files-patch-46982c/recordings/1797709856676-0003-execute.after.json"
+}

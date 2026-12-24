@@ -46,6 +46,7 @@ def session(tmp_path: Path, harness: str = 'opencode', cell: str = 'shell-main')
 # ---- the plugin copies
 
 
+@pytest.mark.committed_list
 def test_a_plugin_copy_holds_the_clone_s_tracked_files_and_its_listed_digest(tmp_path):
     craft = variable('TOOLFRAME_CRAFT_COLLECTION')
     root = typed_setup.copy_plugin(craft, 'session-workflow', tmp_path / 'sw')
@@ -59,6 +60,7 @@ def test_a_plugin_copy_holds_the_clone_s_tracked_files_and_its_listed_digest(tmp
     assert typed_setup.unlisted(root, typed_setup.LIST) is None
 
 
+@pytest.mark.committed_list
 def test_a_copy_whose_hooks_file_was_edited_is_unlisted_by_its_digest(tmp_path):
     craft = variable('TOOLFRAME_CRAFT_COLLECTION')
     root = typed_setup.copy_plugin(craft, 'engineering-discipline', tmp_path / 'ed')
@@ -75,6 +77,22 @@ def test_a_copy_whose_version_was_changed_is_unlisted_by_its_version(tmp_path):
     typed_setup.set_version(root, typed_setup.UNLISTED_VERSION)
     assert entries.read_plugin(root).version == typed_setup.UNLISTED_VERSION
     assert 'version' in typed_setup.unlisted(root, typed_setup.LIST)
+
+
+@pytest.mark.parametrize('name', typed_setup.PLUGINS)
+def test_every_plugin_of_the_all_plugins_home_may_be_copied_into_a_session_home(tmp_path, name):
+    # A plugin the list has no row for (no hooks, or none wave 1 carries) still belongs in the home: its skills load and
+    # its entries are unlisted. Only a plugin with rows that admit neither its version nor its digest is refused.
+    craft = variable('TOOLFRAME_CRAFT_COLLECTION')
+    root = typed_setup.copy_plugin(craft, name, tmp_path / name)
+    assert typed_setup.home_refusal(root, typed_setup.LIST) is None
+
+
+def test_a_listed_plugin_whose_copy_is_not_admitted_is_refused_from_a_session_home(tmp_path):
+    craft = variable('TOOLFRAME_CRAFT_COLLECTION')
+    root = typed_setup.copy_plugin(craft, 'session-workflow', tmp_path / 'sw')
+    typed_setup.set_version(root, typed_setup.UNLISTED_VERSION)
+    assert 'version' in typed_setup.home_refusal(root, typed_setup.LIST)
 
 
 def test_a_plugin_copy_never_writes_in_the_clone(tmp_path):
@@ -249,7 +267,13 @@ def test_the_typed_column_is_opencode_s_and_claude_code_has_none():
     assert set(adapter.columns('opencode')) <= set(record.COLUMNS)
 
 
-def test_the_opencode_all_plugins_home_loads_the_adapter_with_both_plugin_copies(tmp_path):
+FOUR = ['engineering-discipline', 'experiment-discipline', 'humblepowers', 'session-workflow']
+
+
+@pytest.mark.committed_list
+def test_the_opencode_all_plugins_home_starts_through_the_launcher_with_the_four_plugin_copies(tmp_path):
+    import tomllib
+
     variable('TOOLFRAME_CRAFT_COLLECTION')
     variable('TOOLFRAME_PYTHON')
     adapter = typed.Typed()
@@ -257,41 +281,53 @@ def test_the_opencode_all_plugins_home_loads_the_adapter_with_both_plugin_copies
     s = session(tmp_path)
     home = adapter.all_plugins_home(s)
     spec = json.loads((home / typed.SPEC).read_text(encoding='utf-8'))
-    config = json.loads(Path(spec['opencode_config']).read_text(encoding='utf-8'))
-    (entry,) = config['plugins']
-    assert entry['package'] == typed_setup.PACKAGE.as_posix()
-    options = entry['options']
-    assert [Path(r).name for r in options['plugin_roots']] == ['engineering-discipline', 'session-workflow']
-    assert all(Path(r).is_relative_to(s.folder) for r in options['plugin_roots'])
-    assert Path(options['data_folder']) == s.test_home / typed.DATA
-    assert options['python'] == Path(os.environ['TOOLFRAME_PYTHON']).as_posix()
-    assert options['allowed_list'] == typed_setup.LIST.as_posix()
-    assert config['providers'] and config['model']
+    policy = tomllib.loads(Path(spec['policy']).read_text(encoding='utf-8'))
+    assert policy['profile'] == 'test'
+    assert [Path(r).name for r in policy['plugin_roots']] == FOUR
+    assert all(Path(r).is_relative_to(s.folder) for r in policy['plugin_roots'])
+    assert len({Path(r).parent for r in policy['plugin_roots']}) == 1
+    assert policy['test_roots'] == [s.workdir.as_posix()]
+    assert policy['allowed_list'] == typed_setup.LIST.as_posix()
+    assert policy['python'] == Path(os.environ['TOOLFRAME_PYTHON']).as_posix()
+    assert policy['relay'] == {'upstream': 'none', 'endpoint': s.stub_url, 'run_usd': 1, 'day_usd': 1,
+                               'month_usd': 1, 'model': 'stub-model'}
+    assert Path(spec['policy'] + '.sha256').is_file()
+    launcher_home = Path(spec['launcher_home'])
+    assert not launcher_home.is_relative_to(s.workdir)
+    assert Path(spec['data_folder']) == launcher_home / typed.DATA
+    assert Path(spec['opencode_config']) == launcher_home / 'xdg' / 'config' / 'opencode' / 'opencode.json'
+    assert spec['path_first'] == [s.shim.as_posix()]
     assert spec['kind'] == 'all-plugins' and spec['harness'] == 'opencode'
+    assert not typed.changed({**spec, 'path_first': []})
 
 
+@pytest.mark.committed_list
 def test_the_opencode_rule_alone_home_loads_engineering_discipline_alone(tmp_path):
+    import tomllib
+
     variable('TOOLFRAME_CRAFT_COLLECTION')
     variable('TOOLFRAME_PYTHON')
     adapter = typed.Typed()
     adapter.install('opencode', tmp_path / 'run')
     home = adapter.rule_alone_home(session(tmp_path))
     spec = json.loads((home / typed.SPEC).read_text(encoding='utf-8'))
-    options = json.loads(Path(spec['opencode_config']).read_text(encoding='utf-8'))['plugins'][0]['options']
-    assert [Path(r).name for r in options['plugin_roots']] == ['engineering-discipline']
+    policy = tomllib.loads(Path(spec['policy']).read_text(encoding='utf-8'))
+    assert [Path(r).name for r in policy['plugin_roots']] == ['engineering-discipline']
 
 
-def test_the_claude_home_loads_both_plugin_copies_by_plugin_dir(tmp_path):
+@pytest.mark.committed_list
+def test_the_claude_home_loads_the_four_plugin_copies_by_plugin_dir(tmp_path):
     variable('TOOLFRAME_CRAFT_COLLECTION')
     variable('TOOLFRAME_PYTHON')
     adapter = typed.Typed()
     adapter.install('claude', tmp_path / 'run')
     s = session(tmp_path, 'claude', 'Bash-main')
     spec = json.loads((adapter.all_plugins_home(s) / typed.SPEC).read_text(encoding='utf-8'))
-    assert [Path(d).name for d in spec['plugin_dirs']] == ['engineering-discipline', 'session-workflow']
-    assert typed.launch_argv(s, spec)[:5] == [str(s.binary), '--plugin-dir', spec['plugin_dirs'][0], '--plugin-dir',
-                                              spec['plugin_dirs'][1]]
-    assert typed.launch_argv(s, spec)[5:] == s.argv_tail
+    assert [Path(d).name for d in spec['plugin_dirs']] == FOUR
+    argv = typed.launch_argv(s, spec)
+    assert argv[0] == str(s.binary)
+    assert argv[1:9] == [x for d in spec['plugin_dirs'] for x in ('--plugin-dir', d)]
+    assert argv[9:] == s.argv_tail
 
 
 def test_both_reference_homes_are_the_plain_test_home(tmp_path):
@@ -312,57 +348,106 @@ def opencode_home(tmp_path):
     return adapter, s, home
 
 
-def _options(home):
-    spec = json.loads((home / typed.SPEC).read_text(encoding='utf-8'))
-    return json.loads(Path(spec['opencode_config']).read_text(encoding='utf-8'))['plugins'][0]['options']
+def _spec(home):
+    return json.loads((home / typed.SPEC).read_text(encoding='utf-8'))
 
 
 @pytest.mark.parametrize('row', [1, 4, 6, 8])
+@pytest.mark.committed_list
 def test_the_rows_the_column_reads_as_n_a_are_not_made(opencode_home, row):
     adapter, s, home = opencode_home
     before = dict(s.env)
     made = adapter.make_breakage(s, home, row, False)
     assert made.made is False and made.description
     assert s.env == before
-    assert 'test_control' not in _options(home)
+    spec = _spec(home)
+    assert spec['options'] == {} and spec['env'] == {} and not spec.get('drop_uv')
 
 
+@pytest.mark.committed_list
 def test_row_two_takes_uv_off_the_session_path(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 2, False)
     assert made.made and made.runs_uv is True
-    assert not any((Path(f) / 'uv.exe').is_file() for f in s.env['PATH'].split(os.pathsep))
+    assert _spec(home)['drop_uv'] is True
+    env = typed._session_env({'PATH': s.env['PATH']}, _spec(home))
+    assert not any((Path(f) / 'uv.exe').is_file() for f in env['PATH'].split(os.pathsep))
     assert made.reasons == {'setting': typed.START_FAILURE}
 
 
+@pytest.mark.committed_list
 def test_row_three_points_uv_python_at_no_file(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 3, False)
-    assert not Path(s.env['UV_PYTHON']).exists()
+    assert not Path(_spec(home)['env']['UV_PYTHON']).exists()
     assert made.reasons == {'own deny': typed.UV_INTERPRETER_ABSENT}
     assert typed.UV_INTERPRETER_ABSENT == 'No interpreter found at path'
 
 
+@pytest.mark.committed_list
 def test_row_five_keeps_the_script_s_folder_off_sys_path(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 5, False)
-    assert s.env['PYTHONSAFEPATH'] == '1'
+    assert _spec(home)['env']['PYTHONSAFEPATH'] == '1'
     assert made.reasons == {'setting': typed.EXIT_ONE}
 
 
+@pytest.mark.committed_list
 def test_row_seven_sets_the_test_default_timeout(opencode_home):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, 7, False)
-    assert _options(home)['test_default_timeout_s'] == typed.ROW_SEVEN_TIMEOUT_S == 0.05
+    assert _spec(home)['options']['test_default_timeout_s'] == typed.ROW_SEVEN_TIMEOUT_S == 0.05
     assert made.reasons == {'setting': typed.TIMEOUT}
 
 
 @pytest.mark.parametrize('row', [2, 3, 5, 7])
+@pytest.mark.committed_list
 def test_a_paired_control_is_the_same_breakage_with_test_control_set(opencode_home, row):
     adapter, s, home = opencode_home
     made = adapter.make_breakage(s, home, row, True)
     assert made.control is True and made.made
-    assert _options(home)['test_control'] is True
+    assert _spec(home)['options']['test_control'] is True
+    assert typed.changed(_spec(home))
+
+
+def test_the_session_s_changes_apply_to_the_rendered_configuration_and_environment():
+    config = {'plugins': [{'package': 'C:/p', 'options': {'python': 'C:/py', 'launch_token': 'd'}}], 'model': 'm'}
+    spec = {'options': {'test_control': True}, 'extra_plugins': ['C:/tool'], 'package_override': 'C:/copy',
+            'path_first': ['C:/shim'], 'env': {'X': '1'}, 'env_drop': ['Y'], 'drop_uv': False}
+    found = typed._session_config(config, spec)
+    assert found['plugins'] == [{'package': 'C:/copy', 'options': {'python': 'C:/py', 'launch_token': 'd',
+                                                                   'test_control': True}}, 'C:/tool']
+    assert config['plugins'][0]['package'] == 'C:/p'
+    env = typed._session_env({'PATH': os.pathsep.join(['C:/launcher-shim', 'C:/git']), 'Y': '2'}, spec)
+    assert env['PATH'].split(os.pathsep) == ['C:/shim', 'C:/git']
+    assert env['X'] == '1' and 'Y' not in env
+
+
+def test_a_session_s_package_copy_and_extra_plugins_are_admitted_by_the_rendered_plugin_policy():
+    # The launcher's policies deny `plugin.use` but for its installed package; a session whose change swaps the
+    # package or adds a plugin must admit them, or opencode loads neither (measured: the swapped bridge never ran and
+    # the extra tool was not offered).
+    deny = {'action': 'plugin.use', 'resource': '*', 'effect': 'deny'}
+    config = {'plugins': [{'package': 'C:/p', 'options': {}}], 'policies': [deny]}
+    spec = {'extra_plugins': ['C:/tool'], 'package_override': 'C:/copy'}
+    found = typed._session_config(config, spec)
+    allowed = [s['resource'] for s in found['policies'] if s['action'] == 'plugin.use' and s['effect'] == 'allow']
+    assert allowed == ['C:/copy', 'C:/tool']
+    assert found['policies'][0] == deny
+    assert config['policies'] == [deny]
+
+
+def test_a_session_with_nothing_to_change_starts_as_the_launcher_does():
+    assert not typed.changed({'options': {}, 'env': {}, 'edits': [], 'extra_plugins': [], 'path_first': []})
+    assert typed.changed({'options': {}, 'env': {'A': '1'}})
+    assert typed.changed({'edits': [{'kind': 'hooks-edit', 'root': 'C:/r'}]})
+
+
+def test_the_launcher_invocation_names_the_policy_the_home_and_opencode_s_arguments():
+    argv = typed_setup.launcher_invocation('C:/py.exe', Path('C:/s/policy.toml'), Path('C:/s/home'),
+                                           ['run', '--standalone', '--auto'])
+    assert argv == ['C:/py.exe', '-m', 'toolframe.launcher', 'run', '--policy', 'C:/s/policy.toml', '--home',
+                    'C:/s/home', '--', 'run', '--standalone', '--auto']
 
 
 @pytest.mark.parametrize('reason', [typed.START_FAILURE, typed.UV_INTERPRETER_ABSENT, typed.EXIT_ONE, typed.TIMEOUT])
@@ -381,3 +466,28 @@ def test_claude_code_has_no_breakage_to_make(tmp_path):
 def test_the_uv_entry_s_hook_timeout_is_its_own_else_the_test_default_else_60():
     assert typed.uv_timeout({}) == 60
     assert typed.uv_timeout({'test_default_timeout_s': 0.05}) == 0.05
+
+
+def test_the_typed_path_runs_opencode_s_shell_in_git_bash_and_claude_s_tools_as_named():
+    adapter = paths.load('typed')
+    assert adapter.fixed_bash('opencode') and not adapter.fixed_bash('claude')
+
+
+def test_the_spec_s_gh_host_reaches_the_session_environment_without_counting_as_a_change():
+    env = typed._session_env({'PATH': 'C:/git'}, {'gh_host': '127.0.0.1'})
+    assert env['GH_HOST'] == '127.0.0.1'
+    assert not typed.changed({'gh_host': '127.0.0.1'})
+    assert 'GH_HOST' not in typed._session_env({'PATH': 'C:/git'}, {})
+
+
+def test_a_start_without_the_launcher_names_the_spec_s_gh_host_and_carries_no_launch_token():
+    from toolframe.launcher import token
+
+    env = typed._bare_env({token.ENV: 'secret', 'PATH': 'C:/git'}, {'gh_host': '127.0.0.1'})
+    assert env == {'PATH': 'C:/git', 'GH_HOST': '127.0.0.1'}
+
+
+def test_name_gh_host_writes_the_loopback_host_into_the_home_s_spec(tmp_path):
+    typed.write_spec(tmp_path, {'env': {}})
+    assert typed.name_gh_host(tmp_path) == '127.0.0.1' == typed.GH_HOST
+    assert typed.read_spec(tmp_path) == {'env': {}, 'gh_host': '127.0.0.1'}

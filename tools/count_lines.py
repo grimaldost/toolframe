@@ -25,8 +25,8 @@ literals and regular expression literals are code); TOML, for the configuration 
 blank nor a `#` comment; JSON, every non-blank line.
 
 `--root DIR` counts another tree laid out like this repository; `--files` also prints each file's count;
-`--baseline` adds harness-kit's own count by the same rule, from the craft-collection clone that
-`TOOLFRAME_CRAFT_COLLECTION` names (the code files of its `src/` and the uv pack's code, tests left out; its TOML
+`--baseline` adds harness-kit's own count by the same rule, from the pinned reference checkout that
+`TOOLFRAME_KIT_REFERENCE` names (the code files of its `src/` and the uv pack's code, tests left out; its TOML
 files are listed as configuration). Exit 0, or 1 when a counted or listed file is missing.
 """
 
@@ -197,14 +197,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--root', default=str(REPO), help='the tree to count (default: this repository)')
     parser.add_argument('--files', action='store_true', help="also print each file's count")
     parser.add_argument('--baseline', action='store_true',
-                        help="add harness-kit's own count, from the clone TOOLFRAME_CRAFT_COLLECTION names")
+                        help="add harness-kit's own count, from the reference TOOLFRAME_KIT_REFERENCE names")
     args = parser.parse_args(argv)
     try:
         found, config = counts(Path(args.root))
         if args.baseline:
-            clone = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+            clone = os.environ.get('TOOLFRAME_KIT_REFERENCE')
             if not clone:
-                raise FileNotFoundError('TOOLFRAME_CRAFT_COLLECTION is unset')
+                raise FileNotFoundError('TOOLFRAME_KIT_REFERENCE is unset')
             found['baseline'], config['baseline'] = kit_counts(Path(clone))
     except (OSError, ValueError, SyntaxError) as error:
         print(f'count_lines: {error}', file=sys.stderr)

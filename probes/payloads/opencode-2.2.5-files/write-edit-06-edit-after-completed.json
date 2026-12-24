@@ -1,0 +1,52 @@
+{
+  "payload": {
+    "tool": "edit",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_6",
+    "input": {
+      "path": "<case>\\work\\abs.txt",
+      "oldString": "absolute",
+      "newString": "ABS"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "files": [
+          {
+            "file": "abs.txt",
+            "patch": "Index: abs.txt\n===================================================================\n--- abs.txt\n+++ abs.txt\n@@ -1,1 +1,1 @@\n-absolute\n+ABS\n",
+            "additions": 1,
+            "deletions": 1,
+            "status": "modified"
+          }
+        ],
+        "replacements": 1
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Edited abs.txt (1 replacement)"
+        }
+      ],
+      "metadata": {
+        "files": [
+          {
+            "file": "abs.txt",
+            "patch": "Index: abs.txt\n===================================================================\n--- abs.txt\n+++ abs.txt\n@@ -1,1 +1,1 @@\n-absolute\n+ABS\n",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          }
+        ]
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "edit",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165038-files-edit-110839/recordings/1797709846820-0017-execute.after.json"
+}

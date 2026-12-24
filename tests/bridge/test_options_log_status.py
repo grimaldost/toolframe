@@ -29,7 +29,7 @@ def plugin(tmp_path, *entries: dict, prompt: dict | None = None, name: str = 'ga
 
 def test_test_default_timeout_replaces_the_60_second_default_of_an_entry_with_none(tmp_path):
     root = plugin(tmp_path, standin('slow', '--sleep', '20'), standin('timed', '--sleep', '20', timeout=0.4))
-    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.3)
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.3, test_no_launcher=None)
     plan = bridge.plan()
     timeouts = {e['entry']: e['timeout_s'] for e in plan['entries']}
     assert timeouts == {'gates/slow-pre': 0.3, 'gates/timed-pre': 0.4}
@@ -42,7 +42,7 @@ def test_test_default_timeout_replaces_the_60_second_default_of_an_entry_with_no
 
 def test_test_default_timeout_shows_in_status_and_in_every_log_line(tmp_path):
     root = plugin(tmp_path, standin('gate'))
-    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.05)
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_default_timeout_s=0.05, test_no_launcher=None)
     bridge.plan()
     bridge.pre('echo x')
     assert 'test option: test_default_timeout_s = 0.05' in bridge.status().splitlines()
@@ -88,7 +88,7 @@ def test_test_control_switches_off_the_prompt_mark_refusal(tmp_path):
 
 def test_test_control_shows_in_status_and_in_every_log_line(tmp_path):
     root = plugin(tmp_path, standin('gate'))
-    bridge = Bridge(tmp_path, [root], rows_for(root), test_control=True)
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_control=True, test_no_launcher=None)
     assert bridge.plan()['test_options'] == {'test_control': True}
     bridge.pre('echo x')
     assert 'test option: test_control = true' in bridge.status().splitlines()
@@ -97,7 +97,7 @@ def test_test_control_shows_in_status_and_in_every_log_line(tmp_path):
 
 def test_without_test_options_status_and_log_show_none(tmp_path):
     root = plugin(tmp_path, standin('gate'))
-    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_no_launcher=None)
     bridge.plan()
     bridge.pre('echo x')
     assert 'test option:' not in bridge.status()
@@ -150,6 +150,59 @@ def test_status_reports_entries_losses_unknown_tools_failures_and_the_last_decis
     assert failures, text
     last = [line for line in text.splitlines() if re.search(r'gates/gate-pre.*\bdeny\b', line)]
     assert last, text
+
+
+MCP_HEADER = 'MCP servers left out'
+
+
+def mcp_section(text: str) -> list[str]:
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(MCP_HEADER))
+    section = []
+    for line in lines[start + 1:]:
+        if not line.startswith('  '):
+            break
+        section.append(line.strip())
+    return section
+
+
+def content_line(losses: list[str], time_text: str) -> str:
+    return json.dumps({'time': time_text, 'source': 'plugin', 'command': 'content', 'losses': losses,
+                       'content': {'mcp_servers': 0}}) + '\n'
+
+
+def test_status_lists_the_mcp_servers_the_last_content_line_leaves_out(tmp_path):
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge.plan()
+    left_out = ("the MCP server {} of {} is left out: the launcher's option mcp_servers does not name it, so opencode "
+                'denies it')
+    with open(bridge.data / 'bridge-log.jsonl', 'a', encoding='utf-8') as handle:
+        handle.write(content_line([left_out.format('old-server', 'old-plugin')], '2026-12-08T00:00:00Z'))
+        handle.write(content_line(["the agent a's effort high is not delivered",
+                                   left_out.format('fixture-file', 'content-fixture'),
+                                   left_out.format('fixture-inline', 'content-fixture')], '2026-12-08T00:00:01Z'))
+    assert mcp_section(bridge.status()) == ['fixture-file (content-fixture)', 'fixture-inline (content-fixture)']
+
+
+def test_status_lists_no_mcp_server_left_out_without_a_content_line(tmp_path):
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge.plan()
+    assert mcp_section(bridge.status()) == ['none']
+
+
+def test_status_writes_a_logged_lone_surrogate_escaped_instead_of_crashing(tmp_path):
+    # the plugin logs an unknown tool's name as given, and a name holding a lone surrogate reads back as one
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root))
+    bridge.plan()
+    with open(bridge.data / 'bridge-log.jsonl', 'a', encoding='utf-8') as handle:
+        handle.write(json.dumps({'time': '2026-12-08T00:00:00+00:00', 'source': 'plugin', 'command': 'unknown-tool',
+                                 'tool': 'odd\ud800tool', 'call_id': 'call_x'}) + '\n')
+    text, done, _ = bridge.run('status')
+    assert done.returncode == 0, done.stderr
+    assert 'odd\\ud800tool' in text
 
 
 def test_status_reads_nothing_on_stdin_and_exits_0_with_plain_text(tmp_path):

@@ -1,0 +1,56 @@
+{
+  "payload": {
+    "tool": "patch",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_1",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Update File: existing.txt\n@@\n-alpha\n+ALPHA\n*** End Patch"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "applied": [
+          {
+            "type": "update",
+            "resource": "existing.txt",
+            "target": "<case>\\work\\existing.txt"
+          }
+        ],
+        "files": [
+          {
+            "file": "existing.txt",
+            "patch": "Index: <case>\\work\\existing.txt\n===================================================================\n--- <case>\\work\\existing.txt\n+++ <case>\\work\\existing.txt\n@@ -1,2 +1,2 @@\n-alpha\n+ALPHA\n beta\n",
+            "additions": 1,
+            "deletions": 1,
+            "status": "modified"
+          }
+        ]
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Success. Updated the following files:\nM existing.txt"
+        }
+      ],
+      "metadata": {
+        "files": [
+          {
+            "file": "existing.txt",
+            "patch": "Index: <case>\\work\\existing.txt\n===================================================================\n--- <case>\\work\\existing.txt\n+++ <case>\\work\\existing.txt\n@@ -1,2 +1,2 @@\n-alpha\n+ALPHA\n beta\n",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          }
+        ]
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "patch",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165050-files-patch-46982c/recordings/1797709856878-0005-execute.after.json"
+}

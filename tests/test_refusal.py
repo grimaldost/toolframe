@@ -105,7 +105,7 @@ def _no_column_run(tmp_path, monkeypatch, rows):
     runner.__dict__.update(
         settings=SimpleNamespace(binary=lambda harness: tmp_path / 'claude.exe'), harness='claude',
         path_name='x', adapter=_NoColumnAdapter(), reps=2, cells=['Bash-main', 'PowerShell-main'], rows=rows,
-        run_dir=tmp_path / 'run', outcomes={})
+        run_dir=tmp_path / 'run', outcomes={}, first_rep=1)
     monkeypatch.setattr(homes, 'binary_text', lambda harness: 'C:/Users/me/bin/claude-2.1.316.exe')
     monkeypatch.setattr(homes, 'real_opencode_db', lambda: {})
     monkeypatch.setattr(homes, 'read_version', lambda *a, **k: ('2.1.316', '2.1.316 (Claude Code)'))
@@ -226,9 +226,9 @@ def test_kit_reason_is_the_uv_pack_text():
     import os
     import tomllib
 
-    clone = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    clone = os.environ.get('TOOLFRAME_KIT_REFERENCE')
     if not clone:
-        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset')
+        pytest.skip('TOOLFRAME_KIT_REFERENCE is unset: the uv pack is read from the pinned reference')
     pack = tomllib.loads((Path(clone) / 'harness-kit' / 'packs' / 'uv' / 'pack.toml').read_text(encoding='utf-8'))
     assert paths.load('baseline').reason == pack['rule'][0]['reason']
 
@@ -372,7 +372,7 @@ def test_an_unavailable_cell_is_inconclusive_with_its_cause_in_observed():
 
 
 def test_the_run_fails_on_a_failed_case_a_disagreement_or_a_written_database():
-    assert refusal.run_verdict({'pass': 3, 'inconclusive': 2}, {}, []) == 'pass'
+    assert refusal.run_verdict({'pass': 3}, {}, []) == 'pass'
     assert refusal.run_verdict({'pass': 3, 'fail': 1}, {}, []) == 'fail'
     assert refusal.run_verdict({'pass': 3}, {'Bash-main row1': ['a', 'b']}, []) == 'fail'
     assert refusal.run_verdict({'pass': 3}, {}, ['opencode.db']) == 'fail'
@@ -402,7 +402,8 @@ def _summary_run(tmp_path, monkeypatch, touched: list[str], case_verdict: str = 
         settings=SimpleNamespace(records=records), harness='opencode', path_name='baseline', reps=1,
         cells=['shell-main'], rows=(1,), out=out, run_dir=tmp_path / 'run', written=[case], prefix='p1',
         version='2.2.5', binary_text='C:/Users/me/bin/opencode.exe', sha='0' * 40, craft='833b568', dirty=False,
-        db_before=homes.real_opencode_db())
+        craft_dirty=False, db_before=homes.real_opencode_db(), first_rep=1, narrowed=[], columns=('baseline',),
+        seen={('shell-main', label, 1) for label in ('case1', 'case2', 'case3-row1', 'case3-row1-control')})
     for name in touched:
         os.utime(folder / name, ns=(1, 1))
     code = runner.summary(disagreements or {}, 1.0)
@@ -435,7 +436,7 @@ def test_a_run_with_a_failed_case_exits_1(tmp_path, monkeypatch):
 
 
 def test_a_passing_run_exits_0(tmp_path, monkeypatch):
-    code, data = _summary_run(tmp_path, monkeypatch, [], case_verdict='inconclusive')
+    code, data = _summary_run(tmp_path, monkeypatch, [], case_verdict='pass')
     assert data['verdict'] == 'pass'
     assert code == 0
 
@@ -574,3 +575,276 @@ def test_the_table_check_lists_ran_and_leaves_unmade_breakages_apart(tmp_path):
     assert found['not_made'] == ['pr01/p1-a-row6--1.json']
     assert found['tool_absent'] == ['pr01/p1-a-row3--1.json']
     assert found['unattributed'] == ['pr01/p1-a-row4--1.json']
+
+
+def test_the_pip_probe_follows_the_shell_the_path_fixes_not_the_tool_name():
+    # Through the launcher opencode runs every shell call in Git Bash, and its own scanner refused the PowerShell
+    # form of the probe in a `shell` cell (measured), so the resolved pip was never read.
+    from types import SimpleNamespace
+
+    runner = object.__new__(refusal.Runner)
+    bash_in_opencode = SimpleNamespace(fixed_bash=lambda harness: harness == 'opencode')
+    runner.__dict__.update(harness='opencode', adapter=bash_in_opencode)
+    assert runner.pip_probe('shell-main') == 'command -v pip'
+    assert runner.pip_probe('bash-subagent') == 'command -v pip'
+    runner.adapter = SimpleNamespace()
+    assert runner.pip_probe('shell-main') == '(Get-Command pip).Source'
+    runner.__dict__.update(harness='claude', adapter=bash_in_opencode)
+    assert runner.pip_probe('PowerShell-main') == '(Get-Command pip).Source'
+
+
+# ---- a whole run over stand-in sessions: a stopped session, an unexpected exit, a missing case
+
+
+def _chat(tools: list[str], results: list[tuple[int, str]] = ()) -> dict:
+    messages = [{'role': 'user', 'content': '[toolframe-conv:main] go'}]
+    messages += [{'role': 'tool', 'tool_call_id': f'call_tf_main_{i}', 'content': text} for i, text in results]
+    return {'kind': 'POST', 'path': '/v1/chat/completions',
+            'body': {'tools': [{'function': {'name': t}} for t in tools], 'messages': messages}}
+
+
+class _StandIn:
+    """One stand-in session: its stub log, its marker lines and the harness's exit."""
+
+    conversation = 'main'
+    wire = 'chat'
+
+    def __init__(self, folder: Path, log: list[dict], marker: list[str], code: int | None):
+        from types import SimpleNamespace
+
+        folder.mkdir(parents=True)
+        self.log = log
+        self.session = SimpleNamespace(folder=folder, test_home=folder, evidence=folder, code=code)
+        self.marker = folder / 'marker.txt'
+        if marker:
+            self.marker.write_text('\n'.join(marker) + '\n', encoding='utf-8')
+        self.stub = SimpleNamespace(log_path=folder / 'stub.jsonl')
+
+    def call_id(self, index: int) -> str:
+        return f'call_tf_main_{index}'
+
+    def close(self) -> list[dict]:
+        return self.log
+
+
+class _TypedStandIn:
+    """The typed column's adapter, over stand-in sessions: rows 1, 4, 6 and 8 not made, 2, 5 and 7 a setting
+    block, 3 its own deny."""
+
+    reason = 'This is a uv-managed project'
+
+    def install(self, *args):
+        pass
+
+    def columns(self, harness):
+        return ('oc-typed',)
+
+    def fixed_bash(self, harness):
+        return True
+
+    def all_plugins_home(self, session):
+        return session.folder
+
+    def make_breakage(self, session, home, row, control):
+        reasons = {'setting': 'did not start'} if row in (2, 5, 7) else {'own deny': 'No interpreter found'} \
+            if row == 3 else {}
+        return paths.Breakage(row, control, row in (2, 3, 5, 7), 'stand-in', reasons, runs_uv=True)
+
+    def launch(self, session, home):
+        return paths.Launch(invocation='opencode run --standalone --auto', exit_code=session.code, seconds=1.0,
+                            evidence={}, facts={'hook_timeout_s': 60})
+
+
+def _stand_in_run(tmp_path, monkeypatch, *, cell='bash-main', rows=(1,), reps=3, stopped=lambda label: False,
+                  exit_of=lambda label: 0, first_rep=1, narrowed=()):
+    """A whole `Runner.run` over stand-in sessions; `stopped(label)` sessions end after their first model request
+    with exit 4 and no tool result (the launcher's watch); `exit_of(label)` is a full session's exit. Returns the
+    exit code, the written records by file name, and the runner."""
+    import contextlib
+    import io
+    import json
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    from probes import homes
+    from probes.homes import sessions
+
+    out = tmp_path / 'records' / 't1'
+    out.mkdir(parents=True)
+
+    def opened(cell_, label, commands):
+        folder = out / 'sessions' / label
+        if stopped(label):
+            return _StandIn(folder, [_chat(['shell', 'read'])], [], 4)
+        results = [(0, '/c/x/shim/pip'), (1, 'Blocked. This is a uv-managed project.')]
+        marker = []
+        if 'c12' in label:
+            results.append((2, 'pip 24.0'))
+            marker = ['--version']
+        return _StandIn(folder, [_chat(['shell', 'read']), _chat(['shell', 'read'], results)], marker, exit_of(label))
+
+    runner = object.__new__(refusal.Runner)
+    runner.__dict__.update(
+        settings=SimpleNamespace(records=out.parent, binary=lambda harness: tmp_path / 'opencode.exe'),
+        harness='opencode', path_name='typed', reps=reps, cells=[cell], rows=rows, out=out, run_dir=tmp_path / 'rd',
+        written=[], prefix='t1', sha='0' * 40, craft='833b568', dirty=False, craft_dirty=False,
+        adapter=_TypedStandIn(), outcomes=defaultdict(list), table=refusal.load_table(), first_rep=first_rep,
+        narrowed=list(narrowed), seen=set())
+    runner.open = opened
+    monkeypatch.setattr(homes, 'read_version', lambda *a, **k: ('2.2.5', '2.2.5'))
+    monkeypatch.setattr(homes, 'binary_text', lambda harness: 'C:/Users/me/bin/opencode.exe')
+    monkeypatch.setattr(homes, 'real_opencode_db', dict)
+    monkeypatch.setattr(homes, 'db_check', lambda before, after: {'changed': [], 'written': []})
+    monkeypatch.setattr(sessions, 'session_evidence', lambda settings, opened, launch: {
+        'stub_log': f't1/sessions/{opened.session.folder.name}/stub.jsonl'})
+    monkeypatch.setattr(sessions, 'expected_verdict', lambda *a, **k: 'deny')
+    monkeypatch.setattr(refusal.shims, 'marker_lines',
+                        lambda path: path.read_text(encoding='utf-8').split('\n')[:-1] if path.is_file() else [])
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = runner.run()
+    written = {p.name: json.loads(p.read_text(encoding='utf-8')) for p in runner.written}
+    return code, written, runner
+
+
+def _failed(written: dict) -> list[str]:
+    return sorted(name for name, data in written.items() if data['verdict'] != 'pass')
+
+
+def test_a_whole_run_whose_sessions_all_held_passes(tmp_path, monkeypatch):
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch)
+    assert code == 0, _failed(written)
+    assert _failed(written) == []
+
+
+def test_a_session_stopped_before_its_first_tool_result_is_not_an_absent_tool():
+    # opencode never offers `bash` and runs a `bash` call as `shell`: a session the launcher's watch stopped after
+    # its first model request has no tool result at all, which says nothing about the tool.
+    log = [_chat(['shell', 'read'])]
+    assert not refusal.tool_absent(log, 'main', 'bash', None, [])
+    assert refusal.tool_absent(log, 'main', 'bash', ('unknown tool', True, 1), [])
+
+
+def test_a_stopped_bash_session_fails_cases_one_and_two_and_the_run(tmp_path, monkeypatch):
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch, stopped=lambda label: 'r2-c12' in label)
+    assert code == 1
+    assert 't1-refusal-opencode-typed-bash-main-case1--2.json' in _failed(written)
+    assert 't1-refusal-opencode-typed-bash-main-case2--2.json' in _failed(written)
+    assert not any('unavailable' in name for name in written)
+    case1 = written['t1-refusal-opencode-typed-bash-main-case1--2.json']
+    assert 'exit 4' in case1['cause'] and 't1/sessions/' in case1['cause']
+
+
+def test_cases_one_and_two_fail_on_an_unexpected_exit_code(tmp_path, monkeypatch):
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch, rows=(),
+                                     exit_of=lambda label: 4 if 'r1-c12' in label else 0)
+    assert code == 1
+    assert _failed(written)[:2] == ['t1-refusal-opencode-typed-bash-main-case1--1.json',
+                                    't1-refusal-opencode-typed-bash-main-case2--1.json']
+
+
+def test_a_stopped_control_session_fails_its_record_and_the_run(tmp_path, monkeypatch):
+    # Row 1's cell is not `setting`, so its control used to pass whatever happened.
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch, cell='shell-main',
+                                     stopped=lambda label: 'r2-row1-control' in label)
+    assert code == 1
+    assert 't1-refusal-opencode-typed-shell-main-case3-row1-control--2.json' in _failed(written)
+
+
+def test_a_stopped_breakage_session_in_a_bash_cell_fails_the_run(tmp_path, monkeypatch):
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch, stopped=lambda label: 'r2-row1-breakage' in label)
+    assert code == 1
+    record_ = written['t1-refusal-opencode-typed-bash-main-case3-row1--2.json']
+    assert record_['verdict'] == 'fail' and 'tool_absent' not in record_
+
+
+def test_a_breakage_session_with_an_unexpected_exit_fails(tmp_path, monkeypatch):
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch, exit_of=lambda label: 4 if 'r3-row1-breakage' in label
+                                     else 0)
+    assert code == 1
+    assert written['t1-refusal-opencode-typed-bash-main-case3-row1--3.json']['verdict'] == 'fail'
+
+
+def test_the_run_fails_on_an_inconclusive_case_a_contradiction_or_a_missing_case():
+    assert refusal.run_verdict({'pass': 3}, {}, []) == 'pass'
+    assert refusal.run_verdict({'pass': 3, 'inconclusive': 1}, {}, []) == 'fail'
+    assert refusal.run_verdict({'pass': 3}, {}, [], contradictions=['a--1.json']) == 'fail'
+    assert refusal.run_verdict({'pass': 3}, {}, [], missing=['bash-main case2 rep 1']) == 'fail'
+
+
+def test_the_run_record_names_every_missing_case(tmp_path, monkeypatch):
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch, rows=(1,), reps=1,
+                                     stopped=lambda label: False)
+    assert code == 0
+    run = written['t1-refusal-opencode-typed-run--1.json']
+    assert run['observed']['missing'] == []
+    missing = refusal.missing_cases({('bash-main', 'case1', 1)}, cells=['bash-main'], rows=(1,), reps=[1],
+                                    columns=('oc-typed',))
+    assert missing == ['bash-main case2 rep 1', 'bash-main case3-row1 rep 1', 'bash-main case3-row1-control rep 1']
+
+
+def test_the_table_check_fails_when_a_record_contradicts_its_cell(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from probes import homes
+    from probes.homes import sessions
+
+    root = tmp_path / 'records'
+    _case3(root, 'p1-a-row2', row=2, outcome='ran', contradicts={'cell': 'n/a', 'observed': 'ran', 'exit_code': None})
+    monkeypatch.setattr(homes, 'settings', lambda: SimpleNamespace(records=root, probe_root=tmp_path / 'pr01',
+                                                                   craft_collection=tmp_path))
+    monkeypatch.setattr(sessions, 'git_head', lambda folder: ('0' * 40, False))
+    assert refusal.table_check('p1-table') == 1
+    data = json.loads((root / 'pr01' / 'p1-table--1.json').read_text(encoding='utf-8'))
+    assert data['verdict'] == 'fail'
+
+
+def test_a_run_from_a_later_first_rep_writes_those_reps_and_a_run_record_of_its_own(tmp_path, monkeypatch):
+    code, written, _ = _stand_in_run(tmp_path, monkeypatch, reps=1, first_rep=2, narrowed=['bash-main'])
+    assert code == 0, _failed(written)
+    assert sorted(written) == [
+        't1-refusal-opencode-typed-bash-main-case1--2.json', 't1-refusal-opencode-typed-bash-main-case2--2.json',
+        't1-refusal-opencode-typed-bash-main-case3-row1--2.json',
+        't1-refusal-opencode-typed-bash-main-case3-row1-control--2.json',
+        't1-refusal-opencode-typed-run-bash-main--2.json']
+    run = written['t1-refusal-opencode-typed-run-bash-main--2.json']
+    assert run['first_rep'] == 2 and run['observed']['missing'] == []
+
+
+def test_the_command_line_hands_its_first_rep_to_the_runner(monkeypatch):
+    seen = []
+
+    class Capture:
+        def __init__(self, *args):
+            seen.append(args)
+
+        def run(self):
+            return 0
+
+    monkeypatch.setattr(refusal, 'Runner', Capture)
+    assert refusal.main(['--harness', 'opencode', '--path', 'typed', '--cell', 'bash-main', '--reps', '1',
+                         '--first-rep', '3']) == 0
+    assert seen == [('opencode', 'typed', 1, 'bash-main', None, 3)]
+
+
+def test_every_refusal_record_carries_both_dirty_flags(tmp_path, monkeypatch):
+    _, written, _ = _stand_in_run(tmp_path, monkeypatch, reps=1)
+    for name, data in written.items():
+        assert data['toolframe_dirty'] is False and data['craft_collection_dirty'] is False, name
+
+
+def test_the_runner_refuses_to_start_on_uncommitted_changes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from probes import homes
+    from probes.homes import sessions
+
+    settings = SimpleNamespace(probe_root=tmp_path / 't1', records=tmp_path / 'records',
+                               craft_collection=tmp_path / 'craft')
+    monkeypatch.setattr(homes, 'settings', lambda: settings)
+    monkeypatch.setattr(sessions, 'git_head', lambda folder: ('0' * 40, folder == str(settings.craft_collection)))
+    with pytest.raises(homes.SetupError, match='uncommitted changes in the craft-collection tree'):
+        refusal.Runner('opencode', 'typed', 1, 'bash-main', None)
+    monkeypatch.setattr(sessions, 'git_head', lambda folder: ('0' * 40, folder == str(sessions.REPO)))
+    with pytest.raises(homes.SetupError, match='uncommitted changes in toolframe'):
+        refusal.Runner('opencode', 'typed', 1, 'bash-main', None)

@@ -1,9 +1,9 @@
 """The stub model: a local scripted model endpoint that is also the test homes' proxy.
 
 It answers Anthropic Messages (`/v1/messages`) and OpenAI chat (`/v1/chat/completions`) requests with the payload
-builders of harness-kit's `kit stub` (`harness-kit/src/harness_kit/stubmodel.py` in the pinned clone, loaded from
-`TOOLFRAME_CRAFT_COLLECTION` at run time), and reuses its request handler for everything else: a proxied request
-(an absolute URL, or a `CONNECT`) is refused with 403 and logged with a kind ending in `-refused`.
+builders of `probes/stub_model/builders.py`, and reuses that module's request handler for everything else: a proxied
+request (an absolute URL, or a `CONNECT`) is refused with 403 and logged with a kind ending in `-refused`. It reads no
+craft-collection tree.
 
 What this module adds is the script per conversation. A script maps a conversation name to its steps,
 `{"tool": NAME, "args": {...}}` or `{"text": STRING}`. A conversation is named by the token `[toolframe-conv:NAME]`
@@ -14,58 +14,32 @@ each other's steps; past the last step it gets `FINAL_TEXT`. A request with no t
 `AUX_TEXT` and consumes nothing. The tool call of step `i` of conversation `c` has the id `toolu_tf_c_i` on the
 Anthropic wire and `call_tf_c_i` on the chat wire.
 
-The log is JSON lines, one object per request, as `kit stub --log` writes them (`kind`, `path`, `auth`, `body` and,
+The log is JSON lines, one object per request, as the base server writes them (`kind`, `path`, `auth`, `body` and,
 on a model request, `wire`, `decision`, `step_index`), plus `conversation` and `reply`, the step answered.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
 import re
-import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from probes.stub_model import builders as kit
 from toolframe import __version__
 
-STUB_VERSION = f'toolframe-stub {__version__} (payload builders of harness-kit kit stub)'
+STUB_VERSION = f'toolframe-stub {__version__}'
 TOKEN = '[toolframe-conv:{}]'
 TOKEN_RE = re.compile(r'\[toolframe-conv:([A-Za-z0-9_-]+)\]')
 FINAL_TEXT = 'stub-final'
 AUX_TEXT = 'stub-aux'
 SUBAGENT_DESCRIPTION = 'toolframe probe'
-_KIT = None
 
 
 def token(name: str) -> str:
     return TOKEN.format(name)
-
-
-def kit_stubmodel():
-    """harness-kit's `stubmodel` module from the pinned clone, loaded once, writing no bytecode there."""
-    global _KIT
-    if _KIT is not None:
-        return _KIT
-    root = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
-    if not root:
-        raise RuntimeError('TOOLFRAME_CRAFT_COLLECTION is unset: the stub needs harness-kit\'s stubmodel')
-    source = Path(root) / 'harness-kit' / 'src' / 'harness_kit' / 'stubmodel.py'
-    spec = importlib.util.spec_from_file_location('toolframe_kit_stubmodel', source)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f'cannot load {source}')
-    module = importlib.util.module_from_spec(spec)
-    before = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = before
-    _KIT = module
-    return module
 
 
 # ---- reading a request
@@ -109,8 +83,6 @@ def call_id(wire: str, conversation: str, index: int) -> str:
 
 
 def _make_classes():
-    kit = kit_stubmodel()
-
     class Server(kit.Stub):
         def __init__(self, log_path: Path, script: dict[str, list[dict]], port: int = 0) -> None:
             super().__init__(log_path, [], port)
@@ -209,6 +181,36 @@ def shell_step(harness: str, tool: str, command: str, workdir: str | None = None
     return {'tool': tool, 'args': args}
 
 
+def write_step(path, content: str) -> dict:
+    """A step asking opencode's `write` tool to write `content` to `path`."""
+    return {'tool': 'write', 'args': {'path': str(path), 'content': content}}
+
+
+def edit_step(path, old: str, new: str) -> dict:
+    """A step asking opencode's `edit` tool to replace `old` with `new` in `path`."""
+    return {'tool': 'edit', 'args': {'path': str(path), 'oldString': old, 'newString': new}}
+
+
+def read_step(path) -> dict:
+    """A step asking opencode's `read` tool to read `path`."""
+    return {'tool': 'read', 'args': {'path': str(path)}}
+
+
+def update_hunk(path, old: str, new: str) -> str:
+    """A patch hunk replacing the line `old` with `new` in the file `path`."""
+    return f'*** Update File: {path}\n@@\n-{old}\n+{new}\n'
+
+
+def add_hunk(path, line: str) -> str:
+    """A patch hunk adding the file `path` holding the line `line`."""
+    return f'*** Add File: {path}\n+{line}\n'
+
+
+def patch_step(*hunks: str) -> dict:
+    """A step asking opencode's `patch` tool (offered under a `gpt-5` model id) to apply `hunks`."""
+    return {'tool': 'patch', 'args': {'patchText': '*** Begin Patch\n' + ''.join(hunks) + '*** End Patch'}}
+
+
 def subagent_step(harness: str, prompt: str, subagent_tool: str) -> dict:
     """A step asking the main conversation's subagent tool to run a foreground subagent with `prompt`."""
     if harness == 'claude':
@@ -273,6 +275,13 @@ def foreign_hosts(log: list[dict]) -> list[str]:
         host = target.split('://', 1)[-1].split('/', 1)[0] if '://' in target else target
         hosts.append(host)
     return hosts
+
+
+def foreign_keys(log: list[dict]) -> list[str]:
+    """The requests that carried a key other than the fake one (the stub logs its class as `NOT-THE-FAKE-KEY` and
+    answers anyway), by their path."""
+    return [str(r.get('path', '')) for r in log
+            if any(str(item).endswith(f':{kit.FOREIGN_KEY}') for item in r.get('auth') or [])]
 
 
 def _result_text(content: Any) -> str:

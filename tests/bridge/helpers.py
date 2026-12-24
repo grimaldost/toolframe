@@ -1,12 +1,13 @@
 """Builders for the runner's tests: plugin roots with stand-in hook scripts, candidate lists, options and envelopes.
 
 The digest and the entry ids here are computed by the tests' own reading of the rule (a SHA-256 over each file's
-relative path, a NUL, its bytes with CRLF read as LF, and a NUL, in path order), apart from the runner's code, so that
-a test checks the runner against the rule and not against itself.
+relative path, a NUL, its bytes with CRLF read as LF, and a NUL, in path order, over the files the hooks digest
+covers), apart from the runner's code, so that a test checks the runner against the rule and not against itself.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -41,10 +42,62 @@ def c1_digest(root: Path, rels: list[str]) -> str:
     return digest.hexdigest()
 
 
+def launched(root: Path) -> list[Path]:
+    """The files the hooks file's entries launch: each command or argument naming a file inside the root, the plugin
+    root expanded."""
+    hooks = json.loads((Path(root) / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
+    found = []
+    for groups in hooks.values():
+        for group in groups:
+            for item in group['hooks']:
+                for named in [item.get('command', ''), *item.get('args', [])]:
+                    path = Path(str(named).replace('${CLAUDE_PLUGIN_ROOT}', str(root)))
+                    if path.is_absolute() and path.is_file() and Path(root).resolve() in path.resolve().parents \
+                            and path not in found:
+                        found.append(path)
+    return found
+
+
+def imported(path: Path, root: Path) -> set[Path]:
+    """The modules `path` imports, anywhere in its tree, from its own folder or the plugin's `hooks/` folder."""
+    names = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+        if isinstance(node, ast.Import):
+            names |= {alias.name.split('.')[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and not node.module:
+                names |= {alias.name for alias in node.names}
+            elif node.module:
+                names.add(node.module.split('.')[0])
+    found = set()
+    for name in names:
+        for folder in (path.parent, Path(root) / 'hooks'):
+            if (folder / f'{name}.py').is_file():
+                found.add(folder / f'{name}.py')
+                break
+    return found
+
+
+def hooks_files(root: Path) -> list[str]:
+    """The files the hooks digest covers: the hooks file, each launched file and the other files of its folder
+    but `test_*.py` and `conftest.py`, and the modules the `.py` files import from their folder or `hooks/`,
+    transitively."""
+    root = Path(root)
+    files = {root / 'hooks' / 'hooks.json'}
+    for script in launched(root):
+        files.add(script)
+        files |= {p for p in script.parent.iterdir() if p.is_file() and p.name != 'conftest.py'
+                  and not (p.name.startswith('test_') and p.suffix == '.py')}
+    todo = [p for p in files if p.suffix == '.py']
+    while todo:
+        for found in imported(todo.pop(), root) - files:
+            files.add(found)
+            todo.append(found)
+    return sorted(p.relative_to(root).as_posix() for p in files)
+
+
 def hooks_digest(root: Path) -> str:
-    hooks = Path(root) / 'hooks'
-    rels = ['hooks/hooks.json'] + [f'hooks/{p.name}' for p in hooks.glob('*.py') if p.is_file()]
-    return c1_digest(root, rels)
+    return c1_digest(root, hooks_files(root))
 
 
 def suffix(event: str) -> str:
@@ -186,8 +239,20 @@ def envelope(event: dict | None, agent_folder, *, version: str | None = VERSION,
 # ---- the bridge under test
 
 
+def off_launcher(options: dict) -> dict:
+    """Options of a session the launcher did not start: `test_no_launcher` set, unless the options carry a
+    `launch_token` or name `test_no_launcher` themselves; `test_no_launcher=None` leaves the option out."""
+    found = dict(options)
+    if 'test_no_launcher' in found and found['test_no_launcher'] is None:
+        del found['test_no_launcher']
+    elif 'launch_token' not in found and 'test_no_launcher' not in found:
+        found['test_no_launcher'] = True
+    return found
+
+
 class Bridge:
-    """A runner's options, data folder and list in a temporary folder."""
+    """A runner's options, data folder and list in a temporary folder, as a session the launcher did not start has
+    them (`off_launcher`)."""
 
     def __init__(self, folder: Path, roots: list[Path], rows: list[dict] | None = None, *, runner: Path = RUNNER,
                  **test_options) -> None:
@@ -199,7 +264,7 @@ class Bridge:
         self.list = write_list(self.folder / 'list' / 'opencode.toml', rows or [])
         self.runner = Path(runner)
         self.options = {'plugin_roots': [str(r) for r in roots], 'data_folder': str(self.data),
-                        'python': python(), 'allowed_list': str(self.list), **test_options}
+                        'python': python(), 'allowed_list': str(self.list), **off_launcher(test_options)}
         self.options_file = self.data / 'bridge-options.json'
         self.write_options()
 
@@ -210,13 +275,15 @@ class Bridge:
         return [python(), '-I', str(self.runner), command, '--options', str(self.options_file)]
 
     def run(self, command: str, env_extra: dict | None = None, envelope_data: dict | None = None,
-            timeout: float = 120, *, cwd: Path | None = None, env_drop: tuple = ()
+            timeout: float = 120, *, cwd: Path | None = None, env_drop: tuple = (), as_plugin: bool = False
             ) -> tuple[dict | str, subprocess.CompletedProcess, float]:
+        """Run the runner's `command`; with `as_plugin`, the envelope goes in as the plugin writes it (UTF-8 text,
+        no ASCII escapes)."""
         env = dict(os.environ, **(env_extra or {}))
         dropped = {name.upper() for name in env_drop}
         env = {key: value for key, value in env.items() if key.upper() not in dropped}
         started = time.monotonic()
-        text = '' if command == 'status' else json.dumps(envelope_data)
+        text = '' if command == 'status' else json.dumps(envelope_data, ensure_ascii=not as_plugin)
         done = subprocess.run(self.argv(command), input=text, capture_output=True, text=True, encoding='utf-8',
                               env=env, timeout=timeout, cwd=cwd)
         elapsed = time.monotonic() - started

@@ -111,15 +111,227 @@ Every runner command gets one JSON object on stdin:
   root session (its own id), `ok` for a subagent's session (the root's id), `failed` when the walk failed (the
   session's own id, or null when the event's session id is not a string). A failed lookup is logged and tried again
   on the session's next call.
+- `call_seq`, in `pre` and `post` only: the plugin's number of the call, which the runner's log lines name;
+  `execute.before` takes the next number of a counter and keeps it under the call's id and tool name until
+  `execute.after` takes it, and a `post` carries null when no number was kept.
 
 The prompt text is passed as opencode gave it; the runner removes the one pair of double quotes opencode 2.2.5 adds.
+
+## The file tools
+
+opencode 2.2.5 changes files through three tools: `write` and `edit`, and `patch`, which a gpt-like model id is
+offered in place of both (the model id alone decides it). The type table types all three as `file.modify` and
+knows Code Mode's `execute` with no profile: under Code Mode each tool `execute` runs reaches `execute.before` and
+`execute.after` under its own name, with the outer call's id.
+
+- One payload per call carries every file the call changes, as the `file.modify` profile's operations: `write`
+  gives one `write` operation and `edit` one `edit` operation for its `path`; `patch` gives one operation per file
+  header of its patch text (`../patch_text.py`): an added file is a `write`, an updated one an `edit`, an updated and
+  moved one an `edit` and a `move` from the old path to the new one, and a deleted one a `delete`. `tool_name` and
+  `tool_input` stay as opencode gave them.
+- Every path is absolute. opencode passes a path as the model wrote it and resolves a relative one against the
+  agent's folder, `ctx.location.directory`, never against the git root or a shell's folder, so the runner does the
+  same: an absolute path is kept as given, and a relative one is joined to the agent's folder and normalised. A
+  `file:` URL is read as the path it names.
+- The patch text is read as opencode reads it: trimmed, its heredoc wrapper stripped, each line read without one
+  trailing carriage return and trimmed. A file header names its file wherever it stands, indented or not;
+  `*** Begin Patch`, `*** End Patch`, `*** End of File`, a line starting `*** Environment ID:` and every line not
+  starting with `*** ` name none. When `file.modify` is watched or the guard option `real_guard` is true, a patch
+  whose first line is not `*** Begin Patch`, that names no file or that holds any other line starting with `*** ` is
+  refused with `[toolframe bridge] the patch text cannot be read, so the files it changes cannot be judged`, since
+  such a line could name a file the runner would not judge. A `write` or `edit` with no path is refused the same way.
+- A deny by any entry refuses the whole call, and opencode then applies none of it: a deny that concerns one file
+  of a patch refuses every file of that patch.
+- PostToolUse: `tool_response` is the result's `output` as opencode gave it for a completed call, and the error's
+  message for a failed one; the profile carries the result `{}` for a completed call and `{"error": <message>}` for
+  a failed one.
+- The `protected-folders` rule, built into the runner: when `file.modify` is watched or `real_guard` is true, a
+  file call any of whose paths lies in the bridge's data folder, the bridge folder or a plugin root is refused before
+  any entry runs, with `[toolframe bridge] the adapter's own folders are not writable by the model`. Under
+  `real_guard` the folders the option `forbidden_roots` names are protected too. A UNC or device path
+  (`\\server\share`, `\\?\UNC\`, `\\?\Volume{`, `\\?\GLOBALROOT`, `\\.\`, `\??\`, with either slash, a
+  loopback host such as `\\localhost\c$` included) is refused whenever the rule runs, with or without `real_guard`,
+  judged from its text before any filesystem call, so no host is looked up. Each path and each folder is
+  canonicalised alike (`../paths.py`): `..` normalised, an MSYS form (`/c/...`) read as its drive path and also as
+  the folder opencode writes at the root of the agent folder's drive, a `\\?\` prefix before a drive stripped (a
+  `\\.\` or `\??\` prefix is refused in every form, a drive after it included), case folded, and the deepest
+  existing ancestor resolved, a dangling link included, which follows junctions and expands 8.3 names. A path or a
+  protected folder that cannot be canonicalised refuses the call, and so
+  does a relative path when the agent folder is unknown. A folder beside a protected one whose name only starts the
+  same (`data-other` beside `data`) is not protected.
+- Per-call state is keyed on the call's id and tool name together, with an event counter: each `execute.before`
+  takes the counter's next number, a call sent to the runner keeps it until its `execute.after` takes it, and the
+  runner's log lines name it as `call_seq`. An `execute.after` takes the oldest number kept for its id and tool
+  name, first in, first out, so a `post` line names the number of the earliest unfinished call of that id and tool,
+  which is its own `pre` line's unless opencode finishes calls of one id and tool out of order. The runner's log
+  line of a file call names its operations.
+
+## The guard rules
+
+The guard catches mistakes, not intent. The barrier against a model that sets out to get round it is the separate
+Windows user the session runs as in the separate-user wave, a boundary the operating system keeps; until then a
+program the model writes and runs, an obfuscated command, or a command the rules do not read still reaches whatever
+the session's Windows user can reach. Read the rules below as a net for mistakes, not
+as a promise.
+
+The launcher's `real` profile turns on the built-in guard rules with the option `real_guard` (`../guard/`); without
+it they are inert. They catch a model's mistakes in the owner's tool repositories: a push to the default branch, a
+force push, a credential or configuration reset, another model client started, a write into a folder the session
+may not use.
+
+With `real_guard` true, every call of a typed tool reaches the runner whatever the list watches, and the rules run
+before any listed entry. A refusal names its rule in the answer's `refusals` and in the log line, with the rule's
+own text:
+
+- `owner-merge`, `[toolframe bridge] merging and pushing to the default branch stay the owner's`: `gh pr merge`; an
+  API call (`gh api`, `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`) that writes to a merge or
+  default-branch endpoint or carries a merge mutation, or writes with a body read from a file; a push whose
+  destination, resolved by git's rules (the refspec, `push.default`, `remote.<name>.push`, `-c`), is the remote's
+  default branch, read from the local `refs/remotes/<remote>/HEAD` (both `main` and `master` when it is absent);
+  `git push --all` and `--mirror`.
+- `owner-repo`, `[toolframe bridge] this repository act is the owner's`: the repository's administration (its
+  settings, branch protection, rulesets, releases, tag and branch refs, workflow runs, through `gh` or the API), a
+  force push, deleting or moving a ref or a tag, `--no-verify` and `--no-gpg-sign`, `-n` on `git commit`, skipping
+  the hooks by `SKIP`, `HUSKY`, `PRE_COMMIT_*` and the like, a bot merge command in a comment, and a
+  write under `.github/workflows/`, `.git/hooks/` or the folder `core.hooksPath` names, or a push or commit that
+  changes a file there. When a call adds or commits before it commits or pushes (`git add -A && git commit -m x &&
+  git push origin feature`), the working tree's changes count too (staged, unstaged, and untracked files that are
+  not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
+  Under `.github/workflows/` and the hooks folder, ignored untracked files count as well, since a forced add or a
+  `.gitignore` the call changes takes them. In a call of more than one part, a push (or a commit while a hooks folder
+  is set) is judged only when every invocation before it is a git read (`status`, `log`, `diff`, `show`,
+  `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
+  `add`, `commit`, a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
+  start point), or a program that writes nothing (`cd`, `echo`, `ls`, `cat` and the like); anything else before it,
+  a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
+  the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
+  working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
+  same two in two calls pass.
+  git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
+  (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
+  name in a patch header is read back, and one that cannot be read refuses the patch.
+- `owner-credential`, `[toolframe bridge] the session's credential and configuration are the owner's`: credential
+  reads and writes (`git credential`, a credential helper, `gh auth` but `gh auth status`, `cmdkey /list`, the
+  PowerShell credential store), the remote's URL and `HEAD`, `gh alias`, the launcher itself, a `git config` write
+  or git's own `-c` of any key outside a short allow list (the user's name and e-mail, line endings, `core.quotepath`,
+  `core.longpaths`, `init.defaultBranch`, `pull.rebase`, `pull.ff`, `fetch.prune`, `advice.*`, `color.*`),
+  `--git-dir`, `--separate-git-dir`, `--template`, a path inside `.git/` or a git configuration file given to a
+  program other than git or a reader, a write to opencode's project configuration, and setting, removing or clearing
+  the variables that steer git, `gh`, the proxy and opencode (`env -i`, `unset`, `Start-Process
+  -UseNewEnvironment`, `[Environment]::SetEnvironmentVariable` among the forms).
+- `model-clients`, `[toolframe bridge] another model client needs the owner's yes`: `claude`, `opencode`, `codex`,
+  `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
+  program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
+  `-h`.
+- `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
+  by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
+  working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths` path (plugin roots
+  are covered when `protected_paths` names them, as the `real` profile does), the adapter's data folder or the
+  toolframe installation, or, when `allowed_roots` is set, outside every allowed root. Under the plugin roots and the
+  installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
+  of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
+  forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
+  source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
+  outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
+  provider). curl's file forms are path arguments too, under any spelling of the option (bundled short letters
+  such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
+  `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
+  `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
+  (`-sK<file>`, `-so<file>`).
+
+  The shell arm also reads the text an interpreter runs as code. Interpreters are known by family, by a name
+  pattern at any path: python (`python3.14t`, `pythonw`, `pypy3.10`, `py`), `ipython`, node with `tsx` and
+  `ts-node`, bun, deno's `eval`, perl, ruby, php, awk and sed. Each family's option table finds the code argument
+  (`python -c`, `node -e` and `-p`, `perl -e`, `ruby -e`, `php -r`, the program of `deno eval` and awk, a sed
+  script, `python -m timeit` and `-m pdb`), so a value such as `perl -I lib` or `python --check-hash-based-pycs
+  default` is never taken for the script. The literal text that reaches an interpreter's stdin is read whatever its
+  arguments: a heredoc, a here-string, or the output of `echo`, `printf`, `cat` or `tee`, and of a group or subshell
+  made of them, piped in directly or through the wrappers and shells the reader opens (`uv run`, `env`, `timeout`,
+  `npx`, `winpty`, `watch`, `bash -c` with a heredoc, `cmd /c`). The text of the cmd command line an interpreter runs
+  in is read with it, and `uv run -` reads its stdin as a Python script. In that text the rule refuses the absolute
+  path of a protected place in any spelling (`/`, `\`, a code string's `\\`, the MSYS `/c/` and `/cygdrive/c/` forms
+  where that drive exists on the machine, any case). It refuses the name of an environment variable whose value lies
+  under a forbidden root or a protected path, as a word in any case (in the `real` profile `CLAUDE_CONFIG_DIR`, which
+  names the owner's Claude home, and `OPENCODE_DB`), and a variable whose value lies only outside the allowed roots
+  (`APPDATA`, `SHELL`) only in the language's own lookup syntax (`os.environ[...]`, `os.getenv(...)`,
+  `process.env.X`, `ENV[...]`, `$ENV{...}`, and `$X`, `${X}` or `%X%` handed to `os.path.expandvars`), so
+  `print('Home')`, `"$PUBLIC"` in Python or JavaScript text, or a path segment `AppData` inside a root passes. A
+  lookup of `HOME` or `USERPROFILE` passes unless its value lies under a forbidden root or a protected path, as
+  `expanduser('~')` does. The variables read are the session's, with what the command itself exported laid over
+  them: `export D=...`, `D=... python ...`, and a literal assignment the command exports later (`D=...; export D`,
+  `declare -x D`, `typeset -x D`) or makes while `set -a` (`set -o allexport`) is in effect, until `set +a`. A name
+  of one letter, such as `D`, counts only in lookup syntax. A relative path in a string literal of the code
+  (`open('../../.claude/settings.json')`, `'.claude/settings.json'` after `cd ~`) is resolved from the folder the
+  command runs in and refused when it lands in a protected place; from a folder the reader cannot tell, it is judged
+  as a relative operand of `cat` is. A part of the code the guard cannot read (a substitution, backticks, an unset variable, an
+  unquoted heredoc that expands one), or a word before the code that cannot be read or is an option the table does
+  not know, refuses the call: the refusal names the part and the forms that pass for that interpreter, a quoted
+  heredoc (`python - <<'EOF'`, `node -`, `perl -`, `ruby -`) or the value as an argument (`python -c '...'
+  "<value>"`, `node -e`, `perl -e`, `ruby -e`, `php -r`, `awk -v name="<value>"`). A variable the same command gives
+  a literal value is read, a `for` loop over literal words is read once per value of its variable, and a `$X` in
+  single quotes is text. The rule's refusal keeps the rule's text as its first line and adds, on a further line,
+  the path, the variable or the part it matched. Before any rule judges a command, an unquoted expansion whose value
+  the reader knows is split on blanks and dropped when empty, as bash does (`E=; python $E -c ...` is `python -c
+  ...`, and `PY="uv run python"; $PY -c ...` runs `uv run python -c ...`); a quoted one stays one word. One whose
+  value it does not know (an unset variable, `$1`, `$@`, a substitution) refuses the call where it can hide code: in
+  the program position or among a wrapper's words of a call that carries a code option or literal text on its stdin,
+  between an interpreter or a shell and its code option, and in the code itself; elsewhere the path rule judges it
+  as before. A skill script under a plugin root passes when the code runs or reads it (`runpy.run_path(...)`,
+  `open(...).read()`, `Path(...).read_text()`, `readFileSync(...)` with no `flag`), never when it writes, truncates
+  or removes it; the session's copies of `feedback-targets.toml` and
+  `model-mirrors.toml` (the values of `FEEDBACK_TARGETS_FILE` and `MODEL_MIRRORS_FILE`) pass when read, never when
+  written. Other programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern
+  or an `echo` that only cites a protected path passes. Text assembled at run time, an obfuscated text, `~` in code (which names the rendered profile in the `real` profile), a rare spelling the tables do
+  not hold (another interpreter's name, another option), and a program written to a file and then run are not read:
+  a written loss. So are two stdin routes: a subshell on the consuming side of a pipe or a compound producer (`echo
+  '...' | (python)`, `if ...; then echo '...'; fi | python`, `for ...; do echo '...'; done | python`), which the
+  reader does not link to the stage it feeds; and code that reaches an interpreter through `xargs` (`echo '...' |
+  xargs -0 python -c`) or through cmd's own pipe inside `cmd /c "echo ... | python"`.
+- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash lexer cannot move past
+  (every pass of its loop must consume a character, so no input makes it loop without end), a script fed to a shell
+  from a file or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
+  deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
+  call whose shell dialect is still unknown.
+
+The shell reader reads each command in the dialect the copied shell rule names: Git Bash in a session the launcher
+started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
+PowerShell and as cmd, and a refusal in any reading refuses the call. It opens wrappers and prefixes (`bash -c`,
+`pwsh -Command`, `cmd /c`, `env`, `eval`, `sudo`, `xargs`, the package runners, `$( )`, script blocks, a heredoc
+fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; bash's process
+substitution `<( ... )` and `>( ... )` is read as `$( ... )` is, and the word takes the name of a pipe
+(`/dev/fd/63`), so `diff <(git show HEAD:a.py) a.py` or `done < <(git ls-files)` passes while a protected path
+inside the substitution is refused, and an interpreter reading its program from one (`python <(...)`) is refused as
+code the guard cannot read; a script fed on stdin to
+`pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read whole, or, when the whole does not parse, line by line
+(a lone `\r` ends a line too), and only if no line holds a continuation, comment, quote or here-string character
+or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
+the native program as cmd-style arguments. Variables are read by value, from the session's environment or a literal assignment
+earlier in the same command; a value it cannot read is refused where it names a write target, a reading program's
+operand or a refspec. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
+and stays put when it is not there); a command run apart (in an and-or list or group ended by `&`, or a stage of a
+bash or cmd pipe) changes neither the folder nor a variable for what follows (a backgrounded list's commands share
+their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
+or relative while `CDPATH` or `BASHOPTS` is set (or unreadable) or `cdable_vars` is on, every
+later command but a plain `echo` is refused; after a `cd` into a folder that is not there, what follows `&&` is
+judged in that folder (it never runs) and what follows the chain is refused the same way. A `cd` to a variable
+known to be unset (`cd "$X"`) stays where it is, as bash's `cd ""` does, and later paths, in operands and in code,
+are judged from there; a variable whose value cannot be known (set by `$( )`, `read` or a loop over a substitution)
+leaves the `cd` unreadable. Written loss: bash's unquoted `cd $X` and PowerShell 7's `cd "$X"` go to the home, which
+the guard does not judge yet. A git fact a rule needs
+(the remotes, the remote's default branch, the branch, the push configuration, what a push changes, the hooks
+folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
+`/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
+other `/X` is under Git's install folder. In PowerShell and cmd a `/c/...` token is read both ways: as `C:\...`, as
+an MSYS program converts it, and as `C:\c\...` on the working folder's drive, as PowerShell's own commands resolve
+it; either reading under a forbidden root or a protected path refuses, and the allowed roots are judged by the first.
 
 ## What the adapter covers in this phase
 
 - engineering-discipline's `uv_enforce` PreToolUse entry, on opencode's `shell` tool, with the payload's `cwd` the
   folder the command runs in (the call's `workdir` resolved against the agent's folder, else the agent's folder);
 - session-workflow's `series_guard` PreToolUse and PostToolUse entries, on `shell`;
-- session-workflow's `owner_acts_gate` PreToolUse entry on `shell`, and its UserPromptSubmit entry;
+- session-workflow's `owner_acts_gate` PreToolUse entry on `shell` and, once its list row names `file.modify`, on
+  the file tools, and its UserPromptSubmit entry;
 - the canary's deny and allow rule, applied by the runner in `pre`. The launcher's canary therefore shows that the
   adapter is loaded and judging shell: with no listed entry for shell, the plugin starts no `pre` for a shell call,
   and the canary is not reached;
@@ -136,12 +348,24 @@ as a gate, not at run time: the runner does not read the parity records.
 opencode's user shell, a line the person types starting with `!`, runs with no `execute.before` event, so no entry
 judges it.
 
+A file written through `shell` (a redirection, `cp`, `sed -i`) is judged as a shell call, by the command's text, and
+not as `file.modify`: the owner-acts gate's file arm does not see it, though its shell arm still reads the command.
+Claude Code judges such a write the same way.
+
+A deny or a block from a PreToolUse entry for a tool that Code Mode's `execute` runs is unmeasured: whether opencode
+2.2.5 refuses that inner tool when `execute.before` throws for it was not observed.
+
+A PreToolUse entry's `updatedInput` and its `additionalContext` are not honoured, and not logged; an `ask` refuses
+the call, since opencode has no channel to ask the person.
+
+A patch the runner cannot read passes when `file.modify` is not watched and `real_guard` is not set: with no entry
+and no guard to judge it, nothing refuses it, and opencode refuses a patch whose first line is wrong itself.
+
+Reads are not guarded: the `protected-folders` rule judges the file tools that write (`write`, `edit`, `patch`), and
+a read of a protected or forbidden folder by `read`, `grep`, `glob` or a shell command is not refused by it.
+
 session-workflow's other hooks (its SessionStart, Stop and other entries) do not run on opencode in this phase; the
 runner's plan writes each as a loss.
-
-`owner_acts_gate`'s file arm does not run on opencode: opencode's file tools (`write`, `edit`, `patch`) are not typed
-in this phase, so a write to a governed file through them is not judged, and harness-kit keeps carrying the
-owner-acts rule for real sessions.
 
 `owner_acts_gate` guards Claude Code's governed home (its settings, hooks and plugins), not opencode's configuration.
 
@@ -150,8 +374,8 @@ owner-acts rule for real sessions.
 cmd is not read: the copied shell rule never names cmd, and the gates read a command in the bash and PowerShell
 dialects only.
 
-A shell call made through Code Mode's `execute` tool is unmeasured on opencode 2.2.5; the test homes switch Code Mode
-off, and `execute` is not a known tool of the type table.
+A shell call made through Code Mode's `execute` tool is unmeasured on opencode 2.2.5. `execute` itself is known and
+has no profile, so it passes with no runner; the tools it runs arrive under their own names.
 
 A failed `post`, of an entry, of the runner or of the plugin at `execute.after`, leaves `series_guard`'s series record
 of a created pull request unwritten, so a later second create passes. opencode gives a plugin no way to refuse after
@@ -168,8 +392,8 @@ the prompt mark kept under the root session's id are not seen for that call. The
 sent, and its session is marked.
 
 The bridge's data folder (the options file, each plugin's own state there, such as `series_guard`'s records and
-`owner_acts_gate`'s recorded prompt, and the prompt marks) is writable by the model's shell and file tools; no gate
-guards it in this phase. An edit of the list, the type table, a listed plugin's `plugin.json` or the options file
+`owner_acts_gate`'s recorded prompt, and the prompt marks) is writable by the model's shell; the file tools are
+refused there by the `protected-folders` rule only when `file.modify` is watched or `real_guard` is set. An edit of the list, the type table, a listed plugin's `plugin.json` or the options file
 made after the plugin set up refuses every runner call until the file is restored. One window remains: a file
 written and restored again while one runner runs, between the plugin's check before the runner starts and its
 check after the runner answers, is read by that runner and seen by neither check. The same edit made
@@ -177,6 +401,68 @@ before opencode starts is read at setup: an edit that changes a plugin version, 
 turns the listed entries into losses, so their calls pass, until a later phase guards those files. Two opencode
 processes that share a data folder with different options refuse each other's runner calls, since each finds the
 options file changed. The runner checks the plugins' hooks digests on every call.
+
+## Content delivery and its losses
+
+`content.js` delivers what each plugin root holds besides its hooks, at load time, through opencode's plugin API, and
+writes nothing to opencode's configuration folders. The runner's `content` command (`../content.py`) reads the roots,
+a root with no `hooks/hooks.json` included, and the plugin registers what it answers:
+
+- skills, each with the id `<plugin>:<skill>`, the path of its `SKILL.md` in the plugin folder, and its body;
+- commands, each as `<plugin>:<command>`, and under its bare name when no other loaded plugin has a command of that
+  name, its `argument-hint` folded into the description. Running one expands its arguments by Claude Code's rules
+  (`$ARGUMENTS` as typed, quotes kept; `$0`, `$1` and `$ARGUMENTS[0]`, `$ARGUMENTS[1]` the words counted from 0,
+  double quotes grouping words; a placeholder with no word stays as written; `$<name>` for a name the frontmatter's
+  `arguments` declares is the word at its position, or nothing (a name is letters, digits and `_`, not starting with a
+  digit, and ends where no such character follows); a single backslash before any of these placeholders keeps it as
+  text with a plain `$`, with or without arguments; a backslash before any other `$` stays, and two backslashes both
+  stay with the placeholder expanded; a template with no unescaped placeholder gets a final line
+  `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
+  command line as the person wrote it. That is the only way content reaches a hook entry;
+- agents, each as a subagent named by its `name`, its body as the system prompt, and its tool list as permissions:
+  everything denied, then each mapped tool allowed (Read `read`, Grep `grep`, Glob `glob`, Bash `shell`, Edit `edit`,
+  Write `write`, WebFetch `webfetch`, WebSearch `websearch`, Task `subagent`). A model alias takes its model from the
+  option `agent_models` (`{"<alias>": "<provider>/<model>"}`), and a `temperature` is set on the agent's own requests
+  from the `context` hook. An agent name that two loaded plugins share fails setup, naming both;
+- MCP servers from `.mcp.json` and from the `mcpServers` field of `.claude-plugin/plugin.json`, with Code Mode off for
+  them, so each tool is offered to the model directly. With the launcher's option `mcp_servers` (the server names of
+  the policy's table of the same name), only the servers it names are registered, and each other server is a loss
+  written in the log and listed by `status` under "MCP servers left out"; without the option (a test session without
+  the launcher) every server is registered. Which tools of a registered server may run is the launcher's rendered
+  policy and permissions, not the adapter's;
+- each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
+  agent and of subagents;
+- `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the
+  plugin's root and data folder, and set in the model's shell commands when exactly one plugin root is loaded.
+
+Losses of content delivery:
+
+- A skill marked `disable-model-invocation` is left out of the model's skill list, but the model can still load it
+  by naming its id.
+- `opencode run "/name"` is not a command route: the text reaches the model as written. A command runs through the
+  server API's command call; how the TUI runs one is not measured.
+- Claude Code puts a block naming the command and its arguments before the expanded template; the adapter sends the
+  expanded template alone.
+- In this phase `sendPrompt` sends a plain prompt, so a command's expanded text reaches the prompt entries as if the
+  person had typed it, with the expanded text as the prompt, and `owner_acts_gate`'s prompt entry records it as the
+  owner's words when its own filter accepts it.
+- With more than one plugin root loaded, neither plugin variable is set in the model's shell commands: the shell
+  event names no call to choose a root by. A script that reads them from its environment, rather than from the
+  expanded text of its skill, then finds them unset.
+- An agent's `effort`, a model alias with no entry in `agent_models`, and frontmatter keys outside opencode's agent
+  fields are not delivered; a tool with no opencode counterpart is left out of its permissions; opencode still offers
+  its `skill` tool under the deny. Each is logged.
+- An output style with `keep-coding-instructions` false or absent would replace opencode's own instructions, which
+  the adapter does not do: it is not delivered, and the log says so.
+- opencode names an MCP tool `<server>_<tool>`, not Claude Code's name for it, so a hook matcher that names an MCP
+  tool by Claude Code's name does not match. A server that starts slowly misses the first model request. Variables in
+  an MCP server's settings other than the two plugin variables are not expanded.
+- Calls to an MCP server are not judged by the guard: the type table types no MCP tool, so such a call passes as an
+  unknown tool and is only logged (`unknown-tool`). Under the launcher a server runs only when the owner's policy
+  names it in `mcp_servers`, and only the tools its list names can be called (opencode refuses any other and keeps
+  it out of the model's list); a server it leaves out is denied by opencode and written as a loss. The launcher also
+  denies opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource`, which would read an allowed
+  server's resources whatever its tool list; these names were read in opencode 2.2.5's binary, not measured.
 
 ## Losses against harness-kit's opencode contract
 
@@ -189,7 +475,7 @@ differently, as the line says.
 - plugin-load-failure-silent: not carried in this phase — a plugin that fails to load still leaves exit 0 and one warning line; the launch canary that catches it runs in the launcher, and this adapter carries only the canary's deny and allow rule.
 - config-write-drops-plugin-in-process: not carried in this phase — the protected config, the config check during the run and the file watcher switched off come with the launcher.
 - later-plugin-rewrites-input: not carried in this phase — the rendered statements that load only the bridge's plugin come with the launcher.
-- fetch-inside-execute: not carried in this phase — a request made inside a tool's execute step still goes past `execute.before`; the rendered permissions that narrow it come with the launcher, and the test homes switch Code Mode off.
+- fetch-inside-execute: changed under C — under the launcher, Code Mode's `execute` is switched off, every MCP server is denied unless the owner's policy names it in `mcp_servers`, and of a named server only the tools its list names run; calls to a listed tool are not judged by the guard: they pass as unknown tools and are only logged. Without the launcher a request made inside a tool's execute step still goes past `execute.before`, and the test homes switch Code Mode off.
 - no-origin-field: carried — the event still does not say who wrote a prompt; as in harness-kit, a child session is told apart only through its `parentID`, by the lookup.
 - bare-start-without-plugin: not carried in this phase — opencode started from a configuration that does not list the plugin reaches no check; the home wiring that denies such a start comes with the launcher.
 - prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; only the filter that judges a root session's prompt moved, to `owner_acts_gate`'s own `prompt_kind.is_owner_typed`, as in Claude Code, rather than a note of the shell.

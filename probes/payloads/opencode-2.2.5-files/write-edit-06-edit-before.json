@@ -1,0 +1,20 @@
+{
+  "payload": {
+    "tool": "edit",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_6",
+    "input": {
+      "path": "<case>\\work\\abs.txt",
+      "oldString": "absolute",
+      "newString": "ABS"
+    }
+  },
+  "hook_event": "execute.before",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "edit",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165038-files-edit-110839/recordings/1797709846784-0016-execute.before.json"
+}

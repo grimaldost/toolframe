@@ -1,0 +1,52 @@
+{
+  "payload": {
+    "tool": "edit",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_2",
+    "input": {
+      "path": "here.txt",
+      "oldString": "in sub",
+      "newString": "IN SUB"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "files": [
+          {
+            "file": "here.txt",
+            "patch": "Index: here.txt\n===================================================================\n--- here.txt\n+++ here.txt\n@@ -1,1 +1,1 @@\n-in sub\n+IN SUB\n",
+            "additions": 1,
+            "deletions": 1,
+            "status": "modified"
+          }
+        ],
+        "replacements": 1
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Edited here.txt (1 replacement)"
+        }
+      ],
+      "metadata": {
+        "files": [
+          {
+            "file": "here.txt",
+            "patch": "Index: here.txt\n===================================================================\n--- here.txt\n+++ here.txt\n@@ -1,1 +1,1 @@\n-in sub\n+IN SUB\n",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          }
+        ]
+      }
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "edit",
+  "agent_folder": "<case>\\work\\sub",
+  "source": "files/sessions/20261219T165225-paths-7340cd/recordings/1797709955074-0007-execute.after.json"
+}

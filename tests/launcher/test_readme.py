@@ -1,0 +1,77 @@
+"""The launcher's README: its loss table names exactly the loss ids of harness-kit's opencode contract, read from the
+pinned reference `TOOLFRAME_KIT_REFERENCE` (never from the plugins under test), each with a status; its owner guide
+marks every step as an owner act or a launcher act; it carries no internal spec label."""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from pathlib import Path
+
+import pytest
+
+README = Path(__file__).resolve().parents[2] / 'toolframe' / 'launcher' / 'README.md'
+STATUSES = ('carried', 'changed', 'not carried')
+
+
+def contract_ids() -> list[str]:
+    root = os.environ.get('TOOLFRAME_KIT_REFERENCE')
+    if not root:
+        pytest.skip('TOOLFRAME_KIT_REFERENCE is unset: the contract is read from the pinned reference')
+    path = Path(root) / 'harness-kit' / 'src' / 'harness_kit' / 'contracts' / 'opencode.toml'
+    return [loss['id'] for loss in tomllib.loads(path.read_text(encoding='utf-8'))['loss']]
+
+
+def readme_rows() -> dict[str, str]:
+    text = README.read_text(encoding='utf-8')
+    rows = re.findall(r'^\| `([a-z0-9-]+)` \| ([a-z ]+) \|', text, re.MULTILINE)
+    return dict(rows)
+
+
+def test_the_loss_table_names_exactly_the_contract_s_ids():
+    ids = contract_ids()
+    assert len(ids) == 15
+    assert sorted(readme_rows()) == sorted(ids)
+
+
+def test_every_loss_has_a_status():
+    rows = readme_rows()
+    assert rows and all(status in STATUSES for status in rows.values()), rows
+
+
+def test_every_step_of_the_owner_guide_says_who_acts():
+    text = README.read_text(encoding='utf-8')
+    guide = text.split('## Owner setup for the `real` profile', 1)[1].split('\n## ', 1)[0]
+    steps = re.findall(r'^\d+\. (.*)$', guide, re.MULTILINE)
+    assert len(steps) >= 9
+    assert all(step.startswith(('Owner act:', 'Launcher act:')) for step in steps), steps
+    assert 'separate-user wave' in guide.split('\n1. ', 1)[0]
+    assert 'credential = "none"' in guide.split('\n1. ', 1)[0]
+
+
+def test_the_readme_carries_no_internal_label():
+    text = README.read_text(encoding='utf-8')
+    # The labels are built from parts so this file carries none of them itself.
+    section_sign = chr(0xA7)
+    prefixes = ['F' + 'M-', 'S' + 'V-', 'R' + 'R-', 'A' + 'DR-', 'O' + '-']
+    assert section_sign not in text
+    assert not re.search(r'\b(?:K|D|R|M|I)\d+\b', text)
+    assert not any(re.search(r'\b' + re.escape(prefix) + r'\w', text) for prefix in prefixes)
+    assert ('harness ' + 'portability') not in text.lower()
+
+
+def owner_guide() -> str:
+    text = README.read_text(encoding='utf-8')
+    return text[text.index('## Owner setup for the `real` profile'):].split('\n## ', 1)[0]
+
+
+@pytest.mark.parametrize('phrase', [
+    'where the provider key is kept',
+    'where the launcher finds the opencode binary',
+    'update the launcher and plugin copies',
+    'reads none of the repositories or notes kept there',
+    'every `gh` call fails, reads of public repositories included',
+])
+def test_the_owner_guide_says_what_the_spec_lists(phrase):
+    assert phrase in ' '.join(owner_guide().split())

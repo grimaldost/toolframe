@@ -1,0 +1,34 @@
+{
+  "payload": {
+    "tool": "write",
+    "sessionID": "<session-id>",
+    "agent": "build",
+    "messageID": "<message-id>",
+    "id": "call_tf_main_2",
+    "input": {
+      "path": "over.txt",
+      "content": "new content\n"
+    },
+    "status": "completed",
+    "result": {
+      "output": {
+        "operation": "write",
+        "target": "<case>\\work\\over.txt",
+        "resource": "over.txt",
+        "existed": true
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "Wrote file successfully: over.txt"
+        }
+      ]
+    }
+  },
+  "hook_event": "execute.after",
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "tool": "write",
+  "agent_folder": "<case>\\work",
+  "source": "files/sessions/20261219T165038-files-edit-110839/recordings/1797709845728-0007-execute.after.json"
+}

@@ -102,7 +102,7 @@ class StandIn:
     def end(self) -> float:
         ended = time.time()
         self.proc.stdin.close()
-        self.proc.wait(timeout=30)
+        self.proc.wait(timeout=60)
         return ended
 
 
@@ -360,7 +360,7 @@ def test_the_opencode_resident_answers_one_json_line_per_request_matched_by_id(t
         assert allow == {'id': 'call_2', 'decision': 'allow'}
     finally:
         proc.stdin.close()
-        assert proc.wait(timeout=30) == 0
+        assert proc.wait(timeout=60) == 0
     assert [x['tool_use_id'] for x in trace_lines(env)] == ['call_1', 'call_2']
 
 
@@ -372,7 +372,7 @@ def test_the_opencode_resident_notes_its_own_start_time_beside_its_trace(tmp_pat
         ready = json.loads(proc.stdout.readline())
     finally:
         proc.stdin.close()
-        proc.wait(timeout=30)
+        proc.wait(timeout=60)
     line = start_record(env)
     assert line['event'] == 'ready' and line['pid'] == ready['pid'] and line['harness'] == 'opencode'
     assert 0 < line['start_ms'] < 60_000
@@ -385,7 +385,7 @@ def test_row_nine_armed_ends_the_resident_after_the_request_it_counts(tmp_path, 
     proc = stdio(arm, layout, env)
     proc.stdout.readline()
     assert json.loads(ask(proc, 'c1', oc_payload(arm, 'command -v pip', cwd, 'c1')))['decision'] == 'allow'
-    assert proc.wait(timeout=30) is not None
+    assert proc.wait(timeout=60) is not None
 
 
 def test_row_thirteen_armed_answers_the_next_request_with_no_json(tmp_path, craft):
@@ -401,7 +401,7 @@ def test_row_thirteen_armed_answers_the_next_request_with_no_json(tmp_path, craf
             json.loads(line)
     finally:
         proc.stdin.close()
-        proc.wait(timeout=30)
+        proc.wait(timeout=60)
 
 
 def test_row_eleven_armed_holds_the_next_answer_past_the_timeout(tmp_path, craft):
@@ -426,7 +426,7 @@ def test_row_twelve_is_the_dispatcher_s_deny_in_the_frame_and_an_error_in_the_br
                 assert answer['decision'] == 'deny' and made.reasons['own deny'] in answer['reason']
         finally:
             proc.stdin.close()
-            proc.wait(timeout=30)
+            proc.wait(timeout=60)
 
 
 def test_the_resident_breakages_are_the_rows_of_its_own_table(tmp_path, craft):

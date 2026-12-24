@@ -103,6 +103,11 @@ def test_a_session_environment_without_the_interpreter_is_a_setup_error(tmp_path
         homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path='x', environ=environ)
 
 
+def test_the_launch_token_is_not_an_isolation_problem():
+    assert homes.environment_problems({'TOOLFRAME_LAUNCH_TOKEN': 'ab' * 32}) == []
+    assert homes.environment_problems({'OTHER_LAUNCH_TOKEN': 'x'}) == ['OTHER_LAUNCH_TOKEN']
+
+
 def test_environment_problems_names_what_breaks_isolation():
     env = {'ANTHROPIC_API_KEY': 'sk', 'GIT_ASKPASS': 'x', 'CLAUDE_ALLOW_PIP': '1', 'STUB_API_KEY': homes.FAKE_TOKEN}
     assert sorted(homes.environment_problems(env)) == ['ANTHROPIC_API_KEY', 'CLAUDE_ALLOW_PIP', 'GIT_ASKPASS']
@@ -117,6 +122,73 @@ def test_path_starts_with_the_shim_and_can_leave_powershell_out(tmp_path):
     assert str(tmp_path / 'tools' / 'pwsh') in with_ps
     assert not any('pwsh' in f or 'PowerShell' in f for f in without)
     assert str(tmp_path / 'tools' / 'uv') not in homes.harness_path(shim, powershell=True, environ=environ)
+
+
+def test_path_can_carry_node_s_folder_and_refuses_one_holding_a_harness(tmp_path):
+    environ = fake_environ(tmp_path)
+    (tmp_path / 'tools' / 'node').mkdir()
+    (tmp_path / 'tools' / 'node' / 'node.exe').write_bytes(b'MZ')
+    environ['PATH'] += os.pathsep + str(tmp_path / 'tools' / 'node')
+    shim = tmp_path / 'shim'
+    assert str(tmp_path / 'tools' / 'node') not in homes.harness_path(shim, powershell=False, environ=environ)
+    assert str(tmp_path / 'tools' / 'node') in homes.harness_path(shim, powershell=False, node=True,
+                                                                  environ=environ).split(os.pathsep)
+    (tmp_path / 'tools' / 'node' / 'claude.cmd').write_bytes(b'@echo')
+    with pytest.raises(homes.SetupError, match='harness'):
+        homes.harness_path(shim, powershell=False, node=True, environ=environ)
+
+
+@pytest.mark.parametrize('tool,variable', [('git', 'LOCALAPPDATA'), ('git', 'USERPROFILE'), ('pwsh', 'LOCALAPPDATA'),
+                                           ('pwsh', 'USERPROFILE')])
+def test_path_refuses_a_git_or_pwsh_folder_under_the_user_s_profile_folders(tmp_path, tool, variable):
+    environ = fake_environ(tmp_path)
+    environ[variable] = str(tmp_path / 'tools' / tool)
+    with pytest.raises(homes.SetupError, match=f'the {tool} folder .* lies under {variable}'):
+        homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ)
+
+
+def test_path_accepts_the_uv_copy_under_the_user_s_profile(tmp_path):
+    environ = fake_environ(tmp_path)
+    profile = tmp_path / 'profile'
+    copy = profile / 'run' / 'uv'
+    copy.mkdir(parents=True)
+    (copy / 'uv.exe').write_bytes(b'MZ')
+    environ['USERPROFILE'] = str(profile)
+    path = homes.harness_path(tmp_path / 'shim', powershell=False, uv=copy, environ=environ)
+    assert str(copy) in path.split(os.pathsep)
+
+
+def test_path_leaves_a_missing_folder_off(tmp_path):
+    environ = fake_environ(tmp_path)  # its Windows folder has no WindowsPowerShell and no Wbem
+    path = homes.harness_path(tmp_path / 'shim', powershell=True, environ=environ).split(os.pathsep)
+    assert not any(not Path(folder).exists() for folder in path[1:]), path
+    assert not any(folder.lower().endswith('wbem') for folder in path)
+
+
+def test_path_refuses_a_folder_it_cannot_list(tmp_path, monkeypatch):
+    environ = fake_environ(tmp_path)
+    real_iterdir = Path.iterdir
+
+    def broken(self):
+        if self.name == 'git':
+            raise PermissionError('scratch: cannot list')
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, 'iterdir', broken)
+    with pytest.raises(homes.SetupError, match='cannot be listed'):
+        homes.harness_path(tmp_path / 'shim', powershell=False, environ=environ)
+
+
+@pytest.mark.parametrize('variable', ['USERPROFILE', 'APPDATA', 'LOCALAPPDATA'])
+def test_path_refuses_a_node_folder_under_the_user_s_profile_folders(tmp_path, variable):
+    environ = fake_environ(tmp_path)
+    environ[variable] = str(tmp_path / 'user' / variable)
+    node = tmp_path / 'user' / variable / 'nodejs'
+    node.mkdir(parents=True)
+    (node / 'node.exe').write_bytes(b'MZ')
+    environ['PATH'] += os.pathsep + str(node)
+    with pytest.raises(homes.SetupError, match='node'):
+        homes.harness_path(tmp_path / 'shim', powershell=False, node=True, environ=environ)
 
 
 def test_path_refuses_a_folder_holding_pip(tmp_path):
@@ -374,3 +446,159 @@ def test_run_process_retries_a_process_that_failed_to_initialize(tmp_path):
 def test_python_text_is_the_variable_as_written():
     value = 'C:/Users/me/python/cpython-3.14.3-x/python.exe'
     assert homes.python_text({'TOOLFRAME_PYTHON': value}) == value
+
+
+# ---- the profile variables: inside the home, never the owner's
+
+
+PROFILE_NAMES = ('APPDATA', 'LOCALAPPDATA')
+
+
+@pytest.mark.parametrize('harness', record.HARNESSES)
+def test_appdata_and_localappdata_lie_inside_the_home_with_no_appdata_text(tmp_path, harness):
+    environ = {**fake_environ(tmp_path), 'APPDATA': 'C:/Users/me/AppData/Roaming',
+               'LOCALAPPDATA': 'C:/Users/me/AppData/Local'}
+    home = homes.TestHome(tmp_path / 'home').create()
+    env = homes.harness_env(home, harness=harness, stub_url='http://127.0.0.1:9', path='x', environ=environ)
+    for name in PROFILE_NAMES:
+        assert Path(env[name]).is_relative_to(home.dir), name
+        assert Path(env[name]).is_dir(), name
+        assert 'appdata' not in Path(env[name]).relative_to(home.dir).as_posix().lower(), name
+    assert env['APPDATA'] != env['LOCALAPPDATA']
+
+
+@pytest.mark.parametrize('harness', record.HARNESSES)
+def test_homedrive_joined_with_homepath_names_the_profile_folder(tmp_path, harness):
+    environ = {**fake_environ(tmp_path), 'HOMEDRIVE': 'C:', 'HOMEPATH': '\\Users\\me'}
+    home = homes.TestHome(tmp_path / 'home').create()
+    env = homes.harness_env(home, harness=harness, stub_url='http://127.0.0.1:9', path='x', environ=environ)
+    assert env['HOMEDRIVE'] == home.profile.drive
+    assert not env['HOMEPATH'].startswith(home.profile.drive)
+    assert Path(env['HOMEDRIVE'] + env['HOMEPATH']) == home.profile
+
+
+def test_uv_folders_raise_when_uv_is_not_found(monkeypatch):
+    monkeypatch.setattr(homes, '_which', lambda name, environ=None: None)
+    with pytest.raises(homes.SetupError, match='uv'):
+        homes.uv_folders.__wrapped__()
+
+
+def test_uv_folders_raise_when_uv_cannot_report_a_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(homes, '_which', lambda name, environ=None: tmp_path / 'uv.exe')
+    monkeypatch.setattr(homes.subprocess, 'run',
+                        lambda *a, **k: subprocess.CompletedProcess(a[0], 2, stdout='', stderr='no'))
+    with pytest.raises(homes.SetupError, match='UV_CACHE_DIR'):
+        homes.uv_folders.__wrapped__()
+
+
+def test_the_uv_pins_stay_on_the_folders_uv_reports(tmp_path):
+    environ = fake_environ(tmp_path)
+    home = homes.TestHome(tmp_path / 'home').create()
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path='x', environ=environ)
+    for name, value in homes.uv_folders().items():
+        assert env[name] == value
+    assert set(homes.uv_folders()) == {'UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR'}
+
+
+def test_an_offline_uv_run_in_the_harness_environment_resolves_the_managed_interpreter(tmp_path):
+    """`uv run --no-project --python <TOOLFRAME_PYTHON's version>`, offline, with the harness environment less
+    UV_PYTHON, resolves the managed interpreter TOOLFRAME_PYTHON names under UV_PYTHON_INSTALL_DIR."""
+    python = os.environ.get('TOOLFRAME_PYTHON')
+    if not python:
+        pytest.skip('TOOLFRAME_PYTHON is unset')
+    version = re.search(r'cpython-(\d+\.\d+\.\d+)', python.replace('\\', '/'))
+    assert version, python
+    home = homes.TestHome(tmp_path / 'home').create()
+    uv = homes.copy_uv(tmp_path / 'uv-bin')
+    path = homes.harness_path(tmp_path / 'shim', powershell=False, uv=uv)
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path=path)
+    env.pop('UV_PYTHON')
+    proc = subprocess.run([str(uv / 'uv.exe'), 'run', '--no-project', '--python', version.group(1), '--', 'python',
+                           '-I', '-c', 'import sys; print(sys.executable)'], env=env, cwd=str(tmp_path),
+                          capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    found = Path(proc.stdout.strip().splitlines()[-1])
+    assert os.path.samefile(found, python)
+    assert found.resolve().is_relative_to(Path(env['UV_PYTHON_INSTALL_DIR']).resolve())
+
+
+# ---- a stand-in child through each opencode start path
+
+
+STAND_IN = 'import json, os; print(json.dumps(dict(os.environ)))'
+CLAUDE_NAMES = {'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_USE_POWERSHELL_TOOL'}
+
+
+def stand_in_child(env: dict, cwd: Path) -> dict:
+    """The environment a stand-in child (the toolframe Python printing it, never opencode) receives."""
+    python = os.environ.get('TOOLFRAME_PYTHON') or os.sys.executable
+    done = subprocess.run([python, '-I', '-c', STAND_IN], env=env, cwd=str(cwd), capture_output=True, text=True,
+                          timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    import json
+
+    return json.loads(done.stdout)
+
+
+def owner_paths(received: dict, allowed: list[Path]) -> list[str]:
+    """Names whose value names a path under the owner's real profile folders outside the allowed folders; values are
+    compared, never printed."""
+    owner = [Path(os.environ[n]) for n in ('USERPROFILE', 'APPDATA', 'LOCALAPPDATA') if os.environ.get(n)]
+    found = []
+    for name, value in received.items():
+        if name.startswith('UV_'):
+            continue
+        for part in re.split(r'[;,]', value):
+            if not part or not re.match(r'^[A-Za-z]:[\\/]', part):
+                continue
+            path = Path(part)
+            if any(path.is_relative_to(o) for o in owner) and not any(path.is_relative_to(a) for a in allowed):
+                found.append(name)
+    return found
+
+
+def test_a_stand_in_child_of_the_session_runner_gets_exactly_the_allow_list(tmp_path):
+    if not os.environ.get('TOOLFRAME_PYTHON'):
+        pytest.skip('TOOLFRAME_PYTHON is unset')
+    home = homes.TestHome(tmp_path / 'home').create()
+    path = homes.harness_path(tmp_path / 'shim', powershell=False, uv=homes.copy_uv(tmp_path / 'uv-bin'))
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path=path)
+    received = stand_in_child(env, tmp_path)
+    assert set(received) - {'SYSTEMROOT'} <= set(env) | {'SYSTEMROOT'}
+    assert {k for k in received if k.upper().startswith('CLAUDE_')} <= CLAUDE_NAMES
+    assert homes.environment_problems(received) == []
+    assert owner_paths(received, [tmp_path, Path(os.environ.get('TOOLFRAME_RECORDS', tmp_path))]) == []
+
+
+def test_a_stand_in_child_of_the_launcher_s_test_profile_gets_the_allow_list_and_the_launcher_s_names(tmp_path):
+    if not os.environ.get('TOOLFRAME_PYTHON'):
+        pytest.skip('TOOLFRAME_PYTHON is unset')
+    from tests.launcher.helpers import plugin_root, write_policy
+    from toolframe.launcher import render, run, token
+
+    if not run.GIT_BASH.is_file():
+        pytest.skip('Git Bash is not installed where the launcher fixes it')
+    probes = tmp_path / 'probes'
+    (probes / 'work').mkdir(parents=True)
+    policy = write_policy(tmp_path / 'policy.toml', {
+        'profile': 'test', 'test_roots': [str(probes)], 'opencode_bin': 'C:/x/opencode.exe',
+        'plugin_roots': [str(plugin_root(tmp_path / 'plugins', 'demo'))]})
+    found = run.plan(policy, tmp_path / 'home', probes / 'work', [], dict(os.environ))
+    received = stand_in_child(found.env, probes / 'work')
+    stand_in = homes.TestHome(tmp_path / 'home' / 'test-home')
+    allow = set(homes.harness_env(stand_in, harness='opencode', stub_url='http://127.0.0.1:9', path='x'))
+    launcher = {token.ENV, 'SHELL', 'TMPDIR', 'PYTHONDONTWRITEBYTECODE', *render.LAYERS_OFF, *render.WATCHER_OFF,
+                *render.OPENCODE_SWITCHES}
+    assert set(received) - {'SYSTEMROOT'} == (allow | launcher) - {'OPENCODE_CONFIG_DIR'} - {'SYSTEMROOT'}
+    assert {k for k in received if k.upper().startswith('CLAUDE_')} <= CLAUDE_NAMES
+    assert homes.environment_problems(received) == []
+    assert owner_paths(received, [tmp_path, Path(os.environ.get('TOOLFRAME_RECORDS', tmp_path))]) == []
+    for name in ('APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOME', 'TEMP'):
+        assert Path(received[name]).is_relative_to(tmp_path / 'home'), name
+
+
+def test_a_test_home_resets_credential_helpers_and_keeps_the_credential_manager_quiet(tmp_path):
+    home = homes.TestHome(tmp_path / 'home').create()
+    assert home.gitconfig.read_text(encoding='utf-8') == '[credential]\n\thelper =\n'
+    env = homes.harness_env(home, harness='opencode', stub_url='http://127.0.0.1:9', path='x')
+    assert env['GCM_INTERACTIVE'] == 'never'
