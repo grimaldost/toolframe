@@ -75,3 +75,32 @@ def owner_guide() -> str:
 ])
 def test_the_owner_guide_says_what_the_spec_lists(phrase):
     assert phrase in ' '.join(owner_guide().split())
+
+
+# The owner guide keeps every step and fact of the guide it replaced, worded for the toolframe command.
+@pytest.mark.parametrize('phrase', [
+    # the step that records the policy's hash, and again after every change
+    'Launcher act: `toolframe record-policy --policy',
+    "records the policy's hash",
+    'again after every change to the policy',
+    # the daily real policy, and whether it carries git_system_config
+    '`profile = "real"`',
+    'no `git_system_config`',
+    # the relay table and where the key is kept
+    'the `[relay]` table',
+    '`run_usd`, `day_usd` and `month_usd`',
+    '(`[relay].key_file`',
+    # where the binary is found
+    '`opencode_bin`',
+    # cloning by HTTPS, and updating the clones
+    'by HTTPS URL',
+    '`git pull` from a normal terminal',
+    'run `toolframe setup` again',
+    # installing outside the forbidden roots
+    'The command lands outside the roots, the forbidden roots and `~/.claude`',
+    # gh in the none credential mode
+    'In `none` every `gh` call fails',
+])
+def test_the_owner_guide_keeps_the_earlier_guide_s_steps(phrase):
+    assert phrase in ' '.join(owner_guide().split())
+

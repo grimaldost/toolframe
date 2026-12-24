@@ -294,42 +294,53 @@ Work in a real repository with a push credential waits for the separate-user wav
 `credential = "none"`, in clones made for it. Each step says who acts.
 
 1. Owner act: install the opencode 2.2.5 binary, uv and Python 3.14.3, then the launcher:
-   `uv tool install --python 3.14.3 git+https://github.com/grimaldost/toolframe@<tag>`. To update the launcher and
-   plugin copies, install a newer tag the same way and run `toolframe setup` again, outside the session and outside
-   `~/.claude`.
+   `uv tool install --python 3.14.3 git+https://github.com/grimaldost/toolframe@<tag>`. The command lands outside the
+   roots, the forbidden roots and `~/.claude`, in uv's own tool folders (`uv tool dir` prints where); never point
+   `UV_TOOL_DIR` or `UV_TOOL_BIN_DIR` into `Documents/` or a daily clone, since a start refuses an installation under
+   a forbidden root. To update the launcher and plugin copies, install a newer tag the same way
+   (`uv tool install --force ...`) and run `toolframe setup` again, outside the session and outside `~/.claude`: it
+   moves the plugins clone to the new pin and leaves the policy as it is.
 2. Launcher act: `toolframe setup` makes `~/opencode-daily/` (or `--base`) with `daily/` (the roots), `home/`,
    `policy/`, `secrets/` and `tools/craft-collection/`: the plugins cloned (from `--source`, by default the public
    repository) at the commit the package's `pins.toml` names, each plugin's version checked against that table, and
    the environment of each plugin that is a Python project synced. The plugins land under one parent folder, outside
    the roots, the forbidden roots and `~/.claude`.
-3. Launcher act: setup writes `policy/policy.toml` with what it finds itself: `roots` (the `daily/` folder),
+3. Launcher act: setup writes `policy/policy.toml`, a daily policy with `profile = "real"`, `boundary = "same-user"`
+   and `credential = "none"`, and with what it finds itself: `roots` (the `daily/` folder),
    `forbidden_roots` (`Documents/`, so a daily session reads none of the repositories or notes kept there, and
    Claude Code's temporary folder when it exists), `owner_secrets` (the whole `~/.config` folder, whose tool settings
    hold credentials, and the credential files that exist under the profile, by path; none is opened),
    `git_global_config` (`~/.gitconfig`, else `~/.config/git/config`, which the launcher reads and renders while the
    session cannot read it), `hosts`, `model_clients` (`fathom`, which runs paid model matrices, and `ant`, the account
-   CLI), `plugin_roots`, `python` and `opencode_bin`, so the policy says where the launcher finds the opencode binary.
-   git, uv and opencode are found on PATH by absolute entries only. It never overwrites an existing policy, it records
-   only the text it has just written, and it stops at a plugins clone with local changes.
+   CLI), `plugin_roots`, `python` and `opencode_bin`, so the policy says where the launcher finds the opencode binary
+   (the `opencode` on PATH, or `--opencode-bin`; when none is found, setup leaves the field for the owner to fill in).
+   It writes no `git_system_config`: in `none` git reads no system file (`GIT_CONFIG_NOSYSTEM`), and only `owner`, a
+   loopback-only test path, needs one. git, uv and opencode are found on PATH by absolute entries only. It never
+   overwrites an existing policy, it records only the text it has just written, and it stops at a plugins clone with
+   local changes.
 4. Owner act: fill in the `[relay]` table setup leaves: the provider (`upstream`), the model, and its price per
-   million tokens; the policy also says where the provider key is kept (`[relay].key_file`, a file under `secrets/`,
+   million tokens; the spend ceilings in USD, `run_usd`, `day_usd` and `month_usd` (setup writes 1, 3 and 30), may be
+   lowered. The policy also says where the provider key is kept (`[relay].key_file`, a file under `secrets/`,
    outside the roots). Read the first item of "What the launcher does not hold" before listing more secrets: `grep`
    and `glob` reach any owner secret the policy lists inside a root.
 5. Owner act: give the provider key a credit limit at the provider, and put it alone in the key file. The limit caps
    spend through that key only.
-6. Owner act: clone the tool repositories for daily use by HTTPS URL into `daily/`, with no push credential. Update
-   those clones outside the session (from a normal terminal); a private repository does not fetch inside a session,
-   since `none` holds no credential. Keep nested scratch clones in the session's `TEMP`.
+6. Owner act: clone the tool repositories for daily use by HTTPS URL into `daily/`
+   (`git clone https://github.com/<owner>/<repository>.git`), with no push credential. Update those clones outside
+   the session (`git pull` from a normal terminal); a private repository does not fetch inside a session, since
+   `none` holds no credential. Keep nested scratch clones in the session's `TEMP`.
 7. Owner act: keep no unlocked GitHub key in the Windows ssh-agent or Pageant, and keep Claude Code's files in
    `~/.claude` (closed to the session); edit `feedback-targets.toml` and `model-mirrors.toml` there, since the
    session reads the copies made at its start.
-8. Launcher act: `cd` into a clone under `daily/`, then `toolframe run` (the policy and home setup made) checks,
-   renders, runs the canary and starts opencode. The first start after an edit shows the edit as a diff and records
-   it only after the owner types `record`; `toolframe record-policy --policy <file>` shows the file and records it
-   after the same typed confirmation.
-9. Launcher act: `toolframe status` shows the adapter's entries, losses and last decisions. To go back,
-   close the session and start opencode or Claude Code as before; `uv tool uninstall toolframe` removes the command,
-   and `~/opencode-daily/` can go to the Recycle Bin.
+8. Launcher act: `toolframe record-policy --policy ~/opencode-daily/policy/policy.toml` records the policy's hash
+   (`policy.toml.sha256`, with a copy of the text) after showing the file, or what changed since the last record, and
+   the owner typing `record`. Record it again after every change to the policy; the first `toolframe run` after an
+   edit offers the same confirmation, and a `real` start refuses a policy that was never recorded.
+9. Launcher act: `cd` into a clone under `daily/`, then `toolframe run` (the policy and home setup made) checks,
+   renders, runs the canary and starts opencode.
+10. Launcher act: `toolframe status` shows the adapter's entries, losses and last decisions. To go back,
+    close the session and start opencode or Claude Code as before; `uv tool uninstall toolframe` removes the command,
+    and `~/opencode-daily/` can go to the Recycle Bin.
 
 In `none` every `gh` call fails, reads of public repositories included, and skills that write outside the daily clones are refused unless their registries
 name folders inside the roots: refresh-models' edits outside the clones are refused. The token, the branch protection
