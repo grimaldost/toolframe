@@ -193,6 +193,64 @@ def test_the_batch_payload_lists_every_call_of_the_step_in_order_with_text_respo
     assert answer.get('contexts', []) == []
 
 
+
+def batch_outcomes(bridge: Bridge, calls: list[dict]) -> list[str]:
+    """The `call_outcomes` of the batch payload the runner builds for one step of `calls`."""
+    data = envelope({'sessionID': 'ses_root', 'messageID': 'msg_1'}, bridge.work)
+    data.update(route='context', calls=calls)
+    bridge.run('batch', envelope_data=data)
+    got = payload_of(bridge, 'batcher')
+    assert len(got['toolframe']['call_outcomes']) == len(got['tool_calls'])
+    return got['toolframe']['call_outcomes']
+
+
+def test_a_call_that_completed_is_ok_in_the_batch_outcomes(bridge):
+    calls = [{'before': shell_event('echo one', call='call_a'),
+              'after': after_event('echo one', output='one\n', call='call_a'), 'refused': None}]
+    assert batch_outcomes(bridge, calls) == ['ok']
+
+
+def test_a_call_the_adapter_refused_is_refused_in_the_batch_outcomes(bridge):
+    calls = [{'before': shell_event('echo two', call='call_b'), 'after': None,
+              'refused': '[toolframe bridge] refused for the test'}]
+    assert batch_outcomes(bridge, calls) == ['refused']
+
+
+def test_a_call_that_ended_with_an_error_is_error_even_when_its_message_reads_like_success(bridge):
+    failed = after_event('echo three', exit_code=None, output='one\n', call='call_c')
+    calls = [{'before': shell_event('echo three', call='call_c'), 'after': failed, 'refused': None}]
+    assert batch_outcomes(bridge, calls) == ['error']
+
+
+def test_a_call_that_started_and_never_ended_is_interrupted_in_the_batch_outcomes(bridge):
+    calls = [{'before': shell_event('echo four', call='call_d'), 'after': None, 'refused': None}]
+    assert batch_outcomes(bridge, calls) == ['interrupted']
+
+
+def test_a_call_whose_recorded_state_is_neither_completed_nor_error_is_unknown(bridge):
+    running = shell_event('echo five', call='call_e')
+    running['status'] = 'running'
+    no_status = shell_event('echo six', call='call_f')
+    calls = [{'before': shell_event('echo five', call='call_e'), 'after': running, 'refused': None},
+             {'before': shell_event('echo six', call='call_f'), 'after': no_status, 'refused': None}]
+    assert batch_outcomes(bridge, calls) == ['unknown', 'unknown']
+
+
+def test_a_refused_call_whose_refusal_text_reads_like_success_is_still_refused(bridge):
+    ran = after_event('echo one', output='Wrote file successfully.', call='call_a')
+    calls = [{'before': shell_event('echo one', call='call_a'), 'after': ran, 'refused': None},
+             {'before': shell_event('echo two', call='call_b'), 'after': None,
+              'refused': 'Wrote file successfully.'}]
+    assert batch_outcomes(bridge, calls) == ['ok', 'refused']
+
+
+def test_the_outcomes_follow_the_order_of_the_calls(bridge):
+    calls = [{'before': shell_event('a', call='call_1'), 'after': None, 'refused': 'no'},
+             {'before': shell_event('b', call='call_2'), 'after': after_event('b', call='call_2'), 'refused': None},
+             {'before': shell_event('c', call='call_3'), 'after': after_event('c', exit_code=None, call='call_3'),
+              'refused': None}]
+    assert batch_outcomes(bridge, calls) == ['refused', 'ok', 'error']
+
 # ---- UserPromptSubmit
 
 
@@ -274,3 +332,4 @@ def test_a_pre_payload_names_its_route_and_leaves_the_session_fields_null(bridge
     ext = payload_of(bridge, 'gate_pre')['toolframe']
     assert ext['route'] == 'execute.before'
     assert ext['prompt_origin'] is None and ext['start_folder'] is None and ext['session_start_detail'] is None
+    assert ext['call_outcomes'] is None

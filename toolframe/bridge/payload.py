@@ -67,6 +67,12 @@ Every payload carries the extension object `toolframe`. Its fields and their sou
 - session_start_detail: for a session start, `new` (a session with no history), `continued` (a session with history
   this plugin process had not seen), `fork` (a session opencode shows as a fork) or `compaction` (after the
   session's compaction), as the plugin found it (the envelope's `session_start_detail`); null for any other payload.
+- call_outcomes: for a PostToolBatch payload, one entry per element of `tool_calls`, in the same order, taken from
+  the call's recorded state and never from its text: `refused` when the plugin kept a refusal text for the call (the
+  call's `refused`), `ok` when its `execute.after` event has `status` `completed`, `error` when that status is
+  `error` (opencode triggers `execute.after` with one of the two, the error's object in `error`), `interrupted` when
+  the call has neither an `execute.after` event nor a refusal (it started and never ended), and `unknown` for any
+  other state; a shell call's exit code does not change its outcome. Null for any other payload.
 
 Standard library only; imported by the runner as a sibling module.
 """
@@ -85,7 +91,8 @@ else:
 
 HARNESS = 'opencode'
 EXTENSION_FIELDS = ('harness', 'harness_version', 'shell', 'agent', 'native_session_id', 'root_lookup',
-                    'agent_folder', 'adapter', 'route', 'prompt_origin', 'start_folder', 'session_start_detail')
+                    'agent_folder', 'adapter', 'route', 'prompt_origin', 'start_folder', 'session_start_detail',
+                    'call_outcomes')
 # The point that carries each event when the envelope names none.
 ROUTES = {'PreToolUse': 'execute.before', 'PostToolUse': 'execute.after', 'UserPromptSubmit': 'prompt',
           'SessionStart': 'prompt', 'Stop': 'experimental.idle', 'PostToolBatch': 'context'}
@@ -162,6 +169,7 @@ def extension(envelope: dict, *, shell: str | None, adapter: str | None, event_n
         'prompt_origin': prompt_origin(envelope) if event_name == 'UserPromptSubmit' else None,
         'start_folder': _text_or_none(envelope.get('start_folder')) if starting else None,
         'session_start_detail': _text_or_none(envelope.get('session_start_detail')) if starting else None,
+        'call_outcomes': None,
     }
 
 
@@ -376,20 +384,39 @@ def batch_call(envelope: dict, call: dict, typed: dict | None) -> dict:
     return element
 
 
+def call_outcome(call: dict) -> str:
+    """A batch call's outcome, from its recorded state alone: its refusal, its `execute.after` event and that event's
+    `status`; no text is read."""
+    after = call.get('after')
+    if isinstance(call.get('refused'), str):
+        return 'refused'
+    if after is None:
+        return 'interrupted'
+    status = after.get('status') if isinstance(after, dict) else None
+    if status == 'completed':
+        return 'ok'
+    if status == 'error':
+        return 'error'
+    return 'unknown'
+
+
 def post_tool_batch(envelope: dict, *, typed_of, adapter: str | None) -> dict:
     """The PostToolBatch payload of one model step; `typed_of(tool)` is the type table's row for a tool, or None."""
     calls = envelope.get('calls') if isinstance(envelope.get('calls'), list) else []
-    elements = []
+    elements, outcomes = [], []
     for call in calls:
         if not isinstance(call, dict):
             continue
         before = call.get('before') if isinstance(call.get('before'), dict) else {}
         after = call.get('after') if isinstance(call.get('after'), dict) else {}
         elements.append(batch_call(envelope, call, typed_of(after.get('tool') or before.get('tool'))))
+        outcomes.append(call_outcome(call))
+    toolframe = extension(envelope, shell=None, adapter=adapter, event_name='PostToolBatch')
+    toolframe['call_outcomes'] = outcomes
     return {
         'hook_event_name': 'PostToolBatch',
         'session_id': session_id(envelope),
         'cwd': envelope.get('agent_folder'),
         'tool_calls': elements,
-        'toolframe': extension(envelope, shell=None, adapter=adapter, event_name='PostToolBatch'),
+        'toolframe': toolframe,
     }
