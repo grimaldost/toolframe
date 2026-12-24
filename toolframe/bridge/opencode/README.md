@@ -216,13 +216,19 @@ own text:
   a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
   the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
   working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
-  same two in two calls pass. A PowerShell loop (`foreach`, `for`, `while`, `do`, a `ForEach-Object` or `%` stage)
-  and a cmd `for` loop count as repeated in the same way, and the command after cmd's `do` is read as the program.
+  same two in two calls pass. A PowerShell loop (`foreach`, `for`, `while`, `do`, a `ForEach-Object` or `%` stage,
+  with or without a label such as `:outer`) and a cmd `for` loop count as repeated in the same way, and the command
+  after cmd's `do` is read as the program.
   A branch created at the current position and published under its new name in the same call (`git switch -c x &&
-  git push -u origin x`) is judged as HEAD, which it points at; any other push source that names no commit before the
-  call refuses the push, since what it sends cannot be read.
+  git push -u origin x`) is judged as HEAD, which it points at, even when the name named another commit before the
+  call; any other push source that names no commit before the call refuses the push, since what it sends cannot be
+  read. A branch the call switched to replaces the current one for a later push only when the switch surely ran in
+  the push's repository: joined to the push by `&&` from the start of the call, in the same folder, under a name git
+  accepts. Otherwise (after `;`, `||`, a failed condition, in another clone, under an invalid name) the push is judged
+  as sent from each branch HEAD may be on, and a refusal by either refuses.
   `git apply` and `git am` are judged by the paths the patch writes: each header's name less the `-p<n>` leading parts
-  (one by default), under the `--directory` folder; a strip level or a folder that cannot be read refuses.
+  (one by default), and each `rename to` or `copy to` name less one part fewer, under the `--directory` folder; a
+  strip level or a folder that cannot be read refuses.
   git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
   (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
   name in a patch header is read back, and one that cannot be read refuses the patch.
@@ -307,8 +313,20 @@ own text:
   cannot move past (every pass of each reader's loop must consume a character, so no input makes it loop without end),
   a script fed to a shell
   from a file or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
-  deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
-  call whose shell dialect is still unknown.
+  deeply, PowerShell groups `( )` nested more than 64 deep, a command longer than the reader reads (200,000
+  characters), and, in a session the launcher started, a call whose shell dialect is still unknown. Also an alias or
+  a function defined in PowerShell or cmd that forwards to a program the rules judge by name (`Set-Alias g git`,
+  `function g { git @args }`, `doskey g=git $*`): the calls made through it would name another program.
+
+In PowerShell and cmd text, a program the rules judge by its name (`git`, `gh`, `git-credential-*`, `curl`, `wget`,
+`Invoke-RestMethod`, `Invoke-WebRequest`, `cmdkey`, `vaultcmd` and the model clients) that stands anywhere but in a
+program position the reader judges already is read from there on as a command, to the end of its statement or of
+the string it stands in, and judged with the rest of the call: after an `if` condition, in a `for /f` set, in a
+method's script block (`(1,2).ForEach({ ... })`), in a calculated property, in a string handed to
+`[scriptblock]::Create` or `InvokeScript`. One rule covers them all; the reader keeps no list of the forms that run
+their text. A comment, a word among the arguments of a judged program (judged by that program's own rule) and a word
+that ends a path are not read this way. So `if exist x git status`, `for /f %i in ('git rev-parse HEAD') do ...` and
+a text search for the word `git` pass, and the same forms around a refused command are refused.
 
 The shell reader reads each command in the dialect the copied shell rule names: Git Bash in a session the launcher
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
@@ -360,13 +378,21 @@ The entries that run are the rows of the list the options name whose plugin vers
 plugin's. The committed list is held to its parity records by `python -m toolframe.bridge.allowed --check`
 as a gate, not at run time: the runner does not read the parity records. The parity replay reads a hook
 matcher as Claude Code's hooks documentation states it (a list of exact names, or else a regular expression that may
-match anywhere in the tool name), and at a new plugin release it fails when the replayed calls drop or a skip class
-grows beside the previous record, unless `--accept-count-change` accepts it and the record names the previous counts.
+match anywhere in the tool name), through the adapter's own matcher function, the one the runner's plan uses for
+SessionStart; a matcher that function cannot read is a problem of the replay, never an exception. At a new plugin
+release the replay fails when the replayed calls drop or a skip class grows beside the previous record, unless
+`--accept-count-change` accepts it and the record names the previous counts.
 
 ## Written losses of the adapter
 
 opencode's user shell, a line the person types starting with `!`, runs with no `execute.before` event, so no entry
 judges it.
+
+Written losses of the rule that reads a judged program wherever it stands in PowerShell and cmd text: text that only
+names a refused command is refused as that command (`cmd /c "echo git push --force origin main"`, a string or a
+commit message written in PowerShell that holds one); a judged program reached by a path, or spelled with cmd's `^` or
+PowerShell's backtick, where no program position stands is not read; and in bash an alias defined on an earlier line
+under `shopt -s expand_aliases` is not resolved, so the calls made through it are not judged as the program it names.
 
 A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
 such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the
@@ -505,7 +531,10 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   the run to start within the largest SessionStart timeout plus 5 s, then for the run within that budget plus 2 s
   from the run's own start. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
   context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
-  names sources and an empty matcher takes every source. The payload's `cwd` is the agent's folder and
+  is read as Claude Code reads one, by the function the parity replay uses (a list of exact names split on `|` or
+  `,`, else a regular expression that may match anywhere in the source), and an empty matcher or `*` takes every
+  source; an entry whose matcher cannot be read as a regular expression never runs and the plan names it as a loss
+  with the reason. The payload's `cwd` is the agent's folder and
   `toolframe.start_folder` the session's own folder. No subagent session gets a SessionStart.
 - The session route: each SessionStart context is put as the session's instruction entry of its hook entry, inside
   the prompt hook that runs it (for `compact`, before the awaiting `context` hook returns). An entry put while a
