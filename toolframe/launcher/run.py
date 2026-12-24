@@ -18,6 +18,7 @@ the configuration a session would get without starting opencode.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import stat
@@ -29,7 +30,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from toolframe.launcher import canary, gitcheck, programs, pyenv, render, token, tree
+from toolframe.launcher import (
+    canary,
+    gitcheck,
+    homewrite,
+    programs,
+    pyenv,
+    render,
+    token,
+    tree,
+)
 from toolframe.launcher import confirm as confirm_mod
 from toolframe.launcher import policy as policy_mod
 from toolframe.launcher.policy import INSTALLATION, Policy, Refused
@@ -177,18 +187,27 @@ def check_plugin_roots(pol: Policy, environ: dict | None = None) -> list[Path]:
     return removed
 
 
+def ripgrep_refusal(ripgrep: Path, digest: str, roots: tuple[Path, ...], home_dir: Path) -> str | None:
+    """Why a start refuses the ripgrep copy `ripgrep` (its SHA-256 not `digest`, inside one of `roots`, inside the
+    home), or None. The start and `status` both ask this."""
+    problem = policy_mod.ripgrep_problem(ripgrep, digest)
+    if problem:
+        return problem
+    for root in roots:
+        if tree.within(ripgrep, root):
+            return f'the ripgrep copy {ripgrep} lies inside the root {root}, where a session can write it'
+    if tree.within(ripgrep, home_dir):
+        return f'the ripgrep copy {ripgrep} lies inside the home {home_dir}, which a session can change'
+    return None
+
+
 def check_ripgrep(pol: Policy, home_dir: Path) -> None:
     """The policy's ripgrep: the copy whose SHA-256 the policy records, outside every root and outside the home."""
     if pol.ripgrep is None:
         return
-    problem = policy_mod.ripgrep_problem(pol.ripgrep, pol.ripgrep_sha256)
-    if problem:
-        raise Refused(problem)
-    for root in pol.start_roots:
-        if tree.within(pol.ripgrep, root):
-            raise Refused(f'the ripgrep copy {pol.ripgrep} lies inside the root {root}, where a session can write it')
-    if tree.within(pol.ripgrep, home_dir):
-        raise Refused(f'the ripgrep copy {pol.ripgrep} lies inside the home {home_dir}, which a session can change')
+    refusal = ripgrep_refusal(pol.ripgrep, pol.ripgrep_sha256, pol.start_roots, home_dir)
+    if refusal:
+        raise Refused(refusal)
 
 
 # opencode looks for `rg` here when PATH holds none; a session can write the home's cache.
@@ -196,13 +215,13 @@ SESSION_RIPGREP = Path('xdg') / 'cache' / 'opencode' / 'bin'
 
 
 def clear_session_ripgrep(home: render.Home) -> list[Path]:
-    """Remove a ripgrep left in the session's own cache, so a session never runs one the launcher did not check."""
+    """Remove a ripgrep left in the session's own cache, so a session never runs one the launcher did not check. A
+    link, junction or other reparse point on the way to it refuses the start (`homewrite`)."""
     folder = home.dir / SESSION_RIPGREP
     removed = []
     for name in ('rg', *(f'rg{ext}' for ext in programs.RUNNABLE)):
         path = folder / name
-        if path.is_symlink() or path.is_file():
-            path.unlink()
+        if homewrite.unlink(home.dir, path):
             removed.append(path)
     return removed
 
@@ -274,6 +293,8 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     mcp_left_out = check_mcp_servers(pol)
     home = render.Home(home_dir, new_run_id()).create()
     clear_session_ripgrep(home)
+    # The adapter writes its options file at its setup; an earlier one is removed, so that write is always new.
+    homewrite.unlink(home.dir, home.options)
     git_global = render.write_git(pol, home, facts)
     relay = None
     if pol.relay.upstream is not None:
@@ -296,7 +317,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         repositories = gitcheck.check(pol, workdir, env)
         render.check_secret_names(env, exempt)
         value = token.new()
-        token.write(home.data, value)
+        token.write(home.data, value, home=home.dir)
         env[token.ENV] = value
         options = render.plugin_options(pol, home, facts, token.digest(value))
         top = gitcheck.work_tree_top(workdir, env)
@@ -304,10 +325,10 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         programs.check_planted(where)
         folders = [Path(workdir)] + ([top] if top is not None and not tree.within(top, workdir) else [])
         config = render.opencode_config(pol, home, facts, url, options, folders)
-        render.write_config(home.config, config)
+        render.write_config(home.config, config, home=home.dir)
         render.write_service_settings(home)
         # Rendered fresh at every start, so the watch's baseline is the rendered state.
-        render.write_fresh(home.rules, '')
+        render.write_fresh(home.rules, '', home=home.dir)
     except BaseException:
         if relay is not None:
             relay.stop()
@@ -332,7 +353,7 @@ def canary_config(found: Plan) -> dict:
     config = json.loads(json.dumps(found.config))
     options = config['plugins'][0]['options']
     data = found.home.canary / 'data'
-    token.write(data, found.env[token.ENV])
+    token.write(data, found.env[token.ENV], home=found.home.dir)
     options['data_folder'] = render.posix(data)
     # The canary rule lives in the runner; the guarded routing sends the canary's calls there even when no listed
     # entry watches `shell` (a test start whose plugins have no rows on the list).
@@ -355,7 +376,7 @@ def evidence(found: Plan, **fields) -> None:
     except (OSError, ValueError):
         current = {}
     current.update(fields)
-    path.write_text(json.dumps(current, indent=2, default=str) + '\n', encoding='utf-8')
+    homewrite.write(found.home.dir, path, json.dumps(current, indent=2, default=str) + '\n')
 
 
 def start(found: Plan) -> int:
@@ -369,8 +390,11 @@ def start(found: Plan) -> int:
     # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
     # runs stops the start as one made during the session does.
     watch = watched(found).start()
+    # The canary writes its folders, configuration, stub log and output under its own folder of the home.
+    homewrite.check_tree(found.home.dir, found.home.canary)
     result = canary.run(binary=found.policy.opencode_bin, config=canary_config(found), folder=found.home.canary,
-                        env=found.env, model=found.policy.relay.model, write_config=render.write_config,
+                        env=found.env, model=found.policy.relay.model,
+                        write_config=functools.partial(render.write_config, home=found.home.dir),
                         abort=watch.changed)
     evidence(found, canary=result)
     if watch.changed.is_set():

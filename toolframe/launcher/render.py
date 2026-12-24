@@ -16,11 +16,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from toolframe.launcher import programs, tree
+from toolframe.launcher import homewrite, programs
 from toolframe.launcher.policy import INSTALLATION, SECRET_NAME, Policy, Refused
 
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
@@ -129,6 +128,11 @@ class Home:
         return self.config_dir / 'service.json'
 
     @property
+    def options(self) -> Path:
+        """The adapter's options file, which the adapter writes at its setup."""
+        return self.data / OPTIONS_FILE
+
+    @property
     def db(self) -> Path:
         return self.dir / 'db' / 'opencode.db'
 
@@ -172,10 +176,10 @@ class Home:
         folder holds an entry the launcher does not render."""
         self.check_links()
         for folder in self.folders():
-            folder.mkdir(parents=True, exist_ok=True)
+            homewrite.mkdir(self.dir, folder)
         self.check_links()
         self.check_config_dir()
-        self.tmp.mkdir(parents=True, exist_ok=False)
+        homewrite.mkdir(self.dir, self.tmp, exist_ok=False)
         return self
 
     def check_config_dir(self) -> None:
@@ -189,17 +193,8 @@ class Home:
                               'launcher; remove it to start')
 
     def check_links(self) -> None:
-        seen: set[Path] = set()
         for folder in [*self.folders(), self.tmp, self.registries]:
-            path = self.dir
-            for part in [None, *folder.relative_to(self.dir).parts]:
-                if part is not None:
-                    path = path / part
-                if path in seen:
-                    continue
-                seen.add(path)
-                if path.is_symlink() or path.is_junction():
-                    raise Refused(f'{path} in the home is a link or a junction')
+            homewrite.check(self.dir, folder)
 
 
 @dataclass
@@ -233,23 +228,21 @@ def copy_registries(home: Home, facts: Facts) -> dict[str, Path]:
     """Copy the Claude Code registries the plugins read from the session's Claude home (else `~/.claude`) into the
     home, fresh at every start; the variable each copy is named in. A registry the owner lacks is not copied.
 
-    RegistriesError when `registries/` is a link or a junction, so the copies never land in the folder it names, and
-    when the earlier copies cannot be cleared."""
-    if home.registries.is_symlink() or home.registries.is_junction():
-        raise RegistriesError(f'{home.registries} is a link or a junction')
-    if home.registries.exists():
-        try:
-            shutil.rmtree(home.registries)
-        except OSError as exc:
-            raise RegistriesError(f'{home.registries} could not be cleared: {exc}') from exc
-    home.registries.mkdir(parents=True, exist_ok=True)
+    Refused when `registries/`, or anything under it, is a link, a junction or another reparse point, so the copies
+    never land in the folder it names and the clearing never removes what a link names; RegistriesError when the
+    earlier copies cannot be cleared."""
+    try:
+        homewrite.rmtree(home.dir, home.registries)
+    except OSError as exc:
+        raise RegistriesError(f'{home.registries} could not be cleared: {exc}') from exc
+    homewrite.mkdir(home.dir, home.registries)
     found: dict[str, Path] = {}
     for name, variable in REGISTRY_VARIABLES.items():
         source = next((folder / name for folder in [facts.claude_home, facts.owner_profile / '.claude']
                        if (folder / name).is_file()), None)
         if source is not None:
             copy = home.registries / name
-            shutil.copyfile(source, copy)
+            homewrite.write(home.dir, copy, source.read_bytes())
             found[variable] = copy
     return found
 
@@ -468,32 +461,28 @@ def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options:
 # outlives the session on a fixed port and writes a fresh password into this file mid-session (measured); with the
 # service off it runs in the session's own process and writes nothing there, so the config watch stays total.
 SERVICE_SETTINGS = '{\n  "disabled": true\n}\n'
+# The adapter's options file in its data folder; the adapter writes it, and the launcher removes an earlier one.
+OPTIONS_FILE = 'bridge-options.json'
 
 
 def write_service_settings(home: Home) -> Path:
     """opencode's service settings with the background service off, and no registration left in the state folder
     by an earlier session in the same home."""
-    write_fresh(home.service, SERVICE_SETTINGS)
-    home.service_registration.unlink(missing_ok=True)
+    write_fresh(home.service, SERVICE_SETTINGS, home=home.dir)
+    homewrite.unlink(home.dir, home.service_registration)
     return home.service
 
 
-def write_fresh(path: Path, text: str) -> None:
-    """Write `text` to a new file at `path`: whatever was there is unlinked first, so a hard link or a link left in
-    the home by an earlier session is replaced, never written through (the folders above it are checked for links
-    when the home is made). Refused when a file appears between the unlink and the write."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.unlink(missing_ok=True)
-    try:
-        handle = open(path, 'x', encoding='utf-8', newline='\n')
-    except FileExistsError as exc:
-        raise Refused(f'{path} appeared between its removal and its write') from exc
-    with handle:
-        handle.write(text)
+def write_fresh(path: Path, text: str, *, home: Path | None = None) -> None:
+    """Write `text` to a new file at `path` (`homewrite.write`): whatever was there is unlinked first, so a hard
+    link left in the home by an earlier session is replaced, never written through, and a link, junction or other
+    reparse point on the way from `home` (by default the file's own folder) to the file refuses the start. Refused
+    too when a file appears between the unlink and the write."""
+    homewrite.write(path.parent if home is None else home, path, text, newline='\n')
 
 
-def write_config(path: Path, config: dict) -> None:
-    write_fresh(path, json.dumps(config, indent=2) + '\n')
+def write_config(path: Path, config: dict, *, home: Path | None = None) -> None:
+    write_fresh(path, json.dumps(config, indent=2) + '\n', home=home)
 
 
 # ---- git
@@ -520,7 +509,7 @@ def write_git(policy: Policy, home: Home, facts: Facts) -> Path:
         lines += ['[credential]', '\thelper =']
     if policy.git_global_config is not None:
         copy = home.git / 'global'
-        copy.write_text(rendered_global(policy.git_global_config, facts.owner_profile), encoding='utf-8')
+        homewrite.write(home.dir, copy, rendered_global(policy.git_global_config, facts.owner_profile))
         lines += ['[include]', f'\tpath = {_quote(copy)}']
     if not owner:
         lines += ['[credential]', '\thelper =']
@@ -532,7 +521,7 @@ def write_git(policy: Policy, home: Home, facts: Facts) -> Path:
     # Last, so no included file turns it back on: git asks for no credential itself (GIT_ASKPASS is never called).
     lines += ['[credential]', '\tinteractive = false']
     path = home.git / 'config'
-    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    homewrite.write(home.dir, path, '\n'.join(lines) + '\n')
     return path
 
 
@@ -541,8 +530,8 @@ def token_helper(home: Home, token_file: Path) -> str:
     the raw helper value that runs it."""
     script = home.git / 'token-helper.sh'
     quoted = posix(token_file).replace("'", "'\\''")
-    script.write_text('#!/bin/sh\ntest "$1" = get || exit 0\necho username=x-access-token\n'
-                      f"printf 'password=%s\\n' \"$(cat '{quoted}')\"\n", encoding='utf-8', newline='\n')
+    homewrite.write(home.dir, script, '#!/bin/sh\ntest "$1" = get || exit 0\necho username=x-access-token\n'
+                    f"printf 'password=%s\\n' \"$(cat '{quoted}')\"\n", newline='\n')
     return f'!sh "{posix(script)}"'
 
 
@@ -692,10 +681,12 @@ def test_base(home: Home, environ: dict, proxy: str) -> dict:
         raise Refused('the test profile needs a checkout of the toolframe repository (its probes package); an '
                       'installed toolframe starts the real profile only') from None
 
-    shim = shims.install(home.run / 'shim')
-    uv = test_homes.copy_uv(home.dir / 'uv-bin', environ)
+    # The folders the probes package writes into, checked first: they lie in the home.
+    shim = shims.install(homewrite.check_tree(home.dir, home.run / 'shim'))
+    uv = test_homes.copy_uv(homewrite.check_tree(home.dir, home.dir / 'uv-bin'), environ)
     path = test_homes.harness_path(shim, powershell=False, uv=uv, node=True, environ=environ)
-    stand_in = test_homes.TestHome(home.dir / 'test-home')
+    stand_in = test_homes.TestHome(homewrite.check_tree(home.dir, home.dir / 'test-home'))
+    homewrite.unlink(home.dir, stand_in.gitconfig)
     stand_in.create()
     env = test_homes.harness_env(stand_in, harness='opencode', stub_url=proxy, path=path, environ=environ)
     env['APPDATA'] = str(home.dir / 'roaming')

@@ -203,3 +203,15 @@ def test_status_names_the_ripgrep_copy_and_says_when_a_start_would_refuse_it(s):
     done = status(s.tmp / 'b', policy)
     assert done.returncode == 0, done.stderr
     assert 'differs from the SHA-256 the policy records' in done.stdout and 'a start refuses' in done.stdout
+
+
+def test_status_and_the_start_agree_on_a_copy_inside_a_root(s):
+    # The copy matches its hash, so only the start's other checks can tell that a start refuses it.
+    rg, digest = stand_in(s.probes / 'tools')
+    policy = s.test_policy(ripgrep=str(rg), ripgrep_sha256=digest)
+    with pytest.raises(Refused, match='inside the root') as refused:
+        s.plan(policy)
+    done = status(s.tmp / 'a', policy)
+    assert done.returncode == 0, done.stderr
+    (line,) = [line for line in done.stdout.splitlines() if line.startswith('launcher: ripgrep')]
+    assert line == f'launcher: ripgrep: {refused.value}; a start refuses'

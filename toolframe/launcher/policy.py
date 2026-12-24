@@ -264,6 +264,11 @@ def ripgrep_fields(raw: dict, base: Path) -> tuple[Path | None, str | None]:
     return _path(path, 'ripgrep', base), digest
 
 
+def start_roots_of(raw: dict, base: Path) -> tuple[Path, ...]:
+    """The folders a session may start in, read from a policy's raw table: `roots` in `real`, else `test_roots`."""
+    return _paths(raw, 'roots' if raw.get('profile') == 'real' else 'test_roots', base)
+
+
 def ripgrep_problem(path: Path, digest: str) -> str | None:
     """Why the ripgrep copy at `path` is not the one whose SHA-256 is `digest`, or None when it is."""
     try:
