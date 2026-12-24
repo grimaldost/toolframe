@@ -48,6 +48,21 @@ REASONS = {
 TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
                'temporary folder, outside the roots: use $TMPDIR')
 WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's own runners
+# A publish, or a commit while a local hooks folder is set, is judged against the repository as it stands before the
+# call. So it is judged only when every invocation before it in the call is a git read, `add`, `commit`, or a branch
+# created at the current position, or a program that changes nothing in the repository; anything else refuses it.
+SEPARATE = f'{TAG} publish in a separate call, so the guard reads the repository as it ended up'
+GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
+BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
+                  '--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort',
+                  '--color', '--no-color', '--column', '--no-column', '--abbrev', '--no-abbrev', '-i',
+                  '--ignore-case', '-q', '--quiet'}
+TAG_LISTING = {'-l', '--list', '-n', '--sort', '--format', '--merged', '--no-merged', '--contains', '--no-contains',
+               '--points-at', '--column', '--no-column', '--color', '--no-color', '-i', '--ignore-case'}
+STILL = {None, 'cd', 'pushd', 'popd', 'chdir', 'set-location', 'sl', 'push-location', 'pop-location', 'echo', 'printf',
+         'pwd', 'get-location', 'gl', 'true', 'false', ':', 'test', '[', 'ls', 'dir', 'gci', 'get-childitem', 'cat',
+         'type', 'gc', 'get-content', 'head', 'tail', 'wc', 'grep', 'rg', 'which', 'where', 'write-output',
+         'write-host', 'sleep', 'start-sleep'}
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
 CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
@@ -116,6 +131,9 @@ class Judge:
         # whether an earlier invocation of the reading adds or commits: a later commit or push then takes what the
         # working tree holds now, which a read of the repository before the call does not show
         self.staging = False
+        # whether an earlier invocation of the reading may have changed the repository in a way the guard does not
+        # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
+        self.moved = False
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
@@ -126,6 +144,11 @@ class Judge:
         when the rule refused already with its own text alone."""
         if self.found.get(rule, REASONS[rule]) == REASONS[rule]:
             self.found[rule] = REASONS[rule] + '\n' + detail
+
+    def separate(self) -> None:
+        """`owner-repo` for a publish or commit after another change in the call, telling the model to publish in a
+        separate call; a refusal the rule made already for another reason keeps its own text."""
+        self.found.setdefault('owner-repo', REASONS['owner-repo'] + '\n' + SEPARATE)
 
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
@@ -139,8 +162,20 @@ class Judge:
             if reader.problems:
                 self.refuse('shell-reader')
             self.staging = False
+            moved = False
+            # a loop's body is read once however often it runs: what any of its invocations does counts before each
+            loops: dict = {}
             for inv in reader.invs:
+                if inv.loop is not None:
+                    stages, moves = loops.get(inv.loop, (False, False))
+                    loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
+            for inv in reader.invs:
+                if inv.loop is not None and loops[inv.loop][0]:
+                    self.staging = True
+                self.moved = moved or (inv.loop is not None and loops[inv.loop][1])
                 self.invocation(inv, reader)
+                moved = moved or moves_repository(inv)
+            self.moved = False
 
     def invocation(self, inv: Inv, reader) -> None:
         self.wrapped_tokens(inv)
@@ -420,11 +455,15 @@ class Judge:
             if names & {'-d', '--delete', '-f', '--force'}:
                 self.refuse('owner-repo')
         elif sub in ('push', 'send-pack', 'http-push'):
+            if self.moved:
+                self.separate()
             # a refspec or a repository held in a variable or a substitution counts as unreadable
             literal = [a.value if a.literal else None for a in inv.args][g.index + 1:]
             opts, operands = gitread.sub_options(sub, literal)
             self.push(inv, sub, opts, operands, folder, configs)
         elif sub == 'subtree' and operands and operands[0] == 'push':
+            if self.moved:
+                self.separate()
             sub_opts, sub_operands = gitread.sub_options('push', [v for v in operands[1:] if not (
                 v or '').startswith('--prefix')])
             self.push(inv, 'push', sub_opts, sub_operands, folder, configs)
@@ -469,6 +508,8 @@ class Judge:
             return
         if not top or not hooks:
             return
+        if self.moved:
+            self.separate()
         rel = relative(hooks, top)
         if rel is None:
             return
@@ -1167,6 +1208,70 @@ def inside(path: str, folder: str) -> bool:
         return True
     base = folder if folder.endswith('\\') else folder + '\\'
     return path.startswith(base)
+
+
+def git_sub(inv: Inv):
+    """The git subcommand an invocation runs, its options and operands, and its words after the subcommand; None when
+    it is no git invocation, and a sub of None when git runs no subcommand. Raises ValueError when unreadable."""
+    if inv.name != 'git' or inv.git_alias:
+        return None
+    values = [a.value for a in inv.args]
+    g = gitread.global_options(values)
+    if g is None:
+        raise ValueError
+    if g.sub is None:
+        return None, [], [], []
+    rest = values[g.index + 1:]
+    opts, operands = gitread.sub_options(g.sub, rest)
+    return g.sub, opts, operands, rest
+
+
+def stages_tree(inv: Inv) -> bool:
+    """Whether the invocation adds or commits."""
+    try:
+        found = git_sub(inv)
+    except ValueError:
+        return False
+    return found is not None and found[0] in ('add', 'stage', 'commit')
+
+
+def moves_repository(inv: Inv) -> bool:
+    """Whether the invocation may change the repository in a way the guard does not read before a later publish or
+    commit: anything but a git read, `add`, `commit`, a branch created at the current position, or a program in
+    `STILL`. A wrapper and an alias are judged by the invocations they run."""
+    if inv.wrapper is not None or inv.git_alias:
+        return False
+    if inv.name != 'git':
+        return inv.name not in STILL
+    try:
+        found = git_sub(inv)
+    except ValueError:
+        return True
+    if found is None:
+        return False
+    sub, opts, operands, rest = found
+    if sub is None or None in rest:
+        return sub is not None
+    names = {o.name for o in opts}
+    if sub in GIT_READS or sub in ('add', 'stage', 'commit'):
+        return False
+    if sub == 'fetch':
+        # a refspec with a destination writes that ref
+        return any(':' in v for v in operands)
+    created = [o.value for o in opts if o.value]
+    if sub == 'switch':
+        return not (names & {'-c', '--create'} and names <= {'-c', '--create', '-q', '--quiet'} and
+                    len(operands) + len(created) == 1 and '--' not in rest)
+    if sub == 'checkout':
+        return not (names == {'-b'} or names == {'-b', '-q'} or names == {'-b', '--quiet'}) or \
+            len(operands) != 1 or '--' in rest
+    if sub == 'branch':
+        if not names and len(operands) == 1 and '--' not in rest:
+            return False  # `branch <name>`: created at the current position
+        return not (names <= BRANCH_LISTING and (not operands or names & {'-l', '--list'}))
+    if sub == 'tag':
+        return not (names <= TAG_LISTING and (not operands or names & {'-l', '--list'}))
+    return True
 
 
 def relative(path: str | None, top: str | None) -> str | None:

@@ -198,7 +198,15 @@ own text:
   git push origin feature`), the working tree's changes count too (staged, unstaged, and untracked files that are
   not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
   Under `.github/workflows/` and the hooks folder, ignored untracked files count as well, since a forced add or a
-  `.gitignore` the call changes takes them.
+  `.gitignore` the call changes takes them. In a call of more than one part, a push (or a commit while a hooks folder
+  is set) is judged only when every invocation before it is a git read (`status`, `log`, `diff`, `show`,
+  `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
+  `add`, `commit`, a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
+  start point), or a program that writes nothing (`cd`, `echo`, `ls`, `cat` and the like); anything else before it,
+  a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
+  the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
+  working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
+  same two in two calls pass.
   git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
   (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
   name in a patch header is read back, and one that cannot be read refuses the patch.

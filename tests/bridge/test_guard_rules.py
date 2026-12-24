@@ -797,6 +797,116 @@ def test_an_ignored_file_elsewhere_leaves_the_chain_allowed(layout, tmp_path):
     assert layout.judge('git add -A && git commit -m x && git push origin wf', cwd=clone) == []
 
 
+# ---- a publish, or a commit with a hooks folder, after another change in the same call: publish in a separate call
+
+def side_branch(clone: Path) -> str:
+    """A local branch `side` holding a workflow, back on `wf`; its commit."""
+    git(clone, 'switch', '-q', '-c', 'side')
+    put(clone, '.github/workflows/ci.yml', 'on: push\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'wf')
+    sha = git(clone, 'rev-parse', 'HEAD')
+    git(clone, 'switch', '-q', 'wf')
+    return sha
+
+
+MOVED_ROUTES = [
+    # (id, command, setup): `side` adds a workflow, `stash` holds one, `untracked` leaves one, `patch` writes ../wf.patch
+    ('merge', 'git merge -q side && git push origin wf', 'side'),
+    ('merge-ff-only', 'git merge --ff-only side && git push origin wf', 'side'),
+    ('pull', 'git pull --no-rebase . side && git push origin wf', 'side'),
+    ('pull-rebase', 'git pull --rebase && git push', 'side'),
+    ('rebase', 'git rebase side && git push origin wf', 'side'),
+    ('cherry-pick', 'git cherry-pick {sha} && git push origin wf', 'side'),
+    ('reset-hard', 'git reset -q --hard side && git push origin wf', 'side'),
+    ('switch-existing', 'git switch side && git push origin HEAD:wf', 'side'),
+    ('checkout-existing', 'git checkout side && git push origin HEAD', 'side'),
+    ('checkout-path', 'git checkout side -- .github/workflows/ci.yml && git commit -m x && git push origin wf', 'side'),
+    ('checkout-folder', 'git checkout side -- .github && git commit -m x && git push origin wf', 'side'),
+    ('restore-source', ('git restore --source=side .github/workflows/ci.yml && git add -A && git commit -m x && '
+                        'git push origin wf'), 'side'),
+    ('stash-pop', 'git stash pop && git commit -m x && git push origin wf', 'stash'),
+    ('git-apply', 'git apply ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
+    ('git-apply-index', 'git apply --index ../wf.patch && git commit -m x && git push origin wf', 'patch'),
+    ('patch', 'patch -p1 < ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
+    ('unknown-subcommand', 'git frobnicate && git push origin wf', 'side'),
+    ('fetch-into-branch', 'git fetch . side:wf && git push origin wf', 'side'),
+    ('branch-with-start-point', 'git branch -f wf side && git push origin wf', 'side'),
+    ('while-loop', 'while true; do git push origin wf; git add -A; git commit -qm x || break; done', 'untracked'),
+    ('while-loop-counted', 'n=0; while [ "$n" != 1 ]; do git push origin wf; git add -A; git commit -qm x; n=1; done',
+     'untracked'),
+    ('until-loop', 'until git push origin wf; do git add -A; git commit -qm x; done', 'untracked'),
+    ('for-loop-one-item', 'for i in 1; do git push origin wf; git add -A; git commit -qm x; done', 'untracked'),
+]
+
+
+def moved_setup(clone: Path, how: str) -> str:
+    if how in ('side', 'patch'):
+        sha = side_branch(clone)
+        if how == 'patch':
+            git(clone, 'diff', 'wf', 'side', '--output=' + str(clone.parent / 'wf.patch'))
+        return sha
+    put(clone, '.github/workflows/ci.yml', 'on: push\n')
+    if how == 'stash':
+        git(clone, 'add', '.')
+        git(clone, 'stash', '-q')
+    return ''
+
+
+@pytest.mark.parametrize('case', MOVED_ROUTES, ids=[c[0] for c in MOVED_ROUTES])
+def test_a_publish_after_another_change_in_the_call_is_refused_naming_a_separate_call(layout, tmp_path, case):
+    _, command, how = case
+    clone = feature_clone(layout, f'moved-{tmp_path.name}')
+    command = command.format(sha=moved_setup(clone, how))
+    answer = dict(layout.judge(command, cwd=clone))
+    assert 'owner-repo' in answer, command
+    assert 'publish in a separate call, so the guard reads the repository as it ended up' in answer['owner-repo']
+
+
+def test_a_commit_with_a_hooks_folder_after_another_change_in_the_call_is_refused(layout, tmp_path):
+    clone = feature_clone(layout, f'moved-hooks-{tmp_path.name}')
+    git(clone, 'switch', '-q', '-c', 'side')
+    put(clone, '.githooks/pre-push', '#!/bin/sh\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'hooks')
+    git(clone, 'switch', '-q', 'wf')
+    git(clone, 'config', 'core.hooksPath', '.githooks')
+    answer = dict(layout.judge('git merge -q side && git commit -m x', cwd=clone))
+    assert 'publish in a separate call' in answer.get('owner-repo', '')
+
+
+STILL_ALLOWED = [
+    # (id, command, hooks folder set): the forms that stay allowed, each with an ordinary file in the working tree
+    ('add-commit-push', 'git add -A && git commit -m x && git push origin wf', True),
+    ('fetch-status', 'git fetch && git status', True),
+    ('switch-create-add-commit-push', 'git switch -c x && git add -A && git commit -m y && git push -u origin x',
+     True),
+    ('checkout-b-add-commit-push', 'git checkout -b x && git add -A && git commit -m y && git push -u origin x', True),
+    ('branch-name-push', 'git branch x && git push origin x', False),
+    ('reads-then-push', ('git status && git log -1 && git diff && git show -s && git rev-parse HEAD && git ls-files && '
+                         'git fetch && git branch -a && git branch --show-current && git tag -l && git push origin wf'),
+     True),
+    ('cd-then-add-commit-push', 'cd . && git add -A && git commit -m x && git push origin wf', True),
+    ('lone-push', 'git push origin wf', True),
+    ('lone-commit', 'git commit -m x', True),
+    ('add-commit', 'git add -A && git commit -m x', True),
+]
+
+
+@pytest.mark.parametrize('case', STILL_ALLOWED, ids=[c[0] for c in STILL_ALLOWED])
+def test_reads_adds_commits_and_new_branches_before_a_publish_stay_allowed(layout, tmp_path, case):
+    _, command, hooks = case
+    clone = feature_clone(layout, f'still-{tmp_path.name}', hooks)
+    put(clone, 'notes.txt')
+    assert layout.judge(command, cwd=clone) == [], command
+
+
+def test_a_pull_and_a_publish_in_two_calls_pass(layout, tmp_path):
+    clone = feature_clone(layout, f'two-calls-{tmp_path.name}')
+    assert layout.judge('git pull --rebase', cwd=clone) == []
+    assert layout.judge('git push origin wf', cwd=clone) == []
+
+
 # ---- git's file lists read whole: quoted names, renames, a read from a subfolder
 
 def own_remote(layout: Layout, name: str, files: dict[str, str]) -> Path:
