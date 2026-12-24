@@ -1,0 +1,13 @@
+# The plugins `toolframe setup` installs: one craft-collection commit, cloned from `source` unless the command names
+# another, and the version each plugin's manifest must hold at that commit. This table is the only place they are
+# pinned; a new pin is a new release of toolframe.
+source = "https://github.com/grimaldost/craft-collection.git"
+commit = "7316f6693d20b4190de22ac7c68b3a2bfcbfe3ef"
+# The interpreter the policy names: its folder comes first on the session's PATH.
+python = "3.14.3"
+
+[plugins]
+engineering-discipline = "0.6.5"
+experiment-discipline = "0.3.8"
+humblepowers = "0.18.5"
+session-workflow = "0.32.1"

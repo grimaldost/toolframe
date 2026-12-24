@@ -1,9 +1,11 @@
 """`run`: every start check in order, the render, the canary, the relay, then opencode under the 2 s watch.
 
-Order: the policy and its recorded hash; Git Bash and opencode's system configuration folder; the home folder, the
+Order: the policy and its recorded hash (a changed policy shown as a diff and recorded only after a confirmation typed
+at a terminal); Git Bash and opencode's system configuration folder; the home folder, the
 working folder, the project configuration names; in `real`, the layout of roots, forbidden roots, protected paths
 and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
-folder), then the removal of every `__pycache__` folder there; the MCP servers the policy's `mcp_servers` names,
+folder), then the removal of every `__pycache__` folder there; each Python plugin's environment synced; the MCP
+servers the policy's `mcp_servers` names,
 each declared by a plugin root; the render; the repository checks under the rendered
 git configuration; the relay; the environment's secret names, then the launch token; the canary; opencode.
 
@@ -20,10 +22,13 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from toolframe.launcher import canary, gitcheck, policy as policy_mod, render, token, tree
+from toolframe.launcher import canary, gitcheck, pyenv, render, token, tree
+from toolframe.launcher import confirm as confirm_mod
+from toolframe.launcher import policy as policy_mod
 from toolframe.launcher.policy import INSTALLATION, Policy, Refused
 from toolframe.launcher.relay import Relay, read_key
 from toolframe.launcher.watch import Watch, project_candidates
@@ -150,7 +155,7 @@ def check_real_layout(pol: Policy, facts: render.Facts) -> None:
                               'a loopback host')
 
 
-def check_plugin_roots(pol: Policy) -> list[Path]:
+def check_plugin_roots(pol: Policy, environ: dict | None = None) -> list[Path]:
     parents = {tree.norm(Path(r).parent) for r in pol.plugin_roots}
     if len(parents) != 1:
         raise Refused('the plugin roots do not lie under one parent folder')
@@ -164,6 +169,8 @@ def check_plugin_roots(pol: Policy) -> list[Path]:
     removed = []
     for folder in [*pol.plugin_roots, BRIDGE]:
         removed += tree.remove_pycache(folder)
+    for root in pol.plugin_roots:
+        pyenv.check_synced(Path(root), dict(os.environ if environ is None else environ))
     return removed
 
 
@@ -191,10 +198,24 @@ def new_run_id() -> str:
     return f'{time.strftime("%Y%m%dT%H%M%S")}-{uuid.uuid4().hex[:6]}'
 
 
+def check_policy_record(pol: Policy, confirm: Callable[[str], None] | None = None) -> None:
+    """The policy's hash against its record. A changed policy is shown as a diff of what changed and recorded only
+    after the person confirms it at a terminal (`confirm` refuses otherwise); the bytes recorded are the ones read."""
+    if not policy_mod.changed(pol):
+        policy_mod.check_recorded(pol)
+        return
+    diff = policy_mod.change(pol.path, pol.data)
+    if confirm is None:
+        confirm_mod.at_terminal(diff, record=str(policy_mod.hash_record(pol.path)))
+    else:
+        confirm(diff)
+    policy_mod.record_bytes(pol.path, pol.data)
+
+
 def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], environ: dict,
-         *, git_bash: Path = GIT_BASH, start_relay: bool = True) -> Plan:
+         *, git_bash: Path = GIT_BASH, start_relay: bool = True, confirm: Callable[[str], None] | None = None) -> Plan:
     pol = policy_mod.load(policy_file, environ)
-    policy_mod.check_recorded(pol)
+    check_policy_record(pol, confirm)
     check_bash(git_bash)
     facts = render.owner_facts(environ, git_bash)
     check_system_folder(facts)
@@ -209,7 +230,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         for folder in render.model_forbidden(render.Home(home_dir, 'x'), facts):
             if tree.within(workdir, folder):
                 raise Refused(f'the working folder {workdir} is under the forbidden root {folder}')
-    removed = check_plugin_roots(pol)
+    removed = check_plugin_roots(pol, environ)
     mcp_left_out = check_mcp_servers(pol)
     home = render.Home(home_dir, new_run_id()).create()
     git_global = render.write_git(pol, home, facts)

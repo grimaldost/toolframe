@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "toolframe"
 version = "0.1.0"
@@ -5,6 +9,12 @@ description = "Experimental: probes of coding-agent harness hooks, and a uv deny
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
+
+[project.scripts]
+toolframe = "toolframe.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["toolframe"]
 
 [dependency-groups]
 test = ["pytest>=8"]

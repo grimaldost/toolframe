@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from toolframe.launcher import tree
-from toolframe.launcher.policy import INSTALLATION, Policy, Refused
+from toolframe.launcher.policy import INSTALLATION, SECRET_NAME, Policy, Refused
 
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
 PACKAGE = BRIDGE / 'opencode'
@@ -42,7 +42,6 @@ OPENCODE_SWITCHES = ('OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_MODELS_FET
 READ_TOOLS = ('read', 'grep', 'glob', 'list')
 WRITE_ACTION = 'edit'
 CLAUDE_FILES = ('feedback-targets.toml', 'model-mirrors.toml')
-SECRET_NAME = re.compile(r'(^GH_(?!CONFIG_DIR$)|_KEY$|_TOKEN$|_SECRET$|_PASSWORD$)', re.IGNORECASE)
 # Names opencode's environment never carries: an opencode configuration the launcher did not render, the bytecode
 # prefix, and the credential channels `none` closes.
 DROPPED = ('OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_PERMISSION',
@@ -301,7 +300,8 @@ def model_forbidden(home: Home, facts: Facts) -> list[Path]:
 
 
 def protected_paths(policy: Policy) -> list[Path]:
-    found = [policy.path, Path(str(policy.path) + '.sha256'), policy.opencode_bin, INSTALLATION, *policy.plugin_roots]
+    found = [policy.path, Path(str(policy.path) + '.sha256'), Path(str(policy.path) + '.recorded'),
+             policy.opencode_bin, INSTALLATION, *policy.plugin_roots]
     for extra in (policy.token_file, policy.relay.key_file, policy.git_global_config):
         if extra is not None:
             found.append(extra)
@@ -626,13 +626,45 @@ def session_env(policy: Policy, home: Home, facts: Facts, environ: dict, *, prox
                 env['GIT_CONFIG_SYSTEM'] = str(policy.git_system_config)
         for name in ('GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'GIT_SSH'):
             env.pop(name, None)
+        # The policy's interpreter first, so the session's uv, which reads the home's folders and none of the
+        # owner's interpreters, finds it before any other python on PATH.
+        path_name = next((name for name in env if name.upper() == 'PATH'), 'PATH')
+        rest = env.get(path_name, '')
+        env[path_name] = os.pathsep.join([str(policy.python.parent), *([rest] if rest else [])])
+    copy_session_env(policy, env, environ)
     return env, exempt
+
+
+SESSION_ENV_RESERVED = ('TOOLFRAME_LAUNCH_TOKEN',)
+SESSION_ENV_RESERVED_PREFIXES = ('OPENCODE_', 'GIT_', 'TOOLFRAME_', 'XDG_')
+
+
+def copy_session_env(policy: Policy, env: dict, environ: dict) -> None:
+    """Copy each name the policy's `session_env` lists from the launcher's environment into the session's. A name the
+    session's environment already carries, or one the launcher drops or reserves, refuses the start: copying it would
+    replace what the launcher set. A name the launcher's environment lacks is not set."""
+    carried = {name.upper() for name in env}
+    given = {name.upper(): value for name, value in environ.items()}
+    for name in policy.session_env:
+        upper = name.upper()
+        if SECRET_NAME.search(name):
+            raise Refused(f'the policy field session_env names {name}, which looks like a secret')
+        if (upper in carried or upper in DROPPED or upper in SESSION_ENV_RESERVED
+                or upper.startswith(SESSION_ENV_RESERVED_PREFIXES)):
+            raise Refused(f'the policy field session_env names {name}, which the launcher sets, drops or reserves '
+                          'itself')
+        if upper in given:
+            env[name] = given[upper]
 
 
 def test_base(home: Home, environ: dict, proxy: str) -> dict:
     """The test profile's base: phase 1's allow-list environment of a test home, for this rendered home."""
-    from probes import homes as test_homes
-    from probes import shims
+    try:
+        from probes import homes as test_homes
+        from probes import shims
+    except ImportError:
+        raise Refused('the test profile needs a checkout of the toolframe repository (its probes package); an '
+                      'installed toolframe starts the real profile only') from None
 
     shim = shims.install(home.run / 'shim')
     uv = test_homes.copy_uv(home.dir / 'uv-bin', environ)

@@ -19,16 +19,22 @@ in the profile's fields or the relay table, is refused. `state_dir` (the relay's
 Optional in both: `plugin_roots` (the plugin folders, all under one parent; by default every plugin folder of
 `$TOOLFRAME_CRAFT_COLLECTION/plugins`), `allowed_list` (the adapter's list, by default the committed one),
 `python` (the interpreter the adapter's runner uses, by default `$TOOLFRAME_PYTHON`, else this interpreter),
-`state_dir` (the relay's ledger), `mcp_servers` (a table from each plugin MCP server the session may use to the list
+`state_dir` (the relay's ledger), `session_env` (names of variables taken from the launcher's own
+environment into the session's; none by default; a name that looks like a secret, or one the launcher sets or drops
+itself, refuses the start), `mcp_servers` (a table from each plugin MCP server the session may use to the list
 of its tools it may call, `["*"]` for all of them; without it every server stays denied; an empty list, a wildcard
 other than a lone `"*"`, or a server no plugin root declares refuses the start), and, in `test`, `opencode_bin` (by
 default `$TOOLFRAME_OPENCODE_BIN`).
 
 `load` raises `Refused` naming the first problem; the launcher prints it as its one refusal line.
+
+`record` writes the policy's SHA-256 to `<file>.sha256` and a copy of the recorded policy to `<file>.recorded`, so a
+later start can show what changed (`change`) before the person confirms it.
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import ipaddress
 import os
@@ -48,7 +54,10 @@ DEFAULT_MAX_OUTPUT_TOKENS = 4096
 # is the loopback stub: nothing can be spent, and a positive price keeps a ceiling of 0 refusing the first request.
 TEST_STUB_PRICE = (0.01, 0.01)
 COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay',
-               'mcp_servers')
+               'mcp_servers', 'session_env')
+# A variable name that looks like a secret: never carried into a session unless the credential mode sets it.
+SECRET_NAME = re.compile(r'(^GH_(?!CONFIG_DIR$)|_KEY$|_TOKEN$|_SECRET$|_PASSWORD$)', re.IGNORECASE)
+VARIABLE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 PROFILE_KEYS = {
     'test': COMMON_KEYS + ('test_roots',),
     'real': COMMON_KEYS + ('roots', 'forbidden_roots', 'boundary', 'owner_secrets', 'credential', 'token_file',
@@ -105,7 +114,11 @@ class Policy:
     # The plugins' MCP servers the session may use, each with the tools it may call (`('*',)` for all of them);
     # empty when the policy names none (all denied).
     mcp_servers: dict = field(default_factory=dict)
+    # Names of variables taken from the launcher's environment into the session's.
+    session_env: tuple[str, ...] = ()
     raw: dict = field(default_factory=dict, repr=False)
+    # The policy file's bytes as read, the ones its hash is taken of.
+    data: bytes = field(default=b'', repr=False)
 
     @property
     def real(self) -> bool:
@@ -207,6 +220,20 @@ def _mcp_servers(value: object) -> dict:
                               f'followed by "_" begins {other!r}, so the rules of one would match the tools of the '
                               'other')
     return found
+
+
+def _session_env(value: object) -> tuple[str, ...]:
+    """The policy's `session_env`: names of variables taken from the launcher's environment."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(name, str) and VARIABLE_NAME.fullmatch(name)
+                                              for name in value):
+        raise Refused('the policy field session_env is not a list of environment variable names')
+    for name in value:
+        if SECRET_NAME.search(name):
+            raise Refused(f'the policy field session_env names {name}, which looks like a secret; a secret never '
+                          'reaches the session')
+    return tuple(value)
 
 
 def _usd(table: dict, key: str) -> float:
@@ -339,7 +366,9 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         state_dir=(_path(raw['state_dir'], 'state_dir', base) if 'state_dir' in raw
                    else path.parent / f'{path.stem}.relay-state'),
         mcp_servers=_mcp_servers(raw.get('mcp_servers')),
+        session_env=_session_env(raw.get('session_env')),
         raw=raw,
+        data=data,
     )
     if profile == 'test':
         binary = raw.get('opencode_bin') or environ.get('TOOLFRAME_OPENCODE_BIN')
@@ -396,13 +425,46 @@ def hash_record(path: Path) -> Path:
     return Path(str(path) + '.sha256')
 
 
+def recorded_copy(path: Path) -> Path:
+    return Path(str(path) + '.recorded')
+
+
 def record(path: Path | str) -> Path:
-    """Write the policy file's SHA-256 beside it; the record written."""
+    """Write the policy file's SHA-256 beside it, and a copy of what was recorded; the record written."""
     path = Path(os.path.abspath(path))
-    digest = hashlib.sha256(read_bytes(path)).hexdigest()
+    return record_bytes(path, read_bytes(path))
+
+
+def record_bytes(path: Path, data: bytes) -> Path:
+    """Record `data` as the policy at `path`: its SHA-256 in `<file>.sha256`, the bytes in `<file>.recorded`."""
+    path = Path(os.path.abspath(path))
+    recorded_copy(path).write_bytes(data)
     out = hash_record(path)
-    out.write_text(digest + '\n', encoding='ascii')
+    out.write_text(hashlib.sha256(data).hexdigest() + '\n', encoding='ascii')
     return out
+
+
+def changed(policy: Policy) -> bool:
+    """Whether a record exists and names another hash than the policy's."""
+    try:
+        recorded = hash_record(policy.path).read_text(encoding='ascii').strip()
+    except OSError:
+        return False
+    return recorded != policy.sha256
+
+
+def change(path: Path, data: bytes) -> str:
+    """What changed since the policy was recorded, as a unified diff of the recorded copy and `data`; with no copy
+    kept (a record made before copies were kept), the whole file shown as added."""
+    path = Path(os.path.abspath(path))
+    new = data.decode('utf-8', errors='replace').splitlines()
+    try:
+        old = recorded_copy(path).read_bytes().decode('utf-8', errors='replace').splitlines()
+        before = f'{path.name} (as recorded)'
+    except OSError:
+        old, before = [], f'{path.name} (no copy of the recorded policy is kept; the whole file is shown)'
+    lines = difflib.unified_diff(old, new, fromfile=before, tofile=f'{path.name} (now)', lineterm='')
+    return '\n'.join(lines) + '\n'
 
 
 def check_recorded(policy: Policy) -> None:
