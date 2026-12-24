@@ -133,10 +133,17 @@ adapter's README and in the section "What the launcher does not hold" below.
   `FATHOM_HOME`, `CONVOY_HOME`, `MANTIS_HOME` or `MANTIS_RESEARCH_HOME`); any other name refuses the start, and so does
   a name that looks like a secret or one the session's environment already carries. A listed name the launcher's
   environment lacks is not set.
-- A name that looks like a secret ends in `KEY`, `KEY_ID`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PWD`,
-  `CREDENTIAL`, `CREDENTIALS` or `AUTH`, with or without an underscore before it, or starts with `GH_` (but
-  `GH_CONFIG_DIR`); `PWD` and `OLDPWD` are not secrets. The same pattern refuses `session_env` names and a session
-  environment that would carry such a name beyond the ones its credential mode sets.
+  The first-part rule can admit a generic tool's home: a plugin named `cargo-x` would admit `CARGO_HOME`, which
+  points at the owner's cargo folder (its `credentials.toml` among them); only the path is copied, and the read rules
+  still decide what the session reads.
+- A name that looks like a secret ends in a secret word, `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
+  `PASSPHRASE`, `SSHPASS`, `PWD`, `CREDENTIAL`, `CREDENTIALS`, `AUTH`, `JWT` or `PEM`, with or without an underscore
+  before it and with or without words after it (`AWS_ACCESS_KEY_ID`, `GITHUB_TOKEN_FILE`, `DB_PASSWORD_PATH`; a
+  number after it does not count, so `GIT_CONFIG_KEY_0` is no secret), or starts with `GH_` (but `GH_CONFIG_DIR`);
+  `PWD` and `OLDPWD` are not secrets. The same pattern refuses `session_env` names and a session environment that
+  would carry such a name beyond the ones its credential mode sets. It reads names only: a variable whose name says
+  nothing of a secret but whose value is a URL with a credential in it (a `DATABASE_URL` holding a password, a
+  webhook URL) is not caught, a written limit.
 - The session's environment carries `NoDefaultCurrentDirectoryInExePath=1`, so a Windows program search from the
   session (a hook's `git` or `uv`) skips the current folder. opencode's own runtime does not read it; see step 8.
 - opencode 2.2.5 rewrites `NO_PROXY` at start as the distinct entries of `NO_PROXY`, `no_proxy` and
@@ -383,6 +390,12 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 - Anything a program the model writes does under the owner's account: reading the relay's key or the owner's
   credential stores, rewriting the ledger, or clearing the environment settings of the credential mode.
 - A write restored within one poll of the 2 s watch.
-- A program planted below the working folder: opencode starts `rg` in the folder a `grep` or `glob` call names, and
-  looks for it there first, so a planted `rg.exe` in a subfolder runs when the model searches that subfolder. The
-  start refuses such files only in the working folder and the folders above it up to the work tree's top.
+- A program planted below the working folder: the start refuses such files only in the working folder and the
+  folders above it up to the work tree's top. A `grep` pointed at a subfolder holding a planted `rg.exe` did not run
+  it in a test home with no ripgrep on PATH (measured with 2.2.5: it answered "ripgrep execution failed"); a home
+  with ripgrep on PATH was not measured, so a program planted below stays a written limit.
+- The planted-program fence beyond that: a program the model writes at the working folder during the session and
+  starts at once (a `rg.exe`, then a `glob`) runs before the watch's next look, within one poll. Step 8's names are
+  a fixed list taken from opencode 2.2.5's strings, with `.exe`, `.com`, `.bat` or `.cmd`: a program outside that
+  list that opencode starts by bare name, such as a formatter or a language server if one were turned on (the
+  rendered configuration turns on neither), is not fenced at all. Neither was measured.

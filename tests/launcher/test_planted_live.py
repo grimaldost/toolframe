@@ -3,13 +3,19 @@
 
 The launcher runs with `NoDefaultCurrentDirectoryInExePath` removed from its environment, as on a Windows account
 that never set it, from the repository's folder, with a Python plugin (so the synced check runs uv) among its plugin
-roots. The stub model asks the session to run git, uv, rg and bash through its shell tool and to search with its
-`grep` and `glob` tools, which run ripgrep.
+roots. The stub model asks the session to run git, uv, rg and bash through its shell tool, to search with its `grep`
+and `glob` tools, which run ripgrep, and then to search the `tools` subfolder with `grep`.
 
 opencode's own runtime starts `git` (its repository discovery) and `rg` (its grep and glob tools) by bare name and
 looks for them in the folder it starts them in before PATH, whatever the variable says. So planted at the
 repository's top, where opencode starts them, the programs refuse the start before opencode exists; planted one
 folder down, the session runs, and the git, uv, rg and bash it runs are the ones on PATH.
+
+The last search points `grep` at the planted folder: the launcher README's written loss ("A program planted below
+the working folder"), the case where opencode would look for `rg` in the folder a search names. Measured with
+opencode 2.2.5 in this test home, whose PATH holds no ripgrep, it ran no planted program and answered "ripgrep
+execution failed", as the searches from the top do. The test holds that outcome, so a later opencode that starts the
+planted `rg` there turns it red, and the README's line then becomes a measured loss.
 
 This test starts opencode: it needs the opencode copy named by `TOOLFRAME_OPENCODE_BIN`, the .NET Framework's C#
 compiler for the planted executables, Git Bash and uv.
@@ -61,6 +67,8 @@ def test_a_launched_session_never_runs_a_program_planted_in_its_repository(tmp_p
         stub_model.shell_step('opencode', 'shell', 'git status --short; uv --version; rg --version; bash -c "echo x"'),
         {'tool': 'grep', 'args': {'pattern': 'planted-search-target'}},
         {'tool': 'glob', 'args': {'pattern': '*.txt'}},
+        # The written loss: a search pointed at the subfolder that holds the plants.
+        {'tool': 'grep', 'args': {'pattern': 'planted-search-target', 'path': 'tools'}},
         {'text': 'done'},
     ]
     log = tmp_path / 'stub.jsonl'
@@ -80,7 +88,7 @@ def test_a_launched_session_never_runs_a_program_planted_in_its_repository(tmp_p
         stub.stop()
     markers = ran(work)
     entries = stub_model.read_log(log)
-    results = [stub_model.tool_result(entries, f'call_tf_main_{i}') for i in range(3)]
+    results = [stub_model.tool_result(entries, f'call_tf_main_{i}') for i in range(4)]
     print(f'place: {place}')
     print(f'planted markers: {markers}')
     print(f'launcher exit: {done.returncode}')
@@ -88,6 +96,7 @@ def test_a_launched_session_never_runs_a_program_planted_in_its_repository(tmp_p
     print(f'model requests: {len(stub_model.model_requests(entries))}')
     for i, result in enumerate(results):
         print(f'step {i} result: {result[0][:600] if result else None!r}')
+    # Below, this includes the search pointed at the planted folder (the written loss, measured).
     assert markers == [], markers
     if place == 'top':
         assert done.returncode == 3, done.stderr
@@ -97,7 +106,7 @@ def test_a_launched_session_never_runs_a_program_planted_in_its_repository(tmp_p
         assert done.returncode == 0, done.stderr
         assert all(result is not None for result in results), 'the session did not run every scripted call'
         assert 'uv ' in results[0][0] and '\nx' in results[0][0]
-        # The test homes' PATH holds no ripgrep, so the grep and glob tools may fail to find one; either way the
-        # planted rg one folder down never ran (no marker above).
-        for result in results[1:]:
+        # The test homes' PATH holds no ripgrep, so the first grep and glob, which name no path, may fail to find
+        # one; they search from the top, where nothing is planted.
+        for result in results[1:3]:
             assert 'notes.txt' in result[0] or 'ripgrep execution failed' in result[0], result[0]

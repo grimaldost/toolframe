@@ -104,3 +104,15 @@ def test_the_owner_guide_says_what_the_spec_lists(phrase):
 def test_the_owner_guide_keeps_the_earlier_guide_s_steps(phrase):
     assert phrase in ' '.join(owner_guide().split())
 
+
+@pytest.mark.parametrize('phrase', [
+    # a credential inside a value is not caught by the name pattern
+    'with a credential in it',
+    # the planted-program fence: the top folder within one poll, and names outside the list
+    'before the watch\'s next look',
+    'a program outside that list',
+    # the first-part rule of session_env can admit a generic tool home
+    '`CARGO_HOME`',
+])
+def test_the_readme_states_the_re_check_s_limits(phrase):
+    assert phrase in ' '.join(README.read_text(encoding='utf-8').split())
