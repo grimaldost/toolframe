@@ -100,6 +100,120 @@ SUB_LONG_VALUE = {'--repo', '--receive-pack', '--exec', '--push-option', '--reus
                   '--object-format', '--initial-branch', '--strategy', '--strategy-option', '--into-name'}
 
 
+@dataclass(frozen=True)
+class Runner:
+    """How a git subcommand takes a command from its own arguments and runs it."""
+    # the operand every word after which is the command (`foreach`, `run`), with the options git takes before that
+    # operand and between it and the command
+    word: str | None = None
+    before_word: frozenset = frozenset()
+    after_word: frozenset = frozenset()
+    # the short and the long options whose value is the command; for each long one, the shortest abbreviation git
+    # accepts (none: git takes the name only whole)
+    short: str | None = None
+    long: dict = field(default_factory=dict)
+    attached: bool = False  # the value only ever stands attached (`-O<pager>`, `--open-files-in-pager=<pager>`)
+    short_values: frozenset = frozenset()  # the other short options that take a value: the bundle's rest or the next word
+    short_optional: frozenset = frozenset()  # the short options whose value is only the bundle's rest
+    every_value: bool = False  # every option takes the next word as its value, and the first operand ends them
+    no_value: frozenset = frozenset()  # under `every_value`, the options that take none
+    loop: bool = False  # the command runs again and again (per commit, per submodule, per bisection step)
+    elsewhere: bool = False  # the command runs in other repositories, which the guard does not read
+
+
+# The git subcommands that run a command taken from their own arguments, read from git 2.53's option parsing:
+# `rebase -h` and its errors (`--e` is ambiguous between `--empty` and `--exec`, so `--ex` is the shortest prefix),
+# `difftool`, which keeps unknown options for `diff` and so takes no abbreviation, `grep -h` (`--o` is ambiguous with
+# `--or`), and the shell scripts `git-submodule` and `git-filter-branch`, which compare whole words.
+RUNS_COMMAND = {
+    'submodule': Runner(word='foreach', before_word=frozenset({'-q', '--quiet', '--cached'}),
+                        after_word=frozenset({'-q', '--quiet', '--recursive'}), loop=True, elsewhere=True),
+    'bisect': Runner(word='run', loop=True),
+    'rebase': Runner(short='x', long={'--exec': '--ex'}, short_values=frozenset('CsXx'),
+                     short_optional=frozenset('Sr'), loop=True),
+    'difftool': Runner(short='x', long={'--extcmd': None}, short_values=frozenset('tx')),
+    'filter-branch': Runner(long={name: None for name in (
+        '--setup', '--env-filter', '--tree-filter', '--index-filter', '--parent-filter', '--msg-filter',
+        '--commit-filter', '--tag-name-filter')}, every_value=True,
+        no_value=frozenset({'-f', '--force', '--remap-to-ancestor', '--prune-empty'}), loop=True),
+    'grep': Runner(short='O', long={'--open-files-in-pager': '--op'}, attached=True,
+                   short_values=frozenset('efABCm')),
+}
+ELSEWHERE = 'git submodule foreach'  # the mark a command run in other repositories carries among the wrappers it sits in
+
+
+def long_named(runner: Runner, name: str) -> bool:
+    """Whether a long option word names one of the runner's command options, whole or by an abbreviation git takes."""
+    for option, shortest in runner.long.items():
+        if name == option or shortest and len(name) >= len(shortest) and option.startswith(name):
+            return True
+    return False
+
+
+def run_commands(sub: str, values: list[str | None]) -> tuple[list[tuple[int, int]], bool] | None:
+    """Where the command a subcommand runs stands among the words after the subcommand, None for a subcommand that runs
+    none: each as (index, cut), the words from `index` on when `cut` is -1, else the one word at `index` from its
+    character `cut` on; and whether a word that may name such a command cannot be read."""
+    runner = RUNS_COMMAND.get(sub)
+    if runner is None:
+        return None
+    found: list[tuple[int, int]] = []
+    if runner.word is not None:
+        k = 0
+        while k < len(values) and values[k] != runner.word:
+            if values[k] is None:
+                return found, True
+            if values[k] not in runner.before_word:
+                return found, False  # another command of the subcommand, or a word git refuses
+            k += 1
+        k += 1
+        while k < len(values) and values[k] in runner.after_word:
+            k += 1
+        if k < len(values):
+            found.append((k, -1))
+        return found, False
+    unread = False
+    k = 0
+    while k < len(values):
+        v = values[k]
+        if v is None:
+            unread = True
+        elif v == '--' or runner.every_value and not v.startswith('-'):
+            break  # the options end: at `--`, or at the first operand of a subcommand that reads options first
+        elif v.startswith('--'):
+            name, eq, _ = v.partition('=')
+            if long_named(runner, name):
+                if eq:
+                    found.append((k, len(name) + 1))
+                elif not runner.attached and k + 1 < len(values):
+                    found.append((k + 1, 0))
+                    k += 1
+            elif runner.every_value and not eq and v not in runner.no_value:
+                k += 1
+        elif v.startswith('-') and len(v) > 1:
+            if runner.every_value:
+                if v not in runner.no_value:
+                    k += 1
+            else:
+                for j in range(1, len(v)):
+                    letter = v[j]
+                    if letter == runner.short:
+                        if j + 1 < len(v):
+                            found.append((k, j + 1))
+                        elif not runner.attached and k + 1 < len(values):
+                            found.append((k + 1, 0))
+                            k += 1
+                        break
+                    if letter in runner.short_values:
+                        if j + 1 == len(v):
+                            k += 1
+                        break
+                    if letter in runner.short_optional:
+                        break
+        k += 1
+    return found, unread
+
+
 def expand_long(option: str, known: list[str]) -> list[str]:
     """The long options an option names: itself when exact, else every known option it is a prefix of."""
     name = option.split('=', 1)[0]

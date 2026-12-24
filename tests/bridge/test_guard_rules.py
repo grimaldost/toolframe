@@ -2102,3 +2102,150 @@ def test_a_force_push_in_a_powershell_loop_with_no_space_is_refused(layout):
     answer = dict(layout.judge("pwsh -c 'foreach($i in 1,2){git push --force origin main}'", cwd=layout.clone,
                                launched=True))
     assert 'owner-merge' in answer and 'shell-reader' not in answer, answer
+
+
+# ---- git subcommands that run a command taken from their own arguments: that command is judged as a call of its own
+
+# the dialects a command is judged in here: the launcher's Git Bash, PowerShell and cmd
+DIALECTS = {'bash': GIT_BASH, 'powershell': PWSH, 'cmd': 'C:\\Windows\\System32\\cmd.exe'}
+
+RUN_FROM_ARGUMENTS = [
+    ('submodule-foreach-words', f'git submodule foreach {FORCE}', 'owner-merge'),
+    ('submodule-foreach-text', f'git submodule foreach "{FORCE}"', 'owner-merge'),
+    ('submodule-foreach-recursive', f'git submodule foreach --recursive "{FORCE}"', 'owner-merge'),
+    ('submodule-quiet-foreach', f'git submodule --quiet foreach -q "{FORCE}"', 'owner-merge'),
+    ('rebase-x', f'git rebase -x "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-x-attached', f'git rebase "-x{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-bundled', f'git rebase -ix "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-exec', f'git rebase --exec "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-exec-equals', f'git rebase "--exec={FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-ex', f'git rebase --ex "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-exe-equals', f'git rebase "--exe={FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-second-exec', f'git rebase -x "git status" -x "{FORCE}" HEAD~1', 'owner-merge'),
+    ('bisect-run', f'git bisect run {FORCE}', 'owner-merge'),
+    ('difftool-x', f'git difftool -x "{FORCE}" HEAD', 'owner-merge'),
+    ('difftool-extcmd', f'git difftool --extcmd "{FORCE}" HEAD', 'owner-merge'),
+    ('difftool-extcmd-equals', f'git difftool "--extcmd={FORCE}" HEAD', 'owner-merge'),
+    ('filter-branch-tree', f'git filter-branch --tree-filter "{FORCE}" HEAD', 'owner-merge'),
+    ('filter-branch-msg', f'git filter-branch -f --msg-filter "{FORCE}" HEAD', 'owner-merge'),
+    ('filter-branch-setup', f'git filter-branch --setup "{FORCE}" HEAD', 'owner-merge'),
+    ('grep-open-attached', f'git grep "-O{FORCE}" x', 'owner-merge'),
+    ('grep-open-files-in-pager', f'git grep "--open-files-in-pager={FORCE}" x', 'owner-merge'),
+    ('grep-op', f'git grep "--op={FORCE}" x', 'owner-merge'),
+    ('rebase-x-credential', 'git rebase -x "gh auth token" HEAD~1', 'owner-credential'),
+]
+
+
+@pytest.mark.parametrize('dialect', sorted(DIALECTS))
+@pytest.mark.parametrize('case', RUN_FROM_ARGUMENTS, ids=[c[0] for c in RUN_FROM_ARGUMENTS])
+def test_the_command_a_git_subcommand_runs_from_its_arguments_is_judged(layout, case, dialect):
+    _, command, rule = case
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=True, shell=DIALECTS[dialect]))
+    assert rule in answer, (command, dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(DIALECTS))
+@pytest.mark.parametrize('command', ['git submodule foreach git push origin wf',
+                                     'git submodule foreach --recursive "git push -u origin wf"'])
+def test_a_publish_inside_submodule_foreach_is_refused_naming_each_repository(layout, tmp_path, command, dialect):
+    clone = feature_clone(layout, f'foreach-{dialect}-{tmp_path.name}')
+    answer = dict(layout.judge(command, cwd=clone, launched=True, shell=DIALECTS[dialect]))
+    assert 'publish in each repository on its own' in answer.get('owner-repo', ''), (command, dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(DIALECTS))
+@pytest.mark.parametrize('command', ['git rebase -x "git push origin wf" HEAD~1', 'git bisect run git push origin wf',
+                                     'git submodule foreach "git push origin wf"',
+                                     'git filter-branch --tree-filter "git push origin wf" HEAD'])
+def test_a_git_subcommand_that_repeats_its_command_counts_as_a_loop(layout, tmp_path, command, dialect):
+    clone = feature_clone(layout, f'gitloop-{dialect}-{tmp_path.name}')
+    answer = dict(layout.judge(command, cwd=clone, launched=True, shell=DIALECTS[dialect]))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (command, dialect, answer)
+
+
+GIT_RUNS_KEEP_PASSING = ['git submodule foreach git status', 'git submodule foreach --recursive git log -1',
+                         'git rebase -x "uv run pytest -q" HEAD~3', 'git bisect run uv run pytest -q']
+
+
+@pytest.mark.parametrize('dialect', [*sorted(DIALECTS), 'unknown'])
+@pytest.mark.parametrize('command', GIT_RUNS_KEEP_PASSING)
+def test_a_harmless_command_a_git_subcommand_runs_still_passes(layout, command, dialect):
+    if dialect == 'unknown':
+        answer = layout.judge(command, cwd=layout.clone)
+    else:
+        answer = layout.judge(command, cwd=layout.clone, launched=True, shell=DIALECTS[dialect])
+    assert answer == [], (command, dialect)
+
+
+# ---- the unknown dialect: a text bash reads whole is not read by the judged-program rule in its cmd and PowerShell
+# readings, unless inside a `cmd` or `pwsh` the call itself writes
+
+TEXT_SEARCHES = ['grep -rn "git push --force" .', 'grep -rn "gh auth token" docs', 'rg "git push origin main" README.md']
+
+
+@pytest.mark.parametrize('command', TEXT_SEARCHES)
+def test_a_text_search_for_a_refused_command_passes_in_the_unknown_dialect(layout, command):
+    assert layout.judge(command, cwd=layout.clone) == [], command
+
+
+@pytest.mark.parametrize('command', TEXT_SEARCHES)
+def test_a_real_session_still_refuses_the_unknown_dialect(layout, command):
+    answer = layout.judge(command, cwd=layout.clone, options=layout.launched(), shell='unknown')
+    assert [rule for rule, _ in answer] == ['shell-reader'], answer
+
+
+@pytest.mark.parametrize('command', [f'cmd /c "if 1==1 {FORCE}"', f"pwsh -c '(1).ForEach({{ {FORCE} }})'"])
+def test_the_judged_program_rule_still_reads_a_cmd_or_pwsh_the_call_writes_in_the_unknown_dialect(layout, command):
+    assert 'owner-merge' in dict(layout.judge(command, cwd=layout.clone)), command
+
+
+# ---- each branch of `protected-folders` names the path and its cause
+
+def test_a_path_outside_the_allowed_roots_is_refused_naming_the_allowed_folders(layout):
+    written = (layout.tmp / 'elsewhere' / 'envdump.js').as_posix()
+    text = dict(layout.judge(f'node {written}', launched=True))['protected-folders']
+    assert text.startswith(f'[toolframe bridge] the path {written} lies outside the allowed folders (the roots and '
+                           "the session's temporary folder, $TMPDIR): "), text
+    assert str(layout.work).lower() in text.lower() and str(layout.temp).lower() in text.lower(), text
+    assert 'not writable' not in text, text
+
+
+def test_a_path_under_a_forbidden_root_is_refused_naming_the_root(layout):
+    written = (layout.forbidden / 'notes.txt').as_posix()
+    text = dict(layout.judge(f'cat {written}', launched=True))['protected-folders']
+    assert text.startswith(f'[toolframe bridge] the path {written} lies under a forbidden root ('), text
+    assert str(layout.forbidden).lower() in text.lower(), text
+
+
+def test_a_path_under_a_protected_path_is_refused_naming_it(layout):
+    written = layout.token.as_posix()
+    text = dict(layout.judge(f'cat {written}', launched=True))['protected-folders']
+    assert text.startswith(f'[toolframe bridge] the path {written} lies under a protected path ('), text
+    assert str(layout.token).lower() in text.lower(), text
+
+
+def test_a_path_in_the_adapter_s_own_folders_is_refused_naming_the_folder(layout):
+    written = (layout.data / 'x.txt').as_posix()
+    text = dict(layout.judge(f'echo x > {written}', launched=True))['protected-folders']
+    assert text.startswith("[toolframe bridge] the adapter's own folders are not writable by the model: the path "
+                           f'{written} lies in '), text
+    assert str(layout.data).lower() in text.lower(), text
+
+
+@pytest.mark.parametrize('place', ['outside', 'forbidden', 'protected', 'own'])
+def test_the_file_arm_names_the_path_and_its_cause(layout, place):
+    path, cause = {
+        'outside': (layout.tmp / 'elsewhere' / 'x.txt', 'lies outside the allowed folders (the roots and the '
+                                                        "session's temporary folder, $TMPDIR): "),
+        'forbidden': (layout.forbidden / 'x.txt', 'lies under a forbidden root ('),
+        'protected': (layout.token, 'lies under a protected path ('),
+        'own': (layout.data / 'x.txt', 'lies in '),
+    }[place]
+    answer = dict(guard.file_refusals(layout.options(), [{'kind': 'write', 'path': str(path)}], str(layout.clone),
+                                      environ=layout.environ))
+    text = answer['protected-folders']
+    assert f'the path {path} {cause}' in text, text
+    if place == 'own':
+        assert text.startswith("[toolframe bridge] the adapter's own folders are not writable by the model: "), text
+    else:
+        assert 'not writable' not in text, text

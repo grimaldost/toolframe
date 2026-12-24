@@ -358,7 +358,10 @@ def test_a_forbidden_root_is_not_protected_without_the_guard_option(tmp_path):
 def test_the_rule_runs_under_the_guard_option_with_no_file_modify_row(tmp_path):
     bridge = shell_only(tmp_path, real_guard=True)
     answer = pre(bridge, write(str(bridge.data / 'x.txt')))
-    assert answer['decision'] == 'deny' and answer['reasons'] == [PROTECTED]
+    # the guard's file arm judges first: the rule's own text, then the path and the adapter folder it lies in
+    assert answer['decision'] == 'deny' and len(answer['reasons']) == 1, answer
+    assert answer['reasons'][0].startswith(f"{PROTECTED}: the path {bridge.data / 'x.txt'} lies in "), answer
+    assert str(bridge.data).lower() in answer['reasons'][0].lower(), answer
     assert pre(bridge, write('fine.txt'))['decision'] == 'none'
 
 

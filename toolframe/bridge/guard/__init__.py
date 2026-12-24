@@ -90,7 +90,11 @@ class Context:
         protected = list(options.get('protected_paths') or []) if isinstance(options.get('protected_paths'),
                                                                              list) else []
         extra = [options.get('data_folder'), str(HERE), install]
-        self.protected = self.folders(protected) + self.folders([x for x in extra if isinstance(x, str) and x])
+        # the paths the options name, and the adapter's own folders (its data folder, the bridge folder and the
+        # installation); `protected` holds both
+        self.named = self.folders(protected)
+        self.own = self.folders([x for x in extra if isinstance(x, str) and x])
+        self.protected = self.named + self.own
         self.zones = self.plugin_roots + self.folders([install])
         self.launcher_pkg = self.folders([launcher])[0] if launcher else None
         allowed = options.get('allowed_roots')
@@ -145,6 +149,24 @@ class Context:
 
     def outside_allowed(self, path: str) -> bool:
         return self.allowed is not None and not any(paths.inside(path, f) for f in self.allowed)
+
+    def placed(self, path: str, shown: str) -> str | None:
+        """The reason a canonical path lies where the model may not reach, naming the path as written (`shown`) and
+        the cause: under a forbidden root, in the adapter's own folders, under a protected path, or outside the
+        allowed folders; None when it lies in none of those."""
+        for folder in self.forbidden:
+            if paths.inside(path, folder):
+                return f'{rules.TAG} the path {shown} lies under a forbidden root ({folder})'
+        for folder in self.own:
+            if paths.inside(path, folder):
+                return f'{REASONS["protected-folders"]}: the path {shown} lies in {folder}'
+        for folder in self.named:
+            if paths.inside(path, folder):
+                return f'{rules.TAG} the path {shown} lies under a protected path ({folder})'
+        if self.outside_allowed(path):
+            return (f"{rules.TAG} the path {shown} lies outside the allowed folders (the roots and the session's "
+                    f'temporary folder, $TMPDIR): {", ".join(self.allowed or [])}')
+        return None
 
     def in_zone(self, path: str) -> bool:
         if self.launcher_pkg and paths.inside(path, self.launcher_pkg):
@@ -262,8 +284,9 @@ def file_refusals(options: dict, operations: list[dict], cwd: str | None,
                                                   'cannot be judged as a local path')
                 continue
             path = answer['path']
-            if ctx.under_forbidden(path) or ctx.under_protected(path) or ctx.outside_allowed(path):
-                judge.refuse('protected-folders')
+            placed = ctx.placed(path, value)
+            if placed:
+                judge.refuse('protected-folders', placed)
             if operation.get('kind') == 'move' and key == 'from' or operation.get('kind') != 'read':
                 judge.file_clauses(None, path, 'file')
     return judge.answer()

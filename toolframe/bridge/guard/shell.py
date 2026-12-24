@@ -320,6 +320,9 @@ class Reader:
         self.cmd_lines: list[str] = []  # the cmd command lines being read
         self.loop_choices: dict[int, str] = {}  # a `for` loop's command -> the value its variable takes in this pass
         self.sure = True  # whether the command being read runs only when everything before it in the call succeeded
+        # under the unknown dialect, whether the bash reading read the call's text whole: the PowerShell and cmd
+        # readings then leave that text to the program positions they read (`judged_here`)
+        self.bash_whole = False
 
     # ---- expansion
 
@@ -606,7 +609,7 @@ class Reader:
         # the backgrounded list being read, its own state, and the changes its nested parts made
         apart: tuple[int, State, list] | None = None
         spans: list[tuple[int, int]] = []  # the invocations each command made
-        hidden = hidden_programs(script, judged_pattern(self.ctx)) if dialect in ('powershell', 'cmd') else {}
+        hidden = hidden_programs(script, judged_pattern(self.ctx)) if self.judged_here(dialect, via) else {}
         outer_sure = self.sure
         stages: dict = {}
         for simple in script.commands:
@@ -680,6 +683,14 @@ class Reader:
                     st = scopes.pop()
         self.detached = saved
         self.sure = outer_sure
+
+    def judged_here(self, dialect: str, via: list[str]) -> bool:
+        """Whether a judged program standing where no program position is read is read as a command in this text:
+        in PowerShell and cmd text, but not in the PowerShell and cmd readings of a text the unknown dialect also read
+        whole as bash, unless inside a `cmd` or a PowerShell the call itself writes."""
+        if dialect not in ('powershell', 'cmd'):
+            return False
+        return not self.bash_whole or any(name == 'cmd' or name in PS_SHELLS for name in via)
 
     def simple(self, simple: lexers.Simple, dialect: str, st: State, depth: int, via: list[str],
                wrapped: list[str], line: list, key, stdin: tuple | None) -> int:
@@ -958,6 +969,7 @@ class Reader:
                             simple, [], [], None, outer, stage=inv.stage, package=spec, lead=handed(inv, args, rest))
             return
         if name == 'git':
+            self.git_runs(inv, args, dialect, st, depth, via, wrapped, line, key, simple)
             self.git_alias(inv, args, dialect, st, depth, nested_via, wrapped, line, key, simple, outer)
             return
 
@@ -1258,6 +1270,44 @@ class Reader:
         if package_opt and spec is not None:
             return package_opt, args[k:], False
         return spec, args[k + 1:], False
+
+    def git_runs(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple) -> None:
+        """The command a git subcommand takes from its own arguments (`gitread.RUNS_COMMAND`: `submodule foreach`,
+        `rebase -x`, `bisect run`, `difftool -x`, `filter-branch`'s filters, `grep -O`), read and judged as a call of
+        its own in this dialect: one word as a command line, several as the program and its arguments. What it runs
+        sits in a loop when git repeats it, and is marked when it runs in other repositories."""
+        from . import gitread
+        parsed = gitread.global_options([a.value for a in args])
+        if parsed is None or parsed.sub is None:
+            return
+        rest = args[parsed.index + 1:]
+        answer = gitread.run_commands(parsed.sub, [a.value for a in rest])
+        if answer is None:
+            return
+        found, unreadable = answer
+        if unreadable:
+            self.problems.append(f'a word of git {parsed.sub} that may name the command it runs cannot be read')
+        runner = gitread.RUNS_COMMAND[parsed.sub]
+        mark = via + [gitread.ELSEWHERE if runner.elsewhere else f'git {parsed.sub}']
+        first = len(self.invs)
+        sure, self.sure = self.sure, False  # git runs it only when its own work gets that far
+        for index, cut in found:
+            words = rest[index:] if cut < 0 else [rest[index]]
+            if len(words) > 1:
+                self.invoke(words, dialect, st.copy(), depth + 1, mark, wrapped, line, key, simple, [], [], None,
+                            st.copy(), stage=inv.stage, lead=inv.lead)
+                continue
+            word = words[0]
+            if word.value is None:
+                self.problems.append(f'the command git {parsed.sub} runs cannot be read')
+                continue
+            text = word.value[max(cut, 0):]
+            self.read(text, dialect, st.copy(), depth + 1, mark, wrapped + [text])
+        self.sure = sure
+        if runner.loop:
+            for made in self.invs[first:]:
+                if made.loop is None:
+                    made.loop = (id(inv), 'git')
 
     def git_alias(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         from . import gitread
@@ -1920,9 +1970,10 @@ def owner_temp(environ: dict) -> str:
 
 def read(text: str, ctx) -> list[Reader]:
     """One reader per reading the call's dialect allows, each holding its invocations and the problems it met."""
-    readers = []
+    readers: list[Reader] = []
     for reading in ctx.readings:
         reader = Reader(ctx, reading, ctx.unknown)
+        reader.bash_whole = ctx.unknown and any(r.reading == 'bash' and not r.problems for r in readers)
         st = State(ctx, reading, ctx.cwd)
         reader.read(text, reading, st, 0, [], [])
         readers.append(reader)

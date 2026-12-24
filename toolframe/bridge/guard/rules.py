@@ -48,13 +48,16 @@ REASONS = {
     'protected-folders': f"{TAG} the adapter's own folders are not writable by the model",
     'shell-reader': f'{TAG} the command cannot be read, so it cannot be judged',
 }
-TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
-               'temporary folder, outside the roots: use $TMPDIR')
+TEMP_REASON = (TAG + " the path {} lies outside the allowed folders: Git Bash maps /tmp to the owner's temporary "
+               'folder, outside the roots: use $TMPDIR')
 WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's own runners
 # A publish, or a commit while a local hooks folder is set, is judged against the repository as it stands before the
 # call. So it is judged only when every invocation before it in the call is a git read, `add`, `commit`, or a branch
 # created at the current position, or a program that changes nothing in the repository; anything else refuses it.
 SEPARATE = f'{TAG} publish in a separate call, so the guard reads the repository as it ended up'
+# A publish in the command `git submodule foreach` runs goes from repositories the guard does not read.
+EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule foreach runs its command in '
+                   'repositories the guard does not read')
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
 BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
                   '--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort',
@@ -152,11 +155,13 @@ class Judge:
         self.found.setdefault(rule, reason or REASONS[rule])
 
     def refuse_naming(self, rule: str, detail: str) -> None:
-        """A refusal whose reason keeps the rule's own text as its first line and adds what it matched (a path, a
-        variable, a part it could not read and the form that passes) as a further line; the first such line stays
-        when the rule refused already with its own text alone."""
-        if self.found.get(rule, REASONS[rule]) == REASONS[rule]:
-            self.found[rule] = REASONS[rule] + '\n' + detail
+        """A refusal whose reason keeps the rule's text as its first line and adds what it matched (a path, a
+        variable, a part it could not read and the form that passes) as a further line; the first line is the rule's
+        own text, or the one-line text an earlier refusal of the rule gave (a path and its cause), and the first
+        further line stays."""
+        text = self.found.get(rule, REASONS[rule])
+        if '\n' not in text:
+            self.found[rule] = text + '\n' + detail
 
     def separate(self) -> None:
         """`owner-repo` for a publish or commit after another change in the call, telling the model to publish in a
@@ -402,18 +407,15 @@ class Judge:
             if not quiet or inv.name is None and inv.assigns:
                 self.refuse('protected-folders')
             return
-        if inv.cwd in self.cwd_cache:
-            if self.cwd_cache[inv.cwd]:
-                self.refuse('protected-folders')
-            return
-        answer = self.ctx.canon(inv.cwd, inv.cwd)
-        bad = bool(answer['refused']) or not answer['path']
-        if not bad:
-            path = answer['path']
-            bad = self.ctx.under_forbidden(path) or self.ctx.under_protected(path) or self.ctx.outside_allowed(path)
-        self.cwd_cache[inv.cwd] = bad
-        if bad:
-            self.refuse('protected-folders')
+        if inv.cwd not in self.cwd_cache:
+            answer = self.ctx.canon(inv.cwd, inv.cwd)
+            if answer['refused'] or not answer['path']:
+                bad: str | None = REASONS['protected-folders']
+            else:
+                bad = self.ctx.placed(answer['path'], inv.cwd)
+            self.cwd_cache[inv.cwd] = bad
+        if self.cwd_cache[inv.cwd]:
+            self.refuse('protected-folders', self.cwd_cache[inv.cwd])
 
     # ---------------------------------------------------------------- git
 
@@ -509,6 +511,7 @@ class Judge:
             if names & {'-d', '--delete', '-f', '--force'}:
                 self.refuse('owner-repo')
         elif sub in ('push', 'send-pack', 'http-push'):
+            self.elsewhere(inv)
             if self.moved:
                 self.separate()
             # a refspec or a repository held in a variable or a substitution counts as unreadable
@@ -516,6 +519,7 @@ class Judge:
             opts, operands = gitread.sub_options(sub, literal)
             self.push_readings(inv, sub, opts, operands, folder, configs)
         elif sub == 'subtree' and operands and operands[0] == 'push':
+            self.elsewhere(inv)
             if self.moved:
                 self.separate()
             sub_opts, sub_operands = gitread.sub_options('push', [v for v in operands[1:] if not (
@@ -524,6 +528,12 @@ class Judge:
         if sub in ('rm', 'mv', 'checkout', 'restore', 'apply', 'am', 'checkout-index', 'read-tree',
                    'sparse-checkout', 'update-index'):
             self.hooks_pathspec(inv, sub, opts, operands, folder)
+
+    def elsewhere(self, inv: Inv) -> None:
+        """`owner-repo` for a publish inside `git submodule foreach`, which runs it in other repositories, telling the
+        model to publish in each repository on its own (and in a separate call, when the call changed one before)."""
+        if gitread.ELSEWHERE in inv.via:
+            self.refuse_naming('owner-repo', EACH_REPOSITORY + ('\n' + SEPARATE if self.moved else ''))
 
     def git_config(self, opts, operands) -> None:
         names = {o.name for o in opts}
@@ -1187,7 +1197,7 @@ class Judge:
             excepted = native and role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(native) and \
                 qualifies(inv, role, native, ctx)
             if native and not excepted and (ctx.under_forbidden(native) or ctx.under_protected(native)):
-                self.refuse('protected-folders')
+                self.refuse('protected-folders', ctx.placed(native, arg.value))
                 return
             text = msys.group(1).upper() + ':' + msys.group(2).replace('/', '\\')
         answer = ctx.canon(text, inv.cwd, provider=provider, drives=inv.drives)
@@ -1202,23 +1212,20 @@ class Judge:
         self.file_clauses(inv, path, role)
         if role == 'list-element':
             if ctx.under_forbidden(path) or ctx.under_protected(path):
-                self.refuse('protected-folders')
+                self.refuse('protected-folders', ctx.placed(path, arg.value))
             return
         # the exception under the plugin roots and the installation stands over the forbidden roots, the protected
         # paths and the allowed roots alike; a write there is never excepted
         if role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(path) and qualifies(inv, role, path,
                                                                                                ctx):
             return
-        if ctx.under_forbidden(path):
-            self.refuse('protected-folders')
-            return
-        if ctx.under_protected(path):
-            self.refuse('protected-folders')
+        if ctx.under_forbidden(path) or ctx.under_protected(path):
+            self.refuse('protected-folders', ctx.placed(path, arg.value))
             return
         if ctx.outside_allowed(path):
             if text.startswith(ctx.owner_temp) and arg.value.startswith('/tmp'):
-                self.refuse('protected-folders', TEMP_REASON)
-            self.refuse('protected-folders')
+                self.refuse('protected-folders', TEMP_REASON.format(arg.value))
+            self.refuse('protected-folders', ctx.placed(path, arg.value))
 
     def file_clauses(self, inv: Inv | None, path: str, role: str) -> None:
         """The repository and configuration clauses on one canonical path: a write target's, and the `.git` rule's
