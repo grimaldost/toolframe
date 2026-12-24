@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -256,3 +257,38 @@ def test_an_mcp_server_with_an_empty_tool_list_is_refused_naming_it(tmp_path):
 def test_a_wildcard_other_than_a_lone_star_is_refused(tmp_path, tools):
     with pytest.raises(Refused, match='convoy'):
         policy.load(make_test_policy(tmp_path, mcp_servers={'convoy': tools}), ENV)
+
+
+# ---- names opencode would rewrite, or whose rules would overlap another server's (opencode names a server's tool
+# `<server>_<tool>`, each part with every character outside [A-Za-z0-9_-] turned into `_`, and matches case-blind)
+
+@pytest.mark.parametrize('server', ['my.server', 'my server', 'my/srv', 'srv:1', 'ação'])
+def test_a_server_name_outside_the_plain_characters_is_refused_naming_it(tmp_path, server):
+    with pytest.raises(Refused, match=re.escape(repr(server)) + '.*A-Za-z0-9_-'):
+        policy.load(make_test_policy(tmp_path, mcp_servers={server: ['echo']}), ENV)
+
+
+@pytest.mark.parametrize('tool', ['echo.x', 'echo x', 'echo/x'])
+def test_a_tool_name_outside_the_plain_characters_is_refused_naming_it(tmp_path, tool):
+    with pytest.raises(Refused, match=re.escape(repr(tool)) + '.*A-Za-z0-9_-'):
+        policy.load(make_test_policy(tmp_path, mcp_servers={'convoy': [tool]}), ENV)
+
+
+@pytest.mark.parametrize('table', [{'a': ['b_c'], 'a_b': ['x']}, {'a_b': ['x'], 'a': ['*']}, {'A': ['*'], 'a_b': ['x']},
+                                   {'a': ['*'], 'A_B': ['x']}])
+def test_a_server_name_that_with_an_underscore_prefixes_another_is_refused_naming_both(tmp_path, table):
+    short, long = sorted(table, key=len)
+    with pytest.raises(Refused, match=f'{re.escape(repr(short))}.*{re.escape(repr(long))}|'
+                                      f'{re.escape(repr(long))}.*{re.escape(repr(short))}'):
+        policy.load(make_test_policy(tmp_path, mcp_servers=table), ENV)
+
+
+def test_two_server_names_equal_up_to_case_are_refused_naming_both(tmp_path):
+    with pytest.raises(Refused, match="'Convoy'.*'convoy'|'convoy'.*'Convoy'"):
+        policy.load(make_test_policy(tmp_path, mcp_servers={'Convoy': ['*'], 'convoy': ['convoy_gate']}), ENV)
+
+
+def test_plain_server_and_tool_names_that_do_not_overlap_load(tmp_path):
+    table = {'a': ['b_c'], 'ab': ['x'], 'a-b': ['y'], 'convoy_2': ['gate-1', 'status_x'], 'b_a': ['*']}
+    found = policy.load(make_test_policy(tmp_path, mcp_servers=table), ENV).mcp_servers
+    assert found == {k: tuple(v) for k, v in table.items()}

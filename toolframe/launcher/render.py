@@ -32,6 +32,9 @@ CAPABILITY_ENV = 'TOOLFRAME_RELAY_CAPABILITY'
 NONE_MARKER = 'toolframe-none'
 # Tools that run code or move the session outside the typed tools; every home switches them off.
 SWITCHED_OFF = ('execute', 'opencode_worktree_create', 'opencode_session_move', 'experimental_image_generate')
+# opencode's own tools that read any allowed MCP server's resources whatever its tool list; every home denies them
+# (names read in opencode 2.2.5's binary, not measured)
+MCP_RESOURCE_TOOLS = ('opencode_list_mcp_resources', 'opencode_read_mcp_resource')
 WATCHER_OFF = ('OPENCODE_DISABLE_FILEWATCHER', 'OPENCODE_FILEWATCHER_DISABLE')
 LAYERS_OFF = ('OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_PROJECT_DISABLE', 'OPENCODE_DISABLE_CLAUDE_CODE',
               'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS')
@@ -362,6 +365,7 @@ def permissions(policy: Policy, home: Home, facts: Facts, session_folders: list[
         rules += [statement(tool, p, 'allow') for p in under(home.tmp)]
     # An allowed MCP server's tools outside its list are kept out of the model's tool list (measured on 2.2.5).
     rules += [statement(action, '*', effect) for action, effect in mcp_tool_rules(policy.mcp_servers)]
+    rules += [statement(tool, '*', 'deny') for tool in MCP_RESOURCE_TOOLS]
     rules += [statement(tool, '*', 'deny') for tool in SWITCHED_OFF]
     return rules
 
@@ -396,6 +400,7 @@ def policies(provider: str, permission_rules: list[dict], mcp_servers: dict | No
         statement('integration.use', provider, 'allow'),
     ]
     out += [statement('tool.use', f'{tool}:*', effect) for tool, effect in mcp_tool_rules(mcp_servers)]
+    out += [statement('tool.use', f'{tool}:*', 'deny') for tool in MCP_RESOURCE_TOOLS]
     # Only whole tools are switched off here: a policy statement is not carved out by a later permission allow
     # (measured: a mirrored path deny refused the session's temporary folder), so path rules stay in `permissions`.
     out += [statement('tool.use', f'{tool}:*', 'deny') for tool in SWITCHED_OFF]

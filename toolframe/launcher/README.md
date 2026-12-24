@@ -167,7 +167,7 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `opencode_bin` | the opencode 2.2.5 binary |
 | `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok` and `output_usd_per_mtok`; required for the relay model when an upstream is set) |
 | `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
-| `mcp_servers` | optional, in both profiles: a table from each plugin MCP server the session may use to the list of its tools it may call, for example `convoy = ["convoy_gate", "convoy_status"]`; `["*"]`, written out, allows all of a server's tools; without it every server stays denied; an empty list, any other wildcard, or a server no plugin root declares refuses the start |
+| `mcp_servers` | optional, in both profiles: a table from each plugin MCP server the session may use to the list of its tools it may call, for example `convoy = ["convoy_gate", "convoy_status"]`; `["*"]`, written out, allows all of a server's tools; without it every server stays denied; an empty list, any other wildcard, a server or tool name with a character outside `A-Za-z0-9_-`, two server names equal up to case, a server name that followed by `_` begins another, or a server no plugin root declares refuses the start, naming it |
 
 MCP servers: the rendered policies deny every MCP server (`mcp.use *`), then allow each server `mcp_servers` names,
 and the plugin entry's option `mcp_servers` carries the server names, so the adapter registers only those servers.
@@ -179,8 +179,13 @@ as a `tool.use` policy statement, which refuses the call ("Blocked by configurat
 which keeps the tool out of the list the model sees (both measured on opencode 2.2.5: an unlisted tool of an allowed
 server was refused and the server received no call for it). Some servers carry tools that spend money; list only the
 tools a session may call unjudged. Tool names cannot be checked at the start (see step 6). A server allowed with
-`["*"]` adds no tool rule, and a server whose name is another restricted server's name followed by `_` has its tools
-denied by that server's rule. Adding a server or a tool is the owner's act, in the owner's policy: calls to an
+`["*"]` adds no tool rule. opencode turns every character outside `A-Za-z0-9_-` in either part into `_` and matches
+the names case-blind, so the policy refuses a name outside that set (whose rules would not match), two server names
+equal up to case, and a server name that followed by `_` begins another (whose rules would match the other's tools).
+opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource` read any allowed server's resources
+whatever its tool list, so every home denies both, in the policy statements and in the permissions; these names and
+the naming rule were read in opencode 2.2.5's binary, not measured. Adding a server or a tool is the owner's act, in
+the owner's policy: calls to an
 allowed tool are not judged by the guard (the adapter types no MCP tool, so such a call passes as an unknown tool
 and is only logged).
 

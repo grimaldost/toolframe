@@ -452,7 +452,9 @@ Losses of content delivery:
 - Calls to an MCP server are not judged by the guard: the type table types no MCP tool, so such a call passes as an
   unknown tool and is only logged (`unknown-tool`). Under the launcher a server runs only when the owner's policy
   names it in `mcp_servers`, and only the tools its list names can be called (opencode refuses any other and keeps
-  it out of the model's list); a server it leaves out is denied by opencode and written as a loss.
+  it out of the model's list); a server it leaves out is denied by opencode and written as a loss. The launcher also
+  denies opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource`, which would read an allowed
+  server's resources whatever its tool list; these names were read in opencode 2.2.5's binary, not measured.
 
 ## Losses against harness-kit's opencode contract
 

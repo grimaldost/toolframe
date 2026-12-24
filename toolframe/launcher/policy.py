@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import os
+import re
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -164,6 +165,9 @@ def _strings(raw: dict, key: str) -> tuple[str, ...]:
 
 ALL_TOOLS = '*'
 WILDCARDS = ('*', '?', '[', ']')
+# opencode 2.2.5 names an MCP tool `<server>_<tool>`, each part with every character outside this set turned into
+# `_` (read in its binary, not measured), and matches the permission names case-blind
+PLAIN_NAME = re.compile(r'[A-Za-z0-9_-]+')
 
 
 def _mcp_servers(value: object) -> dict:
@@ -176,6 +180,9 @@ def _mcp_servers(value: object) -> dict:
     for server, tools in value.items():
         if not server or any(mark in server for mark in WILDCARDS):
             raise Refused(f'the policy field mcp_servers names the server {server!r}, which is not a server name')
+        if not PLAIN_NAME.fullmatch(server):
+            raise Refused(f'the policy field mcp_servers names the server {server!r}, which holds a character '
+                          'outside A-Za-z0-9_- (opencode would rewrite it, and its rules would not match)')
         if not isinstance(tools, list) or not all(isinstance(tool, str) and tool for tool in tools):
             raise Refused(f'the policy field mcp_servers.{server} is not a list of tool names')
         if not tools:
@@ -183,7 +190,22 @@ def _mcp_servers(value: object) -> dict:
         if tools != [ALL_TOOLS] and any(mark in tool for tool in tools for mark in WILDCARDS):
             raise Refused(f'the policy field mcp_servers.{server} holds a wildcard; only a lone "*" allows all of '
                           "the server's tools")
+        for tool in tools:
+            if tools != [ALL_TOOLS] and not PLAIN_NAME.fullmatch(tool):
+                raise Refused(f'the policy field mcp_servers.{server} names the tool {tool!r}, which holds a character '
+                              'outside A-Za-z0-9_- (opencode would rewrite it, and its rules would not match)')
         found[server] = tuple(tools)
+    for server in found:
+        for other in found:
+            if other is server:
+                continue
+            if server.lower() == other.lower():
+                raise Refused(f'the policy field mcp_servers names the servers {server!r} and {other!r}, equal up to '
+                              'case; opencode matches tool names case-blind, so their rules would overlap')
+            if other.lower().startswith(server.lower() + '_'):
+                raise Refused(f'the policy field mcp_servers names the servers {server!r} and {other!r}: {server!r} '
+                              f'followed by "_" begins {other!r}, so the rules of one would match the tools of the '
+                              'other')
     return found
 
 

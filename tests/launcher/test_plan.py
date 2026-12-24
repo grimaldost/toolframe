@@ -596,7 +596,7 @@ def test_the_policy_statements_carry_no_path_rule(rules):
     found, _ = rules
     for item in found.config['policies']:
         if item['action'] == 'tool.use':
-            assert item['resource'] in {f'{t}:*' for t in render.SWITCHED_OFF}, item
+            assert item['resource'] in {f'{t}:*' for t in (*render.MCP_RESOURCE_TOOLS, *render.SWITCHED_OFF)}, item
 
 
 def test_a_path_inside_the_session_folder_is_rendered_in_its_relative_form(s):
@@ -914,7 +914,7 @@ def mcp_statements(found) -> list[tuple[str, str]]:
 
 
 def mcp_tool_statements(found) -> list[tuple[str, str]]:
-    switched_off = {f'{tool}:*' for tool in render.SWITCHED_OFF}
+    switched_off = {f'{tool}:*' for tool in (*render.MCP_RESOURCE_TOOLS, *render.SWITCHED_OFF)}
     return [(item['resource'], item['effect']) for item in found.config['policies']
             if item['action'] == 'tool.use' and item['resource'] not in switched_off]
 
@@ -955,6 +955,27 @@ def test_the_switched_off_tools_stay_denied_after_the_mcp_tool_rules(s):
     assert tool_rules[-len(render.SWITCHED_OFF):] == [(f'{t}:*', 'deny') for t in render.SWITCHED_OFF]
     assert found.config['permissions'][-len(render.SWITCHED_OFF):] == [
         render.statement(t, '*', 'deny') for t in render.SWITCHED_OFF]
+
+
+RESOURCE_TOOLS = ('opencode_list_mcp_resources', 'opencode_read_mcp_resource')
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+@pytest.mark.parametrize('servers', [None, {'three': ['gate']}, {'one': ['*']}])
+def test_opencode_s_mcp_resource_tools_are_always_denied_in_both_layers(s, profile, servers):
+    # opencode 2.2.5 offers both whatever a server's tool list (names read in its binary, not measured)
+    with_servers(s, alpha=['one', 'two'], beta=['three'])
+    found = plan_in(s, profile, **({'mcp_servers': servers} if servers else {}))
+    tool_rules = [(i['resource'], i['effect']) for i in found.config['policies'] if i['action'] == 'tool.use']
+    permissions = found.config['permissions']
+    for tool in RESOURCE_TOOLS:
+        assert (f'{tool}:*', 'deny') in tool_rules
+        assert tool_rules.index((f'{tool}:*', 'deny')) > max(
+            [k for k, (_, effect) in enumerate(tool_rules) if effect == 'allow'], default=-1)
+        assert render.statement(tool, '*', 'deny') in permissions
+        assert permissions.index(render.statement(tool, '*', 'deny')) > max(
+            [k for k, item in enumerate(permissions) if item['effect'] == 'allow'
+             and item['action'].startswith(('three_', 'one_', 'opencode_'))], default=-1)
 
 
 def test_a_listed_mcp_server_no_plugin_declares_refuses_the_start_naming_it(s):
