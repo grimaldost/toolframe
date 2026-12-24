@@ -99,6 +99,8 @@ def guard_record(root: Path, **changes) -> dict:
         },
         marker_absent=True,
         checks={'the harness exited 0': True},
+        toolframe_dirty=False,
+        craft_collection_dirty=False,
     )
     data.pop('smoke')
     data.pop('home')

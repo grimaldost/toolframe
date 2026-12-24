@@ -22,7 +22,7 @@ def e2e(root, **changes) -> dict:
                         **LIVE)
     for name in ('guard_cell', 'reason_text', 'calls', 'marker_absent'):
         data.pop(name, None)
-    data.update(expected='each skill listed', observed='each skill listed')
+    data.update(expected='each skill listed', observed='each skill listed', exit=0)
     data.update(changes)
     return data
 
@@ -128,35 +128,100 @@ def _mutated(root, observed='each skill listed') -> str:
     return name
 
 
+def _mutation(root, name, **changes) -> dict:
+    # As the end-to-end script writes it: `observed` is the word `red`, the step's own observation `step_observed`.
+    data = e2e(root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
+               session_ran=True, observed='red', expected='red: the step fails at its own check',
+               step_observed='no skill listed')
+    data.update(changes)
+    return data
+
+
 def test_a_mutation_record_that_observes_a_change_validates(records_root):
-    name = _mutated(records_root)
-    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
-               session_ran=True, observed='no skill listed', expected='no skill listed')
-    assert errors(records_root, data) == []
+    assert errors(records_root, _mutation(records_root, _mutated(records_root))) == []
 
 
 def test_a_passing_mutation_record_that_observes_the_same_is_refused(records_root):
+    # The comparison reads what the step observed, not the word red: an unchanged observation is no mutation red.
+    data = _mutation(records_root, _mutated(records_root), step_observed='each skill listed')
+    assert any(e.startswith('step_observed:') for e in errors(records_root, data))
+
+
+def test_a_mutation_record_without_its_step_observation_is_refused(records_root):
+    data = _mutation(records_root, _mutated(records_root))
+    data.pop('step_observed')
+    assert any(e.startswith('step_observed:') for e in errors(records_root, data))
+
+
+def test_a_passing_mutation_record_naming_an_absent_record_is_refused(records_root):
+    _mutated(records_root)
+    data = _mutation(records_root, 'w1-e2e-skills-listed--2.json')
+    assert any(e.startswith('of:') for e in errors(records_root, data))
+
+
+def test_a_passing_mutation_record_naming_an_older_rep_is_refused(records_root):
     name = _mutated(records_root)
-    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
-               session_ran=True)
-    assert any(e.startswith('observed:') for e in errors(records_root, data))
+    (records_root / 'w1' / 'w1-e2e-skills-listed--2.json').write_text(json.dumps({'observed': 'x'}), encoding='utf-8')
+    found = errors(records_root, _mutation(records_root, name))
+    assert any(e.startswith('of:') and 'latest' in e for e in found), found
 
 
 def test_a_passing_mutation_record_whose_session_did_not_run_is_refused(records_root):
-    name = _mutated(records_root)
-    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
-               session_ran=False, observed='no skill listed', expected='no skill listed')
+    data = _mutation(records_root, _mutated(records_root), session_ran=False)
     assert any(e.startswith('verdict:') for e in errors(records_root, data))
 
 
 @pytest.mark.parametrize(('field', 'value'), [('mutation', 'other'), ('of', 'w1-e2e-other--1.json'),
                                               ('of', 'sub/x.json'), ('session_ran', 'yes')])
 def test_a_wrong_mutation_field_is_refused(records_root, field, value):
-    name = _mutated(records_root)
-    data = e2e(records_root, probe_id='w1-e2e-skills-listed-mutation', mutation='plugin-entry-removed', of=name,
-               session_ran=True, observed='no skill listed', expected='no skill listed')
+    data = _mutation(records_root, _mutated(records_root))
     data[field] = value
     assert any(e.startswith(f'{field}:') for e in errors(records_root, data))
+
+
+@pytest.mark.parametrize(('changes', 'ok'), [
+    ({'exit': 0}, True),
+    ({'exit': 4}, False),
+    ({'exit': None}, False),
+    ({'exit': 1}, False),
+    ({'exit': 1, 'server_stopped_by_probe': True}, True),
+    ({'exit': 4, 'server_stopped_by_probe': True}, False),
+])
+def test_a_passing_end_to_end_record_ended_with_exit_0_or_a_stop_by_the_probe(records_root, changes, ok):
+    found = errors(records_root, e2e(records_root, **changes))
+    assert (found == []) is ok, found
+    if not ok:
+        assert any(e.startswith('exit:') for e in found), found
+
+
+def test_a_passing_end_to_end_record_without_its_exit_is_refused(records_root):
+    data = e2e(records_root)
+    data.pop('exit')
+    assert any(e.startswith('exit:') for e in errors(records_root, data))
+
+
+@pytest.mark.parametrize('kind', ['guard', 'e2e', 'live'])
+@pytest.mark.parametrize(('flag', 'value'), [('toolframe_dirty', True), ('craft_collection_dirty', True),
+                                             ('toolframe_dirty', None), ('craft_collection_dirty', None)])
+def test_a_record_made_with_uncommitted_changes_or_without_its_dirty_flags_is_refused(records_root, kind, flag,
+                                                                                       value):
+    data = guard_record(records_root, **LIVE) if kind == 'guard' else e2e(records_root)
+    if kind == 'live':
+        # Any record that carries the live fields of its launch, as a refusal case of the typed path does.
+        data = {k: v for k, v in data.items() if k not in ('capability',)} | {'craft_collection_dirty': False}
+    if value is None:
+        data.pop(flag)
+    else:
+        data[flag] = value
+    found = errors(records_root, data)
+    assert any(e.startswith(f'{flag}:') for e in found), found
+
+
+def test_an_old_record_with_neither_dirty_flag_nor_live_field_is_not_asked_for_them(records_root):
+    data = guard_record(records_root)
+    for name in ('toolframe_dirty', 'craft_collection_dirty', 'guard_cell'):
+        data.pop(name)
+    assert not any(e.startswith(('toolframe_dirty', 'craft_collection_dirty')) for e in errors(records_root, data))
 
 
 def test_a_failed_end_to_end_record_cites_its_cause(records_root):

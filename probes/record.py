@@ -6,8 +6,19 @@ their mutation runs (`mutation`) add their own keys. A live record may carry the
 `list_sha256`); when it carries one, each is checked, and an end-to-end or mutation record carries all three. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
 evidence path in it is relative to `TOOLFRAME_RECORDS`, with forward slashes.
 
+Every record of the typed bridge's runners (a guard cell, an end-to-end step or its mutation, a live record, or one
+that carries `craft_collection_dirty`) carries `toolframe_dirty` and `craft_collection_dirty`, and both must be
+false: a record made from uncommitted code does not name the code it measured.
+
 `validate` returns the reasons a record is not valid, `[]` for a valid one; `tools/check_probe.py` runs it on files.
 `write` writes a new record and refuses to overwrite one: no code clears or overwrites a records folder.
+
+`python -m probes.record judge <folder> [--candidate SHA] [--reps N] [--path NAME]` judges a whole records folder of
+the typed bridge's acceptance: every record valid and passing; every refusal cell, case, row and rep (reps 1 to N, 3
+by default), every guard cell (reps 1 to k, none missing), every end-to-end step and its mutation, the real-profile
+step and the bytecode case present, once each; the refusal reps agreeing; one toolframe commit across them, which,
+with `--candidate`, has the candidate's `toolframe/` and `probes/`. It prints what is missing, extra or wrong, and
+exits 1 when anything is, 0 when the folder holds the whole set.
 """
 
 from __future__ import annotations
@@ -20,6 +31,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from probes import shims
+
+DIRTY_FLAGS = ('toolframe_dirty', 'craft_collection_dirty')
+# The end-to-end step whose session is a server the probe itself stops after the command, so its exit code is the
+# stop's; a record states it with `server_stopped_by_probe: true`.
+STOPPED_BY_PROBE_EXIT = 1
 
 FIELDS = (
     'harness',
@@ -457,6 +473,34 @@ def _check_live_fields(data: Mapping, errors: list[str], *, required: bool) -> N
         errors.append("list_sha256: the list's SHA-256, 64 lowercase hex digits, is required")
 
 
+def _check_dirty(data: Mapping, errors: list[str]) -> None:
+    """The two dirty flags of a record of the typed bridge's runners: present, and false."""
+    live = data.get('live') is True or any(name in data for name in ('code_mode', 'list_path', 'list_sha256'))
+    kinds = ('guard_cell', 'capability', 'mutation', 'craft_collection_dirty')
+    if not live and not any(name in data for name in kinds):
+        return
+    for name in DIRTY_FLAGS:
+        value = data.get(name)
+        if not isinstance(value, bool):
+            errors.append(f'{name}: a boolean is required, whether the tree had uncommitted changes')
+        elif value:
+            errors.append(f'{name}: the record was made with uncommitted changes, so it does not name the code it '
+                          'measured')
+
+
+def _check_exit(data: Mapping, errors: list[str]) -> None:
+    """A passing end-to-end record ended as its session should: exit 0, or the exit of a server the probe stopped
+    itself, which the record states."""
+    if data.get('verdict') != 'pass':
+        return
+    code = data.get('exit')
+    if not isinstance(code, int) or isinstance(code, bool):
+        errors.append('exit: a passing end-to-end record carries its session\'s exit code')
+    elif code != 0 and not (code == STOPPED_BY_PROBE_EXIT and data.get('server_stopped_by_probe') is True):
+        errors.append(f'exit: {code} on a passing end-to-end record; only 0, or {STOPPED_BY_PROBE_EXIT} for a server '
+                      'the probe stopped itself (server_stopped_by_probe true), passes')
+
+
 def _check_e2e(data: Mapping, errors: list[str], evidence: dict[str, list[Path]], root: Path) -> None:
     """A step of the end-to-end session: its capability, what it observed, the live fields and its stub log."""
     probe = data.get('probe_id')
@@ -468,13 +512,22 @@ def _check_e2e(data: Mapping, errors: list[str], evidence: dict[str, list[Path]]
     if 'stub_log' not in evidence:
         errors.append("evidence_paths.stub_log: an end-to-end record cites its session's stub log")
     _check_live_fields(data, errors, required=True)
+    _check_exit(data, errors)
     if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
         errors.append('cause: a failed end-to-end record names its cause and an existing evidence file')
 
 
+def latest_rep(folder: Path, probe: str) -> int | None:
+    """The highest rep number of `probe`'s records in `folder`, or None when it has none."""
+    reps = [int(rep) for rep in (p.name[len(probe) + 2:-5] for p in Path(folder).glob(f'{probe}--*.json'))
+            if rep.isdigit()]
+    return max(reps) if reps else None
+
+
 def _check_mutation(data: Mapping, errors: list[str], root: Path) -> None:
     """A mutation record: the probe id it mutates with `-mutation` appended, the mutation, the mutated record's file
-    name, and, when it passes, a session that ran and an observation other than the unmutated record's."""
+    name, what the step observed (`step_observed`), and, when it passes, a session that ran, the mutated record
+    present as the latest rep of its probe, and an observation other than that record's."""
     probe = data.get('probe_id')
     of = data.get('of')
     if data.get('mutation') not in MUTATIONS:
@@ -487,19 +540,30 @@ def _check_mutation(data: Mapping, errors: list[str], root: Path) -> None:
         errors.append(f'of: {of!r} is not a record of {probe.removesuffix("-mutation")}')
     if not isinstance(data.get('session_ran'), bool):
         errors.append('session_ran: a boolean is required')
+    if 'step_observed' not in data:
+        errors.append("step_observed: what the step's own check observed in the mutated session is required")
     if data.get('verdict') == 'pass':
         if data.get('session_ran') is not True:
             errors.append('verdict: a passing mutation record shows the session ran')
         task = probe.split('-', 1)[0] if isinstance(probe, str) else ''
-        mutated = None
+        mutated, found_in = None, None
         for folder in {root / task, root / task.upper()}:
             if isinstance(of, str) and (folder / of).is_file():
+                found_in = folder
                 try:
                     mutated = json.loads((folder / of).read_text(encoding='utf-8'))
                 except ValueError:
                     mutated = None
-        if mutated is not None and mutated.get('observed') == data.get('observed'):
-            errors.append('observed: a passing mutation record observes something other than the mutated record')
+        if isinstance(of, str) and found_in is None:
+            errors.append(f'of: {of} is not in the records folder, so the observations cannot be compared')
+        elif found_in is not None and isinstance(probe, str):
+            original = probe.removesuffix('-mutation')
+            latest = latest_rep(found_in, original)
+            if latest is not None and of != f'{original}--{latest}.json':
+                errors.append(f'of: {of} is not the latest rep of {original} ({original}--{latest}.json)')
+        if mutated is not None and 'step_observed' in data and mutated.get('observed') == data['step_observed']:
+            errors.append('step_observed: a passing mutation record observes something other than the mutated '
+                          'record')
 
 
 def _is_pip(command: object) -> bool:
@@ -582,6 +646,189 @@ def validate(
             _check_mutation(data, errors, root)
     if 'guard_cell' in data or 'case' in data:
         _check_live_fields(data, errors, required=False)
+    _check_dirty(data, errors)
     if 'smoke' in data:
         _check_smoke(data, errors)
     return errors
+
+
+# ---- the folder
+
+
+@dataclass(frozen=True)
+class Wanted:
+    """A probe the folder must hold: its kind, and its reps (`exact`, or 1 to k with none missing when None)."""
+
+    kind: str
+    exact: tuple[int, ...] | None
+
+
+def expected_records(prefix: str, *, reps: int, refusal_labels: Mapping[str, list[str]], path: str,
+                     e2e_steps: tuple[str, ...], real_step: str, bytecode_probe: str) -> dict[str, Wanted]:
+    """Every probe of the acceptance's folder: the refusal cases of each harness's cells (`refusal_labels`, the
+    case labels of one cell, by harness) with reps 1 to `reps`, each guard cell of each harness it runs in, each
+    end-to-end step and its mutation, the real-profile step and the bytecode case."""
+    wanted: dict[str, Wanted] = {}
+    for harness, labels in refusal_labels.items():
+        for cell in cells(harness):
+            for label in labels:
+                wanted[f'{prefix}-refusal-{harness}-{path}-{cell}-{label}'] = Wanted('refusal', tuple(range(1, reps + 1)))
+    for cell in GUARD_CELLS:
+        for harness in (HARNESSES if cell in GUARD_CELLS_BOTH else ('opencode',)):
+            wanted[prefix + guard_probe_tail(cell, harness)] = Wanted('guard', None)
+    for step in e2e_steps:
+        wanted[f'{prefix}-e2e-{step}'] = Wanted('e2e', (1,))
+        wanted[f'{prefix}-e2e-{step}-mutation'] = Wanted('mutation', (1,))
+    wanted[f'{prefix}-e2e-{real_step}'] = Wanted('e2e', (1,))
+    wanted[f'{prefix}-{bytecode_probe}'] = Wanted('bytecode', (1,))
+    return wanted
+
+
+def _agreement(data: Mapping) -> object:
+    """What the reps of one probe must agree on: a breakage's outcome and exit, a control's outcome, else the
+    verdict and the observed decision."""
+    if data.get('case') == 3:
+        return (data.get('outcome'), data.get('exit_code')) if not data.get('control') else data.get('outcome')
+    if 'guard_cell' in data:
+        return data.get('observed')
+    return data.get('verdict')
+
+
+def judge_folder(folder: Path, *, records_root: Path, wanted: Mapping[str, Wanted], prefix: str,
+                 candidate: str | None = None, differs: Callable[[str, str], bool] | None = None,
+                 version_of: Callable[[str], str | None] | None = None,
+                 pinned_head: str | None = None, check: Callable[..., list[str]] = validate) -> dict[str, list[str]]:
+    """The judgement of a records folder: `missing` (probe and rep), `extra` (a record of the acceptance's kinds the
+    set does not name), `problems` (an invalid or non-passing record, reps that disagree, more than one toolframe
+    commit, a commit whose code differs from the candidate's), `not_judged` (records of other kinds) and `shas`.
+    `differs(sha, candidate)` answers whether `toolframe/` or `probes/` differ between the two commits; `check` is
+    the check of one record (`validate`)."""
+    found: dict[str, dict[int, dict]] = {}
+    out: dict[str, list[str]] = {'missing': [], 'extra': [], 'problems': [], 'not_judged': [], 'shas': []}
+    kinds = (f'{prefix}-refusal-', f'{prefix}-guard-', f'{prefix}-e2e-', f'{prefix}-bytecode-',
+             *(f'{prefix}-{cell}' for cell in GUARD_CELLS_OWN_ID))
+    judged: list[tuple[str, dict]] = []
+    for path in sorted(Path(folder).glob('*--*.json')):
+        probe, _, rep_text = path.name[:-5].rpartition('--')
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            out['problems'].append(f'{path.name}: unreadable: {error}')
+            continue
+        run_record = probe.startswith(f'{prefix}-refusal-') and isinstance(data, dict) and 'cells' in data
+        if probe not in wanted and not run_record:
+            out['extra' if probe.startswith(kinds) else 'not_judged'].append(path.name)
+            continue
+        problems = check(data, records_root=records_root, version_of=version_of, pinned_head=pinned_head)
+        if isinstance(data, dict) and (data.get('probe_id') != probe or str(data.get('rep_id')) != rep_text):
+            problems.append(f'file name: not {data.get("probe_id")}--{data.get("rep_id")}.json')
+        if isinstance(data, dict) and data.get('verdict') != 'pass':
+            problems.append(f'verdict: {data.get("verdict")}, not pass')
+        if isinstance(data, dict):
+            problems += [f'{name}: {data.get(name)!r}, not false: every record of the set names a clean tree'
+                         for name in DIRTY_FLAGS if data.get(name) is not False
+                         and not any(p.startswith(f'{name}:') for p in problems)]
+        out['problems'] += [f'{path.name}: {problem}' for problem in problems]
+        if not isinstance(data, dict):
+            continue
+        judged.append((path.name, data))
+        if run_record:
+            continue
+        if not rep_text.isdigit():
+            out['problems'].append(f'{path.name}: rep {rep_text!r} is not a number')
+            continue
+        found.setdefault(probe, {})[int(rep_text)] = data
+    for probe, want in wanted.items():
+        reps = found.get(probe, {})
+        if want.exact is not None:
+            out['missing'] += [f'{probe} rep {rep}' for rep in want.exact if rep not in reps]
+            out['extra'] += [f'{probe}--{rep}.json' for rep in sorted(reps) if rep not in want.exact]
+        elif not reps:
+            out['missing'].append(f'{probe} rep 1')
+        else:
+            out['missing'] += [f'{probe} rep {rep}' for rep in range(1, max(reps)) if rep not in reps]
+        seen = {repr(_agreement(data)) for data in reps.values()}
+        if len(seen) > 1:
+            out['problems'].append(f'{probe}: its reps disagree ({", ".join(sorted(seen))})')
+    shas = sorted({data.get('toolframe_sha') for _, data in judged if isinstance(data.get('toolframe_sha'), str)})
+    out['shas'] = shas
+    if len(shas) > 1:
+        counts = {sha: sum(1 for _, data in judged if data.get('toolframe_sha') == sha) for sha in shas}
+        out['problems'].append('toolframe_sha: the records name more than one commit: '
+                               + ', '.join(f'{sha} ({n})' for sha, n in counts.items()))
+    if candidate:
+        for sha in shas:
+            same = sha.startswith(candidate) or candidate.startswith(sha)
+            if not same and (differs is None or differs(sha, candidate)):
+                out['problems'].append(f'toolframe_sha: {sha} differs from the candidate {candidate} in toolframe/ '
+                                       'or probes/, so its records did not measure the candidate\'s code')
+    return out
+
+
+def git_differs(repo: Path) -> Callable[[str, str], bool]:
+    """Whether `toolframe/` or `probes/` differ between two commits of `repo` (an unknown commit differs)."""
+    import subprocess
+
+    def differs(sha: str, candidate: str) -> bool:
+        proc = subprocess.run(['git', '-C', str(repo), 'diff', '--quiet', sha, candidate, '--', 'toolframe', 'probes'],
+                              capture_output=True, check=False)
+        return proc.returncode != 0
+
+    return differs
+
+
+def default_expected(prefix: str, *, reps: int, path: str) -> dict[str, Wanted]:
+    """The acceptance's set for `path`: each harness's case labels from the adapter's case-3 columns, and the
+    end-to-end steps the session script runs."""
+    from probes import e2e_session, paths, refusal
+
+    adapter = paths.load(path)
+    labels = {}
+    for harness in HARNESSES:
+        columns = tuple(adapter.columns(harness))
+        labels[harness] = refusal.case_labels(refusal.default_rows(columns), columns)
+    return expected_records(prefix, reps=reps, refusal_labels=labels, path=path, e2e_steps=e2e_session.STEPS,
+                            real_step=e2e_session.REAL_STEP, bytecode_probe=e2e_session.BYTECODE_PROBE)
+
+
+def judge_main(argv: list[str] | None = None) -> int:
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser(prog='python -m probes.record judge',
+                                     description="Judge a whole records folder of the typed bridge's acceptance.")
+    parser.add_argument('folder', type=Path)
+    parser.add_argument('--candidate', help='the candidate toolframe commit the records must have measured')
+    parser.add_argument('--reps', type=int, default=3, help='the refusal reps of every case (default 3)')
+    parser.add_argument('--path', default='typed', help='the refusal path (default typed)')
+    parser.add_argument('--pinned-head', help='the craft-collection commit every record names (default: not checked)')
+    args = parser.parse_args(argv)
+    from probes import homes
+
+    folder = args.folder
+    env = os.environ.get('TOOLFRAME_RECORDS')
+    root = Path(env) if env else folder.resolve().parent
+    prefix = homes.probe_prefix(folder.name)
+    repo = Path(__file__).resolve().parents[1]
+    out = judge_folder(folder, records_root=root, wanted=default_expected(prefix, reps=args.reps, path=args.path),
+                       prefix=prefix, candidate=args.candidate, differs=git_differs(repo),
+                       pinned_head=args.pinned_head)
+    for key in ('missing', 'extra', 'problems'):
+        for line in out[key]:
+            print(f'{key}: {line}')
+    for name in out['not_judged']:
+        print(f'not judged: {name}')
+    bad = sum(len(out[key]) for key in ('missing', 'extra', 'problems'))
+    print(f'{len(out["missing"])} missing, {len(out["extra"])} extra, {len(out["problems"])} problem(s); '
+          f'toolframe commits: {", ".join(out["shas"]) or "none"}')
+    return 1 if bad else 0
+
+
+if __name__ == '__main__':
+    import sys
+
+    if sys.argv[1:2] != ['judge']:
+        print('usage: python -m probes.record judge <folder> [--candidate SHA] [--reps N] [--path NAME]',
+              file=sys.stderr)
+        sys.exit(2)
+    sys.exit(judge_main(sys.argv[2:]))
