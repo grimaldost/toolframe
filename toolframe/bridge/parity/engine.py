@@ -461,7 +461,19 @@ class Run:
         if entry not in self.targets:
             problems.append(f'a {event_name} call of the core tests reaches no listed entry ({entry})')
             return
+        tool = payload.get('tool_name')
+        if tool in convert.FILE_TOOLS and not convert.matcher_covers(self.entry_matcher(entry), tool):
+            skips['skip_foreign_tool'] += 1  # a unit test's direct call that Claude Code would never send
+            return
         self.replay_payload(corpus, key, payload, env, {entry: (code, stdout, stderr)})
+
+    def entry_matcher(self, entry_id: str) -> str | None:
+        """The matcher of the plugin entry `entry_id`, or None when no plugin root holds it."""
+        for plugin in self.plugins.values():
+            for entry in plugin.entries:
+                if entry.id == entry_id:
+                    return entry.matcher
+        return None
 
     def replay_payload(self, corpus: drivers.Corpus, key: tuple, payload: dict, env: dict, directs: dict) -> None:
         event_name = payload['hook_event_name']

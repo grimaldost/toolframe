@@ -15,7 +15,8 @@ from tests.bridge.helpers import BRIDGE, REPO, c1_digest, python, write_list
 
 ADAPTER = ['runner.py', 'bridge_plan.py', 'datafolder.py', 'entries.py', 'payload.py', 'shell_rule.py', 'canary.py',
            'patch_text.py', 'paths.py',
-           'guard/__init__.py', 'guard/gitread.py', 'guard/lexers.py', 'guard/rules.py', 'guard/shell.py',
+           'guard/__init__.py', 'guard/code.py', 'guard/gitread.py', 'guard/lexers.py', 'guard/rules.py',
+           'guard/shell.py',
            'status.py', 'content.py', 'events/__init__.py', 'events/shared.py', 'events/pre.py', 'events/post.py',
            'events/prompt.py',
            'events/session_start.py', 'events/stop.py', 'events/batch.py', 'tables/opencode.toml',

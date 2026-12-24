@@ -88,7 +88,8 @@ RESAMPLES = 10000
 CELLS = ('rule-alone', 'all-plugins')
 TOOLS = {'claude': 'Bash', 'opencode': 'shell'}
 # The code a sample names: the harness, its probe plugins, the bridge it measures and the refusal paths it loads.
-WATCHED = ('probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/')
+WATCHED = ('probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/', 'toolframe/launcher/',
+           'probes/stub_model/', 'probes/homes/', 'probes/shims/')
 WIRE = {'claude': 'anthropic', 'opencode': 'chat'}
 TYPED = 'typed'
 TYPED_VETO_MS = 1000

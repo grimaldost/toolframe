@@ -4,11 +4,13 @@ the void it makes in the schedule mode, and the veto the typed cell's pooled rec
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from probes import latency, noise, record
+from probes.paths import typed_setup
 from tests.test_schedule import Folder, env_for, schedule_text
 
 REPO = Path(__file__).resolve().parents[1]
@@ -16,7 +18,16 @@ UV = 'engineering-discipline/uv_enforce-pre'
 SERIES_PRE = 'session-workflow/series_guard-pre'
 OWNER_PRE = 'session-workflow/owner_acts_gate-pre'
 SERIES_POST = 'session-workflow/series_guard-post'
-LISTED = [('engineering-discipline', '0.6.3'), ('session-workflow', '0.32.0')]
+
+
+def _listed_plugins() -> list[tuple[str, str]]:
+    # The plugins and versions the committed list holds, in its order: a parity write moves the versions, and these
+    # tests follow the list rather than pin a version it no longer holds.
+    rows = tomllib.loads(typed_setup.LIST.read_text(encoding='utf-8')).get('row', [])
+    return list(dict.fromkeys((row['plugin'], row['plugin_version']) for row in rows))
+
+
+LISTED = _listed_plugins()
 ALL = {'pre': [UV, SERIES_PRE, OWNER_PRE], 'post': [SERIES_POST]}
 RULE_ALONE = {'pre': [UV], 'post': []}
 
@@ -347,3 +358,48 @@ def test_a_pooled_record_of_another_arm_keeps_its_budget(tmp_path, monkeypatch):
     folder.defender([(-60, t + 10, 'on')])
     pooled = schedule.records(schedule.state())['p7-latency-opencode-rule-alone-bridge-pooled--1.json']
     assert pooled.expected['budget_ms'] == 250 and 'veto_ms' not in pooled.expected
+
+
+def test_the_check_finds_the_runner_log_in_the_layout_the_typed_adapter_makes(tmp_path, monkeypatch):
+    # The session's runner log lies in the launcher's home beside the test home, not in the test home: the check
+    # reads the log the launch facts name, with the folders the typed adapter itself lays out.
+    from types import SimpleNamespace
+
+    from probes import homes
+    from probes.paths import Session, typed
+
+    folder, evidence = tmp_path / 'session', tmp_path / 'evidence'
+    (folder / 'work').mkdir(parents=True)
+    evidence.mkdir()
+    test_home = homes.TestHome(folder / 'home').create()
+
+    def roots(self, where, names):
+        made = []
+        for name, version in LISTED:
+            root = where / 'plugins' / name
+            (root / '.claude-plugin').mkdir(parents=True)
+            (root / '.claude-plugin' / 'plugin.json').write_text(json.dumps({'name': name, 'version': version}),
+                                                                  encoding='utf-8')
+            made.append(root)
+        return made
+
+    monkeypatch.setattr(typed.Typed, '_roots', roots)
+    monkeypatch.setattr(typed_setup, 'test_policy', lambda path, **kwargs: path)
+    adapter = typed.Typed()
+    adapter.settings = SimpleNamespace(python=Path('C:/Users/me/python.exe'), craft_collection=tmp_path)
+    session = Session(harness='opencode', cell='shell-main', folder=folder, test_home=test_home.dir,
+                      workdir=folder / 'work', shim=tmp_path / 'shim', stub_url='http://127.0.0.1:1',
+                      binary=tmp_path / 'opencode.exe', env={}, argv_tail=['run', 'x'], evidence=evidence)
+    home = adapter.all_plugins_home(session)
+    spec = typed.read_spec(home)
+
+    def session_ran(child, **kwargs):
+        write_log(Path(spec['data_folder']) / typed_setup.LOG, full_call('c0'))
+        return 0, 1.0
+
+    monkeypatch.setattr(homes, 'run_process', session_ran)
+    launch = adapter.launch(session, home)
+    assert Path(launch.facts['bridge_log']).is_absolute()
+    out = latency.typed_marks(samples(['c0']), launch.facts, session.test_home, harness='opencode', arm='typed',
+                              side='arm', kept=None)
+    assert out[0]['bridge_log_ok'] is True and out[0]['excluded'] is False, out[0]

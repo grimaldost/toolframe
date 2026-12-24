@@ -46,8 +46,18 @@ def test_a_call_to_a_file_tool_the_type_table_does_not_type_is_skipped_as_a_file
 
 @pytest.mark.parametrize(('tool', 'typed'), [('Write', 'write'), ('Edit', 'edit'), ('MultiEdit', 'patch')])
 def test_a_call_to_a_file_tool_the_type_table_types_is_replayed(tool, typed):
-    assert parity.classify(raw(pre(tool)), typed={typed}) == 'replay'
-    assert parity.classify(raw(pre(tool)), typed={'shell'}) == 'skip_file_tool'
+    data = dict(pre(tool), tool_input={'file_path': 'C:/w/repo/a.txt', 'content': 'x'})
+    assert parity.classify(raw(data), typed={typed}) == 'replay'
+    assert parity.classify(raw(data), typed={'shell'}) == 'skip_file_tool'
+
+
+@pytest.mark.parametrize('path', [42, None, ['a.txt'], {'p': 'a.txt'}, 'missing'])
+@pytest.mark.parametrize(('tool', 'typed'), [('Write', 'write'), ('Edit', 'edit'), ('MultiEdit', 'patch')])
+def test_a_typed_file_call_whose_path_is_not_a_string_is_skipped_as_an_unreadable_path(tool, typed, path):
+    given = {'content': 'x'} if path == 'missing' else {'file_path': path, 'content': 'x'}
+    data = dict(pre(tool), tool_input=given)
+    assert parity.classify(raw(data), typed={typed}) == 'skip_unreadable_path'
+    assert parity.classify(raw(data), typed={'shell'}) == 'skip_file_tool'
 
 
 @pytest.mark.parametrize('typed', [set(), {'write', 'edit', 'patch'}])
@@ -239,7 +249,7 @@ def test_equal_decisions_pass_and_are_counted():
     assert result['verdict'] == 'pass', result['problems']
     assert result['counts'] == {'calls': 3, 'equal': 2, 'listed': 1, 'skip_file_tool': 0, 'skip_unreadable': 3,
                                 'skip_no_session': 0, 'skip_background': 0, 'skip_foreign_tool': 0,
-                                'skip_notebook': 0, 'skip_clear': 0}
+                                'skip_notebook': 0, 'skip_clear': 0, 'skip_unreadable_path': 0}
     assert result['listed_rows'] == [{k: ROW[k] for k in ('command', 'direction', 'reason')}]
 
 
@@ -483,3 +493,67 @@ def test_a_state_entry_s_peers_are_the_deciding_and_output_entries_of_its_own_co
                               parity.ENTRIES) == []
     assert engine.state_peers('engineering-discipline/ruff_format-post-tool-batch', drivers.CORPORA, {'ruff', 'uv'},
                               {'engineering-discipline/uv_enforce-pre': 'pass'}, parity.ENTRIES) == []
+
+
+# ---- a typed file call sent to an entry whose matcher does not cover its tool
+
+
+@pytest.mark.parametrize(('matcher', 'tool', 'covered'), [
+    ('Bash|PowerShell', 'Write', False), ('Bash|PowerShell', 'Bash', True), ('Write|Edit|MultiEdit', 'Write', True),
+    ('Write|Edit', 'MultiEdit', False), ('', 'Write', True), (None, 'Edit', True), ('Bash', 'BashOutput', False),
+])
+def test_an_entry_s_matcher_covers_a_tool_as_claude_code_matches_it(matcher, tool, covered):
+    from toolframe.bridge.parity import convert
+
+    assert convert.matcher_covers(matcher, tool) is covered
+
+
+class _Entry:
+    def __init__(self, entry_id: str, matcher: str) -> None:
+        self.id, self.matcher, self.event = entry_id, matcher, 'PreToolUse'
+
+
+class _Plugin:
+    def __init__(self, name: str, entries) -> None:
+        self.name, self.entries = name, list(entries)
+
+
+def _run_with(entry_id: str, matcher: str):
+    from toolframe.bridge.parity import engine
+
+    run = engine.Run.__new__(engine.Run)
+    plugin = entry_id.split('/')[0]
+    run.plugins = {plugin: _Plugin(plugin, [_Entry(entry_id, matcher)])}
+    run.typed = {'write': 'file', 'edit': 'file', 'patch': 'file'}
+    run.targets = {entry_id: object()}
+    run.recorded, run.skips, run.problems = {}, {}, {}
+    run.replayed = []
+    run.replay_payload = lambda corpus, key, payload, env, directs: run.replayed.append(payload)
+    return run
+
+
+# The call of craft-collection's test_series_guard.py::test_a_non_shell_tool_is_ignored.
+NON_SHELL_WRITE = {'session_id': 'series-guard-test-0001', 'hook_event_name': 'PreToolUse', 'cwd': 'C:/w',
+                   'tool_name': 'Write', 'tool_input': {'file_path': 'x.md', 'content': 'gh pr create -R o/r'}}
+
+
+def _corpus(script: str):
+    from toolframe.bridge.parity import drivers
+
+    return drivers.Corpus(script, 'session-workflow', f'hooks/test_{script}.py', (f'session-workflow/{script}-pre',),
+                          'main', script=script)
+
+
+def test_a_typed_write_sent_to_an_entry_matching_only_shell_tools_is_skipped_as_foreign_and_not_judged():
+    run = _run_with('session-workflow/series_guard-pre', 'Bash|PowerShell')
+    run.replay_call(_corpus('series_guard'), ('t',), raw(NON_SHELL_WRITE), {}, 0, b'', b'')
+    assert run.skips['series_guard']['skip_foreign_tool'] == 1
+    assert run.replayed == []
+    assert run.problems.get('series_guard', []) == []
+
+
+def test_a_typed_write_sent_to_an_entry_whose_matcher_covers_it_is_replayed():
+    run = _run_with('session-workflow/owner_acts_gate-pre', 'Bash|PowerShell|Write|Edit|MultiEdit')
+    run.replay_call(_corpus('owner_acts_gate'), ('t',), raw(NON_SHELL_WRITE), {}, 0, b'', b'')
+    assert run.skips['owner_acts_gate']['skip_foreign_tool'] == 0
+    assert run.replayed == [NON_SHELL_WRITE]

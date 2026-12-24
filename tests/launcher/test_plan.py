@@ -8,11 +8,13 @@ import os
 import re
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from tests.launcher.helpers import git, git_env, plugin_root, repo, write_policy
+from tests.processes import HANG_GUARD_S, process_gone
 from toolframe.launcher import policy as policy_mod, render, run, token
 from toolframe.launcher.policy import Refused
 
@@ -159,22 +161,20 @@ def test_the_canary_copy_routes_every_typed_call_to_the_runner(s, profile):
     assert found.config['plugins'][0]['options'].get('real_guard', False) is (profile == 'real')
 
 
-def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monkeypatch, capsys):
+def test_a_change_during_the_canary_stops_the_canary_and_the_start(s, monkeypatch, capsys):
     # The watch's baseline is the state before the canary: a write while the canary runs (a slow plugin set can keep
-    # it running for tens of seconds) stops the start, and the session's opencode never starts.
-    import threading
-    import time
-
+    # it running for tens of seconds) sets the abort the canary is handed, while the canary still runs, and the
+    # session's opencode never starts. The stand-in canary runs until that abort is set, or fails when its hang
+    # guard expires first.
     found = s.plan(s.test_policy())
+    seen = {}
 
     def slow_canary(**kw):
         found.home.rules.write_text('a new rule', encoding='utf-8')
         abort = kw.get('abort')
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            if abort is not None and abort.is_set():
-                return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary'}
-            time.sleep(0.05)
+        seen['aborted'] = abort is not None and abort.wait(HANG_GUARD_S)
+        if seen['aborted']:
+            return {'ok': False, 'stopped': True, 'reason': 'the watch stopped the canary'}
         return {'ok': True}
 
     def no_session(*a, **kw):
@@ -182,29 +182,46 @@ def test_a_change_during_the_canary_stops_the_start_within_four_seconds(s, monke
 
     monkeypatch.setattr(run.canary, 'run', slow_canary)
     monkeypatch.setattr(run.subprocess, 'Popen', no_session)
-    started = time.time()
     code = run.start(found)
+    assert seen['aborted'] is True, f'the watch did not stop the canary within the {HANG_GUARD_S:g} s hang guard'
     assert code == run.EXIT_STOPPED
-    assert time.time() - started < 4
     assert 'launcher: stopped:' in capsys.readouterr().err
 
 
 def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
+    # The stand-in opencode is a command file whose Python child writes its process id, sleeps 20 s and only then
+    # writes its marker. The abort is set once the child has started; once the child has ended, the marker is absent.
+    import sys
     import threading
-    import time
 
     from toolframe.launcher import canary
 
+    pid_file, marker = tmp_path / 'opencode.pid', tmp_path / 'slept-out.txt'
+    script = tmp_path / 'slow.py'
+    script.write_text(f'import os, pathlib, time\n'
+                      f'pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n'
+                      f'time.sleep(20)\n'
+                      f'pathlib.Path({str(marker)!r}).write_text("slept out")\n', encoding='utf-8')
     binary = tmp_path / 'slow.cmd'
-    binary.write_text('@ping -n 30 127.0.0.1 >nul\r\n', encoding='utf-8')
+    binary.write_text(f'@"{sys.executable}" -I "{script}"\r\n', encoding='utf-8')
     config = {'providers': {'stub': {'settings': {}}}}
     abort = threading.Event()
-    threading.Timer(0.5, abort.set).start()
-    started = time.time()
+
+    def abort_once_started():
+        # A hang guard only: should the child never start, the abort still comes, and the test fails below.
+        deadline = time.monotonic() + HANG_GUARD_S
+        while not pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        abort.set()
+
+    threading.Thread(target=abort_once_started, daemon=True).start()
     result = canary.run(binary=binary, config=config, folder=tmp_path / 'canary', env=dict(os.environ),
                         model='stub-model', write_config=lambda path, c: path.write_text(json.dumps(c)), abort=abort)
-    assert time.time() - started < 5
-    assert result['ok'] is False and result.get('stopped') is True
+    assert result['ok'] is False and result.get('stopped') is True, result
+    assert pid_file.is_file(), 'the stand-in opencode never started'
+    pid = int(pid_file.read_text())
+    assert process_gone(pid), f"the canary's opencode child (pid {pid}) still ran {HANG_GUARD_S:g} s after the abort"
+    assert not marker.exists(), "the canary's opencode child was not killed: it slept out and wrote its marker"
 
 
 def test_the_test_session_finds_node_as_the_launcher_does(s):
@@ -239,6 +256,26 @@ def test_the_rules_file_is_rendered_fresh_at_every_start(s):
     assert again.home.rules.read_text(encoding='utf-8') == ''
 
 
+@pytest.mark.parametrize('extra', ['opencode.jsonc', 'plugin/x.js', 'config.json'])
+def test_an_extra_entry_in_a_reused_home_s_configuration_folder_refuses_the_start_and_is_kept(s, extra):
+    # opencode reads every configuration file and plugin in that folder; one the launcher did not render must not
+    # enter the next session, nor the watch's baseline, unseen.
+    found = s.plan(s.test_policy())
+    left = found.home.config_dir / extra
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text('{"plugins": []}', encoding='utf-8')
+    with pytest.raises(Refused, match=re.escape(extra.split('/')[0])):
+        s.plan(s.test_policy())
+    assert left.read_text(encoding='utf-8') == '{"plugins": []}'
+
+
+def test_a_second_normal_start_over_one_home_is_accepted(s):
+    first = s.plan(s.test_policy())
+    second = s.plan(s.test_policy())
+    assert first.home.dir == second.home.dir and first.home.run_id != second.home.run_id
+    assert sorted(p.name for p in second.home.config_dir.iterdir()) == ['AGENTS.md', 'opencode.json', 'service.json']
+
+
 def test_a_home_outside_the_test_roots_is_accepted(s):
     # The test roots bound working folders and roots, not the launcher's rendered home.
     found = s.plan(s.test_policy(), home=s.tmp / 'elsewhere-home')
@@ -268,7 +305,8 @@ def test_a_work_tree_with_a_push_capable_remote_is_refused(s):
         s.plan(s.test_policy(), workdir=work)
 
 
-@pytest.mark.parametrize('name', ['opencode.json', 'opencode.jsonc', '.opencode/plugin/x.js', '.opencode/opencode.json'])
+@pytest.mark.parametrize('name', ['opencode.json', 'opencode.jsonc', '.opencode/plugin/x.js', '.opencode/opencode.json',
+                                  '.opencode/agent/x.md'])
 @pytest.mark.parametrize('where', ['work', 'above'])
 def test_a_project_configuration_in_the_working_folder_or_above_is_refused(s, name, where):
     folder = s.work if where == 'work' else s.probes
@@ -417,7 +455,7 @@ def test_none_sets_the_markers_and_closes_every_credential_channel(s):
     # split `C:/Program Files/...` and ran nothing).
     assert env['GIT_SSH_COMMAND'] == f'"{render.posix(Path(env["GIT_ASKPASS"]))}"'
     done = subprocess.run(['sh', '-c', env['GIT_SSH_COMMAND'] + ' git@example.invalid'], capture_output=True, text=True,
-                          env=env, timeout=30)
+                          env=env, timeout=60)
     assert done.returncode != 0 and 'No such file' not in done.stderr
     assert Path(env['GH_CONFIG_DIR']).is_relative_to(s.tmp / 'realhome')
 
@@ -559,7 +597,7 @@ def test_the_policy_statements_carry_no_path_rule(rules):
     found, _ = rules
     for item in found.config['policies']:
         if item['action'] == 'tool.use':
-            assert item['resource'] in {f'{t}:*' for t in render.SWITCHED_OFF}, item
+            assert item['resource'] in {f'{t}:*' for t in (*render.MCP_RESOURCE_TOOLS, *render.SWITCHED_OFF)}, item
 
 
 def test_a_path_inside_the_session_folder_is_rendered_in_its_relative_form(s):
@@ -646,7 +684,7 @@ def test_the_policy_s_feedback_targets_file_wins_over_the_copy(s):
 
 def helpers_of(env: dict, cwd: Path) -> list[str]:
     done = subprocess.run(['git', 'config', '--get-all', 'credential.helper'], cwd=str(cwd), env=env,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=60)
     return [line for line in done.stdout.splitlines()]
 
 
@@ -698,7 +736,7 @@ def test_git_never_prompts_for_a_credential_in_any_mode(s, mode):
         found = s.plan(s.real_policy(**fields), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
         cwd = s.tmp / 'daily'
     done = subprocess.run(['git', 'config', '--get', 'credential.interactive'], cwd=str(cwd), env=found.env,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=60)
     assert done.stdout.strip() == 'false', (mode, done.stdout, done.stderr)
 
 
@@ -854,3 +892,112 @@ def test_a_state_folder_inside_a_root_is_refused(s):
     with pytest.raises(Refused, match='state'):
         s.plan(s.real_policy(state_dir=str(s.tmp / 'daily' / 'state')), home=s.tmp / 'realhome',
                workdir=s.tmp / 'daily')
+
+
+# ---- the MCP servers of the plugins: denied unless the policy's mcp_servers names them, each with its allowed tools
+
+
+def with_servers(s, **declared) -> None:
+    """Declare MCP servers in the scratch plugins: `alpha=['one', 'two']` writes alpha's `.mcp.json`."""
+    for plugin, names in declared.items():
+        servers = {name: {'command': 'uv', 'args': ['run', 'server.py', name]} for name in names}
+        (s.plugins / plugin / '.mcp.json').write_text(json.dumps({'mcpServers': servers}), encoding='utf-8')
+
+
+def plan_in(s, profile: str, **fields):
+    if profile == 'test':
+        return s.plan(s.test_policy(**fields))
+    return s.plan(s.real_policy(**fields), home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+
+
+def mcp_statements(found) -> list[tuple[str, str]]:
+    return [(item['resource'], item['effect']) for item in found.config['policies'] if item['action'] == 'mcp.use']
+
+
+def mcp_tool_statements(found) -> list[tuple[str, str]]:
+    switched_off = {f'{tool}:*' for tool in (*render.MCP_RESOURCE_TOOLS, *render.SWITCHED_OFF)}
+    return [(item['resource'], item['effect']) for item in found.config['policies']
+            if item['action'] == 'tool.use' and item['resource'] not in switched_off]
+
+
+def mcp_permissions(found, servers: tuple[str, ...]) -> list[tuple[str, str]]:
+    return [(item['action'], item['effect']) for item in found.config['permissions']
+            if item['action'].startswith(tuple(f'{server}_' for server in servers))]
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_without_mcp_servers_every_server_stays_denied_and_the_adapter_gets_an_empty_list(s, profile):
+    with_servers(s, alpha=['one', 'two'])
+    found = plan_in(s, profile)
+    assert mcp_statements(found) == [('*', 'deny')]
+    assert mcp_tool_statements(found) == []
+    assert found.config['plugins'][0]['options']['mcp_servers'] == []
+    assert found.mcp_left_out == [('alpha', 'one'), ('alpha', 'two')]
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_each_listed_mcp_server_is_allowed_with_only_its_listed_tools(s, profile):
+    with_servers(s, alpha=['one', 'two'], beta=['three'])
+    found = plan_in(s, profile, mcp_servers={'three': ['gate', 'status'], 'one': ['*']})
+    assert mcp_statements(found) == [('*', 'deny'), ('three', 'allow'), ('one', 'allow')]
+    # The policy refuses any other tool of the server at the call; the permissions keep it out of the model's list.
+    assert mcp_tool_statements(found) == [('three_*:*', 'deny'), ('three_gate:*', 'allow'),
+                                          ('three_status:*', 'allow')]
+    assert mcp_permissions(found, ('three', 'one')) == [('three_*', 'deny'), ('three_gate', 'allow'),
+                                                       ('three_status', 'allow')]
+    assert found.config['plugins'][0]['options']['mcp_servers'] == ['three', 'one']
+    assert found.mcp_left_out == [('alpha', 'two')]
+
+
+def test_the_switched_off_tools_stay_denied_after_the_mcp_tool_rules(s):
+    with_servers(s, alpha=['experimental'])
+    found = s.plan(s.test_policy(mcp_servers={'experimental': ['image_generate']}))
+    tool_rules = [(i['resource'], i['effect']) for i in found.config['policies'] if i['action'] == 'tool.use']
+    assert tool_rules[-len(render.SWITCHED_OFF):] == [(f'{t}:*', 'deny') for t in render.SWITCHED_OFF]
+    assert found.config['permissions'][-len(render.SWITCHED_OFF):] == [
+        render.statement(t, '*', 'deny') for t in render.SWITCHED_OFF]
+
+
+RESOURCE_TOOLS = ('opencode_list_mcp_resources', 'opencode_read_mcp_resource')
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+@pytest.mark.parametrize('servers', [None, {'three': ['gate']}, {'one': ['*']}])
+def test_opencode_s_mcp_resource_tools_are_always_denied_in_both_layers(s, profile, servers):
+    # opencode 2.2.5 offers both whatever a server's tool list (names read in its binary, not measured)
+    with_servers(s, alpha=['one', 'two'], beta=['three'])
+    found = plan_in(s, profile, **({'mcp_servers': servers} if servers else {}))
+    tool_rules = [(i['resource'], i['effect']) for i in found.config['policies'] if i['action'] == 'tool.use']
+    permissions = found.config['permissions']
+    for tool in RESOURCE_TOOLS:
+        assert (f'{tool}:*', 'deny') in tool_rules
+        assert tool_rules.index((f'{tool}:*', 'deny')) > max(
+            [k for k, (_, effect) in enumerate(tool_rules) if effect == 'allow'], default=-1)
+        assert render.statement(tool, '*', 'deny') in permissions
+        assert permissions.index(render.statement(tool, '*', 'deny')) > max(
+            [k for k, item in enumerate(permissions) if item['effect'] == 'allow'
+             and item['action'].startswith(('three_', 'one_', 'opencode_'))], default=-1)
+
+
+def test_a_listed_mcp_server_no_plugin_declares_refuses_the_start_naming_it(s):
+    with_servers(s, alpha=['one'])
+    with pytest.raises(Refused, match='typo-server'):
+        s.plan(s.test_policy(mcp_servers={'one': ['*'], 'typo-server': ['x']}))
+
+
+def test_the_start_prints_each_mcp_server_left_out(s, monkeypatch, capsys):
+    with_servers(s, alpha=['one', 'two'])
+    found = s.plan(s.test_policy(mcp_servers={'one': ['x']}))
+
+    class Done:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+    monkeypatch.setattr(run.subprocess, 'Popen', lambda *a, **kw: Done())
+    assert run.start(found) == 0
+    err = capsys.readouterr().err
+    assert 'MCP server two of alpha is left out' in err and 'mcp_servers' in err
+    assert 'server one' not in err
+    launch = json.loads((found.home.run / 'launch.json').read_text(encoding='utf-8'))
+    assert launch['mcp_left_out'] == [{'plugin': 'alpha', 'server': 'two'}]

@@ -174,15 +174,16 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
 
 ## The guard rules
 
+The guard catches mistakes, not intent. The barrier against a model that sets out to get round it is the separate
+Windows user the session runs as in the separate-user wave, a boundary the operating system keeps; until then a
+program the model writes and runs, an obfuscated command, or a command the rules do not read still reaches whatever
+the session's Windows user can reach. Read the rules below as a net for mistakes, not
+as a promise.
+
 The launcher's `real` profile turns on the built-in guard rules with the option `real_guard` (`../guard/`); without
 it they are inert. They catch a model's mistakes in the owner's tool repositories: a push to the default branch, a
 force push, a credential or configuration reset, another model client started, a write into a folder the session
-may not use. They do not stop a model that sets out to get round them: a program the model writes and runs, or a
-command the rules do not read, still reaches whatever the session's Windows user can reach. Only a boundary kept by
-the operating system, such as running the session as another user, does that. Read them as a net for mistakes, not
-as a promise.
-
-An obfuscated command may get past the reader; the separate-user wave closes that.
+may not use.
 
 With `real_guard` true, every call of a typed tool reaches the runner whatever the list watches, and the rules run
 before any listed entry. A refusal names its rule in the answer's `refusals` and in the log line, with the rule's
@@ -199,7 +200,22 @@ own text:
   force push, deleting or moving a ref or a tag, `--no-verify` and `--no-gpg-sign`, `-n` on `git commit`, skipping
   the hooks by `SKIP`, `HUSKY`, `PRE_COMMIT_*` and the like, a bot merge command in a comment, and a
   write under `.github/workflows/`, `.git/hooks/` or the folder `core.hooksPath` names, or a push or commit that
-  changes a file there.
+  changes a file there. When a call adds or commits before it commits or pushes (`git add -A && git commit -m x &&
+  git push origin feature`), the working tree's changes count too (staged, unstaged, and untracked files that are
+  not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
+  Under `.github/workflows/` and the hooks folder, ignored untracked files count as well, since a forced add or a
+  `.gitignore` the call changes takes them. In a call of more than one part, a push (or a commit while a hooks folder
+  is set) is judged only when every invocation before it is a git read (`status`, `log`, `diff`, `show`,
+  `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
+  `add`, `commit`, a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
+  start point), or a program that writes nothing (`cd`, `echo`, `ls`, `cat` and the like); anything else before it,
+  a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
+  the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
+  working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
+  same two in two calls pass.
+  git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
+  (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
+  name in a patch header is read back, and one that cannot be read refuses the patch.
 - `owner-credential`, `[toolframe bridge] the session's credential and configuration are the owner's`: credential
   reads and writes (`git credential`, a credential helper, `gh auth` but `gh auth status`, `cmdkey /list`, the
   PowerShell credential store), the remote's URL and `HEAD`, `gh alias`, the launcher itself, a `git config` write
@@ -223,9 +239,63 @@ own text:
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
   source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
   outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
-  provider).
-- `shell-reader`: a command the reader cannot read, so no rule can judge it: a script fed to a shell from a file
-  or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
+  provider). curl's file forms are path arguments too, under any spelling of the option (bundled short letters
+  such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
+  `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
+  `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
+  (`-sK<file>`, `-so<file>`).
+
+  The shell arm also reads the text an interpreter runs as code. Interpreters are known by family, by a name
+  pattern at any path: python (`python3.14t`, `pythonw`, `pypy3.10`, `py`), `ipython`, node with `tsx` and
+  `ts-node`, bun, deno's `eval`, perl, ruby, php, awk and sed. Each family's option table finds the code argument
+  (`python -c`, `node -e` and `-p`, `perl -e`, `ruby -e`, `php -r`, the program of `deno eval` and awk, a sed
+  script, `python -m timeit` and `-m pdb`), so a value such as `perl -I lib` or `python --check-hash-based-pycs
+  default` is never taken for the script. The literal text that reaches an interpreter's stdin is read whatever its
+  arguments: a heredoc, a here-string, or the output of `echo`, `printf`, `cat` or `tee`, and of a group or subshell
+  made of them, piped in directly or through the wrappers and shells the reader opens (`uv run`, `env`, `timeout`,
+  `npx`, `winpty`, `watch`, `bash -c` with a heredoc, `cmd /c`). The text of the cmd command line an interpreter runs
+  in is read with it, and `uv run -` reads its stdin as a Python script. In that text the rule refuses the absolute
+  path of a protected place in any spelling (`/`, `\`, a code string's `\\`, the MSYS `/c/` and `/cygdrive/c/` forms
+  where that drive exists on the machine, any case). It refuses the name of an environment variable whose value lies
+  under a forbidden root or a protected path, as a word in any case (in the `real` profile `CLAUDE_CONFIG_DIR`, which
+  names the owner's Claude home, and `OPENCODE_DB`), and a variable whose value lies only outside the allowed roots
+  (`APPDATA`, `SHELL`) only in the language's own lookup syntax (`os.environ[...]`, `os.getenv(...)`,
+  `process.env.X`, `ENV[...]`, `$ENV{...}`, and `$X`, `${X}` or `%X%` handed to `os.path.expandvars`), so
+  `print('Home')`, `"$PUBLIC"` in Python or JavaScript text, or a path segment `AppData` inside a root passes. A
+  lookup of `HOME` or `USERPROFILE` passes unless its value lies under a forbidden root or a protected path, as
+  `expanduser('~')` does. The variables read are the session's, with what the command itself exported laid over
+  them: `export D=...`, `D=... python ...`, and a literal assignment the command exports later (`D=...; export D`,
+  `declare -x D`, `typeset -x D`) or makes while `set -a` (`set -o allexport`) is in effect, until `set +a`. A name
+  of one letter, such as `D`, counts only in lookup syntax. A relative path in a string literal of the code
+  (`open('../../.claude/settings.json')`, `'.claude/settings.json'` after `cd ~`) is resolved from the folder the
+  command runs in and refused when it lands in a protected place; from a folder the reader cannot tell, it is judged
+  as a relative operand of `cat` is. A part of the code the guard cannot read (a substitution, backticks, an unset variable, an
+  unquoted heredoc that expands one), or a word before the code that cannot be read or is an option the table does
+  not know, refuses the call: the refusal names the part and the forms that pass for that interpreter, a quoted
+  heredoc (`python - <<'EOF'`, `node -`, `perl -`, `ruby -`) or the value as an argument (`python -c '...'
+  "<value>"`, `node -e`, `perl -e`, `ruby -e`, `php -r`, `awk -v name="<value>"`). A variable the same command gives
+  a literal value is read, a `for` loop over literal words is read once per value of its variable, and a `$X` in
+  single quotes is text. The rule's refusal keeps the rule's text as its first line and adds, on a further line,
+  the path, the variable or the part it matched. Before any rule judges a command, an unquoted expansion whose value
+  the reader knows is split on blanks and dropped when empty, as bash does (`E=; python $E -c ...` is `python -c
+  ...`, and `PY="uv run python"; $PY -c ...` runs `uv run python -c ...`); a quoted one stays one word. One whose
+  value it does not know (an unset variable, `$1`, `$@`, a substitution) refuses the call where it can hide code: in
+  the program position or among a wrapper's words of a call that carries a code option or literal text on its stdin,
+  between an interpreter or a shell and its code option, and in the code itself; elsewhere the path rule judges it
+  as before. A skill script under a plugin root passes when the code runs or reads it (`runpy.run_path(...)`,
+  `open(...).read()`, `Path(...).read_text()`, `readFileSync(...)` with no `flag`), never when it writes, truncates
+  or removes it; the session's copies of `feedback-targets.toml` and
+  `model-mirrors.toml` (the values of `FEEDBACK_TARGETS_FILE` and `MODEL_MIRRORS_FILE`) pass when read, never when
+  written. Other programs' arguments keep their own rule, so a commit message, a pull request body, a search pattern
+  or an `echo` that only cites a protected path passes. Text assembled at run time, an obfuscated text, `~` in code (which names the rendered profile in the `real` profile), a rare spelling the tables do
+  not hold (another interpreter's name, another option), and a program written to a file and then run are not read:
+  a written loss. So are two stdin routes: a subshell on the consuming side of a pipe or a compound producer (`echo
+  '...' | (python)`, `if ...; then echo '...'; fi | python`, `for ...; do echo '...'; done | python`), which the
+  reader does not link to the stage it feeds; and code that reaches an interpreter through `xargs` (`echo '...' |
+  xargs -0 python -c`) or through cmd's own pipe inside `cmd /c "echo ... | python"`.
+- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash lexer cannot move past
+  (every pass of its loop must consume a character, so no input makes it loop without end), a script fed to a shell
+  from a file or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
   deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
   call whose shell dialect is still unknown.
 
@@ -233,7 +303,11 @@ The shell reader reads each command in the dialect the copied shell rule names: 
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
 PowerShell and as cmd, and a refusal in any reading refuses the call. It opens wrappers and prefixes (`bash -c`,
 `pwsh -Command`, `cmd /c`, `env`, `eval`, `sudo`, `xargs`, the package runners, `$( )`, script blocks, a heredoc
-fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; a script fed on stdin to
+fed to a shell, `trap`, and the like) and reads their bodies in their own dialect, nested; bash's process
+substitution `<( ... )` and `>( ... )` is read as `$( ... )` is, and the word takes the name of a pipe
+(`/dev/fd/63`), so `diff <(git show HEAD:a.py) a.py` or `done < <(git ls-files)` passes while a protected path
+inside the substitution is refused, and an interpreter reading its program from one (`python <(...)`) is refused as
+code the guard cannot read; a script fed on stdin to
 `pwsh` (`-Command -`, `-File -`, `-`) or to cmd is read whole, or, when the whole does not parse, line by line
 (a lone `\r` ends a line too), and only if no line holds a continuation, comment, quote or here-string character
 or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
@@ -245,7 +319,11 @@ bash or cmd pipe) changes neither the folder nor a variable for what follows (a 
 their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
 or relative while `CDPATH` or `BASHOPTS` is set (or unreadable) or `cdable_vars` is on, every
 later command but a plain `echo` is refused; after a `cd` into a folder that is not there, what follows `&&` is
-judged in that folder (it never runs) and what follows the chain is refused the same way. A git fact a rule needs
+judged in that folder (it never runs) and what follows the chain is refused the same way. A `cd` to a variable
+known to be unset (`cd "$X"`) stays where it is, as bash's `cd ""` does, and later paths, in operands and in code,
+are judged from there; a variable whose value cannot be known (set by `$( )`, `read` or a loop over a substitution)
+leaves the `cd` unreadable. Written loss: bash's unquoted `cd $X` and PowerShell 7's `cd "$X"` go to the home, which
+the guard does not judge yet. A git fact a rule needs
 (the remotes, the remote's default branch, the branch, the push configuration, what a push changes, the hooks
 folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
 `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
@@ -339,8 +417,12 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
 - commands, each as `<plugin>:<command>`, and under its bare name when no other loaded plugin has a command of that
   name, its `argument-hint` folded into the description. Running one expands its arguments by Claude Code's rules
   (`$ARGUMENTS` as typed, quotes kept; `$0`, `$1` and `$ARGUMENTS[0]`, `$ARGUMENTS[1]` the words counted from 0,
-  double quotes grouping words; a placeholder with no word stays as written; a template with no placeholder gets a
-  final line `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
+  double quotes grouping words; a placeholder with no word stays as written; `$<name>` for a name the frontmatter's
+  `arguments` declares is the word at its position, or nothing (a name is letters, digits and `_`, not starting with a
+  digit, and ends where no such character follows); a single backslash before any of these placeholders keeps it as
+  text with a plain `$`, with or without arguments; a backslash before any other `$` stays, and two backslashes both
+  stay with the placeholder expanded; a template with no unescaped placeholder gets a final line
+  `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
   command line as the person wrote it. That is the only way content reaches a hook entry;
 - agents, each as a subagent named by its `name`, its body as the system prompt, and its tool list as permissions:
   everything denied, then each mapped tool allowed (Read `read`, Grep `grep`, Glob `glob`, Bash `shell`, Edit `edit`,
@@ -348,7 +430,11 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
   option `agent_models` (`{"<alias>": "<provider>/<model>"}`), and a `temperature` is set on the agent's own requests
   from the `context` hook. An agent name that two loaded plugins share fails setup, naming both;
 - MCP servers from `.mcp.json` and from the `mcpServers` field of `.claude-plugin/plugin.json`, with Code Mode off for
-  them, so each tool is offered to the model directly;
+  them, so each tool is offered to the model directly. With the launcher's option `mcp_servers` (the server names of
+  the policy's table of the same name), only the servers it names are registered, and each other server is a loss
+  written in the log and listed by `status` under "MCP servers left out"; without the option (a test session without
+  the launcher) every server is registered. Which tools of a registered server may run is the launcher's rendered
+  policy and permissions, not the adapter's;
 - each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
   agent and of subagents;
 - `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the
@@ -376,6 +462,12 @@ Losses of content delivery:
 - opencode names an MCP tool `<server>_<tool>`, not Claude Code's name for it, so a hook matcher that names an MCP
   tool by Claude Code's name does not match. A server that starts slowly misses the first model request. Variables in
   an MCP server's settings other than the two plugin variables are not expanded.
+- Calls to an MCP server are not judged by the guard: the type table types no MCP tool, so such a call passes as an
+  unknown tool and is only logged (`unknown-tool`). Under the launcher a server runs only when the owner's policy
+  names it in `mcp_servers`, and only the tools its list names can be called (opencode refuses any other and keeps
+  it out of the model's list); a server it leaves out is denied by opencode and written as a loss. The launcher also
+  denies opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource`, which would read an allowed
+  server's resources whatever its tool list; these names were read in opencode 2.2.5's binary, not measured.
 
 ## Session events
 
@@ -464,7 +556,7 @@ differently, as the line says.
 - plugin-load-failure-silent: not carried in this phase — a plugin that fails to load still leaves exit 0 and one warning line; the launch canary that catches it runs in the launcher, and this adapter carries only the canary's deny and allow rule.
 - config-write-drops-plugin-in-process: not carried in this phase — the protected config, the config check during the run and the file watcher switched off come with the launcher.
 - later-plugin-rewrites-input: not carried in this phase — the rendered statements that load only the bridge's plugin come with the launcher.
-- fetch-inside-execute: not carried in this phase — a request made inside a tool's execute step still goes past `execute.before`; the rendered permissions that narrow it come with the launcher, and the test homes switch Code Mode off.
+- fetch-inside-execute: changed under C — under the launcher, Code Mode's `execute` is switched off, every MCP server is denied unless the owner's policy names it in `mcp_servers`, and of a named server only the tools its list names run; calls to a listed tool are not judged by the guard: they pass as unknown tools and are only logged. Without the launcher a request made inside a tool's execute step still goes past `execute.before`, and the test homes switch Code Mode off.
 - no-origin-field: carried — the event still does not say who wrote a prompt; as in harness-kit, a child session is told apart only through its `parentID`, by the lookup.
 - bare-start-without-plugin: not carried in this phase — opencode started from a configuration that does not list the plugin reaches no check; the home wiring that denies such a start comes with the launcher.
 - prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; only the filter that judges a root session's prompt moved, to `owner_acts_gate`'s own `prompt_kind.is_owner_typed`, as in Claude Code, rather than a note of the shell.

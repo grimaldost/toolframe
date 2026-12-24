@@ -4,8 +4,9 @@ that runs the call as the module does and then sends it through the plugin.
 `SEAMS` is the one table of the seams the drivers patch or call, one row per seam: the test module's path from the
 craft-collection root, the seam's dotted name as the module's namespace resolves it, its signature (parameter names,
 `=default` for a constant default and `=...` for any other), and its kind (`call`, a function or method; `value`, an
-attribute read). craft-collection's `scripts/test_parity_seams.py` lists the same seams, so a seam renamed, removed or
-given another signature there fails a test before the replay would record nothing.
+attribute read). craft-collection's `scripts/test_parity_seams.py` lists these seams with the same signatures and
+kinds, and may list more (`seam_problems`), so a seam renamed, removed or given another signature there fails a test
+before the replay would record nothing.
 
 Kinds of driver:
 
@@ -58,6 +59,25 @@ SEAMS: tuple[tuple[str, str, str, str], ...] = (
     (f'{SW_ANCHOR}/test_anchor_ownership.py', '_run', '(args, stdin, script=...)', 'call'),
     (f'{HP_SCRIPTS}/test_inject_dispatch.py', 'inject_dispatch.main', '(argv=None)', 'call'),
 )
+
+
+
+def seam_problems(rows, craft_rows) -> list[str]:
+    """How `rows` (this table) fail to be a subset of craft-collection's table `craft_rows`: a row craft does not list,
+    or lists with another signature or kind. craft's table may hold more rows (seams its own tests pin that the
+    replay does not patch)."""
+    listed = {(module, seam): (signature, kind) for module, seam, signature, kind in craft_rows}
+    problems = []
+    for module, seam, signature, kind in rows:
+        found = listed.get((module, seam))
+        if found is None:
+            problems.append(f'{module} {seam}: absent from craft-collection\'s table')
+        elif found[0] != signature:
+            problems.append(f'{module} {seam}: signature {signature} here, {found[0]} in craft-collection\'s table')
+        elif found[1] != kind:
+            problems.append(f'{module} {seam}: kind {kind} here, {found[1]} in craft-collection\'s table')
+    return problems
+
 
 # The environment variables naming a hook script's state folder outside `CLAUDE_PLUGIN_DATA` (which the runner sets
 # for the opencode side itself): the opencode side gets a twin of each folder, copied when the folder is first seen,

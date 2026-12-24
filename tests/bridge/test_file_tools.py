@@ -15,6 +15,7 @@ from tests.bridge.helpers import (
     Bridge,
     envelope,
     make_plugin,
+    python,
     recording,
     rows_for,
     standin,
@@ -486,3 +487,31 @@ def test_the_shell_answers_are_unchanged_by_the_file_typing(tmp_path):
     [line] = [line for line in bridge.log() if line['command'] == 'pre']
     assert 'operations' not in line
     assert json.loads(json.dumps(answer)) == answer
+
+
+def plugin_argv(bridge: Bridge):
+    """The runner's command line as the plugin starts it (`runner_call.js`'s flags)."""
+    return lambda command: [python(), '-I', '-B', str(bridge.runner), command, '--options', str(bridge.options_file)]
+
+
+@pytest.mark.parametrize('tool', ['write', 'edit', 'patch'])
+def test_a_portuguese_negation_reaches_the_real_gate_as_written_and_denies(gate, tool):
+    bridge, home = gate
+    bridge.argv = plugin_argv(bridge)
+    env = gate_env(home)
+    prompt = bridge.run('prompt', env, envelope({'sessionID': 'ses_root', 'messageID': 'm1',
+                                                 'prompt': {'text': 'n\u00e3o edite o CLAUDE.md', 'files': []}},
+                                                bridge.work), as_plugin=True)[0]
+    assert prompt['clean'] is True, prompt
+    answer = bridge.run('pre', env, envelope(gate_calls(home)[tool], bridge.work), as_plugin=True)[0]
+    assert answer['decision'] == 'deny', answer
+
+
+def test_the_runner_s_status_reaches_the_plugin_as_utf_8(tmp_path):
+    folder = tmp_path / 'pasta-a\u00e7\u00e3o'
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [recording('pre_seen')]}]}
+    root = make_plugin(folder / 'roots', 'files', hooks)
+    bridge = Bridge(folder, [root], rows_for(root, {'PreToolUse': ['shell']}))
+    bridge.argv = plugin_argv(bridge)
+    text = bridge.run('status')[0]
+    assert f'options: {bridge.options_file}' in text, text

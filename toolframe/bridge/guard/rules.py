@@ -20,7 +20,7 @@ import re
 
 import paths
 
-from . import gitread
+from . import code, gitread
 from .gitread import unread
 from .shell import (
     CD_NAMES,
@@ -47,6 +47,22 @@ REASONS = {
 }
 TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
                'temporary folder, outside the roots: use $TMPDIR')
+WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's own runners
+# A publish, or a commit while a local hooks folder is set, is judged against the repository as it stands before the
+# call. So it is judged only when every invocation before it in the call is a git read, `add`, `commit`, or a branch
+# created at the current position, or a program that changes nothing in the repository; anything else refuses it.
+SEPARATE = f'{TAG} publish in a separate call, so the guard reads the repository as it ended up'
+GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
+BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
+                  '--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort',
+                  '--color', '--no-color', '--column', '--no-column', '--abbrev', '--no-abbrev', '-i',
+                  '--ignore-case', '-q', '--quiet'}
+TAG_LISTING = {'-l', '--list', '-n', '--sort', '--format', '--merged', '--no-merged', '--contains', '--no-contains',
+               '--points-at', '--column', '--no-column', '--color', '--no-color', '-i', '--ignore-case'}
+STILL = {None, 'cd', 'pushd', 'popd', 'chdir', 'set-location', 'sl', 'push-location', 'pop-location', 'echo', 'printf',
+         'pwd', 'get-location', 'gl', 'true', 'false', ':', 'test', '[', 'ls', 'dir', 'gci', 'get-childitem', 'cat',
+         'type', 'gc', 'get-content', 'head', 'tail', 'wc', 'grep', 'rg', 'which', 'where', 'write-output',
+         'write-host', 'sleep', 'start-sleep'}
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
 CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
@@ -112,9 +128,27 @@ class Judge:
         self.ctx = ctx
         self.found: dict[str, str] = {}
         self.cwd_cache: dict = {}
+        # whether an earlier invocation of the reading adds or commits: a later commit or push then takes what the
+        # working tree holds now, which a read of the repository before the call does not show
+        self.staging = False
+        # whether an earlier invocation of the reading may have changed the repository in a way the guard does not
+        # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
+        self.moved = False
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
+
+    def refuse_naming(self, rule: str, detail: str) -> None:
+        """A refusal whose reason keeps the rule's own text as its first line and adds what it matched (a path, a
+        variable, a part it could not read and the form that passes) as a further line; the first such line stays
+        when the rule refused already with its own text alone."""
+        if self.found.get(rule, REASONS[rule]) == REASONS[rule]:
+            self.found[rule] = REASONS[rule] + '\n' + detail
+
+    def separate(self) -> None:
+        """`owner-repo` for a publish or commit after another change in the call, telling the model to publish in a
+        separate call; a refusal the rule made already for another reason keeps its own text."""
+        self.found.setdefault('owner-repo', REASONS['owner-repo'] + '\n' + SEPARATE)
 
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
@@ -127,13 +161,29 @@ class Judge:
         for reader in readers:
             if reader.problems:
                 self.refuse('shell-reader')
+            self.staging = False
+            moved = False
+            # a loop's body is read once however often it runs: what any of its invocations does counts before each
+            loops: dict = {}
             for inv in reader.invs:
+                if inv.loop is not None:
+                    stages, moves = loops.get(inv.loop, (False, False))
+                    loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
+            for inv in reader.invs:
+                if inv.loop is not None and loops[inv.loop][0]:
+                    self.staging = True
+                self.moved = moved or (inv.loop is not None and loops[inv.loop][1])
                 self.invocation(inv, reader)
+                moved = moved or moves_repository(inv)
+            self.moved = False
 
     def invocation(self, inv: Inv, reader) -> None:
         self.wrapped_tokens(inv)
         self.environment(inv)
         self.working_folder(inv)
+        hidden = code.hidden_code(inv, reader)
+        if hidden is not None:
+            self.refuse_naming('protected-folders', code.hidden_reason(TAG, hidden))
         name = inv.name
         if name is None:
             self.redirections(inv)
@@ -159,6 +209,15 @@ class Judge:
         if name == 'vaultcmd' or CREDENTIAL_READS.search(inv.program.raw + ' ' + ' '.join(a.raw for a in args)):
             self.refuse('owner-credential')
         self.paths(inv, reader)
+        self.code(inv, reader)
+
+    def code(self, inv: Inv, reader) -> None:
+        """`protected-folders` over the text an interpreter runs as code (`code.py`)."""
+        found = code.reading(inv, reader)
+        if found is None:
+            return
+        for reason in code.refusals(self.ctx, inv, found, TAG, qualifies):
+            self.refuse_naming('protected-folders', reason)
 
     # ---------------------------------------------------------------- wrappers, clients, the launcher
 
@@ -389,15 +448,22 @@ class Judge:
             if '--no-gpg-sign' in names:
                 self.refuse('owner-repo')
             self.commit_hooks(folder, '-a' in names or '--all' in names)
+            self.staging = True
+        elif sub in ('add', 'stage'):
+            self.staging = True
         elif sub == 'tag':
             if names & {'-d', '--delete', '-f', '--force'}:
                 self.refuse('owner-repo')
         elif sub in ('push', 'send-pack', 'http-push'):
+            if self.moved:
+                self.separate()
             # a refspec or a repository held in a variable or a substitution counts as unreadable
             literal = [a.value if a.literal else None for a in inv.args][g.index + 1:]
             opts, operands = gitread.sub_options(sub, literal)
             self.push(inv, sub, opts, operands, folder, configs)
         elif sub == 'subtree' and operands and operands[0] == 'push':
+            if self.moved:
+                self.separate()
             sub_opts, sub_operands = gitread.sub_options('push', [v for v in operands[1:] if not (
                 v or '').startswith('--prefix')])
             self.push(inv, 'push', sub_opts, sub_operands, folder, configs)
@@ -442,10 +508,12 @@ class Judge:
             return
         if not top or not hooks:
             return
+        if self.moved:
+            self.separate()
         rel = relative(hooks, top)
         if rel is None:
             return
-        staged = repos.staged(top, everything)
+        staged = repos.working(top, (WORKFLOWS, rel)) if self.staging else repos.staged(top, everything)
         if unread(staged):
             self.refuse('owner-repo')
             return
@@ -513,14 +581,18 @@ class Judge:
         return self.patch_text_names(text, hooks, top)
 
     def patch_text_names(self, text: str, hooks: str, top: str | None) -> bool:
-        """Whether a patch's file headers name a path under the hooks folder."""
+        """Whether a patch's file headers name a path under the hooks folder; true too when a header git quoted
+        cannot be read back."""
         text = text.replace('\\n', '\n')
         rel = relative(hooks, top) if top else None
         if rel is None:
             return False
-        for m in re.finditer(r'^(?:\+\+\+|---) (?:[ab]/)?(\S+)|^diff --git a/(\S+) b/(\S+)', text, re.MULTILINE):
-            for name in m.groups():
-                if name and under_rel(name, rel):
+        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$', text, re.MULTILINE):
+            found = header_names(m.group(1), 1) if m.group(1) is not None else header_names(m.group(2), 2)
+            if found is None:
+                return True
+            for name in found:
+                if under_rel(re.sub(r'^[ab]/', '', name), rel):
                     return True
         return False
 
@@ -662,7 +734,7 @@ class Judge:
         if unread(files):
             self.refuse('owner-repo')  # what the push changes cannot be read, a workflow among it perhaps
             return
-        if not files:
+        if not files and not self.staging:
             return
         top = repos.top(folder)
         hooks = repos.local_hooks_path(folder)
@@ -670,6 +742,13 @@ class Judge:
             self.refuse('owner-repo')
             return
         rel_hooks = relative(hooks, top) if hooks and top else None
+        if self.staging and top:
+            # an add or a commit earlier in the call may put the working tree's changes into the pushed commits
+            more = repos.working(top, (WORKFLOWS, rel_hooks))
+            if unread(more):
+                self.refuse('owner-repo')
+                return
+            files = [*(files or []), *more]
         for name in files:
             low = name.replace('\\', '/').lower()
             if low.startswith('.github/workflows/') or (rel_hooks and under_rel(name, rel_hooks)):
@@ -1131,6 +1210,70 @@ def inside(path: str, folder: str) -> bool:
     return path.startswith(base)
 
 
+def git_sub(inv: Inv):
+    """The git subcommand an invocation runs, its options and operands, and its words after the subcommand; None when
+    it is no git invocation, and a sub of None when git runs no subcommand. Raises ValueError when unreadable."""
+    if inv.name != 'git' or inv.git_alias:
+        return None
+    values = [a.value for a in inv.args]
+    g = gitread.global_options(values)
+    if g is None:
+        raise ValueError
+    if g.sub is None:
+        return None, [], [], []
+    rest = values[g.index + 1:]
+    opts, operands = gitread.sub_options(g.sub, rest)
+    return g.sub, opts, operands, rest
+
+
+def stages_tree(inv: Inv) -> bool:
+    """Whether the invocation adds or commits."""
+    try:
+        found = git_sub(inv)
+    except ValueError:
+        return False
+    return found is not None and found[0] in ('add', 'stage', 'commit')
+
+
+def moves_repository(inv: Inv) -> bool:
+    """Whether the invocation may change the repository in a way the guard does not read before a later publish or
+    commit: anything but a git read, `add`, `commit`, a branch created at the current position, or a program in
+    `STILL`. A wrapper and an alias are judged by the invocations they run."""
+    if inv.wrapper is not None or inv.git_alias:
+        return False
+    if inv.name != 'git':
+        return inv.name not in STILL
+    try:
+        found = git_sub(inv)
+    except ValueError:
+        return True
+    if found is None:
+        return False
+    sub, opts, operands, rest = found
+    if sub is None or None in rest:
+        return sub is not None
+    names = {o.name for o in opts}
+    if sub in GIT_READS or sub in ('add', 'stage', 'commit'):
+        return False
+    if sub == 'fetch':
+        # a refspec with a destination writes that ref
+        return any(':' in v for v in operands)
+    created = [o.value for o in opts if o.value]
+    if sub == 'switch':
+        return not (names & {'-c', '--create'} and names <= {'-c', '--create', '-q', '--quiet'} and
+                    len(operands) + len(created) == 1 and '--' not in rest)
+    if sub == 'checkout':
+        return not (names == {'-b'} or names == {'-b', '-q'} or names == {'-b', '--quiet'}) or \
+            len(operands) != 1 or '--' in rest
+    if sub == 'branch':
+        if not names and len(operands) == 1 and '--' not in rest:
+            return False  # `branch <name>`: created at the current position
+        return not (names <= BRANCH_LISTING and (not operands or names & {'-l', '--list'}))
+    if sub == 'tag':
+        return not (names <= TAG_LISTING and (not operands or names & {'-l', '--list'}))
+    return True
+
+
 def relative(path: str | None, top: str | None) -> str | None:
     if not path or not top:
         return None
@@ -1163,6 +1306,27 @@ def under_rel(name: str, rel: str) -> bool:
     low = name.replace('\\', '/').lower().strip('/')
     rel = rel.lower().strip('/')
     return rel == '' or low == rel or low.startswith(rel + '/')
+
+
+def header_names(text: str, count: int) -> list[str] | None:
+    """The names a patch header carries after its marker, one after `---` or `+++` and two after `diff --git`: a name
+    git C-quoted is read back, an unquoted one runs to the next space. None when a quoted name cannot be read."""
+    found: list[str] = []
+    rest = text
+    for _ in range(count):
+        rest = rest.lstrip()
+        if not rest:
+            break
+        if rest.startswith('"'):
+            got = gitread.c_unquote(rest)
+            if got is None:
+                return None
+            name, rest = got
+        else:
+            word = re.match(r'\S+', rest)
+            name, rest = word.group(0), rest[word.end():]
+        found.append(name)
+    return found
 
 
 def pflag(values: list, value_flags: set) -> tuple[list[tuple[str, str | None]], list[str | None]]:
@@ -1532,7 +1696,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
     if inv.wrapper in ('shell-c', 'pwsh-command', 'cmd', 'eval', 'start-process', 'start', 'wsl', 'package',
                        'env', 'sudo', 'timeout', 'nohup', 'time', 'command', 'exec', 'nice', 'xargs', 'doas',
                        'setsid', 'stdbuf', 'ionice', 'builtin', 'call', 'encoded', '&', '.', 'iex',
-                       'invoke-expression', 'exec-c', 'find', 'shell-stdin'):
+                       'invoke-expression', 'exec-c', 'find', 'shell-stdin', 'winpty', 'watch'):
         if inv.wrapper == 'find':
             return found + find_paths(inv, ps)
         if inv.wrapper == 'shell-c':
@@ -1594,6 +1758,95 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
                 found.append((Arg(v[2:], v[2:]), roles.get(k, 'option-value'), False))
             continue
         found.append((arg, roles.get(k, 'arg'), cmdlet))
+    if name == 'curl':
+        found += curl_files(values)
+    return found
+
+
+# curl 8's short options that take a value, bundled or not (`-sd @f`): the rest of the word, or the next word
+CURL_VALUE_SHORT = 'AbcCdDeEFhHKmoPQrtTuUwxXyYz'
+CURL_SHORT_LONG = {'d': 'data', 'H': 'header', 'F': 'form', 'w': 'write-out'}
+# a file an option names in a bundle's attached value (`-sK<file>`, `-so<file>`), which no word of its own holds
+CURL_SHORT_FILES = {'T': 'arg', 'K': 'arg', 'E': 'arg', 'o': 'write', 'D': 'write', 'c': 'write'}
+# the options whose value reads a file as `@file`, as `name@file`, or in a form part
+CURL_AT_FILE = {'data', 'data-ascii', 'data-binary', 'json', 'header', 'proxy-header', 'write-out'}
+CURL_NAMED_AT = {'data-urlencode', 'url-query', 'variable'}
+
+
+def curl_files(values: list) -> list[tuple[Arg, str, bool]]:
+    """The files curl reads for a request through its `@` forms, under every spelling of the option (bundled short
+    letters, `--expand-` variants): `@file` after a data, JSON, header or write-out option, `name@file` after
+    `--data-urlencode`, `--url-query` and `--variable`, and `name=@file`, `name=<file` and `headers=@file` in a form
+    part, a quoted file name included; and a file a bundled letter names in its attached value."""
+    out: list[tuple[Arg, str, bool]] = []
+
+    def add(target: str, role: str = 'arg') -> None:
+        target = target.strip()
+        if len(target) >= 2 and target[0] == target[-1] == '"':
+            target = target[1:-1]
+        if target and target != '-':
+            out.append((Arg(target, target), role, False))
+
+    def take(option: str, value: str | None) -> None:
+        if value is None:
+            return
+        option = option.removeprefix('expand-')
+        if option in CURL_AT_FILE:
+            if value.startswith('@'):
+                add(value[1:])
+        elif option in CURL_NAMED_AT:
+            head, at, tail = (value.lstrip('+') if option == 'url-query' else value).partition('@')
+            if at and '=' not in head and not head.startswith('%'):
+                add(tail)
+        elif option == 'form':
+            for target in form_files(value):
+                add(target)
+
+    k = 0
+    while k < len(values):
+        v = values[k]
+        if v is None:
+            k += 1
+            continue
+        if v.startswith('--'):
+            name, eq, rest = v[2:].partition('=')
+            if name.removeprefix('expand-') in CURL_AT_FILE | CURL_NAMED_AT | {'form'}:
+                take(name, rest if eq else values[k + 1] if k + 1 < len(values) else None)
+                k += 1 if eq else 2
+                continue
+            k += 1
+            continue
+        if v.startswith('-') and len(v) > 1:
+            letters = v[1:]
+            step = 1
+            for j, ch in enumerate(letters):
+                if ch in CURL_VALUE_SHORT:
+                    rest = letters[j + 1:]
+                    if not rest:
+                        step = 2
+                    value = rest or (values[k + 1] if k + 1 < len(values) else None)
+                    if ch in CURL_SHORT_LONG:
+                        take(CURL_SHORT_LONG[ch], value)
+                    elif ch in CURL_SHORT_FILES and rest and len(letters) > 1:
+                        add(rest, CURL_SHORT_FILES[ch])
+                    break
+            k += step
+            continue
+        k += 1
+    return out
+
+
+def form_files(value: str) -> list[str]:
+    """The files a curl form part reads: its content after `@` or `<` (a quoted name may hold `;`), and a
+    `headers=@file` or `headers=<file` parameter."""
+    _, eq, content = value.partition('=')
+    if not eq:
+        return []
+    found = []
+    m = re.match(r'^[@<]("(?:[^"\\]|\\.)*"|[^;]*)', content)
+    if m:
+        found += [part for part in m.group(1).split(',')] if not m.group(1).startswith('"') else [m.group(1)]
+    found += [h for h in re.findall(r';\s*headers\s*=\s*[@<]("(?:[^"\\]|\\.)*"|[^;]*)', content)]
     return found
 
 

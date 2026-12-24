@@ -262,14 +262,14 @@ class Instance:
     """One plugin instance, standing for one opencode process's plugin: its options, data folder and runner log.
 
     `data` names the data folder; a new process of the same session (a SessionStart of startup or resume) reuses its
-    predecessor's."""
+    predecessor's. The replay starts no session through the launcher, so the options carry `test_no_launcher`."""
 
     def __init__(self, run, key: str, agent_folder: str, env: dict, parents: dict | None = None,
                  data: Path | None = None, version: str | None = None) -> None:
         self.run, self.key, self.agent_folder = run, key, agent_folder
         self.data = data or run.work / 'opencode' / key / 'data'
         options = {'plugin_roots': [str(root) for root in run.roots], 'data_folder': str(self.data),
-                   'python': run.python, 'allowed_list': str(run.candidate_list)}
+                   'python': run.python, 'allowed_list': str(run.candidate_list), 'test_no_launcher': True}
         run.node.request({'op': 'setup', 'key': key, 'directory': agent_folder, 'options': options,
                           'version': version or run.version, 'parents': parents or {}, 'env': node_env(env)},
                          timeout=120)

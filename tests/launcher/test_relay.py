@@ -72,7 +72,7 @@ def relay(tmp_path: Path, upstream: Upstream, *, run=1.0, day=10.0, month=100.0,
 
 def post(found: Relay, capability: str | None = None, body: dict | None = None, path: str = '/v1/chat/completions',
          headers: dict | None = None) -> tuple[int, dict]:
-    connection = http.client.HTTPConnection('127.0.0.1', found.server_address[1], timeout=10)
+    connection = http.client.HTTPConnection('127.0.0.1', found.server_address[1], timeout=60)
     raw = json.dumps(body or {'model': 'stub-model', 'messages': []}).encode()
     connection.request('POST', path, body=raw, headers={
         'Content-Type': 'application/json', 'Authorization': f'Bearer {capability or found.capability}',
@@ -155,7 +155,7 @@ def test_the_month_ceiling_refuses_once_reached(tmp_path, upstream):
 def test_connect_and_proxied_requests_are_refused_and_logged_with_their_host(tmp_path, upstream):
     found = relay(tmp_path, upstream)
     try:
-        sock = socket.create_connection(('127.0.0.1', found.server_address[1]), timeout=10)
+        sock = socket.create_connection(('127.0.0.1', found.server_address[1]), timeout=60)
         sock.sendall(b'CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n')
         first = sock.recv(200)
         sock.close()

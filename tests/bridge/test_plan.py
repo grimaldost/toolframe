@@ -33,7 +33,7 @@ def by_id(items, key='entry'):
 def test_the_plan_lists_entries_per_event_and_type_with_their_timeouts(tmp_path):
     root = three_events(tmp_path)
     rows = rows_for(root, only={'gates/gate-pre', 'gates/gate-post', 'gates/words-prompt'})
-    plan = Bridge(tmp_path, [root], rows).plan()
+    plan = Bridge(tmp_path, [root], rows, test_no_launcher=None).plan()
     assert plan['ok'] is True
     assert plan['harness_version'] == '2.2.5'
     entries = by_id(plan['entries'])
@@ -190,9 +190,9 @@ def test_the_committed_list_has_its_schema_and_each_row_its_fields_and_parity_re
     data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
     assert data['schema'] == 1 and data['harness'] == 'opencode'
     fields = {'entry', 'plugin', 'plugin_version', 'hooks_digest', 'event', 'matcher', 'command', 'args', 'types',
-              'parity_record'}
+              'parity_record', 'parity_classes', 'marks_session'}
     for row in data.get('row', []):
-        assert set(row) == fields, row
+        assert set(row) - {'acceptance_check'} == fields, row
         assert row['parity_record'] == row['entry'].replace('/', '--') + '.json'
         assert (BRIDGE / 'allowed' / 'parity' / row['parity_record']).is_file(), row['parity_record']
 

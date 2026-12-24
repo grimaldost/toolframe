@@ -92,18 +92,27 @@ def main(argv: list[str]) -> int:
     # No command search of this process, or of an entry it starts, looks in the current folder.
     os.environ[entries.NO_CWD_SEARCH] = '1'
     if command == 'status':
-        sys.stdout.write(status.run(options_path))
+        _write(status.run(options_path))
         return 0
     try:
         options = bridge_plan.load_options(options_path)
-        envelope = json.loads(sys.stdin.read())
+        # The plugin writes UTF-8, and the interpreter runs under `-I`, which ignores PYTHONUTF8 and PYTHONIOENCODING:
+        # a text read would decode with the locale's code page.
+        envelope = json.loads(sys.stdin.buffer.read().decode('utf-8'))
         if not isinstance(envelope, dict):
             raise ValueError('the envelope is not a JSON object')
         answer = HANDLERS[command](options, envelope, Path(options['data_folder']))
     except Exception as error:  # noqa: BLE001 - every failure is answered, so the plugin can refuse on it.
         answer = FAILED_ANSWERS[command](f'{type(error).__name__}: {error}')
-    sys.stdout.write(json.dumps(answer) + '\n')
+    _write(json.dumps(answer) + '\n')
     return 0
+
+
+def _write(text: str) -> None:
+    """Write `text` to stdout as UTF-8, which the plugin reads, whatever the locale's code page; a character that
+    cannot be encoded (a lone surrogate in a logged tool name) is written as its backslash escape, never a crash."""
+    sys.stdout.buffer.write(text.encode('utf-8', errors='backslashreplace'))
+    sys.stdout.buffer.flush()
 
 
 if __name__ == '__main__':

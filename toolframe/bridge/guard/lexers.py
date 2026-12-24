@@ -20,9 +20,14 @@ NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 ASSIGNMENT = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?=)')
 MAX_TEXT = 200_000
 TRUNCATED = 'the command is longer than the reader reads, so the rest of it cannot be read'
+UNREADABLE = 'the command cannot be read'
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
 PS_DOUBLE = '"\u201c\u201d\u201e'
+
+
+class Unreadable(Exception):
+    """The lexer met text it cannot move past: a pass of its loop consumed nothing."""
 
 
 @dataclass
@@ -78,6 +83,9 @@ class Simple:
     background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
     bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
     inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
+    fed_by: tuple[int, int] | None = None  # bash: the commands of the group or subshell piped into it
+    loop: tuple[str, list[Word]] | None = None  # bash: a `for NAME in WORDS` loop's variable and its words
+    in_loop: int = 0  # bash: the outermost `while`, `until`, `for` or `select` loop it sits in (numbered from 1), or 0
 
 
 @dataclass
@@ -179,6 +187,13 @@ class BashLexer:
         first = True
         while self.i < n:
             c = text[self.i]
+            if c in '<>' and first and self.i + 1 < n and text[self.i + 1] == '(' and stop is META:
+                # `<( ... )` and `>( ... )`: a process substitution, whose command is read like `$( ... )`
+                end = matching(text, self.i + 1, '(', ')', 'bash')
+                parts.append(Part('sub', text[self.i + 2:end - 1], dialect='bash', op='process:' + c))
+                self.i = end
+                first = False
+                continue
             if c in stop:
                 break
             if c == '\\':
@@ -239,12 +254,6 @@ class BashLexer:
                     k += 1
                 parts.append(Part('tilde', text[self.i + 1:k]))
                 self.i = k
-                first = False
-                continue
-            if c in '<>' and self.i + 1 < n and text[self.i + 1] == '(' and first:
-                end = matching(text, self.i + 1, '(', ')', 'bash')
-                parts.append(Part('sub', text[self.i + 2:end - 1], dialect='bash', op='process'))
-                self.i = end
                 first = False
                 continue
             buf.append(c)
@@ -359,7 +368,12 @@ class BashLexer:
 
     def run(self) -> list[tuple[str, object]]:
         text, n = self.text, self.n
+        last = -1
         while self.i < n:
+            if self.i == last:
+                # every pass consumes at least one character, so no input can make the loop run without end
+                raise Unreadable(f'the lexer cannot move past character {self.i}')
+            last = self.i
             c = text[self.i]
             if c in ' \t\r':
                 self.i += 1
@@ -449,7 +463,8 @@ class BashLexer:
             self.pending.append(redir)
             self.tokens.append(('redir', redir))
             return
-        target = self.word() if self.i < n and text[self.i] not in META else None
+        substitution = text.startswith(('<(', '>('), self.i) and op in ('<', '>', '>>', '&>', '&>>', '>|', '<>')
+        target = self.word() if self.i < n and (text[self.i] not in META or substitution) else None
         self.tokens.append(('redir', Redir(op, fd, target)))
 
     def heredocs(self) -> None:
@@ -475,7 +490,10 @@ RESERVED_END = {'fi', 'done', 'esac', '}'}
 
 def parse_bash(text: str) -> Script:
     lexer = BashLexer(text)
-    tokens = lexer.run()
+    try:
+        tokens = lexer.run()
+    except Unreadable:
+        return Script(dialect='bash', problems=lexer.problems + [UNREADABLE])
     script = Script(dialect='bash')
     pipeline = 0
     stage = 0
@@ -485,10 +503,15 @@ def parse_bash(text: str) -> Script:
     pending_scope = 0
     list_start = 0  # the first command of the and-or list being read
     groups: list[int] = []  # the list starts saved at each `{` or `(`
+    group_starts: list[int] = []  # the first command of each open `{` or `(`
+    closed: tuple[int, int] | None = None  # the commands of the group or subshell that just closed
+    loops: list[int] = []  # the loops open from their keyword to their `done`, outermost first
+    loop_count = 0
 
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage, pending_scope
         if current.words or current.assigns or current.redirs or current.nonliteral or current.arith is not None:
+            current.in_loop = loops[0] if loops else 0
             current.opens += pending_scope
             pending_scope = 0
             script.commands.append(current)
@@ -505,9 +528,14 @@ def parse_bash(text: str) -> Script:
         k += 1
         if kind == 'op':
             if value in ('|', '|&'):
+                fed = closed if not (current.words or current.assigns or current.redirs) else None
                 finish(False)
+                current.fed_by = fed
+                closed = None
                 skip_to_separator = False
-            elif value == '(':
+                continue
+            closed = None
+            if value == '(':
                 if current.words and k < len(tokens) and tokens[k] == ('op', ')'):
                     # a function definition `name() { ... }`
                     current = Simple(pipeline=pipeline, stage=stage)
@@ -517,6 +545,7 @@ def parse_bash(text: str) -> Script:
                 pending_scope += 1
                 groups.append(list_start)
                 list_start = len(script.commands)
+                group_starts.append(len(script.commands))
             elif value == ')':
                 if in_case and current.words:
                     current = Simple(pipeline=pipeline, stage=stage)  # a case pattern
@@ -526,6 +555,8 @@ def parse_bash(text: str) -> Script:
                     script.commands[-1].closes += 1
                 if groups:
                     list_start = groups.pop()
+                if group_starts:
+                    closed = (group_starts.pop(), len(script.commands))
             else:
                 finish(True)
                 if value == '&':
@@ -542,6 +573,8 @@ def parse_bash(text: str) -> Script:
             continue
         if skip_to_separator:
             continue
+        if kind != 'redir':
+            closed = None if kind != 'word' or current.words or value.raw != '}' else closed
         if kind == 'arith':
             names = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)', value) + \
                 re.findall(r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)', value)
@@ -555,17 +588,34 @@ def parse_bash(text: str) -> Script:
         if not current.words:
             raw = word.raw
             if raw in RESERVED_PREFIX and not word.quoted:
+                if raw in ('while', 'until'):
+                    loop_count += 1
+                    loops.append(loop_count)
                 if raw == '{':
                     groups.append(list_start)
                     list_start = len(script.commands)
+                    group_starts.append(len(script.commands))
                 continue
             if raw in RESERVED_END and not word.quoted:
+                if raw == 'done' and loops:
+                    loops.pop()
                 if raw == '}' and groups:
                     list_start = groups.pop()
+                if raw == '}' and group_starts:
+                    closed = (group_starts.pop(), len(script.commands))
                 continue
             if raw in ('for', 'select') and not word.quoted:
+                loop_count += 1
+                loops.append(loop_count)
                 if k < len(tokens) and tokens[k][0] == 'word':
-                    current.nonliteral.append(tokens[k][1].raw)  # type: ignore[union-attr]
+                    name = tokens[k][1].raw  # type: ignore[union-attr]
+                    current.nonliteral.append(name)
+                    if raw == 'for' and k + 1 < len(tokens) and tokens[k + 1][0] == 'word' and \
+                            tokens[k + 1][1].raw == 'in' and NAME.fullmatch(name):  # type: ignore[union-attr]
+                        j = k + 2
+                        while j < len(tokens) and tokens[j][0] == 'word':
+                            j += 1
+                        current.loop = (name, [tokens[i][1] for i in range(k + 2, j)])  # type: ignore[misc]
                 finish(True)
                 skip_to_separator = True
                 continue

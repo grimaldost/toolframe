@@ -67,7 +67,8 @@ for (const event of spec.shells ?? []) {
   await content.onShellCreate(event, bridge);
   out.shells.push(event);
 }
-if (spec.expand) out.expanded = spec.expand.map(([template, args]) => content.expandArguments(template, args));
+if (spec.expand) out.expanded = spec.expand.map(([template, args, names]) => (names === undefined
+  ? content.expandArguments(template, args) : content.expandArguments(template, args, names)));
 await bridge.ready;
 out.failure = bridge.state.failure;
 console.log(JSON.stringify(out));
@@ -201,6 +202,56 @@ def test_the_argument_rules_on_their_own(tmp_path):
     ]
 
 
+def test_a_backslash_before_an_argument_placeholder_yields_the_literal_dollar(tmp_path):
+    # Claude Code's documentation (skills, "Available string substitutions"): a single backslash right before `$`
+    # and a digit, `ARGUMENTS` or a declared argument name yields the literal `$`; before any other `$` the
+    # backslash stays; with two backslashes both stay and the placeholder still expands. An escaped placeholder
+    # receives no argument, so a template whose placeholders are all escaped gets the final `ARGUMENTS:` line.
+    cases = [
+        [r'\$5', 'a b c d e f'],
+        [r'cost \$1.00 for $0', 'apple'],
+        [r'keep \$HOME and $0', 'x'],
+        [r'\\$1', 'a b'],
+        [r'\$ARGUMENTS and $ARGUMENTS', 'a b'],
+        [r'\$ARGUMENTS[0] and $ARGUMENTS[0]', 'a'],
+        [r'fix $issue on $branch, not \$issue', 'a b', ['issue', 'branch']],
+        [r'\$other and $issue', 'a', ['issue']],
+        [r'$issue/$branch', 'a', ['issue', 'branch']],
+        [r'cap \$5, spends \$0.03 and \$3.90', 'a b c d e f'],
+        [r'cap \$5', ''],
+    ]
+    out = run_content(tmp_path, [FIXTURE], domains=[], expand=cases)
+    assert out['expanded'] == [
+        '$5\n\nARGUMENTS: a b c d e f',
+        'cost $1.00 for apple',
+        r'keep \$HOME and x',
+        r'\\b',
+        '$ARGUMENTS and a b',
+        '$ARGUMENTS[0] and a',
+        'fix a on b, not $issue',
+        r'\$other and a',
+        'a/',
+        'cap $5, spends $0.03 and $3.90\n\nARGUMENTS: a b c d e f',
+        'cap $5',
+    ]
+
+
+def test_a_command_s_declared_argument_names_expand_and_escape(tmp_path):
+    root = helpers.make_plugin(tmp_path / 'roots', 'named', {})
+    (root / 'commands').mkdir()
+    (root / 'commands' / 'fix.md').write_text(
+        '---\ndescription: fix an issue\narguments: [issue, branch]\n---\n'
+        'FIX $issue on $branch, costs \\$issue\n', encoding='utf-8')
+    (root / 'commands' / 'spaced.md').write_text(
+        '---\ndescription: names as a string\narguments: first second\n---\nSPACED $second-$first\n',
+        encoding='utf-8')
+    out = run_content(tmp_path, [root], run=[{'name': 'fix', 'sessionID': 's', 'text': '42 main'},
+                                             {'name': 'spaced', 'sessionID': 's', 'text': 'x y'}])
+    fixed, spaced = out['prompts']
+    assert fixed['text'].rstrip('\n') == 'FIX 42 on main, costs $issue'
+    assert spaced['text'].rstrip('\n') == 'SPACED y-x'
+
+
 def test_an_agent_becomes_a_subagent_with_its_mapped_tools_its_model_and_its_body(tmp_path):
     out = run_content(tmp_path, [FIXTURE], options={'agent_models': {'sonnet': 'stub/stub-model'}})
     (agent,) = out['agents']
@@ -255,6 +306,23 @@ def test_both_mcp_servers_are_set_with_their_variables_expanded_and_code_mode_of
                                      f'{slashed(FIXTURE)}/mcp/server.py', '--tool', tool]
         assert config['environment'] == {'FIXTURE_MCP_MARK': mark, 'CLAUDE_PLUGIN_ROOT': slashed(FIXTURE),
                                          'CLAUDE_PLUGIN_DATA': data}
+
+
+def test_with_the_launcher_s_mcp_servers_only_the_listed_servers_are_set_and_the_rest_are_losses(tmp_path):
+    out = run_content(tmp_path, [FIXTURE], options={'mcp_servers': ['fixture-inline']})
+    assert [name for name, _ in out['mcp']] == ['fixture-inline']
+    losses = content_losses(out)
+    assert any('fixture-file' in loss and 'content-fixture' in loss and 'mcp_servers' in loss
+               for loss in losses), losses
+    assert not any('fixture-inline' in loss for loss in losses), losses
+
+
+def test_an_empty_mcp_servers_sets_no_server_and_writes_a_loss_for_each(tmp_path):
+    out = run_content(tmp_path, [FIXTURE], options={'mcp_servers': []})
+    assert out['mcp'] == []
+    losses = content_losses(out)
+    for name in ('fixture-file', 'fixture-inline'):
+        assert any(name in loss and 'mcp_servers' in loss for loss in losses), losses
 
 
 def test_the_output_style_is_pushed_on_every_request_and_a_replacing_style_is_a_written_loss(tmp_path):

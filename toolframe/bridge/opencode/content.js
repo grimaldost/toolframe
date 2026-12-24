@@ -19,7 +19,8 @@
 //   option `agent_models` (`{"<alias>": "<provider>/<model>"}`); a temperature is set on the agent's requests from
 //   the `context` hook; effort and unmapped tools are written losses. An agent name two plugins share fails setup.
 // - MCP servers: set by name with `codemode: false`, a command server as `local` (its command and arguments, its
-//   environment plus the two plugin variables), a URL server as `remote`.
+//   environment plus the two plugin variables), a URL server as `remote`. With the launcher's option `mcp_servers`,
+//   only the servers it names are set, and each other server is a written loss; without it, every server is set.
 // - Output styles: a style with `keep-coding-instructions: true` is pushed as a system part on every request, the
 //   main agent's and subagents'; any other style is a written loss.
 // - Shells: with exactly one plugin root, the two variables are set in `shell.create.before`; with several, neither,
@@ -71,22 +72,40 @@ export const splitArguments = (args) => {
   return words;
 };
 
+// The argument names a command declares in its frontmatter `arguments`: a list, or one space-separated string.
+const argumentNames = (declared) => {
+  const items = Array.isArray(declared) ? declared : typeof declared === "string" ? declared.split(/\s+/) : [];
+  return items.filter((name) => typeof name === "string" && /^[A-Za-z_]\w*$/.test(name));
+};
+
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 // A command's template with its arguments expanded by Claude Code's rules: `$ARGUMENTS` is the argument text as
 // typed, quotes kept; `$0`, `$1`, ... and `$ARGUMENTS[0]`, `$ARGUMENTS[1]`, ... are its words counted from 0, and one
-// with no word stays as written; a template with no such placeholder gets the arguments as a final line
+// with no word stays as written; `$<name>`, for a name the command declares in its frontmatter `arguments`, is the
+// word at that name's position, or nothing. A single backslash right before one of these placeholders yields it with
+// a literal `$` (`\$1.00` is `$1.00`); a backslash before any other `$` stays, and with two backslashes both stay and
+// the placeholder expands. A template with no unescaped placeholder gets the arguments as a final line
 // `ARGUMENTS: <args>`, when there are any.
-export const expandArguments = (template, args) => {
+export const expandArguments = (template, args, names = []) => {
   const given = String(args ?? "").trim();
   const words = splitArguments(given);
-  const body = String(template ?? "");
-  const placeholder = /\$ARGUMENTS|\$\d+/;
-  if (!placeholder.test(body)) return given ? `${body.replace(/\s+$/, "")}\n\nARGUMENTS: ${given}` : body;
-  return body.replace(/\$ARGUMENTS\[(\d+)\]|\$ARGUMENTS|\$(\d+)/g, (whole, indexed, positional) => {
-    const index = indexed ?? positional;
-    if (index === undefined) return given;
-    const word = words[Number(index)];
-    return word === undefined ? whole : word;
+  const declared = argumentNames(names);
+  // The longest name first, so `$issue_id` is not read as `$issue`; a name ends where no name character follows.
+  const alternatives = [...declared].sort((a, b) => b.length - a.length).map(escapeRegExp);
+  // With no declared name the name group is one that never matches, so the groups keep their positions.
+  const named = alternatives.length ? `(${alternatives.join("|")})(?!\\w)` : "((?!))";
+  const placeholder = new RegExp(`(\\\\*)\\$(?:ARGUMENTS\\[(\\d+)\\]|(ARGUMENTS)|(\\d+)|${named})`, "g");
+  let unescaped = 0;
+  const body = String(template ?? "").replace(placeholder, (whole, slashes, indexed, all, positional, name) => {
+    if (slashes.length === 1) return whole.slice(1);
+    unescaped += 1;
+    if (all !== undefined) return slashes + given;
+    if (name !== undefined) return slashes + (words[declared.indexOf(name)] ?? "");
+    const word = words[Number(indexed ?? positional)];
+    return word === undefined ? whole : slashes + word;
   });
+  return !unescaped && given ? `${body.replace(/\s+$/, "")}\n\nARGUMENTS: ${given}` : body;
 };
 
 const logContent = (bridge, losses, detail) => {
@@ -179,6 +198,11 @@ const build = (plugins, bridge) => {
   }
   const agentOwner = new Map();
   const serverOwner = new Map();
+  // The launcher's option `mcp_servers` names the servers the session may use; a value that is not a list names
+  // none. Without the option (a test session without the launcher) every server is registered.
+  const options = isObject(bridge.options) ? bridge.options : {};
+  const allowedServers = !("mcp_servers" in options) ? null
+    : Array.isArray(options.mcp_servers) ? options.mcp_servers : [];
   for (const plugin of plugins) {
     const root = slashed(plugin.root);
     const data = slashed(plugin.data);
@@ -198,7 +222,8 @@ const build = (plugins, bridge) => {
       const template = expand(stripLeadingBlank(command.body));
       const names = [`${plugin.name}:${command.command}`];
       if (bareCount.get(command.command) === 1) names.push(command.command);
-      for (const name of names) found.commands.push({ name, description, template });
+      const argumentsDeclared = argumentNames(command.frontmatter?.arguments);
+      for (const name of names) found.commands.push({ name, description, template, argumentsDeclared });
     }
     for (const agent of plugin.agents) {
       if (agentOwner.has(agent.name)) {
@@ -222,6 +247,11 @@ const build = (plugins, bridge) => {
         tools: tools ? mapped : null, model, temperature: agent.temperature });
     }
     for (const server of plugin.mcp_servers) {
+      if (allowedServers && !allowedServers.includes(server.name)) {
+        losses.push(`the MCP server ${server.name} of ${plugin.name} is left out: the launcher's option mcp_servers `
+          + "does not name it, so opencode denies it");
+        continue;
+      }
       if (serverOwner.has(server.name)) {
         losses.push(`the MCP server ${server.name} of ${plugin.name} is left out: ${serverOwner.get(server.name)} `
           + "declares one of that name");
@@ -275,7 +305,7 @@ const commandOf = (command, bridge) => ({
   description: command.description,
   execute: async (input) => {
     const args = typeof input?.prompt?.text === "string" ? input.prompt.text.trim() : "";
-    const expanded = expandArguments(command.template, args);
+    const expanded = expandArguments(command.template, args, command.argumentsDeclared);
     const commandLine = args ? `/${command.name} ${args}` : `/${command.name}`;
     await bridge.sendPrompt(input?.sessionID, expanded, { origin: "command", commandLine });
   },

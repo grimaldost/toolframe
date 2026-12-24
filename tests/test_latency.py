@@ -357,7 +357,7 @@ def git_repo(folder: Path) -> Path:
     for args in (['init', '-q'], ['config', 'user.email', 't@example.invalid'], ['config', 'user.name', 't']):
         subprocess.run(['git', '-C', str(folder), *args], check=True, capture_output=True)
     for rel in ('probes/latency.py', 'probes/plugins/a.json', 'probes/paths/typed.py', 'toolframe/bridge/runner.py',
-                'README.md'):
+                'probes/homes/__init__.py', 'probes/shims/__init__.py', 'README.md'):
         (folder / rel).parent.mkdir(parents=True, exist_ok=True)
         (folder / rel).write_text('one\n', encoding='utf-8')
     subprocess.run(['git', '-C', str(folder), 'add', '-A'], check=True, capture_output=True)
@@ -365,11 +365,14 @@ def git_repo(folder: Path) -> Path:
     return folder
 
 
-def test_the_watched_set_holds_the_harness_the_probe_plugins_the_bridge_and_the_refusal_paths():
-    assert set(latency.WATCHED) == {'probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/'}
+def test_the_watched_set_holds_the_harness_the_probe_plugins_the_bridge_the_paths_the_launcher_and_the_stub():
+    # The homes and the shims build the measured session's environment (the launcher's test base imports both).
+    assert set(latency.WATCHED) == {'probes/latency.py', 'probes/plugins/', 'toolframe/bridge/', 'probes/paths/',
+                                    'toolframe/launcher/', 'probes/stub_model/', 'probes/homes/', 'probes/shims/'}
 
 
-@pytest.mark.parametrize('rel', ['toolframe/bridge/runner.py', 'probes/paths/typed.py', 'probes/latency.py'])
+@pytest.mark.parametrize('rel', ['toolframe/bridge/runner.py', 'probes/paths/typed.py', 'probes/latency.py',
+                                 'probes/homes/__init__.py', 'probes/shims/__init__.py'])
 def test_a_resumed_run_refuses_an_uncommitted_change_under_the_watched_set(tmp_path, monkeypatch, rel):
     repo = git_repo(tmp_path)
     monkeypatch.setattr(latency, 'REPO', repo)

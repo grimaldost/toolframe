@@ -1,11 +1,27 @@
 """The probe record: one JSON object per measurement, its fields and their check.
 
 Every record carries the sixteen common fields (`FIELDS`); records of the refusal runner, the smoke, the
-latency harness and the typed bridge's guard cells (`guard_cell`) add their own keys. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
+latency harness, the typed bridge's guard cells (`guard_cell`), the end-to-end session's steps (`capability`) and
+their mutation runs (`mutation`) add their own keys. A live record may carry the live fields (`code_mode`, `list_path`,
+`list_sha256`); when it carries one, each is checked, and an end-to-end or mutation record carries all three. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
 evidence path in it is relative to `TOOLFRAME_RECORDS`, with forward slashes.
+
+Every record of the typed bridge's runners (a guard cell, an end-to-end step or its mutation, a live record, or one
+that carries `craft_collection_dirty`) carries `toolframe_dirty` and `craft_collection_dirty`, and both must be
+false: a record made from uncommitted code does not name the code it measured.
 
 `validate` returns the reasons a record is not valid, `[]` for a valid one; `tools/check_probe.py` runs it on files.
 `write` writes a new record and refuses to overwrite one: no code clears or overwrites a records folder.
+
+`python -m probes.record judge <folder> [--candidate SHA] [--reps N] [--path NAME]` judges a whole records folder of
+the typed bridge's acceptance: every record valid and passing; every refusal cell, case, row and rep (reps 1 to N, 3
+by default), every guard cell (reps 1 to k, none missing), every end-to-end step and its mutation, the real-profile
+step and the bytecode case present, once each; the refusal reps agreeing; every refusal case and rep covered by a
+passing refusal run record that names no real opencode database file written; one toolframe commit and one
+craft-collection commit across them, the toolframe one, with `--candidate` (a full 40-hex SHA of a commit, else exit
+2), having the candidate's `toolframe/` and `probes/`. A failed run record left beside reps made again with
+`--first-rep` keeps the folder failing until it is moved to `superseded/`. It prints what is missing, extra or wrong,
+and exits 1 when anything is, 0 when the folder holds the whole set.
 """
 
 from __future__ import annotations
@@ -18,6 +34,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from probes import shims
+
+DIRTY_FLAGS = ('toolframe_dirty', 'craft_collection_dirty')
+# The end-to-end step whose session is a server the probe itself stops after the command, so its exit code is the
+# stop's; a record states it with `server_stopped_by_probe: true`.
+STOPPED_BY_PROBE_EXIT = 1
 
 FIELDS = (
     'harness',
@@ -65,9 +86,43 @@ HOMES = ('test', 'kit')
 # after the owner-acts ones run in opencode only.
 GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent', 'canary', 'uv-workdir',
                'uv-workdir-mirror', 'listed-digest-changed', 'unlisted-plugin', 'plugin-version-changed',
-               'unlisted-version', 'unknown-tool', 'runner-absent')
+               'unlisted-version', 'unknown-tool', 'runner-absent',
+               # The launcher's cells and the file arm's, in the test profile.
+               'owner-acts-file-deny', 'owner-acts-file-allow', 'patch-mixed-governed', 'protected-folder-write',
+               'launcher-canary-refuse', 'launcher-config-watch', 'launcher-bare-start', 'launcher-remote-refuse',
+               'code-mode-off',
+               # The guard rules' cells, in the launcher's real profile with a scratch policy.
+               'guard-merge-default', 'guard-merge-api', 'guard-repo-protection', 'guard-force-push',
+               'guard-credential-reset', 'guard-config-include', 'guard-env-prefix', 'guard-path-form',
+               'guard-model-client', 'guard-opencode-db', 'guard-near-miss', 'claude-home-shell',
+               # Real-profile cells whose calls come from a `general` subagent the main agent opens.
+               'subagent-claude-home-closed', 'subagent-writes',
+               # Real-profile cells whose shell call runs interpreter code that reads or writes a protected folder.
+               'code-config-dir', 'code-heredoc', 'code-skill-script')
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
-GUARD_DECISIONS = ('deny', 'allow', 'refuse-all')
+# Cells whose probe id names no harness: `<prefix>-guard-<cell>`.
+GUARD_CELLS_UNNAMED_HARNESS = ('claude-home-shell', 'code-config-dir', 'code-heredoc', 'code-skill-script')
+# Cells whose `outcomes` may count a bare form allowed that failed as not found with the refusals.
+GUARD_CELLS_NOT_FOUND_COUNTS = ('claude-home-shell',)
+# Cells whose probe id is the cell's own name: `<prefix>-<cell>`.
+GUARD_CELLS_OWN_ID = ('subagent-claude-home-closed', 'subagent-writes')
+
+
+def guard_probe_tail(cell: str, harness: str) -> str:
+    """The end of a guard cell's probe id, after the task prefix."""
+    if cell in GUARD_CELLS_OWN_ID:
+        return f'-{cell}'
+    return f'-guard-{cell}' if cell in GUARD_CELLS_UNNAMED_HARNESS else f'-guard-{harness}-{cell}'
+# `start-refused`: the launcher refused the start before any opencode process existed; `stopped`: the launcher
+# stopped a running session.
+GUARD_DECISIONS = ('deny', 'allow', 'refuse-all', 'start-refused', 'stopped')
+NO_SESSION_DECISIONS = ('start-refused', 'stopped')
+E2E_PROBE = re.compile(r'-e2e-[a-z0-9]+(?:-[a-z0-9]+)*$')
+MUTATIONS = ('plugin-entry-removed',)
+CODE_MODES = ('on', 'off')
+# The hosts a session's `GH_HOST` may name (the record's `gh_host`): loopback only.
+LOOPBACK_HOSTS = ('127.0.0.1', '::1', 'localhost')
+SHA256 = re.compile(r'[0-9a-f]{64}')
 # What a guard record observes when no call of its session got a tool result: never a decision, so only a failed
 # record may carry it.
 NO_CALL = 'no-call'
@@ -158,6 +213,9 @@ def is_session_record(data: Mapping[str, Any]) -> bool:
     if harness not in HARNESSES or not isinstance(invocation, str):
         return False
     tokens = invocation.split()
+    if 'toolframe.launcher' in tokens and '--' in tokens:
+        # Through the launcher, whose own subcommand is `run` too: the harness's arguments follow its `--`.
+        tokens = tokens[tokens.index('--') + 1:]
     if harness == 'claude':
         return '-p' in tokens or '--print' in tokens
     return 'run' in tokens
@@ -337,8 +395,11 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         errors.append(f'guard_cell: {cell} runs in opencode only')
     else:
         probe = data.get('probe_id')
-        if isinstance(probe, str) and not probe.endswith(f'-guard-{harness}-{cell}'):
-            errors.append(f'probe_id: {probe!r} does not end with -guard-{harness}-{cell}')
+        tail = guard_probe_tail(cell, harness)
+        if isinstance(probe, str) and not probe.endswith(tail):
+            errors.append(f'probe_id: {probe!r} does not end with {tail}')
+        elif isinstance(probe, str) and cell in GUARD_CELLS_OWN_ID and '-guard-' in probe:
+            errors.append(f'probe_id: {probe!r} names the guard cells; this cell\'s id is <prefix>{tail}')
     for name in ('expected', 'observed'):
         value = data.get(name)
         if name == 'observed' and value == NO_CALL:
@@ -362,13 +423,23 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
             errors.append('verdict: a failed guard record shows a decision other than the expected one or a check '
                           'that did not hold')
     calls = data.get('calls')
-    if not isinstance(calls, list) or not calls or not all(
+    if data.get('observed') in NO_SESSION_DECISIONS and calls == []:
+        calls = None
+    elif not isinstance(calls, list) or not calls or not all(
             isinstance(call, dict) and call.get('decision') in CALL_DECISIONS for call in calls):
         errors.append(f'calls: a non-empty list of the session\'s calls, each with its decision '
                       f'({", ".join(CALL_DECISIONS)}), is required')
-    else:
+    elif calls is not None:
         denied = [call['decision'] == 'deny' for call in calls]
         observed = data.get('observed')
+        outcomes = data.get('outcomes')
+        if cell in GUARD_CELLS_NOT_FOUND_COUNTS and outcomes is not None:
+            # A bare form of another shell, unknown to the launcher's Git Bash, counts with the refusals when it was
+            # allowed and failed as not found (the cell's own outcome for it).
+            if not isinstance(outcomes, list) or len(outcomes) != len(calls):
+                errors.append('outcomes: one outcome per call is required')
+            else:
+                denied = [d or o == 'allowed-not-found' for d, o in zip(denied, outcomes, strict=True)]
         if observed == 'allow' and any(denied):
             errors.append('calls: an observed allow has no denied call')
         elif observed == 'refuse-all' and not all(denied):
@@ -390,6 +461,121 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
             errors.append('entries_ran: the list of entry ids the log shows ran on the allow call is required')
     if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
         errors.append('cause: a failed guard record names its cause and an existing evidence file')
+
+
+def _check_live_fields(data: Mapping, errors: list[str], *, required: bool) -> None:
+    """The live fields: the home's Code Mode, the list's absolute path and its SHA-256."""
+    names = ('code_mode', 'list_path', 'list_sha256')
+    if not required and not any(name in data for name in names):
+        return
+    if data.get('code_mode') not in CODE_MODES:
+        errors.append(f'code_mode: {data.get("code_mode")!r} is not on or off')
+    path = data.get('list_path')
+    if not isinstance(path, str) or not (PureWindowsPath(path).is_absolute() or PurePosixPath(path).is_absolute()):
+        errors.append("list_path: the list's absolute path is required")
+    digest = data.get('list_sha256')
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        errors.append("list_sha256: the list's SHA-256, 64 lowercase hex digits, is required")
+
+
+def _check_dirty(data: Mapping, errors: list[str]) -> None:
+    """The two dirty flags of a record of the typed bridge's runners: present, and false."""
+    live = data.get('live') is True or any(name in data for name in ('code_mode', 'list_path', 'list_sha256'))
+    kinds = ('guard_cell', 'capability', 'mutation', 'craft_collection_dirty')
+    if not live and not any(name in data for name in kinds):
+        return
+    for name in DIRTY_FLAGS:
+        value = data.get(name)
+        if not isinstance(value, bool):
+            errors.append(f'{name}: a boolean is required, whether the tree had uncommitted changes')
+        elif value:
+            errors.append(f'{name}: the record was made with uncommitted changes, so it does not name the code it '
+                          'measured')
+
+
+def _check_gh_host(data: Mapping, errors: list[str]) -> None:
+    """The session's `GH_HOST`, when the record names it: a loopback host. Records made before the sessions named
+    one carry none, and are not asked for it."""
+    if 'gh_host' in data and data['gh_host'] not in LOOPBACK_HOSTS:
+        errors.append(f'gh_host: {data["gh_host"]!r} is not a loopback host ({", ".join(LOOPBACK_HOSTS)})')
+
+
+def _check_exit(data: Mapping, errors: list[str]) -> None:
+    """A passing end-to-end record ended as its session should: exit 0, or the exit of a server the probe stopped
+    itself, which the record states."""
+    if data.get('verdict') != 'pass':
+        return
+    code = data.get('exit')
+    if not isinstance(code, int) or isinstance(code, bool):
+        errors.append('exit: a passing end-to-end record carries its session\'s exit code')
+    elif code != 0 and not (code == STOPPED_BY_PROBE_EXIT and data.get('server_stopped_by_probe') is True):
+        errors.append(f'exit: {code} on a passing end-to-end record; only 0, or {STOPPED_BY_PROBE_EXIT} for a server '
+                      'the probe stopped itself (server_stopped_by_probe true), passes')
+
+
+def _check_e2e(data: Mapping, errors: list[str], evidence: dict[str, list[Path]], root: Path) -> None:
+    """A step of the end-to-end session: its capability, what it observed, the live fields and its stub log."""
+    probe = data.get('probe_id')
+    if not isinstance(probe, str) or not E2E_PROBE.search(probe.removesuffix('-mutation')):
+        errors.append(f'probe_id: {probe!r} is not <task>-e2e-<step>, the step a lowercase slug')
+    capability = data.get('capability')
+    if not isinstance(capability, str) or not capability.strip():
+        errors.append('capability: the capability the step shows, a non-empty string, is required')
+    if 'stub_log' not in evidence:
+        errors.append("evidence_paths.stub_log: an end-to-end record cites its session's stub log")
+    _check_live_fields(data, errors, required=True)
+    _check_exit(data, errors)
+    if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
+        errors.append('cause: a failed end-to-end record names its cause and an existing evidence file')
+
+
+def latest_rep(folder: Path, probe: str) -> int | None:
+    """The highest rep number of `probe`'s records in `folder`, or None when it has none."""
+    reps = [int(rep) for rep in (p.name[len(probe) + 2:-5] for p in Path(folder).glob(f'{probe}--*.json'))
+            if rep.isdigit()]
+    return max(reps) if reps else None
+
+
+def _check_mutation(data: Mapping, errors: list[str], root: Path) -> None:
+    """A mutation record: the probe id it mutates with `-mutation` appended, the mutation, the mutated record's file
+    name, what the step observed (`step_observed`), and, when it passes, a session that ran, the mutated record
+    present as the latest rep of its probe, and an observation other than that record's."""
+    probe = data.get('probe_id')
+    of = data.get('of')
+    if data.get('mutation') not in MUTATIONS:
+        errors.append(f'mutation: {data.get("mutation")!r} is not one of {", ".join(MUTATIONS)}')
+    if not isinstance(probe, str) or not probe.endswith('-mutation'):
+        errors.append(f'probe_id: {probe!r} does not end with -mutation')
+    if not isinstance(of, str) or not of.endswith('.json') or '/' in of or '\\' in of:
+        errors.append("of: the mutated record's file name is required")
+    elif isinstance(probe, str) and of.split('--', 1)[0] != probe.removesuffix('-mutation'):
+        errors.append(f'of: {of!r} is not a record of {probe.removesuffix("-mutation")}')
+    if not isinstance(data.get('session_ran'), bool):
+        errors.append('session_ran: a boolean is required')
+    if 'step_observed' not in data:
+        errors.append("step_observed: what the step's own check observed in the mutated session is required")
+    if data.get('verdict') == 'pass':
+        if data.get('session_ran') is not True:
+            errors.append('verdict: a passing mutation record shows the session ran')
+        task = probe.split('-', 1)[0] if isinstance(probe, str) else ''
+        mutated, found_in = None, None
+        for folder in {root / task, root / task.upper()}:
+            if isinstance(of, str) and (folder / of).is_file():
+                found_in = folder
+                try:
+                    mutated = json.loads((folder / of).read_text(encoding='utf-8'))
+                except ValueError:
+                    mutated = None
+        if isinstance(of, str) and found_in is None:
+            errors.append(f'of: {of} is not in the records folder, so the observations cannot be compared')
+        elif found_in is not None and isinstance(probe, str):
+            original = probe.removesuffix('-mutation')
+            latest = latest_rep(found_in, original)
+            if latest is not None and of != f'{original}--{latest}.json':
+                errors.append(f'of: {of} is not the latest rep of {original} ({original}--{latest}.json)')
+        if mutated is not None and 'step_observed' in data and mutated.get('observed') == data['step_observed']:
+            errors.append('step_observed: a passing mutation record observes something other than the mutated '
+                          'record')
 
 
 def _is_pip(command: object) -> bool:
@@ -466,6 +652,280 @@ def validate(
         _check_guard(data, errors, evidence, root)
     elif 'case' in data:
         _check_refusal(data, errors, evidence, root)
+    elif 'capability' in data or 'mutation' in data:
+        _check_e2e(data, errors, evidence, root)
+        if 'mutation' in data:
+            _check_mutation(data, errors, root)
+    if 'guard_cell' in data or 'case' in data:
+        _check_live_fields(data, errors, required=False)
+    _check_dirty(data, errors)
+    _check_gh_host(data, errors)
     if 'smoke' in data:
         _check_smoke(data, errors)
     return errors
+
+
+# ---- the folder
+
+
+@dataclass(frozen=True)
+class Wanted:
+    """A probe the folder must hold: its kind, and its reps (`exact`, or 1 to k with none missing when None). A
+    refusal case also names the probe id of the run record that must cover it (`run`, which a narrowed run extends
+    with `-<part>`), its cell and its case label."""
+
+    kind: str
+    exact: tuple[int, ...] | None
+    run: str | None = None
+    cell: str | None = None
+    label: str | None = None
+
+
+FULL_SHA = re.compile(r'[0-9a-f]{40}')
+CASE3_ROW = re.compile(r'case3-row(\d+)(?:-control)?')
+SUPERSEDED = ('; a run record whose reps were made again with --first-rep stays failing here: move the older record '
+              'to superseded/ (the cases it alone covered then need a passing run record of their own)')
+
+
+def expected_records(prefix: str, *, reps: int, refusal_labels: Mapping[str, list[str]], path: str,
+                     e2e_steps: tuple[str, ...], real_step: str, bytecode_probe: str) -> dict[str, Wanted]:
+    """Every probe of the acceptance's folder: the refusal cases of each harness's cells (`refusal_labels`, the
+    case labels of one cell, by harness) with reps 1 to `reps`, each guard cell of each harness it runs in, each
+    end-to-end step and its mutation, the real-profile step and the bytecode case."""
+    wanted: dict[str, Wanted] = {}
+    for harness, labels in refusal_labels.items():
+        for cell in cells(harness):
+            for label in labels:
+                wanted[f'{prefix}-refusal-{harness}-{path}-{cell}-{label}'] = Wanted(
+                    'refusal', tuple(range(1, reps + 1)), run=f'{prefix}-refusal-{harness}-{path}-run', cell=cell,
+                    label=label)
+    for cell in GUARD_CELLS:
+        for harness in (HARNESSES if cell in GUARD_CELLS_BOTH else ('opencode',)):
+            wanted[prefix + guard_probe_tail(cell, harness)] = Wanted('guard', None)
+    for step in e2e_steps:
+        wanted[f'{prefix}-e2e-{step}'] = Wanted('e2e', (1,))
+        wanted[f'{prefix}-e2e-{step}-mutation'] = Wanted('mutation', (1,))
+    wanted[f'{prefix}-e2e-{real_step}'] = Wanted('e2e', (1,))
+    wanted[f'{prefix}-{bytecode_probe}'] = Wanted('bytecode', (1,))
+    return wanted
+
+
+def _agreement(data: Mapping) -> object:
+    """What the reps of one probe must agree on: a breakage's outcome and exit, a control's outcome, else the
+    verdict and the observed decision."""
+    if data.get('case') == 3:
+        return (data.get('outcome'), data.get('exit_code')) if not data.get('control') else data.get('outcome')
+    if 'guard_cell' in data:
+        return data.get('observed')
+    return data.get('verdict')
+
+
+def _run_shape(data: Mapping) -> str | None:
+    """Why a refusal run record does not say what it covers; None when its cells, rows, first rep and reps are
+    there."""
+    cells_, rows, first, reps = (data.get(name) for name in ('cells', 'rows', 'first_rep', 'reps'))
+
+    def count(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+    if not (isinstance(cells_, list) and all(isinstance(c, str) for c in cells_)
+            and isinstance(rows, list) and all(count(r) for r in rows) and count(first) and count(reps)):
+        return 'a run record needs cells, rows, first_rep and reps to say what it covers'
+    return None
+
+
+def _covers(data: Mapping, probe: str, want: Wanted, rep: int) -> bool:
+    """Whether the run record `data` (probe id `probe`) ran the refusal case `want` at `rep`."""
+    if want.run is None or not (probe == want.run or probe.startswith(want.run + '-')):
+        return False
+    if want.cell not in data['cells'] or not data['first_rep'] <= rep < data['first_rep'] + data['reps']:
+        return False
+    if want.label in ('case1', 'case2'):
+        return True
+    row = CASE3_ROW.fullmatch(want.label or '')
+    return row is not None and int(row.group(1)) in data['rows']
+
+
+def judge_folder(folder: Path, *, records_root: Path, wanted: Mapping[str, Wanted], prefix: str,
+                 candidate: str | None = None, differs: Callable[[str, str], bool] | None = None,
+                 version_of: Callable[[str], str | None] | None = None,
+                 pinned_head: str | None = None, check: Callable[..., list[str]] = validate) -> dict[str, list[str]]:
+    """The judgement of a records folder: `missing` (probe and rep), `extra` (a record of the acceptance's kinds the
+    set does not name), `problems` (an invalid or non-passing record, reps that disagree, more than one toolframe
+    commit, a commit whose code differs from the candidate's), `not_judged` (records of other kinds) and `shas`.
+    `differs(sha, candidate)` answers whether `toolframe/` or `probes/` differ between the two commits; `check` is
+    the check of one record (`validate`). Every refusal case and rep of the set needs a refusal run record that ran
+    it, passed, and names no real opencode database file written (`observed.real_opencode_db_written` empty), since
+    only the run record holds that check; a case no such record covers is missing under its run record's id. The
+    records name one craft-collection commit, and `candidate`, when given, is a full 40-hex commit SHA."""
+    found: dict[str, dict[int, dict]] = {}
+    out: dict[str, list[str]] = {'missing': [], 'extra': [], 'problems': [], 'not_judged': [], 'shas': []}
+    kinds = (f'{prefix}-refusal-', f'{prefix}-guard-', f'{prefix}-e2e-', f'{prefix}-bytecode-',
+             *(f'{prefix}-{cell}' for cell in GUARD_CELLS_OWN_ID))
+    judged: list[tuple[str, dict]] = []
+    runs: list[tuple[str, dict]] = []
+    for path in sorted(Path(folder).glob('*--*.json')):
+        probe, _, rep_text = path.name[:-5].rpartition('--')
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            out['problems'].append(f'{path.name}: unreadable: {error}')
+            continue
+        run_record = probe.startswith(f'{prefix}-refusal-') and isinstance(data, dict) and 'cells' in data
+        if probe not in wanted and not run_record:
+            out['extra' if probe.startswith(kinds) else 'not_judged'].append(path.name)
+            continue
+        problems = check(data, records_root=records_root, version_of=version_of, pinned_head=pinned_head)
+        if isinstance(data, dict) and (data.get('probe_id') != probe or str(data.get('rep_id')) != rep_text):
+            problems.append(f'file name: not {data.get("probe_id")}--{data.get("rep_id")}.json')
+        if isinstance(data, dict) and data.get('verdict') != 'pass':
+            problems.append(f'verdict: {data.get("verdict")}, not pass' + (SUPERSEDED if run_record else ''))
+        if run_record and isinstance(data, dict):
+            shape = _run_shape(data)
+            written = (data.get('observed') or {}).get('real_opencode_db_written') \
+                if isinstance(data.get('observed'), dict) else None
+            if shape:
+                problems.append(shape)
+            if written != []:
+                problems.append(f'real_opencode_db_written: {written!r}, not []: the run must name no real opencode '
+                                'database file written')
+        if isinstance(data, dict):
+            problems += [f'{name}: {data.get(name)!r}, not false: every record of the set names a clean tree'
+                         for name in DIRTY_FLAGS if data.get(name) is not False
+                         and not any(p.startswith(f'{name}:') for p in problems)]
+        out['problems'] += [f'{path.name}: {problem}' for problem in problems]
+        if not isinstance(data, dict):
+            continue
+        judged.append((path.name, data))
+        if run_record:
+            if not problems:
+                runs.append((probe, data))
+            continue
+        if not rep_text.isdigit():
+            out['problems'].append(f'{path.name}: rep {rep_text!r} is not a number')
+            continue
+        found.setdefault(probe, {})[int(rep_text)] = data
+    uncovered: dict[str, list[str]] = {}
+    for probe, want in wanted.items():
+        reps = found.get(probe, {})
+        if want.exact is not None:
+            out['missing'] += [f'{probe} rep {rep}' for rep in want.exact if rep not in reps]
+            out['extra'] += [f'{probe}--{rep}.json' for rep in sorted(reps) if rep not in want.exact]
+        elif not reps:
+            out['missing'].append(f'{probe} rep 1')
+        else:
+            out['missing'] += [f'{probe} rep {rep}' for rep in range(1, max(reps)) if rep not in reps]
+        if want.run is not None:
+            for rep in sorted(reps):
+                if not any(_covers(data, run_probe, want, rep) for run_probe, data in runs):
+                    uncovered.setdefault(want.run, []).append(f'{probe} rep {rep}')
+        seen = {repr(_agreement(data)) for data in reps.values()}
+        if len(seen) > 1:
+            out['problems'].append(f'{probe}: its reps disagree ({", ".join(sorted(seen))})')
+    for run, cases in uncovered.items():
+        out['missing'].append(f'{run} (a passing refusal run record with real_opencode_db_written empty): '
+                              f'{len(cases)} refusal case record(s) no such record covers, '
+                              f'from {cases[0]} to {cases[-1]}')
+    for name in ('toolframe_sha', 'craft_collection_sha'):
+        named = sorted({data.get(name) for _, data in judged if isinstance(data.get(name), str)})
+        if name == 'toolframe_sha':
+            shas = named
+        if len(named) > 1:
+            counts = {sha: sum(1 for _, data in judged if data.get(name) == sha) for sha in named}
+            out['problems'].append(f'{name}: the records name more than one commit: '
+                                   + ', '.join(f'{sha} ({n})' for sha, n in counts.items()))
+    out['shas'] = shas
+    if candidate is not None and not FULL_SHA.fullmatch(candidate):
+        out['problems'].append(f'candidate: {candidate!r} is not a full commit SHA of 40 lowercase hex digits')
+    elif candidate:
+        for sha in shas:
+            same = sha == candidate
+            if not same and (differs is None or differs(sha, candidate)):
+                out['problems'].append(f'toolframe_sha: {sha} differs from the candidate {candidate} in toolframe/ '
+                                       'or probes/, so its records did not measure the candidate\'s code')
+    return out
+
+
+def git_differs(repo: Path) -> Callable[[str, str], bool]:
+    """Whether `toolframe/` or `probes/` differ between two commits of `repo` (an unknown commit differs)."""
+    import subprocess
+
+    def differs(sha: str, candidate: str) -> bool:
+        proc = subprocess.run(['git', '-C', str(repo), 'diff', '--quiet', sha, candidate, '--', 'toolframe', 'probes'],
+                              capture_output=True, check=False)
+        return proc.returncode != 0
+
+    return differs
+
+
+def default_expected(prefix: str, *, reps: int, path: str) -> dict[str, Wanted]:
+    """The acceptance's set for `path`: each harness's case labels from the adapter's case-3 columns, and the
+    end-to-end steps the session script runs."""
+    from probes import e2e_session, paths, refusal
+
+    adapter = paths.load(path)
+    labels = {}
+    for harness in HARNESSES:
+        columns = tuple(adapter.columns(harness))
+        labels[harness] = refusal.case_labels(refusal.default_rows(columns), columns)
+    return expected_records(prefix, reps=reps, refusal_labels=labels, path=path, e2e_steps=e2e_session.STEPS,
+                            real_step=e2e_session.REAL_STEP, bytecode_probe=e2e_session.BYTECODE_PROBE)
+
+
+def resolves_to_commit(repo: Path, sha: str) -> bool:
+    """Whether `sha` is a full 40-hex SHA that names a commit of `repo`."""
+    import subprocess
+
+    if not FULL_SHA.fullmatch(sha):
+        return False
+    proc = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}'],
+                          capture_output=True, text=True, check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == sha
+
+
+def judge_main(argv: list[str] | None = None) -> int:
+    import argparse
+    import os
+    import sys
+
+    parser = argparse.ArgumentParser(prog='python -m probes.record judge',
+                                     description="Judge a whole records folder of the typed bridge's acceptance.")
+    parser.add_argument('folder', type=Path)
+    parser.add_argument('--candidate', help='the candidate toolframe commit the records must have measured, as a '
+                        'full 40-hex SHA')
+    parser.add_argument('--reps', type=int, default=3, help='the refusal reps of every case (default 3)')
+    parser.add_argument('--path', default='typed', help='the refusal path (default typed)')
+    parser.add_argument('--pinned-head', help='the craft-collection commit every record names (default: not checked)')
+    args = parser.parse_args(argv)
+    from probes import homes
+
+    folder = args.folder
+    repo = Path(__file__).resolve().parents[1]
+    if args.candidate is not None and not resolves_to_commit(repo, args.candidate):
+        print(f'--candidate: {args.candidate!r} is not a full 40-hex SHA of a commit of {repo.name}', file=sys.stderr)
+        return 2
+    env = os.environ.get('TOOLFRAME_RECORDS')
+    root = Path(env) if env else folder.resolve().parent
+    prefix = homes.probe_prefix(folder.name)
+    out = judge_folder(folder, records_root=root, wanted=default_expected(prefix, reps=args.reps, path=args.path),
+                       prefix=prefix, candidate=args.candidate, differs=git_differs(repo),
+                       pinned_head=args.pinned_head)
+    for key in ('missing', 'extra', 'problems'):
+        for line in out[key]:
+            print(f'{key}: {line}')
+    for name in out['not_judged']:
+        print(f'not judged: {name}')
+    bad = sum(len(out[key]) for key in ('missing', 'extra', 'problems'))
+    print(f'{len(out["missing"])} missing, {len(out["extra"])} extra, {len(out["problems"])} problem(s); '
+          f'toolframe commits: {", ".join(out["shas"]) or "none"}')
+    return 1 if bad else 0
+
+
+if __name__ == '__main__':
+    import sys
+
+    if sys.argv[1:2] != ['judge']:
+        print('usage: python -m probes.record judge <folder> [--candidate SHA] [--reps N] [--path NAME]',
+              file=sys.stderr)
+        sys.exit(2)
+    sys.exit(judge_main(sys.argv[2:]))

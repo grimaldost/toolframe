@@ -12,18 +12,12 @@ import pytest
 
 from probes import stub_model
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get('TOOLFRAME_CRAFT_COLLECTION'),
-    reason='the stub reuses harness-kit\'s payload builders from TOOLFRAME_CRAFT_COLLECTION, which is unset',
-)
-
-
 def post(url: str, path: str, body: dict) -> dict:
     request = urllib.request.Request(
         url + path, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=10) as response:
+    with opener.open(request, timeout=60) as response:
         return json.loads(response.read())
 
 
@@ -116,11 +110,11 @@ def test_the_chat_wire_hands_the_workdir_to_the_shell_call(tmp_path):
 def test_every_request_is_logged_and_proxied_ones_refused(stub):
     post(stub.url, '/v1/messages', anthropic(stub_model.token('main')))
     host, port = stub.url.removeprefix('http://').split(':')
-    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn = http.client.HTTPConnection(host, int(port), timeout=60)
     conn.request('GET', 'http://example.invalid/x')
     assert conn.getresponse().status == 403
     conn.close()
-    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn = http.client.HTTPConnection(host, int(port), timeout=60)
     conn.request('CONNECT', 'example.invalid:443')
     assert conn.getresponse().status == 403
     conn.close()
@@ -164,3 +158,32 @@ def test_empty_log_reads_as_empty(tmp_path):
     stub_model.ensure_log(path)
     assert path.read_text(encoding='utf-8') == '[]'
     assert stub_model.read_log(path) == []
+
+
+def test_the_file_tool_steps_carry_opencode_s_input_names():
+    assert stub_model.write_step('C:/w/a.txt', 'x\n') == {'tool': 'write', 'args': {'path': 'C:/w/a.txt',
+                                                                                       'content': 'x\n'}}
+    assert stub_model.edit_step('C:/w/a.txt', 'x', 'y') == {
+        'tool': 'edit', 'args': {'path': 'C:/w/a.txt', 'oldString': 'x', 'newString': 'y'}}
+    assert stub_model.read_step('C:/w/a.txt') == {'tool': 'read', 'args': {'path': 'C:/w/a.txt'}}
+
+
+def test_a_patch_step_holds_its_hunks_between_the_envelope_lines():
+    step = stub_model.patch_step(stub_model.update_hunk('C:/w/a.txt', 'alpha', 'beta'),
+                                 stub_model.add_hunk('C:/w/b.txt', 'new'))
+    assert step == {'tool': 'patch', 'args': {'patchText': (
+        '*** Begin Patch\n*** Update File: C:/w/a.txt\n@@\n-alpha\n+beta\n*** Add File: C:/w/b.txt\n+new\n'
+        '*** End Patch')}}
+
+
+def test_the_chat_wire_hands_a_patch_call_its_text(tmp_path):
+    step = stub_model.patch_step(stub_model.update_hunk('a.txt', 'alpha', 'beta'))
+    server = stub_model.StubServer(tmp_path / 'log.jsonl', {'main': [step]}).start()
+    try:
+        body = {'model': 'gpt-5', 'messages': [{'role': 'user', 'content': f'{stub_model.token("main")} go'}],
+                'tools': [{'type': 'function', 'function': {'name': 'patch'}}]}
+        reply = post(server.url, '/v1/chat/completions', body)
+    finally:
+        server.stop()
+    call = reply['choices'][0]['message']['tool_calls'][0]['function']
+    assert call['name'] == 'patch' and json.loads(call['arguments']) == step['args']

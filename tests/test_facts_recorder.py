@@ -812,9 +812,9 @@ def test_the_switched_off_tools_are_those_harness_kit_s_homes_switch_off_at_the_
     import ast
     import os
 
-    root = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    root = os.environ.get('TOOLFRAME_KIT_REFERENCE')
     if not root:
-        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset: harness-kit is read from it')
+        pytest.skip('TOOLFRAME_KIT_REFERENCE is unset: harness-kit is read from the pinned reference')
     source = Path(root) / 'harness-kit' / 'src' / 'harness_kit' / 'harnesses' / 'opencode.py'
     tree = ast.parse(source.read_text(encoding='utf-8'))
     (value,) = [node.value for node in tree.body if isinstance(node, ast.Assign)

@@ -243,8 +243,20 @@ def envelope(event: dict | None, agent_folder, *, version: str | None = VERSION,
 # ---- the bridge under test
 
 
+def off_launcher(options: dict) -> dict:
+    """Options of a session the launcher did not start: `test_no_launcher` set, unless the options carry a
+    `launch_token` or name `test_no_launcher` themselves; `test_no_launcher=None` leaves the option out."""
+    found = dict(options)
+    if 'test_no_launcher' in found and found['test_no_launcher'] is None:
+        del found['test_no_launcher']
+    elif 'launch_token' not in found and 'test_no_launcher' not in found:
+        found['test_no_launcher'] = True
+    return found
+
+
 class Bridge:
-    """A runner's options, data folder and list in a temporary folder."""
+    """A runner's options, data folder and list in a temporary folder, as a session the launcher did not start has
+    them (`off_launcher`)."""
 
     def __init__(self, folder: Path, roots: list[Path], rows: list[dict] | None = None, *, runner: Path = RUNNER,
                  **test_options) -> None:
@@ -256,7 +268,7 @@ class Bridge:
         self.list = write_list(self.folder / 'list' / 'opencode.toml', rows or [])
         self.runner = Path(runner)
         self.options = {'plugin_roots': [str(r) for r in roots], 'data_folder': str(self.data),
-                        'python': python(), 'allowed_list': str(self.list), **test_options}
+                        'python': python(), 'allowed_list': str(self.list), **off_launcher(test_options)}
         self.options_file = self.data / 'bridge-options.json'
         self.write_options()
 
@@ -267,13 +279,15 @@ class Bridge:
         return [python(), '-I', str(self.runner), command, '--options', str(self.options_file)]
 
     def run(self, command: str, env_extra: dict | None = None, envelope_data: dict | None = None,
-            timeout: float = 120, *, cwd: Path | None = None, env_drop: tuple = ()
+            timeout: float = 120, *, cwd: Path | None = None, env_drop: tuple = (), as_plugin: bool = False
             ) -> tuple[dict | str, subprocess.CompletedProcess, float]:
+        """Run the runner's `command`; with `as_plugin`, the envelope goes in as the plugin writes it (UTF-8 text,
+        no ASCII escapes)."""
         env = dict(os.environ, **(env_extra or {}))
         dropped = {name.upper() for name in env_drop}
         env = {key: value for key, value in env.items() if key.upper() not in dropped}
         started = time.monotonic()
-        text = '' if command == 'status' else json.dumps(envelope_data)
+        text = '' if command == 'status' else json.dumps(envelope_data, ensure_ascii=not as_plugin)
         done = subprocess.run(self.argv(command), input=text, capture_output=True, text=True, encoding='utf-8',
                               env=env, timeout=timeout, cwd=cwd)
         elapsed = time.monotonic() - started
