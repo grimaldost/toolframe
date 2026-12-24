@@ -9,7 +9,9 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -40,6 +42,22 @@ def fixture_source(tmp: Path, versions: dict, *, python_plugin: str | None = Non
 
 
 RG_BYTES = b'ripgrep stand-in, never run\n'
+# The SHA-256 of the extracted rg.exe of ripgrep 15.1.0, measured on the file opencode 2.2.5 extracted.
+EXTRACTED_RG_SHA256 = 'decdd4992f3f1b9a5ef9898f1b40ab16886d579d6516b4efd3d5eaa19364e408'
+
+
+def real_ripgrep() -> Path:
+    """A real ripgrep executable, from `TOOLFRAME_RIPGREP_BIN`; the test skips without it."""
+    value = os.environ.get('TOOLFRAME_RIPGREP_BIN')
+    if not value or not Path(value).is_file():
+        pytest.skip('TOOLFRAME_RIPGREP_BIN names no ripgrep executable')
+    return Path(value)
+
+
+def on_path(owner: Owner, folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    owner.environ['PATH'] = os.pathsep.join([str(folder), owner.environ['PATH']])
+    return folder
 
 
 class Owner:
@@ -56,7 +74,9 @@ class Owner:
         if python_plugin:
             versions[python_plugin] = '0.1.0'
         self.source, commit = fixture_source(tmp, versions, python_plugin=python_plugin)
-        self.pins = {'source': 'https://forge.invalid/plugins.git', 'commit': commit, 'plugins': versions}
+        # The cache stand-in's hash is the pinned one, so setup takes it as opencode's copy.
+        self.pins = {'source': 'https://forge.invalid/plugins.git', 'commit': commit, 'plugins': versions,
+                     'ripgrep_sha256': hashlib.sha256(RG_BYTES).hexdigest(), 'ripgrep_version': '15.1.0'}
         self.base = self.profile / 'daily-use'
         self.python = tmp / 'py' / 'python.exe'
         self.opencode = tmp / 'bin' / 'opencode.exe'
@@ -314,24 +334,26 @@ def test_the_default_cache_is_opencode_s_under_the_owner_s_profile(owner):
     cached = owner.profile / '.cache' / 'opencode' / 'bin' / 'rg.exe'
     cached.parent.mkdir(parents=True)
     cached.write_bytes(b'from the profile cache\n')
+    owner.pins['ripgrep_sha256'] = hashlib.sha256(b'from the profile cache\n').hexdigest()
     setup.run(owner.base, environ=owner.environ, pins=owner.pins, python=owner.python, opencode_bin=owner.opencode,
               out=io.StringIO(), source=str(owner.source))
     assert (owner.base / 'tools' / 'ripgrep' / 'rg.exe').read_bytes() == b'from the profile cache\n'
 
 
 def test_without_the_cache_ripgrep_is_taken_from_path_by_absolute_entries_only(owner, tmp_path, monkeypatch):
+    real = real_ripgrep()
     current = tmp_path / 'current'
     current.mkdir()
     (current / 'rg.exe').write_bytes(b'planted in the current folder\n')
-    on_path = tmp_path / 'ripgrep-on-path'
-    on_path.mkdir()
-    (on_path / 'rg.exe').write_bytes(b'ripgrep on PATH\n')
+    found = tmp_path / 'ripgrep-on-path'
+    found.mkdir()
+    shutil.copyfile(real, found / 'rg.exe')
     monkeypatch.chdir(current)
-    owner.environ['PATH'] = os.pathsep.join(['.', str(on_path), owner.environ['PATH']])
+    owner.environ['PATH'] = os.pathsep.join(['.', str(found), owner.environ['PATH']])
     owner.environ.pop('NoDefaultCurrentDirectoryInExePath', None)
     owner.setup(ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
-    assert (owner.base / 'tools' / 'ripgrep' / 'rg.exe').read_bytes() == b'ripgrep on PATH\n'
-    assert owner.policy()['ripgrep_sha256'] == hashlib.sha256(b'ripgrep on PATH\n').hexdigest()
+    assert (owner.base / 'tools' / 'ripgrep' / 'rg.exe').read_bytes() == real.read_bytes()
+    assert owner.policy()['ripgrep_sha256'] == hashlib.sha256(real.read_bytes()).hexdigest()
 
 
 def test_with_no_ripgrep_found_setup_lists_it_as_left_and_names_none(owner, tmp_path):
@@ -369,3 +391,59 @@ def test_setup_with_an_existing_policy_prints_the_ripgrep_lines_to_add(owner):
     assert f'ripgrep = "{setup.posix(copy)}"' in text
     assert f'ripgrep_sha256 = "{hashlib.sha256(RG_BYTES).hexdigest()}"' in text
     assert path.read_bytes() == b'profile = "real"\n'
+
+
+# ---- only a pinned cache copy, or a real ripgrep executable from PATH
+
+
+def test_the_package_pins_the_extracted_ripgrep_hash_beside_opencode_s_version():
+    table = pins_mod.load()
+    assert table['ripgrep_sha256'] == EXTRACTED_RG_SHA256
+    assert table['opencode'] == '2.2.5' and table['ripgrep_version'] == '15.1.0'
+    text = ' '.join(pins_mod.TABLE.read_text(encoding='utf-8').split())
+    assert 'measured on the file opencode extracted, not published by ripgrep' in text
+
+
+def test_a_cache_copy_with_another_hash_is_not_pinned_and_is_left_with_the_reason(owner):
+    owner.pins['ripgrep_sha256'] = EXTRACTED_RG_SHA256
+    found = owner.setup()
+    assert not (owner.base / 'tools' / 'ripgrep' / 'rg.exe').exists()
+    assert 'ripgrep' not in owner.policy()
+    (item,) = [line for line in found.left if line.startswith('ripgrep:')]
+    assert setup.posix(owner.ripgrep_cache) in item and 'not the pinned SHA-256' in item
+
+
+def test_an_rg_cmd_on_path_is_refused_and_left_with_the_reason(owner, tmp_path):
+    folder = on_path(owner, tmp_path / 'ripgrep-on-path')
+    (folder / 'rg.cmd').write_text('@echo ripgrep 99.0.0\r\n', encoding='ascii')
+    found = owner.setup(ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
+    assert not (owner.base / 'tools' / 'ripgrep' / 'rg.exe').exists()
+    assert 'ripgrep' not in owner.policy()
+    (item,) = [line for line in found.left if line.startswith('ripgrep:')]
+    assert 'rg.cmd' in item and 'not a real executable' in item
+
+
+def test_a_path_executable_that_is_not_ripgrep_is_refused_and_left_with_the_reason(owner, tmp_path):
+    folder = on_path(owner, tmp_path / 'ripgrep-on-path')
+    system = Path(os.environ.get('SYSTEMROOT', r'C:\Windows')) / 'System32' / 'whoami.exe'
+    shutil.copyfile(system, folder / 'rg.exe')
+    found = owner.setup(ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
+    assert not (owner.base / 'tools' / 'ripgrep' / 'rg.exe').exists()
+    (item,) = [line for line in found.left if line.startswith('ripgrep:')]
+    assert '--version' in item and 'ripgrep ' in item
+
+
+def test_a_real_ripgrep_on_path_is_accepted_and_its_version_written_in_the_policy(owner, tmp_path):
+    real = real_ripgrep()
+    folder = on_path(owner, tmp_path / 'ripgrep-on-path')
+    shutil.copyfile(real, folder / 'rg.exe')
+    first = subprocess.run([str(real), '--version'], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL, check=True).stdout.splitlines()[0].strip()
+    assert re.match(r'ripgrep \d', first)
+    found = owner.setup(ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
+    copy = owner.base / 'tools' / 'ripgrep' / 'rg.exe'
+    assert copy.read_bytes() == real.read_bytes()
+    assert not any(line.startswith('ripgrep:') for line in found.left)
+    text = (owner.base / 'policy' / 'policy.toml').read_text(encoding='utf-8')
+    assert f'# {first}, ' in text
+    assert owner.policy()['ripgrep'] == setup.posix(copy)

@@ -141,3 +141,23 @@ def test_the_readme_states_how_the_launcher_gives_opencode_s_search_its_ripgrep(
 def test_the_readme_no_longer_says_a_home_with_ripgrep_was_not_measured():
     text = ' '.join(README.read_text(encoding='utf-8').split())
     assert 'a home with ripgrep on PATH was not measured' not in text
+
+
+@pytest.mark.parametrize('phrase', [
+    # the home's writes and removals: one check from the home to the file, a hard link replaced
+    'one check of each part of the path from the home to the file',
+    'a hard link left at its name is replaced',
+    # setup's ripgrep: a pinned cache copy, a real executable from PATH whose version says ripgrep
+    'only when its SHA-256 is the one `pins.toml` pins',
+    'measured on the file opencode extracted, not published by ripgrep',
+    'not a `.cmd`, a `.bat` or a shortcut',
+    "the first line of the copy's `--version` must start with `ripgrep `",
+    # status judges the copy as a start does
+    "`toolframe status` judges the copy by the start's own check",
+    # what a hand-edited policy loses
+    "A hand-edited policy that names another copy loses what setup's dedicated folder gives",
+    # writes in the home by other programs
+    'a link the session leaves deeper in the home is not looked for there',
+])
+def test_the_readme_states_the_home_writes_and_the_ripgrep_copy_s_checks(phrase):
+    assert phrase in ' '.join(README.read_text(encoding='utf-8').split())

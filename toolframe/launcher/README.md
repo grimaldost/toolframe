@@ -32,13 +32,23 @@ the home's and the relay refuses the download, so without a copy on the session'
 execution failed"). The policy names the copy a session runs, `ripgrep`, and its SHA-256, `ripgrep_sha256` (both
 or neither, in either profile). `toolframe setup` copies `rg.exe` into `~/opencode-daily/tools/ripgrep/`, outside the
 roots: from opencode's own cache (`~/.cache/opencode/bin/rg.exe`, only read), else from PATH by absolute entries; it
-downloads nothing, and with none found it lists ripgrep among what is left to the owner. A start refuses a copy whose
-SHA-256 is not the recorded one, a copy inside a root and a copy inside the home; puts its folder on the session's
-PATH ahead of the system folders (in `real`, right after the policy's `python`); protects that folder in `real`; and
-removes an `rg` left in the home's own cache, so the session never runs a ripgrep nobody checked. A policy that
-names no ripgrep still starts, with one line on standard error, `launcher: loss: opencode's grep and glob will not
-work: the policy names no ripgrep (...)`, and `toolframe status` prints the same line (or, when an `rg.exe` is on
-PATH, that the search runs that unchecked copy).
+downloads nothing, and with none taken it lists ripgrep among what is left to the owner, with the reason. The cache's
+copy is taken only when its SHA-256 is the one `pins.toml` pins beside opencode's version: the hash of the `rg.exe`
+opencode 2.2.5 extracts from ripgrep 15.1.0's archive, measured on the file opencode extracted, not published by
+ripgrep (opencode checks the archive's own hash). A copy from PATH must be a real executable, not a `.cmd`, a `.bat`
+or a shortcut, and the first line of the copy's `--version` must start with `ripgrep ` (the copy runs from its own
+folder, so a shim that needs a file beside it fails here); that line goes into the policy as a comment above the two
+fields. A start refuses a copy whose SHA-256 is not the recorded one, a copy inside a root and a copy inside the home;
+puts its folder on the session's PATH ahead of the system folders (in `real`, right after the policy's `python`);
+protects that folder in `real`; and removes an `rg` left in the home's own cache, so the session never runs a ripgrep
+nobody checked. `toolframe status` judges the copy by the start's own check, against the policy's roots and the home.
+A policy that names no ripgrep still starts, with one line on standard error, `launcher: loss: opencode's grep and
+glob will not work: the policy names no ripgrep (...)`, and `toolframe status` prints the same line (or, when an
+`rg.exe` is on PATH, that the search runs that unchecked copy; `status` looks at its own PATH, not the session's).
+A hand-edited policy that names another copy loses what setup's dedicated folder gives: the whole folder goes on the
+session's PATH ahead of System32 (a shared folder such as Git's `usr/bin` puts every program in it there), the path is
+compared by text (a path through a link into a root passes, and the session can then write the copy), the folder is
+not watched (a change made during a session is caught at the next start), and no `--version` check is made.
 
 `run` starts opencode from the current folder with the arguments given (`run ...`, `serve ...`, or none for the
 interface). A refused start exits 3 and prints one line on standard error, `launcher: refused: <reason>`. A session
@@ -102,7 +112,16 @@ adapter's README and in the section "What the launcher does not hold" below.
    of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`; a link or junction at `registries/`,
    or earlier copies that cannot be cleared, refuse the start), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
-   session's `TEMP`, `TMP` and `TMPDIR`.
+   session's `TEMP`, `TMP` and `TMPDIR`. A session can change the home, so every file or folder the launcher writes
+   or removes there goes through one check of each part of the path from the home to the file, by the Windows file
+   attributes: a junction, a symbolic link or any other reparse point on the way refuses the start, naming it. That
+   covers the folders above, the three opencode files, the rendered git files (`git/config`, `git/global`, a token
+   helper), the launch token's file in `data/`, the adapter's earlier options file (`data/bridge-options.json`,
+   removed at the start so the adapter's write is always new), the registries' copies and their clearing (refused
+   when anything under `registries/` is a link), the cleanup of `rg` in `xdg/cache/opencode/bin/`, the canary's
+   folder, the evidence file in `runs/<run>/`, and, in `test`, the folders the test environment fills (`uv-bin/`,
+   `test-home/`, the shim folder). Each file is written new, so a hard link left at its name is replaced, never
+   written through.
 8. Refuses a plugin root that is a Python project (it holds a `pyproject.toml`) unless its environment is synced
    (`.venv/pyvenv.cfg` present, a `uv.lock`, and `uv sync --frozen --check --offline` finding nothing to change, run
    under the session's uv variables, not the launcher's), naming the plugin and the command that syncs it,
@@ -332,7 +351,7 @@ Work in a real repository with a push credential waits for the separate-user wav
    the environment of each plugin that is a Python project synced. The plugins land under one parent folder, outside
    the roots, the forbidden roots and `~/.claude`. It copies `rg.exe` into `tools/ripgrep/` from opencode's cache,
    else from PATH (see "ripgrep"); with none found it lists it as left: install ripgrep so `rg.exe` is on PATH, run
-   `toolframe setup` again, and add to the policy the two lines it prints.
+   `toolframe setup` again, and add to the policy the lines it prints.
 3. Launcher act: setup writes `policy/policy.toml`, a daily policy with `profile = "real"`, `boundary = "same-user"`
    and `credential = "none"`, and with what it finds itself: `roots` (the `daily/` folder),
    `forbidden_roots` (`Documents/`, so a daily session reads none of the repositories or notes kept there, and
@@ -421,3 +440,7 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
   a fixed list taken from opencode 2.2.5's strings, with `.exe`, `.com`, `.bat` or `.cmd`: a program outside that
   list that opencode starts by bare name, such as a formatter or a language server if one were turned on (the
   rendered configuration turns on neither), is not fenced at all. Neither was measured.
+- Writes in the home by other programs: the one check of the home's paths covers what the launcher itself writes or
+  removes. The programs it starts before the session (uv's synced check, git's reads, the canary's opencode) write
+  under the home's folders by their own rules, and the relay appends its log to `runs/<run>/` during the session;
+  a link the session leaves deeper in the home is not looked for there.

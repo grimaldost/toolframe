@@ -4,8 +4,9 @@ Under `<base>` (by default `~/opencode-daily`) it makes `daily/` (the roots: the
 `tools/craft-collection/` (the plugins, cloned from the source at the commit `pins.toml` names, each plugin's version
 checked against the table), `home/` (the home the launcher renders), `policy/` (the policy, its hash record and the
 relay's ledger), `secrets/` (where the provider key's file goes) and `tools/ripgrep/` (the copy of `rg.exe` opencode's
-`grep` and `glob` tools run: taken from opencode's own cache, `~/.cache/opencode/bin/rg.exe`, which is only read, else
-from PATH; nothing is downloaded, and with none found it is listed as left to the owner). A plugin that is a Python
+`grep` and `glob` tools run: taken from opencode's own cache, `~/.cache/opencode/bin/rg.exe`, which is only read, when
+its SHA-256 is the one `pins.toml` pins, else from PATH when it is a real executable whose `--version` says ripgrep;
+nothing is downloaded, and with none taken it is listed as left to the owner, with the reason). A plugin that is a Python
 project gets its environment synced. Then it writes `policy/policy.toml` with what it finds itself: the owner's folders
 (`Documents` forbidden), the opencode binary, the Python interpreter the table names, the plugin roots, the global git
 file (`~/.gitconfig`, else `~/.config/git/config`), the model clients the guard refuses (`fathom`, `ant`), and the
@@ -23,7 +24,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -32,7 +32,7 @@ from typing import TextIO
 
 from toolframe.launcher import pins as pins_mod
 from toolframe.launcher import policy as policy_mod
-from toolframe.launcher import programs, pyenv
+from toolframe.launcher import programs, pyenv, tree
 
 DEFAULT_BASE = 'opencode-daily'
 CLONE = Path('tools') / 'craft-collection'
@@ -53,6 +53,7 @@ MODEL_CLIENTS = ('fathom', 'ant')
 FILL_IN = 'FILL-IN'
 RIPGREP = Path('tools') / 'ripgrep' / 'rg.exe'
 GIT_TIMEOUT_S = 600
+VERSION_TIMEOUT_S = 60
 
 
 class SetupError(Exception):
@@ -204,32 +205,116 @@ def opencode_cache_ripgrep(profile: Path, environ: dict) -> Path:
     return (Path(cache) if cache else profile / '.cache') / 'opencode' / 'bin' / 'rg.exe'
 
 
-def copy_ripgrep(base: Path, cache: Path, environ: dict) -> tuple[Path | None, str | None, str]:
-    """The ripgrep copy under `base` and its SHA-256, and where it came from; a copy already there is kept. Taken from
-    opencode's cache `cache` (only read), else from PATH by absolute entries only, outside the roots setup makes.
-    `(None, None, why)` when none is found; nothing is downloaded."""
-    dest = base / RIPGREP
-    if dest.is_file() and not dest.is_symlink():
-        return dest, hashlib.sha256(dest.read_bytes()).hexdigest(), 'kept'
-    source: Path | None = Path(cache) if Path(cache).is_file() else None
-    why = f'none in opencode\'s cache ({posix(cache)})'
-    if source is None:
-        try:
-            source = programs.resolve('rg', environ, _roots(environ))
-        except policy_mod.Refused as refusal:
-            why += f' and {refusal}'
-    if source is None:
-        return None, None, why
+@dataclass
+class Ripgrep:
+    """The ripgrep copy setup took: its path, SHA-256 and the comment the policy carries above it."""
+
+    path: Path
+    sha256: str
+    origin: str
+    note: str
+
+
+def ripgrep_version(program: Path, environ: dict) -> tuple[str | None, str]:
+    """The first line of `program --version` when it starts with "ripgrep ", else None with the reason. The program
+    is run by its absolute path, never searched for."""
+    env = {**environ}
+    programs.no_current_folder(env)
+    try:
+        done = subprocess.run([str(program), '--version'], cwd=str(program.parent), env=env, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=VERSION_TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, f'{posix(program)} --version did not run ({type(error).__name__})'
+    lines = done.stdout.decode('utf-8', errors='replace').splitlines()
+    first = lines[0].strip() if lines else ''
+    if done.returncode != 0 or not first.startswith('ripgrep '):
+        return None, (f'{posix(program)} --version did not print a first line starting with "ripgrep " (exit '
+                      f'{done.returncode})')
+    return first, ''
+
+
+def _is_executable(path: Path) -> str | None:
+    """Why `path` is not a real executable (a `.cmd`, a `.bat`, a shortcut, a link, not a PE file), or None."""
+    if path.suffix.lower() != '.exe':
+        return f'{posix(path)}, which is not a real executable (.cmd, .bat or a shortcut)'
+    if tree.is_reparse(path):
+        return f'{posix(path)}, which is a link, not a real executable'
+    with open(path, 'rb') as handle:
+        if handle.read(2) != b'MZ':
+            return f'{posix(path)}, which is not a real executable (no executable header)'
+    return None
+
+
+def _install(data: bytes, dest: Path, environ: dict) -> tuple[str | None, str]:
+    """Write `data` beside `dest`, run its `--version` there, and move it to `dest` only when it says ripgrep; the
+    version line, or None with the reason (the partial copy removed)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + '.partial')
+    partial = dest.with_name('rg-partial.exe')
     partial.unlink(missing_ok=True)
-    shutil.copyfile(source, partial)
+    partial.write_bytes(data)
+    version, why = ripgrep_version(partial, environ)
+    if version is None:
+        partial.unlink(missing_ok=True)
+        return None, why
     os.replace(partial, dest)
-    return dest, hashlib.sha256(dest.read_bytes()).hexdigest(), posix(source)
+    return version, ''
 
 
-def ripgrep_lines(path: Path, digest: str) -> list[str]:
-    return [f'ripgrep = {_q(path)}', f'ripgrep_sha256 = "{digest}"']
+def copy_ripgrep(base: Path, cache: Path, environ: dict, *, pinned: str | None = None,
+                 pinned_version: str | None = None) -> tuple[Ripgrep | None, str]:
+    """The ripgrep copy under `base`, or None with the reason none was taken. A copy already there is kept when its
+    SHA-256 is `pinned` or its `--version` says ripgrep. Else the copy in opencode's cache `cache` (only read), only
+    when its SHA-256 is `pinned`; else the `rg` PATH resolves by absolute entries only, outside the roots setup makes,
+    only when it is a real executable whose copy's `--version` first line starts with "ripgrep ". Nothing is
+    downloaded."""
+    dest = base / RIPGREP
+    pin_note = (f'ripgrep {pinned_version}, the copy opencode extracts, whose SHA-256 is the one toolframe pins'
+                if pinned_version else 'the copy opencode extracts, whose SHA-256 is the one toolframe pins')
+    reasons = []
+    if dest.is_file() and not tree.is_reparse(dest):
+        data = dest.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest == pinned:
+            return Ripgrep(dest, digest, 'kept', pin_note), ''
+        version, why = ripgrep_version(dest, environ)
+        if version is not None:
+            return Ripgrep(dest, digest, 'kept', f'{version}, the first line of its --version; kept'), ''
+        reasons.append(f'the copy already at {posix(dest)} is neither the pinned one nor ripgrep ({why})')
+    cache = Path(cache)
+    if cache.is_file():
+        data = cache.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest == pinned:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            partial = dest.with_name('rg-partial.exe')
+            partial.unlink(missing_ok=True)
+            partial.write_bytes(data)
+            os.replace(partial, dest)
+            return Ripgrep(dest, digest, posix(cache), pin_note), ''
+        reasons.append(f'the copy in opencode\'s cache ({posix(cache)}) has the SHA-256 {digest}, not the pinned '
+                       f'SHA-256 {pinned}')
+    else:
+        reasons.append(f'none in opencode\'s cache ({posix(cache)})')
+    try:
+        source = programs.resolve('rg', environ, _roots(environ))
+    except policy_mod.Refused as refusal:
+        reasons.append(str(refusal))
+        return None, '; '.join(reasons)
+    problem = _is_executable(source)
+    if problem:
+        reasons.append(f'PATH holds {problem}')
+        return None, '; '.join(reasons)
+    data = source.read_bytes()
+    version, why = _install(data, dest, environ)
+    if version is None:
+        reasons.append(f'PATH holds {posix(source)}, refused: {why}')
+        return None, '; '.join(reasons)
+    note = f'{version}, the first line of its --version; taken from PATH ({posix(source)})'
+    return Ripgrep(dest, hashlib.sha256(data).hexdigest(), posix(source), note), ''
+
+
+def ripgrep_lines(path: Path, digest: str, note: str | None = None) -> list[str]:
+    return [*([f'# {note}'] if note else []), f'ripgrep = {_q(path)}', f'ripgrep_sha256 = "{digest}"']
 
 
 def owner_secrets(profile: Path) -> list[Path]:
@@ -274,7 +359,7 @@ def _list(values: list) -> str:
 
 
 def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[Path], python: Path | None,
-                opencode: Path | None, ripgrep: tuple[Path, str] | None = None) -> str:
+                opencode: Path | None, ripgrep: Ripgrep | None = None) -> str:
     gitconfig = git_global_config(profile)
     lines = [
         '# The launcher\'s policy for daily use (profile "real"), written by toolframe setup.',
@@ -309,7 +394,8 @@ def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[
         f'python = {_q(python) if python else _q(FILL_IN + ": the Python interpreter")}',
         '',
         '# The copy of ripgrep opencode\'s grep and glob run, and its SHA-256; a start refuses when the copy changed.',
-        *(ripgrep_lines(*ripgrep) if ripgrep else ['# (no ripgrep was found: see what setup lists as left to you)']),
+        *(ripgrep_lines(ripgrep.path, ripgrep.sha256, ripgrep.note) if ripgrep
+          else ['# (no ripgrep was taken: see what setup lists as left to you)']),
         '',
         f'plugin_roots = {_list(plugin_roots)}',
         '',
@@ -365,24 +451,25 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
     python = Path(python) if python else find_python(pins.get('python'), environ)
     opencode = Path(opencode_bin) if opencode_bin else find_opencode(environ)
     cache = Path(ripgrep_cache) if ripgrep_cache else opencode_cache_ripgrep(profile, environ)
-    rg, rg_sha256, rg_from = copy_ripgrep(base, cache, environ)
+    rg, rg_why = copy_ripgrep(base, cache, environ, pinned=pins.get('ripgrep_sha256'),
+                              pinned_version=pins.get('ripgrep_version'))
     if rg is not None:
-        origin = 'kept' if rg_from == 'kept' else f'taken from {rg_from}'
-        out.write(f'setup: ripgrep for opencode\'s grep and glob: {posix(rg)} ({origin})\n')
+        origin = 'kept' if rg.origin == 'kept' else f'taken from {rg.origin}'
+        out.write(f'setup: ripgrep for opencode\'s grep and glob: {posix(rg.path)} ({origin}; {rg.note})\n')
     policy_file = base / 'policy' / 'policy.toml'
     home = base / 'home'
     result = Result(base=base, clone=dest, plugin_roots=roots, policy=policy_file, policy_written=False,
-                    synced=synced, ripgrep=rg, ripgrep_sha256=rg_sha256)
+                    synced=synced, ripgrep=rg.path if rg else None, ripgrep_sha256=rg.sha256 if rg else None)
     if policy_file.exists() or policy_file.is_symlink():
         out.write(f'setup: the policy {posix(policy_file)} exists; left as it is\n')
         if rg is not None and b'ripgrep' not in _read(policy_file):
-            out.write('setup: add these two lines to it, so opencode\'s grep and glob work (the next start shows '
+            out.write('setup: add these lines to it, so opencode\'s grep and glob work (the next start shows '
                       'the change and asks you to type "record"):\n')
-            for line in ripgrep_lines(rg, rg_sha256):
+            for line in ripgrep_lines(rg.path, rg.sha256, rg.note):
                 out.write(f'  {line}\n')
         return result
     text = policy_text(base=base, profile=profile, environ=environ, plugin_roots=roots, python=python,
-                       opencode=opencode, ripgrep=(rg, rg_sha256) if rg is not None else None)
+                       opencode=opencode, ripgrep=rg)
     data = text.encode('utf-8')
     with open(policy_file, 'xb') as handle:  # never over a file that appeared meanwhile
         handle.write(data)
@@ -406,9 +493,9 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
     if python is None:
         left.append(f'the Python interpreter: python (no Python {pins.get("python")} was found)')
     if rg is None:
-        left.append(f'ripgrep: opencode\'s grep and glob need rg.exe, and setup found {rg_from}; install ripgrep '
+        left.append(f'ripgrep: opencode\'s grep and glob need rg.exe, and setup took none: {rg_why}; install ripgrep '
                     'so rg.exe is on PATH (for example winget install BurntSushi.ripgrep.MSVC), then run toolframe '
-                    'setup again and add the two lines it prints to the policy')
+                    'setup again and add the lines it prints to the policy')
     result.left = left
     out.write(f'setup: what is left to you, in {posix(policy_file)}:\n')
     for number, item in enumerate(left, 1):

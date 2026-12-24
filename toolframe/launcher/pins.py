@@ -1,6 +1,7 @@
 """The plugin pins `setup` installs, read from `pins.toml` beside this file: `source`, `commit` and `plugins` (each
-plugin's name and the version its manifest holds at that commit), and `python`, the interpreter version
-the policy names."""
+plugin's name and the version its manifest holds at that commit), `python`, the interpreter version the policy names,
+and `opencode` with `ripgrep_version` and `ripgrep_sha256`, the SHA-256 of the rg.exe that opencode version extracts
+(the only copy of opencode's cache setup takes)."""
 
 from __future__ import annotations
 
@@ -13,4 +14,5 @@ TABLE = Path(__file__).resolve().parent / 'pins.toml'
 def load(path: Path = TABLE) -> dict:
     data = tomllib.loads(Path(path).read_text(encoding='utf-8'))
     return {'source': data['source'], 'commit': data['commit'], 'python': data['python'],
-            'plugins': dict(data['plugins'])}
+            'opencode': data['opencode'], 'ripgrep_version': data['ripgrep_version'],
+            'ripgrep_sha256': data['ripgrep_sha256'], 'plugins': dict(data['plugins'])}
