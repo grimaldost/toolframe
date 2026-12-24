@@ -99,12 +99,21 @@ def classify(data: bytes, typed: object = ()) -> str:
 # ---- tool inputs and results
 
 
+# a matcher of these characters only is a list of exact names, as Claude Code reads it
+EXACT_MATCHER = re.compile(r'[A-Za-z0-9_\- ,|]*')
+
+
 def matcher_covers(matcher: object, tool: object) -> bool:
-    """Whether a hook entry's `matcher` covers `tool` as Claude Code matches a tool event: no matcher covers every
-    tool, else the matcher must match the whole tool name."""
-    if not matcher:
+    """Whether a hook entry's `matcher` covers `tool` as Claude Code's hooks documentation states the rule: no
+    matcher, an empty one or `*` covers every tool; one of letters, digits, `_`, `-`, spaces, `,` and `|` only is a
+    list of exact names separated by `|` or `,`, spaces around them dropped; any other is a regular expression that may
+    match anywhere in the name."""
+    if matcher is None or matcher in ('', '*'):
         return True
-    return re.fullmatch(str(matcher), str(tool)) is not None
+    text = str(matcher)
+    if EXACT_MATCHER.fullmatch(text):
+        return str(tool) in {name.strip() for name in re.split(r'[|,]', text)}
+    return re.search(text, str(tool)) is not None
 
 
 def opencode_tool(tool: object) -> str:

@@ -24,6 +24,7 @@ from toolframe.bridge import patch_text
 
 FILE_TYPES = {'PreToolUse': ['file.modify'], 'PostToolUse': ['file.modify'], 'UserPromptSubmit': []}
 PROTECTED = "[toolframe bridge] the adapter's own folders are not writable by the model"
+NO_PATH = "[toolframe bridge] the file call's path cannot be read, so the file it changes cannot be judged"
 
 
 def file_event(tool: str, tool_input: dict, *, call: str = 'call_f1', session: str = 'ses_root') -> dict:
@@ -201,6 +202,19 @@ def test_a_write_whose_path_is_not_a_string_is_refused_when_watched(tmp_path):
     bridge = watching(tmp_path)
     answer = pre(bridge, file_event('write', {'content': 'x'}))
     assert answer['decision'] == 'deny' and answer['reasons'][0].startswith('[toolframe bridge]')
+
+
+@pytest.mark.parametrize('tool', ['write', 'edit'])
+@pytest.mark.parametrize('path', ['missing', None, 42, '', ['a.py']], ids=['missing', 'null', 'number', 'empty', 'list'])
+def test_a_write_or_edit_whose_path_cannot_be_read_is_refused_before_any_entry_runs(tmp_path, tool, path):
+    # the parity replay skips such a call as `skip_unreadable_path`, resting on this refusal
+    bridge = watching(tmp_path)
+    fields = {'content': 'x'} if tool == 'write' else {'oldString': 'x', 'newString': 'y'}
+    if path != 'missing':
+        fields['path'] = path
+    answer = pre(bridge, file_event(tool, fields))
+    assert answer['decision'] == 'deny' and answer['reasons'] == [NO_PATH], answer
+    assert bridge.recorded('files', 'pre_seen') == []
 
 
 def test_a_deny_of_one_file_of_a_patch_refuses_the_whole_call(tmp_path):

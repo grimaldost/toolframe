@@ -26,7 +26,7 @@ from pathlib import Path
 from . import cache as cache_module
 from . import classes as classes_module
 from . import convert, drivers, reading
-from .judging import COUNTS, enforcement_problems, judge, label
+from .judging import COUNTS, enforcement_problems, judge, label, shrunk
 from .node import Instance, Node, RunError
 
 HERE = Path(__file__).resolve().parent
@@ -565,7 +565,7 @@ class Run:
             subject = payload.get('source')
         else:
             return True
-        return not entry.matcher or re.fullmatch(entry.matcher, str(subject)) is not None
+        return convert.matcher_covers(entry.matcher, subject)
 
     def _direct(self, plugin, entry, payload: dict, data: Path, folder: Path) -> tuple:
         module = self.entries_module
@@ -637,6 +637,19 @@ def craft_status(craft: Path, folders: list[str]) -> list[str]:
     return [line for line in done.stdout.splitlines() if line.strip()]
 
 
+def previous_counts(adapter: Path, name: str, plugin) -> dict | None:
+    """The counts of the entry's committed record when it is for another plugin version or hooks digest, else None."""
+    path = adapter / 'allowed' / 'parity' / name
+    try:
+        record = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if record.get('plugin_version') == plugin.version and record.get('hooks_digest') == plugin.digest:
+        return None
+    counts = record.get('counts')
+    return counts if isinstance(counts, dict) else None
+
+
 def pinned_counts(adapter: Path, name: str, plugin) -> dict | None:
     path = adapter / 'allowed' / 'parity' / name
     try:
@@ -670,7 +683,7 @@ def corpus_files(craft: Path, corpus: drivers.Corpus) -> list[Path]:
 
 
 def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
-           use_cache: bool = True) -> tuple[list[dict], list[dict]]:
+           use_cache: bool = True, accept_change: bool = False) -> tuple[list[dict], list[dict]]:
     """Run the replay; the records and their rows, in the order of the targets. `selected` None is the default
     selection: every target the adapter's wave carries."""
     run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{uuid.uuid4().hex[:8]}'
@@ -747,7 +760,7 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
                 after = '\n'.join(line for line in craft_status(craft, folders) if line not in set(before))
             except RunError as error:
                 after = str(error)
-        records = judge_records(run, adapter, digest, sha, hits, after, scrub)
+        records = judge_records(run, adapter, digest, sha, hits, after, scrub, accept_change)
         rows = run.rows
     out.mkdir(parents=True, exist_ok=True)
     for entry, record in records.items():
@@ -767,7 +780,8 @@ def state_peers(entry: str, corpora, ran: set[str], judged: dict[str, str], targ
             and ('decision' in targets[e].classes or 'output' in targets[e].classes)]
 
 
-def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, after: str, scrub) -> dict:
+def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, after: str, scrub,
+                  accept_change: bool = False) -> dict:
     """One record per selected entry: deciding and output entries first, so a state entry reads their verdicts."""
     ran = {corpus.name for corpus in run.corpora if corpus.name in run.elapsed}
     beside = {e for e in run.judged if any(e in c.entries and c.name in ran for c in run.corpora)}
@@ -798,9 +812,11 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
         peers = state_peers(entry, run.corpora, ran, judged, run.targets)
         pre_passed = all(verdict == 'pass' for verdict in peers) if peers else None
         acceptance = (check['name'], check['record']) if check is not None else None
+        previous = previous_counts(adapter, record_name(entry), plugin)
         result = judge(entry, run.calls.get(entry, []), skips, listed_rows=list(LISTED_ROWS),
                        pinned=pinned_counts(adapter, record_name(entry), plugin), pre_passed=pre_passed,
-                       classes=spec.classes, acceptance=acceptance)
+                       classes=spec.classes, acceptance=acceptance, previous=previous,
+                       accept_change=accept_change)
         problems = [p for name in names for p in run.problems.get(name, [])]
         problems += run.enforcement.get((plugin.name, spec.event), []) + result['problems']
         if after:
@@ -813,6 +829,8 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
                   'parity_classes': list(spec.classes), 'run_id': run.run_id, 'verdict': judged[entry]}
         if check is not None:
             record['acceptance_check'] = check
+        if previous is not None and accept_change and shrunk(result['counts'], previous):
+            record['accepted_count_change'] = {'previous_counts': previous}
         if problems:
             record['problems'] = [scrub(problem) for problem in problems]
         if entry in run.selected:
@@ -844,6 +862,9 @@ def main(argv: list[str] | None = None) -> int:
                         help='on a passing run, also write the records and the list rows into the adapter folder')
     parser.add_argument('--entry', action='append', default=[], help='replay only this entry (repeatable)')
     parser.add_argument('--no-cache', action='store_true', help='reuse no cached record; every entry is replayed')
+    parser.add_argument('--accept-count-change', action='store_true',
+                        help='at a new plugin version or hooks digest, accept replayed calls that dropped or skip '
+                             'classes that grew beside the previous record; the record names the previous counts')
     args = parser.parse_args(argv)
     if args.write and args.entry:
         print('--write writes the whole list, so it replays every entry: leave --entry out', file=sys.stderr)
@@ -855,7 +876,8 @@ def main(argv: list[str] | None = None) -> int:
     os.environ['PYTHONDONTWRITEBYTECODE'] = '1'  # no bytecode in the clone's hook folders, on either side
     craft, adapter = Path(args.craft).resolve(), Path(args.adapter).resolve()
     try:
-        records, rows = replay(craft, adapter, Path(args.out), args.entry or None, use_cache=not args.no_cache)
+        records, rows = replay(craft, adapter, Path(args.out), args.entry or None, use_cache=not args.no_cache,
+                               accept_change=args.accept_count_change)
     except RunError as error:
         message = str(error)
         print(f'the parity replay cannot run: {message}', file=sys.stderr)

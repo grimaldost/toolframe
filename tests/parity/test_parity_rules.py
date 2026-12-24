@@ -557,3 +557,66 @@ def test_a_typed_write_sent_to_an_entry_whose_matcher_covers_it_is_replayed():
     run.replay_call(_corpus('owner_acts_gate'), ('t',), raw(NON_SHELL_WRITE), {}, 0, b'', b'')
     assert run.skips['owner_acts_gate']['skip_foreign_tool'] == 0
     assert run.replayed == [NON_SHELL_WRITE]
+
+
+# ---- a new plugin version or hooks digest: its counts beside the previous record's
+
+def test_at_a_new_release_replayed_calls_that_drop_fail_unless_the_change_is_accepted():
+    calls = [pre_call('a', 'deny', 'deny')]
+    previous = {**judge(calls, listed=())['counts'], 'calls': 136}
+    dropped = parity.judge('session-workflow/series_guard-pre', calls, {}, listed_rows=[], pinned=None,
+                           pre_passed=True, previous=previous)
+    assert dropped['verdict'] == 'fail'
+    assert any('136' in problem and 'previous record' in problem for problem in dropped['problems'])
+    accepted = parity.judge('session-workflow/series_guard-pre', calls, {}, listed_rows=[], pinned=None,
+                            pre_passed=True, previous=previous, accept_change=True)
+    assert accepted['verdict'] == 'pass', accepted['problems']
+
+
+def test_at_a_new_release_a_skip_class_that_grows_fails():
+    calls = [pre_call('a', 'deny', 'deny')]
+    previous = judge(calls, listed=())['counts']
+    grown = parity.judge('session-workflow/series_guard-pre', calls, {'skip_unreadable_path': 135}, listed_rows=[],
+                         pinned=None, pre_passed=True, previous=previous)
+    assert grown['verdict'] == 'fail'
+    assert any('skip_unreadable_path' in problem for problem in grown['problems'])
+
+
+def test_at_a_new_release_counts_that_grow_or_hold_pass():
+    calls = [pre_call('a', 'deny', 'deny'), pre_call('b', 'no-opinion', 'no-opinion')]
+    previous = {**judge(calls, listed=())['counts'], 'calls': 1, 'equal': 1}
+    assert parity.judge('session-workflow/series_guard-pre', calls, {}, listed_rows=[], pinned=None, pre_passed=True,
+                        previous=previous)['verdict'] == 'pass'
+
+
+def test_the_previous_record_is_read_only_when_the_version_or_digest_changed(tmp_path):
+    from types import SimpleNamespace
+
+    from toolframe.bridge.parity import engine
+
+    folder = tmp_path / 'allowed' / 'parity'
+    folder.mkdir(parents=True)
+    counts = {'calls': 3}
+    (folder / 'p--e-pre.json').write_text(json.dumps({'plugin_version': '1.0.0', 'hooks_digest': 'd1',
+                                                      'counts': counts}), encoding='utf-8')
+    same = SimpleNamespace(version='1.0.0', digest='d1')
+    bumped = SimpleNamespace(version='1.1.0', digest='d2')
+    assert engine.previous_counts(tmp_path, 'p--e-pre.json', same) is None
+    assert engine.previous_counts(tmp_path, 'p--e-pre.json', bumped) == counts
+    assert engine.previous_counts(tmp_path, 'absent.json', bumped) is None
+
+
+# ---- a matcher read as Claude Code reads it
+
+@pytest.mark.parametrize(('matcher', 'tool', 'covers'), [
+    (None, 'Bash', True), ('', 'Bash', True), ('*', 'Edit', True),
+    ('Bash', 'Bash', True), ('Bash', 'Bash2', False), ('Edit|Write', 'Write', True), ('Edit|Write', 'MultiEdit', False),
+    ('Edit, Write', 'Write', True), ('Edit , Write', 'Edit', True), ('code-reviewer', 'code-reviewer', True),
+    ('Edit.*', 'MultiEdit', True), ('Edit.*', 'NotebookEdit', True), ('^Multi', 'MultiEdit', True),
+    ('^Edit$', 'MultiEdit', False), ('mcp__memory__.*', 'mcp__memory__read', True),
+    ('mcp__memory__.*', 'mcp__other__read', False),
+])
+def test_a_matcher_covers_a_tool_as_claude_code_matches_it(matcher, tool, covers):
+    from toolframe.bridge.parity import convert
+
+    assert convert.matcher_covers(matcher, tool) is covers
