@@ -154,8 +154,16 @@ def _toml(value: object) -> str:
     raise TypeError(f'no TOML form for {value!r}')
 
 
-def list_text(rows: list[dict]) -> str:
-    lines = [LIST_HEADER.rstrip('\n'), 'schema = 1', 'harness = "opencode"']
+def wave_notice(wave: int) -> str:
+    """The header lines of a list the replay wrote with `--wave`."""
+    return (f'# Written by the parity replay with `--wave {wave}`: the entries of a later wave that the adapter carries '
+            'were left\n# out of this list, so they do not run; `toolframe status` names each entry that does not run.')
+
+
+def list_text(rows: list[dict], wave: int | None = None) -> str:
+    """The list file's text; written with `--wave`, its header says so (with no cap, it names no wave)."""
+    lines = [LIST_HEADER.rstrip('\n')] + ([wave_notice(wave)] if wave is not None else [])
+    lines += ['schema = 1', 'harness = "opencode"']
     for row in rows:
         keys = [key for key in ROW_KEYS if key in row]
         if row.get('acceptance_check'):
@@ -692,10 +700,29 @@ def corpus_files(craft: Path, corpus: drivers.Corpus) -> list[Path]:
     return files
 
 
+def rows_above(adapter: Path, targets: dict, wave: int) -> list[str]:
+    """The entries of the adapter's current list whose wave is above `wave`, each with its wave: the rows a write
+    capped at `wave` would remove. A missing list has none; an unreadable one is refused."""
+    path = adapter / 'allowed' / 'opencode.toml'
+    if not path.is_file():
+        return []
+    try:
+        rows = tomllib.loads(path.read_text(encoding='utf-8')).get('row', [])
+    except (OSError, ValueError) as error:
+        raise RunError(f'the current list {path.name} cannot be read, so the rows a write would remove are '
+                       f'unknown: {error}') from error
+    entries = [row.get('entry') for row in rows if isinstance(row, dict)]
+    return [f'{entry} (an entry of wave {targets[entry].wave})' for entry in entries
+            if entry in targets and targets[entry].wave > wave]
+
+
 def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
-           use_cache: bool = True, accept_change: bool = False) -> tuple[list[dict], list[dict]]:
+           use_cache: bool = True, accept_change: bool = False, wave: int | None = None,
+           keep_rows: bool = False) -> tuple[list[dict], list[dict]]:
     """Run the replay; the records and their rows, in the order of the targets. `selected` None is the default
-    selection: every target the adapter's wave carries."""
+    selection: every target the adapter's wave carries. `wave` caps that wave and only narrows: a cap above the
+    adapter's own wave, or a named entry of a later wave, is refused; with `keep_rows` (a write), so is a current list
+    holding an entry of a later wave, whose row the write would remove. Each entry the cap leaves out is named."""
     run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{uuid.uuid4().hex[:8]}'
     entries_module = _load(adapter / 'entries.py', f'_parity_bridge_entries_{abs(hash(str(adapter)))}')
     setting = _setting(craft, adapter, entries_module)
@@ -704,6 +731,15 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
         unknown = [entry for entry in selected if entry not in targets]
         if unknown:
             raise RunError(f'not a listed entry: {", ".join(unknown)}')
+        later = [entry for entry in selected if wave is not None and targets[entry].wave > wave]
+        if later:
+            raise RunError(f'--wave {wave} leaves out the named entries: '
+                           + ', '.join(f'{entry} (an entry of wave {targets[entry].wave})' for entry in later))
+    if wave is not None and keep_rows:
+        removed = rows_above(adapter, targets, wave)
+        if removed:
+            raise RunError(f'--write with --wave {wave} would remove rows of the current list, and the option never '
+                           f'removes a row: {", ".join(removed)}')
     if setting['fixture']:
         sha, folders, before = tree_digest(craft), [], []
     else:
@@ -728,12 +764,29 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
                   roots=setting['roots'], run_id=run_id)
         notes: list[str] = []
         try:
+            carried = run.adapter_wave() if wave is not None or (
+                selected is None and not setting['fixture']) else None
+            if wave is not None and wave > carried:
+                raise RunError(f'--wave {wave} is above this adapter\'s wave {carried}: the option only narrows the '
+                               'entries the replay chooses')
             if selected is None:
-                wave = 99 if setting['fixture'] else run.adapter_wave()
-                chosen = [entry for entry, spec in targets.items() if spec.wave <= wave
-                          and (spec.event not in ('PreToolUse', 'PostToolUse') or run.row_types(entry))]
-                notes += [f'{entry}: not replayed, since this adapter does not carry it (an adapter of wave {wave})'
-                          for entry in targets if entry not in chosen]
+                own = 99 if setting['fixture'] else carried  # a fixture root's adapter carries every entry
+
+                def carries(entry: str, spec: classes_module.Spec) -> bool:
+                    return spec.wave <= own and (spec.event not in ('PreToolUse', 'PostToolUse')
+                                                 or bool(run.row_types(entry)))
+
+                chosen = [entry for entry, spec in targets.items()
+                          if carries(entry, spec) and (wave is None or spec.wave <= wave)]
+                for entry, spec in targets.items():
+                    if entry in chosen:
+                        continue
+                    if carries(entry, spec):
+                        notes.append(f'{entry}: left out by --wave {wave} (an entry of wave {spec.wave}, which this '
+                                     'adapter carries)')
+                    else:
+                        notes.append(f'{entry}: not replayed, since this adapter does not carry it (an adapter of '
+                                     f'wave {own})')
                 run.select(chosen)
             keys = {}
             hits = {}
@@ -848,7 +901,7 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
     return records
 
 
-def write_adapter(adapter: Path, records: list[dict], rows: list[dict]) -> None:
+def write_adapter(adapter: Path, records: list[dict], rows: list[dict], wave: int | None = None) -> None:
     parity = adapter / 'allowed' / 'parity'
     parity.mkdir(parents=True, exist_ok=True)
     names = {row['parity_record'] for row in rows}
@@ -858,7 +911,17 @@ def write_adapter(adapter: Path, records: list[dict], rows: list[dict]) -> None:
     by_name = {record_name(row['entry']): record for row, record in zip(rows, records)}
     for row in rows:
         write_record(parity / row['parity_record'], by_name[row['parity_record']])
-    (adapter / 'allowed' / 'opencode.toml').write_text(list_text(rows), encoding='utf-8')
+    (adapter / 'allowed' / 'opencode.toml').write_text(list_text(rows, wave), encoding='utf-8')
+
+
+def wave_number(text: str) -> int:
+    try:
+        number = int(text)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f'a wave is a whole number from 1: {text!r}')
+    return number
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -872,6 +935,10 @@ def main(argv: list[str] | None = None) -> int:
                         help='on a passing run, also write the records and the list rows into the adapter folder')
     parser.add_argument('--entry', action='append', default=[], help='replay only this entry (repeatable)')
     parser.add_argument('--no-cache', action='store_true', help='reuse no cached record; every entry is replayed')
+    parser.add_argument('--wave', type=wave_number, default=None,
+                        help="replay and write only the entries of this wave and earlier ones; it only narrows: a "
+                             "wave above the adapter's own is refused, and with --write so is a current list holding "
+                             'an entry of a later wave, whose row the write would remove')
     parser.add_argument('--accept-count-change', action='store_true',
                         help='at a new plugin version or hooks digest, accept replayed calls that dropped or skip '
                              'classes that grew beside the previous record; the record names the previous counts')
@@ -887,7 +954,7 @@ def main(argv: list[str] | None = None) -> int:
     craft, adapter = Path(args.craft).resolve(), Path(args.adapter).resolve()
     try:
         records, rows = replay(craft, adapter, Path(args.out), args.entry or None, use_cache=not args.no_cache,
-                               accept_change=args.accept_count_change)
+                               accept_change=args.accept_count_change, wave=args.wave, keep_rows=args.write)
     except RunError as error:
         message = str(error)
         print(f'the parity replay cannot run: {message}', file=sys.stderr)
@@ -900,7 +967,7 @@ def main(argv: list[str] | None = None) -> int:
         for problem in record.get('problems', []):
             print(f'  {problem}')
     if args.write and passed:
-        write_adapter(adapter, records, rows)
+        write_adapter(adapter, records, rows, args.wave)
         print(f'wrote {len(rows)} rows and their records into {adapter / "allowed"}')
     return 0 if passed else 1
 
