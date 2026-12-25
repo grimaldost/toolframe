@@ -98,7 +98,7 @@ def test_status_names_each_entry_that_is_not_on_the_list_on_a_line_of_its_own(tm
                                    'allowed_list': str(allowed)}), encoding='utf-8')
     done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.cli', 'status', '--options', str(options)],
                           cwd=str(tmp_path), env=clean_env(PYTHONPATH=str(INSTALLATION)), capture_output=True,
-                          text=True, timeout=120)
+                          text=True, timeout=120, check=False)
     assert done.returncode == 0, done.stderr
     lines = done.stdout.splitlines()
     start = lines.index('losses (entries that do not run):')

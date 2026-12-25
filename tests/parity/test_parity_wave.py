@@ -21,7 +21,14 @@ import sys
 import tomllib
 from pathlib import Path
 
-from tests.parity.test_parity_classes import FIXTURE, explain, needs_tools, records_folder, run_parity, standin
+from tests.parity.test_parity_classes import (
+    FIXTURE,
+    explain,
+    needs_tools,
+    records_folder,
+    run_parity,
+    standin,
+)
 from toolframe.bridge.parity import engine
 
 LATER = ('parity-gate/start-session-start', 'parity-gate/stop-stop', 'parity-gate/batch-post-tool-batch')
@@ -114,7 +121,8 @@ def test_a_write_with_a_wave_leaves_the_later_entries_off_the_list_names_each_an
 def test_the_adapter_s_wave_is_read_from_a_list_of_every_target_when_entries_are_named(craft, tmp_path):
     """Against the clone: an adapter's wave comes from its plan given every target, so naming a first-wave entry whose
     corpus drives no session event does not make the second-wave adapter read as a first-wave one."""
-    from tests.parity.conftest import BRIDGE, run_parity as run_on_clone
+    from tests.parity.conftest import BRIDGE
+    from tests.parity.conftest import run_parity as run_on_clone
 
     result = run_on_clone(craft, BRIDGE, tmp_path / 'out', '--wave', '3', '--entry',
                           'session-workflow/series_guard-post')
