@@ -3,6 +3,8 @@
 # file writes them, the types it covers, its parity record's file name under `parity/`, its parity classes, its named
 # acceptance check when it has one, and whether its failure leaves the session's prompt mark. Rows are written only
 # from passing parity records; `python -m toolframe.bridge.allowed --check` holds them to those records.
+# Written by the parity replay with `--wave 1`: the entries of a later wave that the adapter carries were left
+# out of this list, so they do not run; `toolframe status` names each entry that does not run.
 schema = 1
 harness = "opencode"
 
