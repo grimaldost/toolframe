@@ -467,9 +467,9 @@ since the guard read the repository before the call ran. A gh alias the owner de
 call is not asked to go in a separate call.
 
 A `git push` inside a PowerShell `if (...) { ... }` or `try { ... }` block is refused with "publish in a separate
-call", although neither is a loop, as in `if ($true) { git push origin feature }`. The guard on `main` passed these
-forms; the refusal came in with a later change to the guard. Run the push on its own, or from Git Bash, where the `if`
-form passes. This loss is listed to be fixed before the list is next rewritten.
+call", although neither is a loop, as in `if ($true) { git push origin feature }`. Earlier versions of the guard passed
+these forms; the refusal came in with a later change to the guard. Run the push on its own, or from Git Bash, where the
+`if` form passes. This loss is listed to be fixed before the list is next rewritten.
 
 A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
 such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the
