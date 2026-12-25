@@ -760,7 +760,10 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
     with tempfile.TemporaryDirectory(prefix='parity-', dir=base, ignore_cleanup_errors=True) as folder:
         work = Path(folder)
         scrub = _Scrub([(work, '<run>'), (craft, '<craft>'), (Path.home(), '<home>'), (base, '<tmp>')])
-        run = Run(craft, adapter, work, selected or list(targets), targets=targets, corpora=corpora,
+        # The adapter's wave is read from its plan given a list of every target, so a run that names entries and
+        # caps the wave starts from every target and narrows to the named entries once the wave is read.
+        every = selected is None or wave is not None
+        run = Run(craft, adapter, work, list(targets) if every else selected, targets=targets, corpora=corpora,
                   roots=setting['roots'], run_id=run_id)
         notes: list[str] = []
         try:
@@ -769,6 +772,8 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
             if wave is not None and wave > carried:
                 raise RunError(f'--wave {wave} is above this adapter\'s wave {carried}: the option only narrows the '
                                'entries the replay chooses')
+            if selected is not None and every:
+                run.select(selected)
             if selected is None:
                 own = 99 if setting['fixture'] else carried  # a fixture root's adapter carries every entry
 

@@ -109,3 +109,15 @@ def test_a_write_with_a_wave_leaves_the_later_entries_off_the_list_names_each_an
                           text=True, encoding='utf-8', env=env, timeout=120, check=False)
     assert done.returncode == 0, done.stdout + done.stderr
     assert 'ok: 3 rows' in done.stdout
+
+
+def test_the_adapter_s_wave_is_read_from_a_list_of_every_target_when_entries_are_named(craft, tmp_path):
+    """Against the clone: an adapter's wave comes from its plan given every target, so naming a first-wave entry whose
+    corpus drives no session event does not make the second-wave adapter read as a first-wave one."""
+    from tests.parity.conftest import BRIDGE, run_parity as run_on_clone
+
+    result = run_on_clone(craft, BRIDGE, tmp_path / 'out', '--wave', '3', '--entry',
+                          'session-workflow/series_guard-post')
+    assert result['code'] == 2, (result['stdout'][-3000:], result['stderr'][-3000:])
+    assert "--wave 3 is above this adapter's wave 2" in result['stderr'], result['stderr']
+    assert result['records'] == {}
