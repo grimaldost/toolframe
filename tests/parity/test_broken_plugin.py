@@ -7,10 +7,12 @@ to its plugin; the committed plugin is never edited, so the committed records ke
 - the root lookup is skipped, so a child session's call is judged under the child's own id instead of its root's.
 
 Each copy is replayed for the series guard's two entries alone (`--entry`); the same replay of an unbroken copy is
-the control, which must pass."""
+the control, which must pass. The copy without `post` is also replayed for the uv rule, whose refusals need no state
+from `post`: its record passing shows the broken plugin still loads and refuses."""
 
 from __future__ import annotations
 
+import re
 import shutil
 from pathlib import Path
 
@@ -20,28 +22,34 @@ from tests.parity.conftest import BRIDGE, run_parity
 
 pytestmark = pytest.mark.committed_list
 
-POST_CALL = 'await runRunner("post", { ...envelope(event, root), call_seq: seq }, budgetMs("PostToolUse", profile));'
+# The call, however it is wrapped, up to the semicolon that ends its statement.
+POST_CALL = r'await\s+runRunner\(\s*"post"\s*,[^;]*\)(?=\s*;)'
 DENY_THROW = 'if (answer.decision === "deny" && reasons !== null) {'
 NO_SESSION = 'if (typeof sessionID !== "string" || !sessionID) return failed("the event names no session");'
-# Each break: the plugin module that holds the line, the line, and what replaces it.
+# Each break: the plugin module, the pattern of the code to break, which must match once, and what replaces it.
 BREAKS = {
-    'post': ('events/post.js', POST_CALL, '// post is not started for a shell call'),
-    'no-throw': ('events/pre.js', DENY_THROW, DENY_THROW + ' return;'),
-    'no-root-lookup': ('lib/roots.js', NO_SESSION, NO_SESSION + ' return { id: sessionID, lookup: "not-needed" };'),
+    'post': ('events/post.js', POST_CALL, 'null /* post is not started for a shell call */'),
+    'no-throw': ('events/pre.js', re.escape(DENY_THROW), DENY_THROW + ' return;'),
+    'no-root-lookup': ('lib/roots.js', re.escape(NO_SESSION),
+                       NO_SESSION + ' return { id: sessionID, lookup: "not-needed" };'),
 }
 SERIES = ('--entry', 'session-workflow/series_guard-pre', '--entry', 'session-workflow/series_guard-post')
 NAMES = ['session-workflow--series_guard-post.json', 'session-workflow--series_guard-pre.json']
+UV_RULE = ('--entry', 'engineering-discipline/uv_enforce-pre')
+UV_NAME = 'engineering-discipline--uv_enforce-pre.json'
 
 
 def bridge_copy(folder: Path, *, broken: str | None) -> Path:
     copy = folder / 'bridge'
     shutil.copytree(BRIDGE, copy, ignore=shutil.ignore_patterns('__pycache__'))
     if broken:
-        module, old, new = BREAKS[broken]
+        module, pattern, new = BREAKS[broken]
         plugin = copy / 'opencode' / module
         text = plugin.read_text(encoding='utf-8')
-        assert text.count(old) == 1, f'the plugin no longer has the line this test breaks ({broken})'
-        plugin.write_text(text.replace(old, new), encoding='utf-8')
+        changed, found = re.subn(pattern, lambda _: new, text)
+        assert found == 1, f'the plugin no longer has the code this test breaks ({broken}): {found} matches'
+        assert changed != text, f'the break leaves the plugin as it was ({broken})'
+        plugin.write_text(changed, encoding='utf-8')
     return copy
 
 
@@ -53,9 +61,11 @@ def test_an_unbroken_copy_of_the_bridge_passes_the_series_guard_s_replay(craft, 
 
 
 def test_a_plugin_whose_execute_after_does_not_start_post_fails_the_replay(craft, tmp_path):
-    result = run_parity(craft, bridge_copy(tmp_path, broken='post'), tmp_path / 'out', *SERIES)
+    result = run_parity(craft, bridge_copy(tmp_path, broken='post'), tmp_path / 'out', *SERIES, *UV_RULE)
     assert result['code'] != 0, result['stdout'][-3000:]
-    assert sorted(result['records']) == NAMES
+    assert sorted(result['records']) == [UV_NAME, *NAMES]
+    uv_rule = result['records'][UV_NAME]
+    assert uv_rule['verdict'] == 'pass', uv_rule['problems']
     post = result['records']['session-workflow--series_guard-post.json']
     pre = result['records']['session-workflow--series_guard-pre.json']
     assert post['verdict'] == 'fail' and pre['verdict'] == 'fail'
