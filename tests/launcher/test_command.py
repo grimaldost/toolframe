@@ -82,6 +82,35 @@ def test_status_runs_from_the_home_and_writes_no_bytecode_in_the_bridge_folder(t
         assert list((install / 'toolframe' / 'launcher').rglob('__pycache__')) == []
 
 
+def test_status_names_each_entry_that_is_not_on_the_list_on_a_line_of_its_own(tmp_path):
+    """A plugin's entries that the list does not hold (a later wave's, when the list was written with a wave cap) do
+    not run, and `toolframe status` shows the owner each of them, one by one."""
+    from tests.bridge.helpers import make_plugin, rows_for, standin, write_list
+
+    hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [standin('gate')]}],
+             'SessionStart': [{'hooks': [standin('start')]}], 'Stop': [{'hooks': [standin('stop')]}]}
+    root = make_plugin(tmp_path / 'roots', 'gates', hooks)
+    data = tmp_path / 'data'
+    data.mkdir()
+    allowed = write_list(tmp_path / 'opencode.toml', rows_for(root, only={'gates/gate-pre'}))
+    options = data / 'bridge-options.json'
+    options.write_text(json.dumps({'data_folder': str(data), 'plugin_roots': [str(root)],
+                                   'allowed_list': str(allowed)}), encoding='utf-8')
+    done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.cli', 'status', '--options', str(options)],
+                          cwd=str(tmp_path), env=clean_env(PYTHONPATH=str(INSTALLATION)), capture_output=True,
+                          text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    start = lines.index('losses (entries that do not run):')
+    section = []
+    for line in lines[start + 1:]:
+        if not line.startswith('  '):
+            break
+        section.append(line.strip())
+    assert section == ['gates/start-session-start (gates 1.0.0): not on the list',
+                       'gates/stop-stop (gates 1.0.0): not on the list'], done.stdout
+
+
 def test_status_reads_an_options_file_named_directly(tmp_path):
     options = options_file(tmp_path)
     done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.cli', 'status', '--options', str(options)],
