@@ -466,6 +466,11 @@ since the guard read the repository before the call ran. A gh alias the owner de
 `pr checkout` (any but gh's own `co`) is read as a gh command that changes nothing, so a publish after it in the same
 call is not asked to go in a separate call.
 
+A `git push` inside a PowerShell `if (...) { ... }` or `try { ... }` block is refused with "publish in a separate
+call", although neither is a loop, as in `if ($true) { git push origin feature }`. The guard on `main` passed these
+forms; the refusal came in with a later change to the guard. Run the push on its own, or from Git Bash, where the `if`
+form passes. This loss is listed to be fixed before the list is next rewritten.
+
 A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
 such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the
 command's text and by the entries listed for `shell`, never as a file tool. No `file.modify` operation is built for
