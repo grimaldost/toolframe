@@ -176,15 +176,20 @@ def test_the_adapter_sends_a_prompt_only_through_send_prompt():
 
 
 def session_workflow_root() -> Path:
-    craft = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    variable = 'TOOLFRAME_CRAFT_PROMPT_ORIGIN'
+    craft = os.environ.get(variable)
     if not craft:
-        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is not set: the real gate is read from that tree')
+        variable = 'TOOLFRAME_CRAFT_COLLECTION'
+        craft = os.environ.get(variable)
+    if not craft:
+        pytest.skip(f'{variable} is not set: the real gate is read from that tree')
     if not shutil.which('uv'):
         pytest.skip('uv is not on PATH: the published entry runs `uv run`')
     root = Path(craft) / 'plugins' / 'session-workflow'
     version = json.loads((root / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))['version']
     if tuple(int(part) for part in version.split('.')[:2]) < (0, 33):
-        pytest.skip(f'session-workflow {version} does not read the extension; the gate that does is 0.33.0')
+        pytest.skip(f'session-workflow {version} under {variable} does not read the extension; '
+                    'the gate that does is 0.33.0')
     return root
 
 
