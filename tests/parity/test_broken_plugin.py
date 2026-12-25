@@ -7,8 +7,8 @@ to its plugin; the committed plugin is never edited, so the committed records ke
 - the root lookup is skipped, so a child session's call is judged under the child's own id instead of its root's.
 
 Each copy is replayed for the series guard's two entries alone (`--entry`); the same replay of an unbroken copy is
-the control, which must pass. The copy without `post` is also replayed for the uv rule, whose refusals need no state
-from `post`: its record passing shows the broken plugin still loads and refuses."""
+the control, which must pass. For the copy without `post`, the pre entry's record also shows that the plugin still
+loads: its `execute.before` ran and the runner answered each call, so only `post` is missing."""
 
 from __future__ import annotations
 
@@ -35,8 +35,6 @@ BREAKS = {
 }
 SERIES = ('--entry', 'session-workflow/series_guard-pre', '--entry', 'session-workflow/series_guard-post')
 NAMES = ['session-workflow--series_guard-post.json', 'session-workflow--series_guard-pre.json']
-UV_RULE = ('--entry', 'engineering-discipline/uv_enforce-pre')
-UV_NAME = 'engineering-discipline--uv_enforce-pre.json'
 
 
 def bridge_copy(folder: Path, *, broken: str | None) -> Path:
@@ -61,14 +59,18 @@ def test_an_unbroken_copy_of_the_bridge_passes_the_series_guard_s_replay(craft, 
 
 
 def test_a_plugin_whose_execute_after_does_not_start_post_fails_the_replay(craft, tmp_path):
-    result = run_parity(craft, bridge_copy(tmp_path, broken='post'), tmp_path / 'out', *SERIES, *UV_RULE)
+    result = run_parity(craft, bridge_copy(tmp_path, broken='post'), tmp_path / 'out', *SERIES)
     assert result['code'] != 0, result['stdout'][-3000:]
-    assert sorted(result['records']) == [UV_NAME, *NAMES]
-    uv_rule = result['records'][UV_NAME]
-    assert uv_rule['verdict'] == 'pass', uv_rule['problems']
+    assert sorted(result['records']) == NAMES
     post = result['records']['session-workflow--series_guard-post.json']
     pre = result['records']['session-workflow--series_guard-pre.json']
     assert post['verdict'] == 'fail' and pre['verdict'] == 'fail'
+    # A plugin that did not load replays no call, so it has no per-call problem for the check below to find.
+    assert pre['counts']['calls'] > 0, ('no call was replayed: the broken plugin did not load', pre['problems'][:5])
+    # A plugin that did not log a call, or whose `execute.before` misbehaves, would show here.
+    unloaded = [problem for problem in pre['problems']
+                if any(sign in problem for sign in ('no log line', 'did not throw', 'threw'))]
+    assert not unloaded, unloaded[:5]
     assert any('no log line' in problem for problem in post['problems']), post['problems']
     assert any('not listed' in problem for problem in pre['problems']), pre['problems']
 
