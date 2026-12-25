@@ -17,14 +17,15 @@ from pathlib import Path
 import pytest
 
 from tests.bridge import helpers
-from tests.parity.conftest import BRIDGE, RECORD_NAMES
+from tests.parity.conftest import BRIDGE, RECORD_NAMES, listed_records
 from toolframe.bridge import allowed, parity
 from toolframe.bridge.parity import classes, convert
 
 pytestmark = pytest.mark.committed_list
 
 COUNT_KEYS = {'calls', 'equal', 'listed', *convert.SKIPS}
-PLUGIN_OF = {name: name.split('--')[0] for name in RECORD_NAMES}
+# The whole replay runs with the wave the committed list's header declares, so it writes exactly the list's records.
+LISTED = listed_records()
 
 
 def explain(replay: dict) -> str:
@@ -35,16 +36,15 @@ def explain(replay: dict) -> str:
 
 def test_the_replay_exits_0_with_one_passing_record_per_listed_entry(replay):
     assert replay['code'] == 0, explain(replay)
-    assert sorted(replay['records']) == RECORD_NAMES
-    assert {name: record['verdict'] for name, record in replay['records'].items()} == dict.fromkeys(RECORD_NAMES,
-                                                                                                     'pass')
+    assert sorted(replay['records']) == LISTED
+    assert {name: record['verdict'] for name, record in replay['records'].items()} == dict.fromkeys(LISTED, 'pass')
 
 
 def test_each_record_is_read_against_the_clone_at_its_commit_and_the_committed_adapter(replay, craft):
     head = subprocess.run(['git', '-C', str(craft), 'rev-parse', 'HEAD'], capture_output=True, text=True,
                           check=True).stdout.strip()
     for name, record in replay['records'].items():
-        root = craft / 'plugins' / PLUGIN_OF[name]
+        root = craft / 'plugins' / name.split('--')[0]
         meta = json.loads((root / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))
         assert record['craft_collection_sha'] == head, name
         assert (record['plugin'], record['plugin_version']) == (meta['name'], meta['version']), name
@@ -97,8 +97,8 @@ def without_time(record: dict) -> dict:
 def test_the_committed_records_are_the_ones_this_run_writes(replay):
     committed = {path.name: json.loads(path.read_text(encoding='utf-8'))
                  for path in sorted((BRIDGE / 'allowed' / 'parity').glob('*.json'))}
-    assert sorted(committed) == RECORD_NAMES
-    for name in RECORD_NAMES:
+    assert sorted(committed) == LISTED
+    for name in LISTED:
         assert without_time(committed[name]) == without_time(replay['records'][name]), name
 
 
