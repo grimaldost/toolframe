@@ -2017,13 +2017,15 @@ FORWARDERS = [
 @pytest.mark.parametrize('case', FORWARDERS, ids=[c[0] for c in FORWARDERS])
 def test_an_alias_or_function_forwarding_to_a_judged_program_is_refused(layout, case, form):
     command, launched = {f: (c, lnch) for f, c, lnch in powershell_forms(case[1])}[form]
-    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert 'shell-reader' in answer, (command, answer)
 
 
 @pytest.mark.parametrize('form', ['direct', 'direct-launched', 'bash-c', 'pwsh-c', 'full-path-cmd'])
 def test_a_doskey_macro_forwarding_to_git_is_refused(layout, form):
     command, launched = {f: (c, lnch) for f, c, lnch in cmd_forms('doskey g=git $*')}[form]
-    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert 'shell-reader' in answer, (command, answer)
 
 
 def keep_passing(layout: Layout) -> list[tuple[str, str]]:
