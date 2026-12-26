@@ -503,8 +503,10 @@ has no profile, so it passes with no runner; the tools it runs arrive under thei
 
 A failed `post`, of an entry, of the runner or of the plugin at `execute.after` (a runner past its deadline
 included), leaves `series_guard`'s series record of a created pull request unwritten, so a later second create
-passes. The plugin writes the failure to the log as a `post-failed` line with its `error`. opencode gives a plugin no
-way to refuse after the call, and Claude Code does not block on a failed PostToolUse hook either.
+passes. The plugin writes the failure to the log as a `post-failed` line with its `error`; a failure inside the
+runner's command (an answer it could not finish) is the runner's own `post` line, with the refusal `failure` and its
+`error`. opencode gives a plugin no way to refuse after the call, and Claude Code does not block on a failed
+PostToolUse hook either.
 
 Every entry not on the list does not run; the plan writes it as a loss, which `status` shows.
 

@@ -324,6 +324,25 @@ def test_a_post_entry_s_context_is_its_json_context_or_its_block_reason_never_pl
     assert [e['context'] for e in answer['entries']] == [context]
 
 
+# A context holding a lone surrogate (a JSON escape no UTF-8 text can carry) cannot be hashed, so the handler raises.
+LONE_SURROGATE = '{"hookSpecificOutput": {"hookEventName": "X", "additionalContext": "\\ud83d"}}'
+
+
+@pytest.mark.parametrize('event', ['PostToolUse', 'Stop'])
+def test_a_runner_that_fails_inside_a_command_writes_a_log_line_with_its_error(tmp_path, event):
+    group = {'matcher': 'Bash'} if event == 'PostToolUse' else {}
+    root = helpers.make_plugin(tmp_path / 'roots', 'odd', {event: [{**group, 'hooks': [
+        helpers.recording('o', '--stdout', LONE_SURROGATE)]}]})
+    bridge = Bridge(tmp_path / 'b', [root], helpers.rows_for(root, SESSION_TYPES))
+    command = 'post' if event == 'PostToolUse' else 'stop'
+    answer = bridge.post('echo hi') if command == 'post' else bridge.run('stop', envelope_data=stop_envelope(bridge))[0]
+    assert answer == {'entries': [], 'clean': False}
+    assert len(bridge.recorded('odd', 'o')) == 1  # the entry ran, so the failure came after it
+    line = runner_line(bridge, command)
+    assert line['refusals'] == ['failure']
+    assert 'UnicodeEncodeError' in line['error']
+
+
 # ---- the extension object
 
 
