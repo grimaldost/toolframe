@@ -21,6 +21,9 @@ ASSIGNMENT = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?=)')
 MAX_TEXT = 200_000
 TRUNCATED = 'the command is longer than the reader reads, so the rest of it cannot be read'
 UNREADABLE = 'the command cannot be read'
+# what the bash reader cannot follow, each with what the model can do instead
+UNCLOSED = ('a quote, a `$(`, a `${`, a backtick or a `[[` in the command is not closed, so what follows it cannot be '
+            'read: close it, or split the call and publish in a call of its own')
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
 PS_DOUBLE = '"\u201c\u201d\u201e'
@@ -93,6 +96,10 @@ class Simple:
     # once per pass; the commands read from its blocks and conditions sit in this loop (numbered from 1), or 0
     loop_body: int = 0
     starts: list[int] = field(default_factory=list)  # PowerShell and cmd: where each word starts in the text read
+    # bash: words the command does not run but whose substitutions run (a `[[ ]]` test's, a case word, a loop's list)
+    extra: list[Word] = field(default_factory=list)
+    cond: tuple = ()  # bash: the branches it sits in (an `if`'s or a `case`'s, or the command after `||`)
+    function: str | None = None  # bash: the function whose body it is, run where the function is called
 
 
 @dataclass
@@ -101,6 +108,7 @@ class Script:
     dialect: str = 'bash'
     problems: list[str] = field(default_factory=list)
     text: str = ''  # PowerShell and cmd: the text read, which `starts` index
+    functions: dict = field(default_factory=dict)  # bash: each function the text defines -> its body's commands
 
 
 # ---------------------------------------------------------------- shared scanning
@@ -108,6 +116,11 @@ class Script:
 
 def matching(text: str, i: int, opener: str, closer: str, dialect: str) -> int:
     """The index just past the `closer` that matches the `opener` at `i` (quotes and nesting kept), or len(text)."""
+    return matching_closed(text, i, opener, closer, dialect)[0]
+
+
+def matching_closed(text: str, i: int, opener: str, closer: str, dialect: str) -> tuple[int, bool]:
+    """`matching`'s index, and whether the `closer` was found with every quote on the way closed."""
     depth = 0
     n = len(text)
     k = i
@@ -159,9 +172,9 @@ def matching(text: str, i: int, opener: str, closer: str, dialect: str) -> int:
         elif c == closer:
             depth -= 1
             if depth == 0:
-                return k + 1
+                return k + 1, True
         k += 1
-    return n
+    return n, False
 
 
 # ---------------------------------------------------------------- bash
@@ -177,6 +190,33 @@ class BashLexer:
         self.tokens: list[tuple[str, object]] = []
         self.pending: list[Redir] = []
         self.problems: list[str] = [TRUNCATED] if len(text) > MAX_TEXT else []
+        self.closing = False  # reading the body of a `$( )` or `<( )`: stop just past the `)` that closes it
+        self.closed_at: int | None = None
+        self.depth = 0  # the subshells `(` open in the body being read
+        self.dbracket = False  # inside `[[ ]]`: `(`, `)`, `<` and `>` are part of its words
+        self.cases: list[str] = []  # each open `case`: 'word' (before its `in`), 'pattern' or 'body'
+
+    def problem(self, text: str) -> None:
+        if text not in self.problems:
+            self.problems.append(text)
+
+    def paren_end(self, start: int) -> int:
+        """The index just past the `)` that closes a `$(` or `<(` whose body starts at `start`, found as the shell
+        finds it (quotes, comments, heredoc bodies, case patterns, nested substitutions); the text's end, and a
+        problem, when nothing closes it."""
+        sub = BashLexer('')
+        sub.text, sub.n, sub.i = self.text, self.n, start
+        sub.closing = True
+        try:
+            sub.run()
+        except Unreadable:
+            sub.closed_at = None
+        for problem in sub.problems:
+            self.problem(problem)
+        if sub.closed_at is None:
+            self.problem(UNCLOSED)
+            return self.n
+        return sub.closed_at
 
     # words ---------------------------------------------------------
 
@@ -197,7 +237,7 @@ class BashLexer:
             c = text[self.i]
             if c in '<>' and first and self.i + 1 < n and text[self.i + 1] == '(' and stop is META:
                 # `<( ... )` and `>( ... )`: a process substitution, whose command is read like `$( ... )`
-                end = matching(text, self.i + 1, '(', ')', 'bash')
+                end = self.paren_end(self.i + 2)
                 parts.append(Part('sub', text[self.i + 2:end - 1], dialect='bash', op='process:' + c))
                 self.i = end
                 first = False
@@ -219,7 +259,9 @@ class BashLexer:
             if c == "'":
                 flush()
                 end = text.find("'", self.i + 1)
-                end = n if end < 0 else end
+                if end < 0:
+                    self.problem(UNCLOSED)
+                    end = n
                 parts.append(Part('lit', text[self.i + 1:end], True))
                 self.i = end + 1
                 first = False
@@ -236,6 +278,8 @@ class BashLexer:
                         continue
                     out.append(text[k])
                     k += 1
+                if k >= n:
+                    self.problem(UNCLOSED)
                 parts.append(Part('lit', ''.join(out), True))
                 self.i = k + 1
                 first = False
@@ -298,6 +342,8 @@ class BashLexer:
                 continue
             buf.append(c)
             self.i += 1
+        if self.i >= n:
+            self.problem(UNCLOSED)
         self.i += 1
         if buf or not had:
             parts.append(Part('lit', ''.join(buf), True))
@@ -313,6 +359,8 @@ class BashLexer:
                 continue
             out.append(text[k])
             k += 1
+        if k >= n:
+            self.problem(UNCLOSED)
         raw = text[self.i + 1:k]
         self.i = k + 1
         body = ''.join(out)
@@ -323,17 +371,21 @@ class BashLexer:
         text, n = self.text, self.n
         nxt = text[self.i + 1] if self.i + 1 < n else ''
         if nxt == '(' and text.startswith('$((', self.i):
-            end = matching(text, self.i + 1, '(', ')', 'bash')
-            parts.append(Part('arith', text[self.i + 3:end - 2], quoted))
-            self.i = end
-            return
+            end, closed = matching_closed(text, self.i + 1, '(', ')', 'bash')
+            if closed and text[end - 2:end] == '))' and balanced(text[self.i + 3:end - 2]):
+                parts.append(Part('arith', text[self.i + 3:end - 2], quoted))
+                self.i = end
+                return
+            # `$((` that is no arithmetic (`$((git push) 2>&1)`): a substitution whose body starts with a subshell
         if nxt == '(':
-            end = matching(text, self.i + 1, '(', ')', 'bash')
+            end = self.paren_end(self.i + 2)
             parts.append(Part('sub', text[self.i + 2:end - 1], quoted, dialect='bash'))
             self.i = end
             return
         if nxt == '{':
-            end = matching(text, self.i + 1, '{', '}', 'bash')
+            end, closed = matching_closed(text, self.i + 1, '{', '}', 'bash')
+            if not closed:
+                self.problem(UNCLOSED)
             parts.append(self.brace(text[self.i + 2:end - 1], quoted))
             self.i = end
             return
@@ -399,9 +451,22 @@ class BashLexer:
                 end = text.find('\n', self.i)
                 self.i = n if end < 0 else end
                 continue
-            if text.startswith(('&&', '||', ';;', '|&'), self.i):
-                self.tokens.append(('op', text[self.i:self.i + 2]))
-                self.i += 2
+            if self.dbracket and c in '()<>':
+                # in `[[ ]]` a parenthesis groups and `<` compares: part of the test's words, as `=~ (#[0-9]+)` is
+                self.tokens.append(('word', self.word(stop=META - set('()<>'))))
+                continue
+            pattern = bool(self.cases) and self.cases[-1] == 'pattern'
+            if text.startswith(';;&', self.i):
+                op = ';;&'
+            elif text.startswith(('&&', '||', ';;', '|&', ';&'), self.i):
+                op = text[self.i:self.i + 2]
+            else:
+                op = None
+            if op is not None and not (pattern and op in ('||', '|&')):
+                if op in (';;', ';;&', ';&') and self.cases and self.cases[-1] == 'body':
+                    self.cases[-1] = 'pattern'
+                self.tokens.append(('op', op))
+                self.i += len(op)
                 continue
             if c in ';|&()':
                 if c == '(' and text.startswith('((', self.i) and self.command_start():
@@ -409,6 +474,21 @@ class BashLexer:
                     self.tokens.append(('arith', text[self.i + 2:end - 2]))
                     self.i = end
                     continue
+                if pattern and c in '|()':
+                    # a case pattern's alternatives and its closing `)`: no pipe, no subshell
+                    self.tokens.append(('op', 'pat' + c))
+                    self.i += 1
+                    if c == ')':
+                        self.cases[-1] = 'body'
+                    continue
+                if c == '(':
+                    self.depth += 1
+                elif c == ')':
+                    if self.closing and self.depth == 0:
+                        self.i += 1
+                        self.closed_at = self.i
+                        return self.tokens
+                    self.depth -= 1
                 self.tokens.append(('op', c))
                 self.i += 1
                 continue
@@ -434,12 +514,26 @@ class BashLexer:
                 self.i = k
                 self.redirection(fd)
                 continue
-            self.tokens.append(('word', self.word()))
+            start = self.command_start()
+            word = self.word()
+            self.tokens.append(('word', word))
+            raw = None if word.quoted else word.raw
+            if raw == '[[' and start:
+                self.dbracket = True
+            elif raw == ']]' and self.dbracket:
+                self.dbracket = False
+            elif raw == 'case' and start:
+                self.cases.append('word')
+            elif raw == 'in' and self.cases and self.cases[-1] == 'word':
+                self.cases[-1] = 'pattern'
+            elif raw == 'esac' and start and self.cases and self.cases[-1] != 'word':
+                self.cases.pop()
         return self.tokens
 
     def command_start(self) -> bool:
         return not self.tokens or self.tokens[-1][0] == 'op' or (
-            self.tokens[-1][0] == 'word' and self.tokens[-1][1].raw in ('do', 'then', 'else', '{', '!'))
+            self.tokens[-1][0] == 'word' and self.tokens[-1][1].raw in ('do', 'then', 'else', 'elif', 'if', 'while',
+                                                                        'until', '{', '!'))
 
     def word_start(self) -> bool:
         return self.i == 0 or self.text[self.i - 1] in ' \t\n;|&('
@@ -492,8 +586,24 @@ class BashLexer:
         self.pending = []
 
 
+def balanced(text: str) -> bool:
+    """Whether every `)` in an arithmetic text closes a `(` before it, and every `(` is closed."""
+    depth = 0
+    for c in text:
+        depth += (c == '(') - (c == ')')
+        if depth < 0:
+            return False
+    return depth == 0
+
+
 RESERVED_PREFIX = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', 'time', 'coproc'}
 RESERVED_END = {'fi', 'done', 'esac', '}'}
+
+
+def has_sub(word: Word) -> bool:
+    """Whether a word holds a command substitution, in its own parts or in a parameter expansion's default."""
+    return any(part.kind == 'sub' or part.kind == 'var' and part.arg is not None and has_sub(part.arg)
+               for part in word.parts)
 
 
 def parse_bash(text: str) -> Script:
@@ -506,7 +616,6 @@ def parse_bash(text: str) -> Script:
     pipeline = 0
     stage = 0
     current = Simple(pipeline=pipeline, stage=stage)
-    in_case = 0
     skip_to_separator = False
     pending_scope = 0
     list_start = 0  # the first command of the and-or list being read
@@ -520,15 +629,29 @@ def parse_bash(text: str) -> Script:
     # command read as not sure to have run
     gated = False
     negated = False
+    # the branches open around the command being read (an `if`'s, a `case`'s): what a command in one changes is not
+    # known once the branch is left, since the other branch may have run instead
+    regions: list[int] = []
+    region_count = 0
+    joining = False  # the last token was `|`, `|&`, `&&` or `||`: a newline after it continues the line
+    after_time = False  # the last word was the reserved word `time`, whose `-p` and `--` are its own
+    function_name: str | None = None  # a function was just named: the `{` or `(` that follows is its body
+    group_functions: list[str | None] = []  # for each open `{` or `(`, the function whose body it is
 
     def finish(next_pipeline: bool) -> None:
-        nonlocal current, pipeline, stage, pending_scope, negated, gated
-        if current.words or current.assigns or current.redirs or current.nonliteral or current.arith is not None:
+        nonlocal current, pipeline, stage, pending_scope, negated, gated, region_count
+        if current.words or current.assigns or current.redirs or current.nonliteral or current.extra or \
+                current.arith is not None:
             current.in_loop = loops[0] if loops else 0
             current.dropped = negated or gated
             negated = gated = False
             current.opens += pending_scope
             pending_scope = 0
+            current.cond = tuple(regions)
+            if current.after == '||':
+                # it runs only when the command before it failed: a branch of its own
+                region_count += 1
+                current.cond += (region_count,)
             script.commands.append(current)
         if next_pipeline:
             pipeline += 1
@@ -537,11 +660,46 @@ def parse_bash(text: str) -> Script:
             stage += 1
         current = Simple(pipeline=pipeline, stage=stage)
 
+    def close_group() -> None:
+        """A `}` or `)` closed a group or a subshell: when it was a function's body, its commands are that function's,
+        run where the function is called."""
+        nonlocal list_start, closed
+        if groups:
+            list_start = groups.pop()
+        name = group_functions.pop() if group_functions else None
+        if group_starts:
+            start = group_starts.pop()
+            closed = (start, len(script.commands))
+            if name:
+                for command in script.commands[start:]:
+                    if command.function is None:
+                        command.function = name
+                script.functions[name] = [c for c in script.commands[start:] if c.function == name]
+
+    def open_group() -> None:
+        nonlocal list_start, function_name
+        groups.append(list_start)
+        list_start = len(script.commands)
+        group_starts.append(len(script.commands))
+        group_functions.append(function_name)
+        function_name = None
+
     k = 0
     while k < len(tokens):
         kind, value = tokens[k]
         k += 1
+        if kind == 'op' and value == '\n' and joining:
+            continue  # bash reads on: `a |`, `a &&` and `a ||` at a line's end continue on the next line
+        joining = kind == 'op' and value in ('|', '|&', '&&', '||')
         if kind == 'op':
+            after_time = False
+            if value in ('pat(', 'pat|', 'pat)'):
+                # a case pattern: its words are no command; each `)` opens another branch
+                current = Simple(pipeline=pipeline, stage=stage)
+                if value == 'pat)' and regions:
+                    region_count += 1
+                    regions[-1] = region_count
+                continue
             if value in ('|', '|&'):
                 fed = closed if not (current.words or current.assigns or current.redirs) else None
                 finish(False)
@@ -554,25 +712,18 @@ def parse_bash(text: str) -> Script:
                 if current.words and k < len(tokens) and tokens[k] == ('op', ')'):
                     # a function definition `name() { ... }`
                     gated = True
+                    function_name = current.words[-1].literal()
                     current = Simple(pipeline=pipeline, stage=stage)
                     k += 1
                     continue
                 finish(True)
                 pending_scope += 1
-                groups.append(list_start)
-                list_start = len(script.commands)
-                group_starts.append(len(script.commands))
+                open_group()
             elif value == ')':
-                if in_case and current.words:
-                    current = Simple(pipeline=pipeline, stage=stage)  # a case pattern
-                    continue
                 finish(True)
                 if script.commands:
                     script.commands[-1].closes += 1
-                if groups:
-                    list_start = groups.pop()
-                if group_starts:
-                    closed = (group_starts.pop(), len(script.commands))
+                close_group()
             else:
                 finish(True)
                 if value == '&':
@@ -584,7 +735,7 @@ def parse_bash(text: str) -> Script:
                         command.bg_list = list_start + 1
                 if value not in ('&&', '||'):
                     list_start = len(script.commands)
-                current.after = value if value == '&&' else ''
+                current.after = value if value in ('&&', '||') else ''
                 skip_to_separator = False
             continue
         if skip_to_separator:
@@ -603,26 +754,36 @@ def parse_bash(text: str) -> Script:
         word: Word = value  # type: ignore[assignment]
         if not current.words:
             raw = word.raw
+            timed, after_time = after_time, False
+            if timed and raw in ('-p', '--') and not word.quoted:
+                after_time = True  # `time -p` and `time --`: the reserved word's own options
+                continue
             if raw in RESERVED_PREFIX and not word.quoted:
                 if raw == '!':
                     negated = True
                 elif raw not in ('{', 'time'):
                     gated = True
+                if raw == 'time':
+                    after_time = True
                 if raw in ('while', 'until'):
                     loop_count += 1
                     loops.append(loop_count)
+                if raw == 'if':
+                    region_count += 1
+                    regions.append(region_count)
+                if raw in ('elif', 'else') and regions:
+                    region_count += 1
+                    regions[-1] = region_count
                 if raw == '{':
-                    groups.append(list_start)
-                    list_start = len(script.commands)
-                    group_starts.append(len(script.commands))
+                    open_group()
                 continue
             if raw in RESERVED_END and not word.quoted:
                 if raw == 'done' and loops:
                     loops.pop()
-                if raw == '}' and groups:
-                    list_start = groups.pop()
-                if raw == '}' and group_starts:
-                    closed = (group_starts.pop(), len(script.commands))
+                if raw in ('fi', 'esac') and regions:
+                    regions.pop()
+                if raw == '}':
+                    close_group()
                 continue
             if raw in ('for', 'select') and not word.quoted:
                 loop_count += 1
@@ -636,35 +797,50 @@ def parse_bash(text: str) -> Script:
                         while j < len(tokens) and tokens[j][0] == 'word':
                             j += 1
                         current.loop = (name, [tokens[i][1] for i in range(k + 2, j)])  # type: ignore[misc]
+                        # the commands in the list's substitutions run once, before the loop
+                        current.extra = [w for w in current.loop[1] if has_sub(w)]
                 finish(True)
                 skip_to_separator = True
                 continue
             if raw == 'case' and not word.quoted:
                 gated = True
-                in_case += 1
-                current.words.append(word)
                 skip_to_separator = False
-                # `case WORD in`: the word is read; the patterns are skipped by the `)` rule
+                # `case WORD in`: the word's substitutions run; the patterns are skipped by the lexer's `pat)`
+                words: list[Word] = []
                 while k < len(tokens) and tokens[k][0] == 'word':
                     w = tokens[k][1]
                     k += 1
-                    if w.raw == 'in':  # type: ignore[union-attr]
+                    if w.raw == 'in' and not w.quoted:  # type: ignore[union-attr]
                         break
-                current = Simple(pipeline=pipeline, stage=stage)
-                continue
-            if raw == 'esac':
-                in_case = max(0, in_case - 1)
+                    words.append(w)  # type: ignore[arg-type]
+                if any(has_sub(w) for w in words):
+                    current.extra = words
+                    finish(True)
+                else:
+                    current = Simple(pipeline=pipeline, stage=stage)
+                region_count += 1
+                regions.append(region_count)
                 continue
             if raw == 'function' and not word.quoted:
                 gated = True
                 if k < len(tokens) and tokens[k][0] == 'word':
+                    function_name = tokens[k][1].literal()  # type: ignore[union-attr]
                     k += 1
+                    if tokens[k:k + 2] == [('op', '('), ('op', ')')]:
+                        k += 2  # `function name() { ... }`
                 continue
             if raw == '[[' and not word.quoted:
                 gated = True
+                words = []
                 while k < len(tokens) and not (tokens[k][0] == 'word' and tokens[k][1].raw == ']]'):
+                    if tokens[k][0] == 'word':
+                        words.append(tokens[k][1])  # type: ignore[arg-type]
                     k += 1
+                if k >= len(tokens):
+                    lexer.problem(UNCLOSED)
                 k += 1
+                if any(has_sub(w) for w in words):
+                    current.extra = words  # the test's substitutions run to build it
                 continue
             m = ASSIGNMENT.match(raw)
             if m and not word.parts[0].quoted if word.parts else False:
@@ -672,6 +848,7 @@ def parse_bash(text: str) -> Script:
                 value_word = strip_prefix(word, len(m.group(0)))
                 current.assigns.append((name, op, value_word))
                 continue
+        function_name = None
         current.words.append(word)
     finish(True)
     script.problems = lexer.problems
