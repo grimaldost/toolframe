@@ -190,7 +190,8 @@ def test_the_adapter_sends_a_prompt_only_through_send_prompt():
              for path in adapter_files()}
     found = {name: lines for name, lines in found.items() if lines}
     assert list(found) == ['toolframe/bridge/opencode/index.js'] and len(next(iter(found.values()))) == 1, (
-        f'a prompt sent around sendPrompt skips the pending list and reads as the owner\'s; {RULE}. Found: {found}')
+        'a prompt sent around sendPrompt skips the pending list, so it arrives as "plugin" without its command line; '
+        f'{RULE}. Found: {found}')
 
 
 # ---- both sides together: session-workflow's owner-acts gate
@@ -275,11 +276,30 @@ def opencode_turn(bridge: Bridge, home: Path, origin: str | None) -> dict:
     return bridge.run('pre', gate_env(home), envelope(governed_write(home), bridge.work))[0]
 
 
+def after_an_authorizing_record(bridge: Bridge, home: Path, origin: str | None) -> dict:
+    """The turn of `opencode_turn` after a record that authorizes the write (one an earlier build left), and a first
+    write that shows it does, so a deny after the turn is the turn's clearing of that record."""
+    seed_owner_record(bridge.data, AUTHORIZING)
+    assert bridge.run('pre', gate_env(home), envelope(governed_write(home), bridge.work))[0]['decision'] == 'none'
+    return opencode_turn(bridge, home, origin)
+
+
+def cleared_by_null(answer: dict) -> bool:
+    return answer['decision'] == 'deny' and any(
+        'Owner-acts gate: denied' in reason and 'prompt origin null' in reason for reason in answer['reasons'])
+
+
 def test_an_envelope_with_no_origin_cannot_authorize_a_governed_write(gate):
     bridge, home = gate
     answer = opencode_turn(bridge, home, None)
     assert answer['decision'] == 'deny', answer
     assert any('Owner-acts gate: denied' in reason for reason in answer['reasons']), answer
+
+
+def test_an_envelope_with_no_origin_clears_an_earlier_authorization(gate):
+    bridge, home = gate
+    answer = after_an_authorizing_record(bridge, home, None)
+    assert cleared_by_null(answer), answer
 
 
 COMMAND_LINE = f'/demo:run {AUTHORIZING}'
@@ -352,6 +372,13 @@ def test_an_envelope_naming_an_owner_origin_cannot_authorize_a_governed_write(ga
     answer = opencode_turn(bridge, home, origin)
     assert answer['decision'] == 'deny', answer
     assert any('Owner-acts gate: denied' in reason for reason in answer['reasons']), answer
+
+
+@pytest.mark.parametrize('origin', ['harness', 'command'])
+def test_an_envelope_naming_an_owner_origin_clears_an_earlier_authorization(gate, origin):
+    bridge, home = gate
+    answer = after_an_authorizing_record(bridge, home, origin)
+    assert cleared_by_null(answer), answer
 
 
 def claude_code_hook(root: Path, flag: str, body: dict, home: Path, data: Path) -> subprocess.CompletedProcess:
