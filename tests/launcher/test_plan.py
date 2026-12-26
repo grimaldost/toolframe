@@ -216,6 +216,46 @@ def test_a_failed_canary_refuses_the_start_and_opencode_never_starts(s, monkeypa
     assert stopped == ['watch']
 
 
+class Session:
+    """A stand-in for the session's opencode: it runs until `canary.kill_tree` kills it, or ends by itself with exit
+    code 0 once the hang guard expires (so a start that never stops it fails instead of hanging)."""
+
+    def __init__(self) -> None:
+        self.killed = False
+        self.pid = 0
+        self.ends = time.monotonic() + HANG_GUARD_S
+
+    def wait(self, timeout=None):
+        if self.killed or time.monotonic() > self.ends:
+            return 1 if self.killed else 0
+        time.sleep(min(timeout or 0.0, 0.25))
+        raise subprocess.TimeoutExpired('opencode', timeout)
+
+
+def test_a_change_during_the_session_kills_opencode_and_stops_the_start(s, monkeypatch, capsys):
+    found = s.plan(s.test_policy())
+    session = Session()
+
+    def popen(*a, **kw):
+        # The session changes a file the launcher rendered, once it runs.
+        found.home.rules.write_text('a rule the session wrote', encoding='utf-8')
+        return session
+
+    def kill_tree(proc):
+        assert proc is session
+        session.killed = True
+
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+    monkeypatch.setattr(run.canary, 'kill_tree', kill_tree)
+    monkeypatch.setattr(run.subprocess, 'Popen', popen)
+    code = run.start(found)
+    assert session.killed, f'the session ran on after the change, until the {HANG_GUARD_S:g} s hang guard'
+    assert code == run.EXIT_STOPPED
+    assert 'launcher: stopped:' in capsys.readouterr().err
+    launch = json.loads((found.home.run / 'launch.json').read_text(encoding='utf-8'))
+    assert 'agents.md' in launch['stopped'].lower() and 'exit_code' not in launch
+
+
 def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
     # The stand-in opencode is a command file whose Python child writes its process id, sleeps 20 s and only then
     # writes its marker. The abort is set once the child has started; once the child has ended, the marker is absent.
