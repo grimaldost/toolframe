@@ -49,9 +49,16 @@ UNKNOWN_OPTION = ('the option {} of {} is not one the reader knows, so the comma
                   'option, or split the call')
 
 
+# the function bodies one call's reading may read, its function calls counted across every nested reading
+MAX_FUNCTION_READS = 100
+FUNCTION_CALLS = (f'the functions in the command call each other more than {MAX_FUNCTION_READS} times, too many to '
+                  'follow: run the commands without the functions')
+
+
 def advised(problem: str) -> bool:
     """Whether a reader's problem says what the model can do instead, so the refusal carries it as its second line."""
-    return problem in (lexers.UNCLOSED, PIPED_SCRIPT) or problem.endswith(UNKNOWN_OPTION.split('{}')[-1])
+    return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_AGAIN, PIPED_SCRIPT, FUNCTION_CALLS) or \
+        problem.endswith(UNKNOWN_OPTION.split('{}')[-1])
 
 
 NON_PATHS = {'/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty', 'nul', '$null', '/dev/stdin'}
@@ -356,7 +363,13 @@ class Reader:
         # under the unknown dialect, whether the bash reading read the call's text whole: the PowerShell and cmd
         # readings then leave that text to the program positions they read (`judged_here`)
         self.bash_whole = False
-        self.functions: dict[str, list] = {}  # bash: each function the call defines -> its body's commands
+        # bash: each function defined where the reading stands -> its body's commands. Each reading of a text (a
+        # `$( )`, a `bash -c`, a function's body) and each subshell in it reads a copy, so what it defines stays in it
+        self.functions: dict[str, list] = {}
+        self.function_reads = 0  # the function bodies read so far, against MAX_FUNCTION_READS
+        # the next text read runs in the shell that reads it (a function's body at its call, `eval`'s text): what it
+        # defines stays defined after it
+        self.share_functions = False
 
     # ---- expansion
 
@@ -610,6 +623,7 @@ class Reader:
 
     def read_script(self, text: str, dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
                     stdin: tuple | None, one_parse: bool) -> None:
+        share, self.share_functions = self.share_functions, False
         script = lexers.parse(text, dialect)
         # an open quote in a bash text the PowerShell or cmd reading handed on (`bash -c 'a b'`, which cmd cuts at
         # the blank) is that reading's cut, not the call's text: bash would refuse it and run nothing
@@ -628,6 +642,7 @@ class Reader:
             return
         passes = loop_passes(script)
         if not passes:
+            self.share_functions = share
             self.commands(script, dialect, st, depth, via, wrapped, stdin)
             return
         # a `for` loop over literal words: the commands are read once per value its variable takes (each loop's
@@ -636,6 +651,7 @@ class Reader:
         try:
             for n, choices in enumerate(passes):
                 self.loop_choices = {**saved, **choices}
+                self.share_functions = share and n == len(passes) - 1
                 self.commands(script, dialect, st if n == len(passes) - 1 else st.copy(), depth, via, wrapped, stdin)
         finally:
             self.loop_choices = saved
@@ -664,20 +680,34 @@ class Reader:
         # a wrapper's success says only that its text's last command succeeded: what it runs is sure only when its
         # whole text is one `&&` chain
         sure = outer_sure and (depth == 0 or all(links))
-        if dialect == 'bash':
-            self.functions.update(getattr(script, 'functions', None) or {})
+        share, self.share_functions = self.share_functions, False
+        saved_functions = self.functions
+        if not share:
+            self.functions = dict(saved_functions)
+        function_scopes: list[dict] = []
         # what a command in a branch (an `if`'s or a `case`'s, the command after `||`) changed, and the state it
         # changed: once the call leaves that branch, the other branch may have run instead, so it is not known
         branch_changes: list[tuple[frozenset, tuple, State]] = []
         for index, (simple, marks) in enumerate(zip(script.commands, nests)):
-            if getattr(simple, 'function', None):
-                # a function's body runs where the function is called, not where it is defined
+            define = getattr(simple, 'define', None)
+            if getattr(simple, 'function', None) or define:
+                # a function's body runs where the function is called, not where it is defined; the definition
+                # takes effect where it stands, inside the subshells around it
                 for _ in range(simple.opens):
                     scopes.append(st)
                     st = st.copy()
+                    function_scopes.append(self.functions)
+                    self.functions = dict(self.functions)
+                if define and dialect == 'bash':
+                    name, body, conditional = define
+                    if conditional and name in self.functions:
+                        self.problems.append(lexers.FUNCTION_AGAIN)
+                    self.functions[name] = body
                 for _ in range(simple.closes):
                     if scopes:
                         st = scopes.pop()
+                    if function_scopes:
+                        self.functions = function_scopes.pop()
                 spans.append((len(self.invs), len(self.invs)))
                 continue
             # a command is sure to have its predecessors' success behind it only along an unbroken `&&` chain from
@@ -688,6 +718,8 @@ class Reader:
             for _ in range(simple.opens):
                 scopes.append(st)
                 st = st.copy()
+                function_scopes.append(self.functions)
+                self.functions = dict(self.functions)
             # bash and cmd run each stage of a pipe apart; bash and PowerShell run a list ended by `&` apart, its
             # commands sharing one state that nothing after the list sees
             self.detached = simple.background or (simple.pipeline in piped and dialect != 'powershell')
@@ -751,8 +783,14 @@ class Reader:
             for _ in range(simple.closes):
                 if scopes:
                     st = scopes.pop()
+                if function_scopes:
+                    self.functions = function_scopes.pop()
         for _, change, state in branch_changes:
             forget(state, change)  # the text ends inside a branch: what follows it does not know which one ran
+        while function_scopes:
+            self.functions = function_scopes.pop()
+        if not share:
+            self.functions = saved_functions
         self.detached = saved
         self.sure = outer_sure
 
@@ -935,7 +973,13 @@ class Reader:
         if body is not None:
             # a function the call defined: its body is read here, in the state of the call at this point
             inv.wrapper = 'function'
+            self.function_reads += 1
+            if self.function_reads > MAX_FUNCTION_READS:
+                if FUNCTION_CALLS not in self.problems:
+                    self.problems.append(FUNCTION_CALLS)
+                return
             commands = [replace(c, function=None, fed_by=None) for c in body]
+            self.share_functions = True
             self.commands(lexers.Script(commands=commands, dialect='bash'), 'bash', st, depth + 1, via + [name],
                           wrapped, None)
             return
@@ -1082,7 +1126,9 @@ class Reader:
         # only `eval` and `Invoke-Expression` run their text in the same shell; the others start another process (or,
         # for `trap`, run it at the end), so what the text changes stays there
         shared = dialect == inv.dialect and inv.wrapper in ('eval', 'iex', 'invoke-expression')
+        self.share_functions = shared
         self.read(text, dialect, st if shared else st.copy(), depth + 1, via, wrapped + quoted, stdin=feed)
+        self.share_functions = False
 
     def prefix(self, inv, name, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         value_opts, operands = PREFIXES.get(name, (set(), 0))

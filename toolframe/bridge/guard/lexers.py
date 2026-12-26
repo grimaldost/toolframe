@@ -24,6 +24,10 @@ UNREADABLE = 'the command cannot be read'
 # what the bash reader cannot follow, each with what the model can do instead
 UNCLOSED = ('a quote, a `$(`, a `${`, a backtick or a `[[` in the command is not closed, so what follows it cannot be '
             'read: close it, or split the call and publish in a call of its own')
+FUNCTION_BODY = ("a function's body is not written in `{ }` or `( )`, so where its commands run cannot be read: write "
+                 "the body in braces")
+FUNCTION_AGAIN = ('a function is defined again inside a branch, a loop or an `&&`/`||` list, so which body a call runs '
+                  'cannot be read: give the second function a name of its own')
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
 PS_DOUBLE = '"\u201c\u201d\u201e'
@@ -100,6 +104,9 @@ class Simple:
     extra: list[Word] = field(default_factory=list)
     cond: tuple = ()  # bash: the branches it sits in (an `if`'s or a `case`'s, or the command after `||`)
     function: str | None = None  # bash: the function whose body it is, run where the function is called
+    # bash: a function definition, which takes effect where it stands: the name, the body's commands, and whether it
+    # sits in a branch, a loop or an `&&`/`||` list (so it may not have run). It runs nothing itself
+    define: tuple[str, list, bool] | None = None
 
 
 @dataclass
@@ -108,7 +115,6 @@ class Script:
     dialect: str = 'bash'
     problems: list[str] = field(default_factory=list)
     text: str = ''  # PowerShell and cmd: the text read, which `starts` index
-    functions: dict = field(default_factory=dict)  # bash: each function the text defines -> its body's commands
 
 
 # ---------------------------------------------------------------- shared scanning
@@ -636,7 +642,28 @@ def parse_bash(text: str) -> Script:
     joining = False  # the last token was `|`, `|&`, `&&` or `||`: a newline after it continues the line
     after_time = False  # the last word was the reserved word `time`, whose `-p` and `--` are its own
     function_name: str | None = None  # a function was just named: the `{` or `(` that follows is its body
-    group_functions: list[str | None] = []  # for each open `{` or `(`, the function whose body it is
+    function_conditional = False  # that definition sits in a branch, a loop or an `&&`/`||` list
+    group_functions: list[tuple[str, bool] | None] = []  # for each open `{` or `(`, the function whose body it is
+    # the compound commands open around the command being read (a group, a subshell, an `if`, a `case`, a loop),
+    # outermost first: for each, the region its current list's `&&` chain opened, and the region of a `while` or
+    # `until` body (which may run no times), or 0. What the right side of an `&&` changes is not known once the list
+    # ends, since the left side may have failed
+    levels: list[list[int]] = [[0, 0]]
+
+    def end_list() -> None:
+        if levels[-1][0] in regions:
+            regions.remove(levels[-1][0])
+        levels[-1][0] = 0
+
+    def open_level(loop_region: int = 0) -> None:
+        levels.append([0, loop_region])
+
+    def close_level() -> None:
+        if len(levels) > 1:
+            end_list()
+            if levels[-1][1] in regions:
+                regions.remove(levels[-1][1])
+            levels.pop()
 
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage, pending_scope, negated, gated, region_count
@@ -666,23 +693,28 @@ def parse_bash(text: str) -> Script:
         nonlocal list_start, closed
         if groups:
             list_start = groups.pop()
-        name = group_functions.pop() if group_functions else None
+        close_level()
+        defined = group_functions.pop() if group_functions else None
         if group_starts:
             start = group_starts.pop()
             closed = (start, len(script.commands))
-            if name:
+            if defined:
+                name, conditional = defined
                 for command in script.commands[start:]:
                     if command.function is None:
                         command.function = name
-                script.functions[name] = [c for c in script.commands[start:] if c.function == name]
+                body = [c for c in script.commands[start:] if c.function == name]
+                # the definition takes effect here, after its body; in another function's body, when that one is called
+                script.commands.append(Simple(pipeline=pipeline, stage=stage, define=(name, body, conditional)))
 
     def open_group() -> None:
         nonlocal list_start, function_name
         groups.append(list_start)
         list_start = len(script.commands)
         group_starts.append(len(script.commands))
-        group_functions.append(function_name)
+        group_functions.append((function_name, function_conditional) if function_name else None)
         function_name = None
+        open_level()
 
     k = 0
     while k < len(tokens):
@@ -713,6 +745,7 @@ def parse_bash(text: str) -> Script:
                     # a function definition `name() { ... }`
                     gated = True
                     function_name = current.words[-1].literal()
+                    function_conditional = bool(regions or loops) or current.after in ('&&', '||')
                     current = Simple(pipeline=pipeline, stage=stage)
                     k += 1
                     continue
@@ -726,6 +759,14 @@ def parse_bash(text: str) -> Script:
                 close_group()
             else:
                 finish(True)
+                if value in ('&&', '||'):
+                    if value == '&&' and not levels[-1][0]:
+                        # the rest of the list runs only when the left side succeeded: a branch until the list ends
+                        region_count += 1
+                        regions.append(region_count)
+                        levels[-1][0] = region_count
+                else:
+                    end_list()
                 if value == '&':
                     # `&` runs the whole and-or list (a group or subshell in it included) in the background
                     for command in script.commands[list_start:]:
@@ -743,6 +784,9 @@ def parse_bash(text: str) -> Script:
         if kind != 'redir':
             closed = None if kind != 'word' or current.words or value.raw != '}' else closed
         if kind == 'arith':
+            if function_name is not None:
+                lexer.problem(FUNCTION_BODY)
+                function_name = None
             names = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)', value) + \
                 re.findall(r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)', value)
             current.arith = value
@@ -754,6 +798,9 @@ def parse_bash(text: str) -> Script:
         word: Word = value  # type: ignore[assignment]
         if not current.words:
             raw = word.raw
+            if function_name is not None and (raw != '{' or word.quoted):
+                lexer.problem(FUNCTION_BODY)  # a body written as a loop, an `if`, a `case`, a test
+                function_name = None
             timed, after_time = after_time, False
             if timed and raw in ('-p', '--') and not word.quoted:
                 after_time = True  # `time -p` and `time --`: the reserved word's own options
@@ -768,6 +815,12 @@ def parse_bash(text: str) -> Script:
                 if raw in ('while', 'until'):
                     loop_count += 1
                     loops.append(loop_count)
+                    # its body may run no times: what it changes is not known after the loop
+                    region_count += 1
+                    regions.append(region_count)
+                    open_level(region_count)
+                if raw == 'if':
+                    open_level()
                 if raw == 'if':
                     region_count += 1
                     regions.append(region_count)
@@ -780,6 +833,8 @@ def parse_bash(text: str) -> Script:
             if raw in RESERVED_END and not word.quoted:
                 if raw == 'done' and loops:
                     loops.pop()
+                if raw in ('done', 'fi', 'esac'):
+                    close_level()
                 if raw in ('fi', 'esac') and regions:
                     regions.pop()
                 if raw == '}':
@@ -788,6 +843,7 @@ def parse_bash(text: str) -> Script:
             if raw in ('for', 'select') and not word.quoted:
                 loop_count += 1
                 loops.append(loop_count)
+                open_level()
                 if k < len(tokens) and tokens[k][0] == 'word':
                     name = tokens[k][1].raw  # type: ignore[union-attr]
                     current.nonliteral.append(name)
@@ -820,11 +876,13 @@ def parse_bash(text: str) -> Script:
                     current = Simple(pipeline=pipeline, stage=stage)
                 region_count += 1
                 regions.append(region_count)
+                open_level()
                 continue
             if raw == 'function' and not word.quoted:
                 gated = True
                 if k < len(tokens) and tokens[k][0] == 'word':
                     function_name = tokens[k][1].literal()  # type: ignore[union-attr]
+                    function_conditional = bool(regions or loops) or current.after in ('&&', '||')
                     k += 1
                     if tokens[k:k + 2] == [('op', '('), ('op', ')')]:
                         k += 2  # `function name() { ... }`

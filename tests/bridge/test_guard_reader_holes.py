@@ -165,3 +165,61 @@ def test_b7_a_shell_alias_runs_in_the_repository_dash_c_names(layout, tmp_path):
     assert 'owner-merge' in dict(layout.judge(f'git -C "{on_main.as_posix()}" ship', cwd=layout.clone,
                                               launched=True))
     assert layout.judge(f'git -C "{on_feature.as_posix()}" ship', cwd=layout.main, launched=True) == []
+
+
+# A call reads the definition in force where it stands: a later definition, or one inside `$( )` or a subshell, does
+# not replace it, and a name defined again inside a branch or a loop is not known. A body that is not `{ }` or `( )`
+# is refused. What the right side of `&&` changes, once its list ends, and what a `while` or `until` body changes,
+# once its loop ends, may not have happened. Calls that multiply past a bound are refused.
+SCOPE_ROUTES = [
+    ('call-before-a-later-definition', 'f() { git push origin main; }; f; f() { :; }', 'clone', 'owner-merge'),
+    ('definition-inside-substitution', 'f() { git push origin main; }; x=$(f() { :; }); f', 'clone', 'owner-merge'),
+    ('definition-inside-subshell', 'f() { git push origin main; }; (f() { :; }); f', 'clone', 'owner-merge'),
+    ('definition-again-in-a-branch', 'f() { git push origin main; }; if [ -n "$X" ]; then f() { :; }; fi; f',
+     'clone', 'shell-reader'),
+    ('for-loop-body', 'f() for x in a; do cd "<CLONE>"; done; git push', 'main', 'shell-reader'),
+    ('function-keyword-for-loop-body', 'function f for x in a; do cd "<CLONE>"; done; git push', 'main',
+     'shell-reader'),
+    ('while-loop-body', 'f() while false; do cd "<CLONE>"; done; git push', 'main', 'shell-reader'),
+    ('until-loop-body', 'f() until true; do cd "<CLONE>"; done; git push', 'main', 'shell-reader'),
+    ('if-body', 'f() if true; then git push origin main; fi; f', 'clone', 'shell-reader'),
+    ('cd-after-and-then-semicolon', 'false && cd "<CLONE>"; git push', 'main', 'protected-folders'),
+    ('cd-after-test-and', '[ -n "$DIR" ] && cd "<CLONE>"; git push', 'main', 'protected-folders'),
+    ('cd-after-test-and-unset-variable', '[ -n "$DIR" ] && cd "$DIR"; git push', 'main', 'owner-merge'),
+    ('cd-after-and-then-newline', 'git fetch && cd "<CLONE>"\ngit push', 'main', 'protected-folders'),
+    ('cd-in-while-body', 'while false; do cd "<CLONE>"; done; git push', 'main', 'protected-folders'),
+    ('cd-in-until-body', 'until true; do cd "<CLONE>"; done; git push', 'main', 'protected-folders'),
+    ('calls-that-multiply', 'f() { f; f; f; f; f; f; f; f; f; f; }; f', 'clone', 'shell-reader'),
+]
+
+
+@pytest.mark.parametrize('case', SCOPE_ROUTES, ids=[c[0] for c in SCOPE_ROUTES])
+def test_a_function_or_branch_scope_hole_is_refused_with_its_rule(layout, case):
+    _, command, where, rule = case
+    command = fill(layout, command)
+    answer = dict(layout.judge(command, cwd=place(layout, where), launched=True))
+    assert rule in answer, (command, answer)
+
+
+SCOPE_NEAR_MISSES = [
+    ('function-status', 'f() { git status; }; f', 'clone'),
+    ('function-called-three-times', 'f() { git status; }; f; f; f', 'clone'),
+    ('definition-then-another', 'f() { :; }; f() { git push origin feature; }; f', 'clone'),
+    ('definition-inside-substitution-not-called', 'f() { git push origin feature; }; '
+                                                  'x=$(f() { git push origin main; }; echo); f', 'clone'),
+    ('function-on-its-own-lines', 'f()\n{\n  git status\n}\nf', 'clone'),
+    ('function-keyword-then-newline', 'function f\n{\n  git status\n}\nf', 'clone'),
+    ('function-subshell-body', 'f() ( cd "<CLONE>" && git push ); f', 'main'),
+    ('cd-then-and-push', 'DIR="<CLONE>"; cd "$DIR" && git push origin feature', 'clone'),
+    ('cd-and-push-from-main', 'cd "<CLONE>" && git push', 'main'),
+    ('cd-inside-an-and-chain', 'git fetch && cd "<CLONE>" && git push', 'main'),
+    ('while-read-loop', 'git branch --format="%(refname:short)" | while read b; do echo "$b"; done; git status',
+     'clone'),
+]
+
+
+@pytest.mark.parametrize('case', SCOPE_NEAR_MISSES, ids=[c[0] for c in SCOPE_NEAR_MISSES])
+def test_a_near_miss_of_a_function_or_branch_scope_hole_passes(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    assert layout.judge(command, cwd=place(layout, where), launched=True) == [], command
