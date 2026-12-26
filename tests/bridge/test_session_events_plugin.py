@@ -462,6 +462,38 @@ def test_a_session_start_whose_runner_fails_is_logged_and_the_prompt_goes_on(sta
     assert start_home.recorded('starter') == []
 
 
+def test_a_session_start_whose_runner_call_failed_is_tried_again_at_the_next_prompt(start_home):
+    # The list changes after setup, so the first prompt's runner calls fail before they start; it is restored to the
+    # bytes it had (the plugin keeps each file by its SHA-256), so the second prompt's calls run.
+    restore = {'write': {'path': str(start_home.listing),
+                         'text': start_home.listing.read_bytes().decode('utf-8')}}
+    out = start_home.run([change_the_list(start_home), prompt_step('one'), restore,
+                          prompt_step('two', message='msg_2')])
+    assert [r['thrown'] for r in out['results']] == [False] * 4
+    assert commands_logged(start_home).count('session-start-failed') == 1
+    assert [s['payload']['source'] for s in start_home.recorded('starter')] == ['startup']
+    assert len(start_home.recorded('prompter')) == 1  # the control: the second prompt's runner calls ran
+
+
+# A context holding a lone surrogate (a JSON escape no UTF-8 text can carry) cannot be hashed, so the runner's handler
+# raises.
+LONE_SURROGATE = '{"hookSpecificOutput": {"hookEventName": "X", "additionalContext": "\\ud83d"}}'
+
+
+def test_a_session_start_the_runner_answered_with_its_own_failure_is_not_tried_again(tmp_path):
+    # The runner fails inside its command and still answers (no entries, `clean` false), so the start counts as run in
+    # this process.
+    home = make_home(tmp_path, {'SessionStart': [{'hooks': [helpers.recording('odd', '--stdout', LONE_SURROGATE)]}],
+                                'UserPromptSubmit': [{'hooks': [marker_entry('prompter', 'PROMPT-MARK')]}]})
+    out = home.run([prompt_step('one'), prompt_step('two', message='msg_2')])
+    assert [r['thrown'] for r in out['results']] == [False, False]
+    assert len(home.recorded('odd')) == 1
+    starts = [line for line in home.log() if line.get('command') == 'session-start']
+    assert [line['refusals'] for line in starts] == [['failure']], starts
+    assert 'session-start-failed' not in commands_logged(home)
+    assert len(home.recorded('prompter')) == 2  # the control: both prompts ran their entries
+
+
 def test_a_session_start_that_cannot_read_the_session_is_logged_and_retried_at_the_next_prompt(start_home):
     out = start_home.run([prompt_step('one'), prompt_step('two', message='msg_2')], throws={'context': 1})
     assert [r['thrown'] for r in out['results']] == [False, False]

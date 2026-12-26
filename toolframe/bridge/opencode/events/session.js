@@ -129,7 +129,8 @@ const runAndPut = async (bridge, event, root, start, route) => {
 };
 
 // At a root session's prompt, before its UserPromptSubmit entries: SessionStart by the session's source, once per
-// session and process; a start whose read or run failed is tried again at the next prompt. Never throws.
+// session and process; a start whose session read or runner call threw is tried again at the next prompt, while one
+// the runner answered is not, even with its own failure inside (no entries, `clean` false). Never throws.
 export const runSessionStart = async (bridge, event, root) => {
   if (!planned(bridge, "SessionStart") || typeof root?.id !== "string") return;
   let start;

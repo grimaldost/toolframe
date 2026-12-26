@@ -633,8 +633,11 @@ anything, and a block or exit 2 on a prompt is not honoured.
   `started`, once per compaction, and closes when the run ends or at `session.compaction.failed`. The hook waits for
   the run to start within the largest SessionStart timeout plus 30 s, then for the run within that budget plus 2 s
   from the run's own start; a wait whose run never started is dropped once a hook waited it out, and with no
-  SessionStart entry planned no hook waits. A start whose read or run failed at a prompt is tried again at the
-  session's next prompt. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
+  SessionStart entry planned no hook waits. A start at a prompt is tried again at the session's next prompt when
+  the session could not be read or the runner call failed (the runner did not start, ran past its deadline, exited
+  with a failure or gave no JSON object, or a file the plan was built from changed after setup). A start the runner
+  answered is not tried again, even when the runner failed inside its command: that answer has no entries and
+  `clean` false, and the runner's `session-start` log line carries the refusal `failure` and the error. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
   context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
   is read as Claude Code reads one, by the function the parity replay uses (a list of exact names split on `|` or
   `,`, else a regular expression that may match anywhere in the source), and an empty matcher or `*` takes every
