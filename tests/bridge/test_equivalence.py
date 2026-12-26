@@ -82,16 +82,28 @@ def normalise(value, homes: list[str]):
     return value
 
 
+def digest_of(text: str) -> dict:
+    return {'length': len(text), 'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+
+
 def hashed_reasons(first: list[dict], split: list[dict]) -> None:
-    """Where this phase's log line keeps an ending's `reason` by its length and SHA-256, put the first phase's text in
-    that form too, so the two still compare."""
+    """Where this phase's log line keeps an ending's `reason` by its length and SHA-256, check that form against the
+    first phase's text, before `normalise` blanks every digest: the digest must be that text's, and the reason must
+    repeat what the same ending hands on (its `context` or `continue`, kept in the same form), the only reason this
+    phase hashes. The first phase's text is then put in that form, so the two lines still compare."""
     for line_first, line_split in zip(first, split):
         for ending_first, ending_split in zip(line_first.get('entries') or [], line_split.get('entries') or []):
             text = ending_first.get('reason') if isinstance(ending_first, dict) else None
             hashed = isinstance(ending_split, dict) and isinstance(ending_split.get('reason'), dict)
             if isinstance(text, str) and hashed:
-                ending_first['reason'] = {'length': len(text),
-                                          'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+                digest = digest_of(text)
+                assert ending_split['reason'] == digest, (
+                    f'the reason is kept as {ending_split["reason"]}, not as the digest of the first phase\'s '
+                    f'{text!r}', ending_split)
+                handed = [ending_split.get(key) for key in ('context', 'continue')]
+                assert digest in handed, (f'the reason {text!r} is kept by its digest, but the ending hands on '
+                                          'neither it as a context nor as a continuation', ending_split)
+                ending_first['reason'] = digest
 
 
 class Side:

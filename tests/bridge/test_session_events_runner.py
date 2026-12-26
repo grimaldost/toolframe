@@ -139,6 +139,23 @@ def test_a_block_s_reason_is_logged_by_its_length_and_sha256_never_its_text(tmp_
     assert ending['reason'] == {'length': len(text), 'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
 
 
+@pytest.mark.parametrize('event', ['PostToolUse', 'Stop'])
+def test_a_failure_s_reason_is_logged_as_its_text(tmp_path, event):
+    # Only a reason that repeats what the ending hands on is kept by its digest; a failure's reason is the cause
+    # `status` shows, so it stays text.
+    group = {'matcher': 'Bash'} if event == 'PostToolUse' else {}
+    root = helpers.make_plugin(tmp_path / 'roots', 'fails', {event: [{**group, 'hooks': [
+        helpers.recording('f', '--stderr', 'it broke\n', '--exit', '1')]}]})
+    bridge = Bridge(tmp_path / 'b', [root], helpers.rows_for(root, SESSION_TYPES))
+    if event == 'Stop':
+        bridge.run('stop', envelope_data=stop_envelope(bridge))
+    else:
+        bridge.post('echo hi')
+    (ending,) = runner_line(bridge, 'stop' if event == 'Stop' else 'post')['entries']
+    assert ending['ending'] == 'failure', ending
+    assert isinstance(ending['reason'], str) and ending['reason'].startswith('exited 1'), ending
+
+
 def test_a_failed_session_start_entry_gives_no_context_and_refuses_nothing(tmp_path):
     hooks = {'SessionStart': [{'hooks': [helpers.recording('broken', '--stdout', 'text', '--exit', '1')]}]}
     root = helpers.make_plugin(tmp_path / 'roots', 'broken', hooks)
