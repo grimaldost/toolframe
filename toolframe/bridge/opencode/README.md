@@ -512,7 +512,8 @@ Every entry not on the list does not run; the plan writes it as a loss, which `s
 A root-session prompt the plugin did not send carries the origin `plugin`, never `harness`, because opencode's prompt
 event cannot show that the person typed it (see "Session events"). `owner_acts_gate` counts only `harness` and
 `command` as the owner's words, so on opencode a sentence typed at the input authorizes no owner act; only a
-command's expansion can reach `prompt_kind.is_owner_typed`. On opencode 2.2.5 the prompt hook was measured not to
+command's expansion can reach `prompt_kind.is_owner_typed`. The costs of that, and the open point about `command`
+itself, are under "Written losses of the session events". On opencode 2.2.5 the prompt hook was measured not to
 fire for a background-shell notice or a compaction; a child session's prompt does fire it, and the plugin does not
 send it.
 
@@ -572,9 +573,11 @@ Losses of content delivery:
   server API's command call; how the TUI runs one is not measured.
 - Claude Code puts a block naming the command and its arguments before the expanded template; the adapter sends the
   expanded template alone.
-- In this phase `sendPrompt` sends a plain prompt, so a command's expanded text reaches the prompt entries as if the
-  person had typed it, with the expanded text as the prompt, and `owner_acts_gate`'s prompt entry records it as the
-  owner's words when its own filter accepts it.
+- A command's expanded template is sent through `sendPrompt` with the origin `command` and the command line, so the
+  prompt entries see the origin `command` and, as the payload's `prompt`, the command line as the command was run
+  (`/name` and its arguments), not the expanded text; `owner_acts_gate`'s prompt entry records that line as the
+  owner's words when its own filter accepts it (see "Session events" for the pending list, and the written losses
+  there for why `command` itself is not proven to come from the person).
 - With more than one plugin root loaded, neither plugin variable is set in the model's shell commands: the shell
   event names no call to choose a root by. A script that reads them from its environment, rather than from the
   expanded text of its skill, then finds them unset.
@@ -673,6 +676,21 @@ Written losses of the session events:
   or a client of opencode's server sent, so every prompt the plugin did not send is `plugin`. A sentence the person
   types that would authorize an owner act on Claude Code ("pode editar o CLAUDE.md") authorizes nothing here; only a
   command's expansion (`command`) can carry the owner's words.
+- The other hooks that read the owner's turn lose it too. session-workflow's pending-asks ledger
+  (`final_block_gate`) starts a new turn only on a prompt it reads as the owner's, so on opencode it never resets and
+  asks from earlier turns stay owed; its feedback nudge rides only an owner's prompt, so it never speaks.
+- Every typed prompt clears an earlier authorization. Under session-workflow 0.33.0, `plugin` is an origin the
+  owner-acts gate does not recognize, and such a prompt clears the session's authorization record. So an
+  authorization a command carried lasts only until the session's next prompt, typed or injected. The only way the
+  owner can authorize an owner act on opencode is to run a registered command with the authorizing sentence in its
+  arguments (`/<plugin>:<command> pode editar o CLAUDE.md`), which also runs that command's template, and to let the
+  act happen in the turn that command starts, before typing anything else.
+- Open point: `command` rests on the same unproven ground as `harness` did. opencode runs a command through the
+  server API's command call, and the command line the bridge records comes from the text that call carries, so any
+  client of opencode's server can run a registered command with arguments of its choosing and obtain `command`.
+  Whether another plugin's context can run a command, and whether the model's shell can reach opencode's server
+  while the guard lets the request through, are unmeasured. Until an origin for commands is measured, `command` is
+  trusted on opencode by decision, not by proof.
 - SessionStart's `clear` source is a written loss: opencode has no counterpart, so no SessionStart runs with it.
 - An empty SessionStart context after a non-empty one was measured: the plugin puts the empty value, opencode tells
   the model in an update message that the value under the key changed, and the earlier text stays in the system
@@ -697,7 +715,7 @@ differently, as the line says.
 - fetch-inside-execute: changed under C — under the launcher, Code Mode's `execute` is switched off, every MCP server is denied unless the owner's policy names it in `mcp_servers`, and of a named server only the tools its list names run; calls to a listed tool are not judged by the guard: they pass as unknown tools and are only logged. Without the launcher a request made inside a tool's execute step still goes past `execute.before`, and the test homes switch Code Mode off.
 - no-origin-field: carried — the event still does not say who wrote a prompt; as in harness-kit, a child session is told apart only through its `parentID`, by the lookup.
 - bare-start-without-plugin: not carried in this phase — opencode started from a configuration that does not list the plugin reaches no check; the home wiring that denies such a start comes with the launcher.
-- prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; the adapter names no prompt `harness`, so a root session's prompt it did not send is `plugin`, which `owner_acts_gate` reads as no one's before its own `prompt_kind.is_owner_typed` sees the text; only a command's expansion reaches that filter, as every prompt does in Claude Code.
+- prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; the adapter names no prompt `harness`, so a root session's prompt it did not send is `plugin`, which `owner_acts_gate` reads as no one's before its own `prompt_kind.is_owner_typed` sees the text, and which clears the session's authorization record; only a command's expansion reaches that filter, as every prompt does in Claude Code, and `command` is itself unproven (see "Written losses of the session events").
 - prompt-note-lost-keeps-earlier: changed under C — the runner marks the session before its prompt entries run, and the plugin marks it, on disk and in memory, when the runner fails, answers without a clean run or the root lookup fails; while the session is marked, every call of a watched type is refused, so the earlier prompt does not stay in force. This was measured under Node with a stand-in context; what opencode does with a throw from the prompt hook (when the mark cannot be written, or the id names no mark) is unmeasured.
 - facts-do-not-cross-runs: changed under C — the entries keep their records in the data folder the options name, per root session id, not per run, so a session continued with the same id finds them: a prompt recorded in an earlier run stays in force in a continued session, which runs toward allowing (read from the design, not measured).
 - account-stores-reachable: carried — the runner and the entries run as the owner's own account, as the session's shell commands do.
