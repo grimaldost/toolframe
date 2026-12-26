@@ -204,12 +204,17 @@ own text:
 
 - `owner-merge`, `[toolframe bridge] merging and pushing to the default branch stay the owner's`: `gh pr merge`; an
   API call (`gh api`, `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`) that writes to a merge or
-  default-branch endpoint or carries a merge mutation, or writes with a body read from a file; a push whose
+  default-branch endpoint or carries a merge mutation, or writes to a forge's API with a body read from a file (the
+  forge's `api.` host, or a path shaped as a repository API, `repos/` or `projects/` under an optional `api/` or
+  `api/v<n>/`, or `api/graphql`; a local app's `http://localhost:8000/api/items` is not one), or writes to a URL it
+  cannot read, which it refuses saying to write the URL out; a push whose
   destination, resolved by git's rules (the refspec, `push.default`, `remote.<name>.push`, `-c`), is the remote's
   default branch, read from the local `refs/remotes/<remote>/HEAD` (both `main` and `master` when it is absent);
   `git push --all` and `--mirror`.
 - `owner-repo`, `[toolframe bridge] this repository act is the owner's`: the repository's administration (its
-  settings, branch protection, rulesets, releases, tag and branch refs, workflow runs, through `gh` or the API), a
+  settings, branch protection, rulesets, releases, tag and branch refs, workflow runs, through `gh` or the API;
+  `gh release list` and `gh release view` read and pass), creating a repository (`gh repo create`), the repository's
+  secrets and variables (`gh secret` and `gh variable` but `list` and `get`), a
   force push, deleting or moving a ref or a tag, `--no-verify` and `--no-gpg-sign`, `-n` on `git commit`, skipping
   the hooks by `SKIP`, `HUSKY`, `PRE_COMMIT_*` and the like, a bot merge command in a comment, and a
   write under `.github/workflows/`, `.git/hooks/` or the folder `core.hooksPath` names, or a push or commit that
@@ -221,7 +226,8 @@ own text:
   is set) is judged only when every git subcommand before it is a git read (`status`, `log`, `diff`, `show`,
   `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
   `add`, `commit`, or a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
-  start point), and no `gh` command before it changes the local repository (`gh pr checkout`, `gh repo sync`); any
+  start point), and no `gh` command before it changes the local repository (`gh pr checkout`, `gh repo sync`,
+  `gh repo clone`, `gh repo fork`); any
   other git subcommand before it, known or not, refuses it with "publish in a separate call, so the guard reads the
   repository as it ended up". Another program does not count: `uv run pytest -q && git push origin <branch>` and
   `ruff check . && git add -A && git commit -m x` pass (a written loss: such a program can change files the guard did
@@ -253,11 +259,15 @@ own text:
   `--git-dir`, `--separate-git-dir`, `--template`, a path inside `.git/` or a git configuration file given to a
   program other than git or a reader, a write to opencode's project configuration, and setting, removing or clearing
   the variables that steer git, `gh`, the proxy and opencode (`env -i`, `unset`, `Start-Process
-  -UseNewEnvironment`, `[Environment]::SetEnvironmentVariable` among the forms).
+  -UseNewEnvironment`, `[Environment]::SetEnvironmentVariable` among the forms), `gh config get` of a key naming a
+  token (whatever words stand between, `-h github.com` among them), and printing the session's token from the
+  environment (`printenv GH_TOKEN`, `echo "$GH_TOKEN"`, the same for `GH_ENTERPRISE_TOKEN` and `GITHUB_TOKEN`). Written
+  loss: `env` and a bare `printenv` print every variable, the token among them in the `token` mode, and pass, since
+  they are everyday reads.
 - `model-clients`, `[toolframe bridge] another model client needs the owner's yes`: `claude`, `opencode`, `codex`,
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
-  `-h`.
+  `-h`. `command -v` and `command -V` look a name up and run nothing, so `command -v claude` passes.
 - `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a
   `protected_paths` path (plugin roots are covered when `protected_paths` names them, as the `real` profile does),
   in the adapter's own folders (its data folder, the bridge folder and the toolframe installation), or, when
@@ -272,7 +282,9 @@ own text:
   installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
   of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
-  source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
+  source included) that cannot be read is refused. A PowerShell writer in a later pipe stage takes a word it names
+  by position as its target (`... | Tee-Object pytest.log`, `Out-File log.txt`), judged as any target; with no
+  target named, its targets come from the stage before it, which must list paths. The file tools' arm refuses a path under a protected path or
   outside the allowed roots. Through the runner, a file call's path with no drive letter is first joined to the agent
   folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the
   agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root
@@ -407,7 +419,12 @@ code the guard cannot read; a script fed on stdin to
 or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
 the native program as cmd-style arguments. Variables are read by value, from the session's environment or a literal assignment
 earlier in the same command; a value it cannot read is refused where it names a write target, a reading program's
-operand or a refspec. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
+operand or a refspec. A refspec and a `gh` word are read by their value, unless a variable they name is set anywhere
+in the call by a command in a branch (an `if` or `case` branch, the command after `||`) or in a loop, since the
+reading may then hold the value of a branch that did not run (`BRANCH=feature; git push -u origin "$BRANCH"` passes;
+`B=main; [ -n "$X" ] || B=feature; git push origin "$B"` is refused); a refspec, a comment body or a `gh api`
+endpoint that cannot be read is refused with a line saying what to write instead. `Push-Location` and `pushd` keep
+the folder they leave for `Pop-Location` and `popd`. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
 and stays put when it is not there); a command run apart (in an and-or list or group ended by `&`, or a stage of a
 bash or cmd pipe) changes neither the folder nor a variable for what follows (a backgrounded list's commands share
 their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
