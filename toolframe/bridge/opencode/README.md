@@ -348,11 +348,15 @@ own text:
   `${`, a backtick or a `[[` that is not closed (bash itself would stop there); an option of `xargs`, `timeout`,
   `time`, `nice`, `nohup`, `stdbuf` or `setsid` that is not in the reader's table of that wrapper, since it may take
   a value and so hide which word is the command; a script handed to a shell or to `source` by `<( )`; a word before
-  git's subcommand that the shell may drop or split (`git $OPTS push`); and a brace expansion among a push's words
-  (`git push origin HEAD:{dev,main}`, which the shell makes two refspecs). The refusal keeps the rule's text as its
-  first line and says on a second line what could not be read and what to do instead: close the quote, or split the
-  call and publish in a call of its own; drop the option; write the script's commands in the call; write git's
-  options out; write each refspec out as its own word.
+  git's subcommand that the shell may drop or split (`git $OPTS push`, `git -C $d status` in a loop); a brace
+  expansion among a push's words (`git push origin HEAD:{dev,main}`, which the shell makes two refspecs); a function
+  body written as anything but `{ }` or `( )` (`f() for x in a; do ...; done`); a function defined again inside a
+  branch, a loop or an `&&`/`||` list, so which body a call runs is not known; function calls that read more than 100
+  bodies in one call (`f() { f; f; }; f`); and a git alias run under a `-C` folder that cannot be read. The refusal
+  keeps the rule's text as its first line and says on a second line what could not be read and what to do instead:
+  close the quote, or split the call and publish in a call of its own; drop the option; write the script's commands
+  in the call; quote the word (`"$d"`) or write the value out; write each refspec out as its own word; write the body
+  in braces; give the second function a name of its own; run the commands without the functions.
 
 In PowerShell and cmd text, a program the rules judge by its name (`git`, `gh`, `git-credential-*`, `curl`, `wget`,
 `Invoke-RestMethod`, `Invoke-WebRequest`, `cmdkey`, `vaultcmd` and the model clients) that stands anywhere but in a
@@ -426,14 +430,21 @@ pattern is part of the pattern, so `(#[0-9]+)` starts no comment. `time -p` is t
 `if`, `case`, function definition or `coproc` makes the command after it not sure to have run wherever it stands, as
 `!` does, so a switch inside one never stands for the branch a later push sends. A function is read where it is
 called, in the state of the call at that point, and its body changes nothing where it is defined; its positional
-parameters (`$1`, `$@`) are not bound to the call's words, so a word built from them is unreadable. A `cd` or an
-assignment in one branch of an `if` or a `case`, or in the command after `||`, leaves the folder or the variable
-unknown once the call leaves that branch, since the other branch may have run instead (`cd A || cd B; git push`).
+parameters (`$1`, `$@`) are not bound to the call's words, so a word built from them is unreadable. A call reads the
+definition in force where it stands: a later definition does not replace it, and a definition inside `$( )`, a
+subshell or `bash -c` stays there, while one inside `eval` or a called function's body stays defined after it. A
+`cd` or an assignment in one branch of an `if` or a `case`, in the command after `||`, on the right side of an `&&`
+once its list ends (at `;`, a newline or `&`), or in a `while` or `until` loop once the loop ends, leaves the folder
+or the variable unknown, since the other branch may have run instead, the left side may have failed, or the body
+may have run no times (`cd A || cd B; git push`, `[ -n "$D" ] && cd "$D"; git push`). Along one `&&` chain the
+change holds (`git fetch && cd "$D" && git push`).
 A text run by a wrapper that starts another process (`bash -c`, `env -S`, `npx -c`, `trap`, `cmd /c`, `pwsh -c`)
 keeps its folder and variables to itself; only `eval` and `Invoke-Expression` share the call's. `bash -c` reads its
 options after `-c` too (`bash -c -e '...'`), quoted or not. `env -C` and `--chdir` move the folder the command runs
-in. `git -C /c/...` names the folder Git Bash converts it to, and a git shell alias (`!...`) runs from the top of the
-repository `-C` names. `IFS` is a blank, a tab and a newline unless the call sets it, as bash sets it at start, and an
+in. `git -C /c/...` names the folder Git Bash converts it to, a git shell alias (`!...`) runs from the top of the
+repository `-C` names, and a command git runs (`rebase -x`, `bisect run` and the rest) runs in that repository. A
+`-C` value that cannot be read (a loop's variable, quoted) leaves git's subcommand known and the folder unknown, so
+`for d in */; do git -C "$d" status; done` passes and a publish there is refused. `IFS` is a blank, a tab and a newline unless the call sets it, as bash sets it at start, and an
 unquoted variable that holds nothing in the program's place is dropped, so the next word is judged as the program
 (`$SUDO git push origin main`). curl's bundled short options are split as curl splits them (`-sX PUT`, `-sXPUT`).
 git-subtree's options may stand before its command (`git subtree --prefix docs push origin main`). A push refspec
