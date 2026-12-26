@@ -112,7 +112,9 @@ adapter's README and in the section "What the launcher does not hold" below.
    of the owner's `feedback-targets.toml` and `model-mirrors.toml`, in `real`; a link or junction at `registries/`,
    or earlier copies that cannot be cleared, refuse the start), `db/opencode.db` (`OPENCODE_DB`, alone in
    its folder), `data/` (the adapter's data folder), `profile/`, `git/`, `gh/`, and a fresh `tmp/<run>/` for the
-   session's `TEMP`, `TMP` and `TMPDIR`. A session can change the home, so every file or folder the launcher writes
+   session's `TEMP`, `TMP` and `TMPDIR`. Before it removes or rewrites any file there, the start takes the home's
+   lock (`launcher.lock`, held until the start ends): a second start in a home whose start has not ended, from
+   another terminal, is refused and leaves the running session's files as they are. A session can change the home, so every file or folder the launcher writes
    or removes there goes through one check of each part of the path from the home to the file, by the Windows file
    attributes: a junction, a symbolic link or any other reparse point on the way refuses the start, naming it. That
    covers the folders above, the three opencode files, the rendered git files (`git/config`, `git/global`, a token

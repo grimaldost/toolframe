@@ -62,7 +62,11 @@ class Scratch:
         return path
 
     def plan(self, policy: Path, workdir: Path | None = None, **kwargs) -> run.Plan:
-        return run.plan(policy, kwargs.pop('home', self.home), workdir or self.work, [], self.environ, **kwargs)
+        """`run.plan`, with the home given back at once: these tests read the plan, and several plan one home in turn
+        (a test of the home's lock calls `run.plan` itself)."""
+        found = run.plan(policy, kwargs.pop('home', self.home), workdir or self.work, [], self.environ, **kwargs)
+        found.release()
+        return found
 
 
 @pytest.fixture
@@ -275,6 +279,35 @@ def test_a_second_normal_start_over_one_home_is_accepted(s):
     second = s.plan(s.test_policy())
     assert first.home.dir == second.home.dir and first.home.run_id != second.home.run_id
     assert sorted(p.name for p in second.home.config_dir.iterdir()) == ['AGENTS.md', 'opencode.json', 'service.json']
+
+
+def test_a_second_start_in_a_home_whose_session_runs_is_refused_and_leaves_that_session_s_files(s):
+    # The first plan holds the home as its session would, until its start ends. A second start in that home (a
+    # second terminal) is refused before it removes the adapter's options file or rewrites any file of the home.
+    policy = s.test_policy()
+    first = run.plan(policy, s.home, s.work, [], s.environ)
+    first.home.options.write_text('{"written": "by the adapter"}', encoding='utf-8')
+    kept = {path: path.read_bytes() for path in (first.home.options, first.home.config, first.home.rules,
+                                                 first.home.git / 'config')}
+    with pytest.raises(Refused, match='another start holds the home'):
+        run.plan(policy, s.home, s.work, [], s.environ)
+    assert {path: path.read_bytes() for path in kept} == kept
+    first.release()
+    assert run.plan(policy, s.home, s.work, [], s.environ).home.dir == first.home.dir
+
+
+def test_the_home_is_free_again_once_the_start_ends(s, monkeypatch):
+    found = run.plan(s.test_policy(), s.home, s.work, [], s.environ)
+
+    class Done:
+        def wait(self, timeout=None):
+            return 0
+
+    with monkeypatch.context() as patched:
+        patched.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+        patched.setattr(run.subprocess, 'Popen', lambda *a, **kw: Done())
+        assert run.start(found) == 0
+    assert run.plan(s.test_policy(), s.home, s.work, [], s.environ).home.dir == found.home.dir
 
 
 def test_a_home_outside_the_test_roots_is_accepted(s):

@@ -6,7 +6,9 @@ policy's ripgrep (its SHA-256 the recorded one, outside every root and the home)
 `real`, the layout of roots, forbidden roots, protected paths
 and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
 folder), then the removal of every `__pycache__` folder there; the MCP servers the policy's `mcp_servers` names,
-each declared by a plugin root; the home's folders, and a ripgrep left in the home's own cache removed; the render;
+each declared by a plugin root; the home's folders; the home's lock (one start per home: a second start in a home
+whose start has not ended is refused here, before it removes or rewrites a file there), held until the start ends;
+a ripgrep left in the home's own cache removed; the render;
 each Python plugin's environment synced (checked with uv found on PATH outside every root, under the session's uv
 variables); the repository checks under the rendered git configuration,
 with git found the same way; no file named like a program the session starts by name (`programs.BARE_NAMES`) in the
@@ -43,13 +45,14 @@ from toolframe.launcher import (
 from toolframe.launcher import confirm as confirm_mod
 from toolframe.launcher import policy as policy_mod
 from toolframe.launcher.policy import INSTALLATION, Policy, Refused
-from toolframe.launcher.relay import Relay, read_key
+from toolframe.launcher.relay import Relay, _lock, _unlock, read_key
 from toolframe.launcher.watch import Watch, project_candidates
 
 EXIT_REFUSED = 3
 EXIT_STOPPED = 4
 GIT_BASH = Path(r'C:\Program Files\Git\bin\bash.exe')
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
+HOME_LOCK = 'launcher.lock'
 
 
 @dataclass
@@ -68,6 +71,14 @@ class Plan:
     mcp_left_out: list[tuple[str, str]] = field(default_factory=list)
     # The working folder and the folders above it up to its work tree's top, where opencode starts programs.
     session_folders: list[Path] = field(default_factory=list)
+    # The home's lock, held from the plan until the start ends.
+    lock: object = field(default=None, repr=False)
+
+    def release(self) -> None:
+        """Give the home back; a second call does nothing."""
+        if self.lock is not None:
+            _unlock(self.lock)
+            self.lock = None
 
 
 def _secrets(policy: Policy, facts: render.Facts) -> list[Path]:
@@ -252,6 +263,16 @@ def check_mcp_servers(pol: Policy) -> list[tuple[str, str]]:
     return [(plugin, server) for plugin, server in declared if server not in pol.mcp_servers]
 
 
+def lock_home(home: render.Home):
+    """The home's lock, an open handle; Refused when another start holds it."""
+    path = homewrite.check(home.dir, home.dir / HOME_LOCK)
+    try:
+        return _lock(path)
+    except Refused:
+        raise Refused(f'another start holds the home {home.dir} (its lock {path}); one session runs in a home at a '
+                      'time') from None
+
+
 def new_run_id() -> str:
     return f'{time.strftime("%Y%m%dT%H%M%S")}-{uuid.uuid4().hex[:6]}'
 
@@ -292,21 +313,26 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     removed = check_plugin_roots(pol, environ)
     mcp_left_out = check_mcp_servers(pol)
     home = render.Home(home_dir, new_run_id()).create()
-    clear_session_ripgrep(home)
-    # The adapter writes its options file at its setup; an earlier one is removed, so that write is always new.
-    homewrite.unlink(home.dir, home.options)
-    git_global = render.write_git(pol, home, facts)
+    lock = lock_home(home)
     relay = None
-    if pol.relay.upstream is not None:
-        relay = Relay(upstream=pol.relay.upstream, key=read_key(pol.relay.key_file),
-                      ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
-                      prices=pol.relay.prices, max_output_tokens=pol.relay.max_output_tokens, state=pol.state_dir,
-                      run=home.run, run_id=home.run_id)
-        url = relay.url
-        key = (render.CAPABILITY_ENV, relay.capability)
-    else:
-        url = pol.relay.endpoint
-        key = (render.STUB_KEY_ENV, render.FAKE_KEY)
+    try:
+        clear_session_ripgrep(home)
+        # The adapter writes its options file at its setup; an earlier one is removed, so that write is always new.
+        homewrite.unlink(home.dir, home.options)
+        git_global = render.write_git(pol, home, facts)
+        if pol.relay.upstream is not None:
+            relay = Relay(upstream=pol.relay.upstream, key=read_key(pol.relay.key_file),
+                          ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
+                          prices=pol.relay.prices, max_output_tokens=pol.relay.max_output_tokens, state=pol.state_dir,
+                          run=home.run, run_id=home.run_id)
+            url = relay.url
+            key = (render.CAPABILITY_ENV, relay.capability)
+        else:
+            url = pol.relay.endpoint
+            key = (render.STUB_KEY_ENV, render.FAKE_KEY)
+    except BaseException:
+        _unlock(lock)
+        raise
     try:
         try:
             env, exempt = render.session_env(pol, home, facts, environ, proxy=url, provider_key=key,
@@ -332,10 +358,11 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     except BaseException:
         if relay is not None:
             relay.stop()
+        _unlock(lock)
         raise
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
-                mcp_left_out=mcp_left_out, session_folders=where)
+                mcp_left_out=mcp_left_out, session_folders=where, lock=lock)
 
 
 def notices(found: Plan) -> list[str]:
@@ -380,6 +407,14 @@ def evidence(found: Plan, **fields) -> None:
 
 
 def start(found: Plan) -> int:
+    """The canary, then opencode under the watch; the home is given back when the start ends, however it ends."""
+    try:
+        return _start(found)
+    finally:
+        found.release()
+
+
+def _start(found: Plan) -> int:
     evidence(found, run_id=found.home.run_id, profile=found.policy.profile, workdir=str(found.workdir),
              env_names=sorted(found.env), removed_pycache=[str(p) for p in found.removed],
              repositories=found.repositories, argv=found.argv,
