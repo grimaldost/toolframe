@@ -57,11 +57,14 @@ Every payload carries the extension object `toolframe`. Its fields and their sou
   none, the point that carries the payload's event (`execute.before` for PreToolUse, `execute.after` for
   PostToolUse, `prompt` for UserPromptSubmit and SessionStart, `experimental.idle` for Stop, `context` for
   PostToolBatch).
-- prompt_origin: for a prompt, `harness` when opencode's prompt hook delivered a prompt the adapter did not send,
-  `command` for the adapter's own expansion of a command the person ran, `adapter` for any other prompt the adapter
-  sent, as the plugin read it from its own list of the prompts it sent (the envelope's `prompt_origin`); null when
-  the envelope names none or names another value, since a plugin may count `harness` and `command` as the owner's
-  words and the runner never supplies either; null for any other payload.
+- prompt_origin: for a prompt, `command` for the adapter's own expansion of a command the person ran, `adapter` for
+  any other prompt the adapter sent, and `plugin` for a prompt opencode's prompt hook delivered that the adapter did
+  not send (typed by the person, or injected by another plugin or a client of opencode's server, which the event
+  does not tell apart), as the plugin read it from its own list of the prompts it sent (the envelope's
+  `prompt_origin`). `harness`, a prompt shown to be typed at the harness's own input, passes through when the
+  envelope names it, but the opencode plugin never does, since opencode 2.2.5's prompt event cannot show it. Null
+  when the envelope names none or names another value, since a plugin may count `harness` and `command` as the
+  owner's words and the runner never supplies either; null for any other payload.
 - start_folder: for a session start, the folder the session started in, `location.directory` from the plugin's
   `ctx.session.get` of the session (the envelope's `start_folder`); null for any other payload.
 - session_start_detail: for a session start, `new` (a session with no history), `continued` (a session with history
@@ -96,7 +99,7 @@ EXTENSION_FIELDS = ('harness', 'harness_version', 'shell', 'agent', 'native_sess
 # The point that carries each event when the envelope names none.
 ROUTES = {'PreToolUse': 'execute.before', 'PostToolUse': 'execute.after', 'UserPromptSubmit': 'prompt',
           'SessionStart': 'prompt', 'Stop': 'experimental.idle', 'PostToolBatch': 'context'}
-ORIGINS = ('harness', 'command', 'adapter')
+ORIGINS = ('harness', 'command', 'adapter', 'plugin')
 SOURCES = ('startup', 'resume', 'compact', 'clear')
 # Versions on which a prompt given to `opencode run` was measured to arrive wrapped in one pair of double quotes.
 PROMPT_QUOTED = {'2.2.5': True}

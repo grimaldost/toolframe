@@ -487,7 +487,8 @@ def test_the_real_owner_acts_gate_denies_a_governed_write_without_a_naming_promp
 def test_the_real_owner_acts_gate_allows_a_governed_write_after_a_naming_prompt(gate, tool):
     bridge, home = gate
     env = gate_env(home)
-    # The plugin names `harness` for a prompt it did not send; an envelope with no origin authorizes nothing.
+    # The runner passes an envelope's `harness` through (the opencode plugin never names it: it cannot show a typed
+    # prompt); an envelope with no origin authorizes nothing.
     data = envelope({'sessionID': 'ses_root', 'messageID': 'm1',
                      'prompt': {'text': 'Pode editar o CLAUDE.md.', 'files': []}}, bridge.work)
     prompt = bridge.run('prompt', env, {**data, 'prompt_origin': 'harness'})[0]

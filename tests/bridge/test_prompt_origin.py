@@ -2,7 +2,9 @@
 
 A plugin that reads the extension (session-workflow's owner-acts gate among them) counts a prompt as the owner's only
 when its `prompt_origin` is `harness` or `command`. So the runner never invents either: a missing or unknown origin
-comes through as missing (null), and only the plugin's own reading of its pending list names one. The adapter's own
+comes through as missing (null), and only the plugin's own reading of its pending list names one. A prompt the
+plugin did not send is `plugin`, never `harness`: opencode's prompt event cannot tell a prompt typed at its input from
+one another plugin injected (`tests/bridge/test_session_events_plugin.py` holds that case). The adapter's own
 prompts go out through `sendPrompt`, and every one of them names the origin `command`; a feature that sent prompts with
 origin `adapter` would need the owner's record replaced, as a scheduled or loop prompt does on Claude Code.
 
@@ -30,7 +32,7 @@ AUTHORIZING = 'pode editar o CLAUDE.md'
 # ---- the runner never names an origin the plugin did not
 
 
-@pytest.mark.parametrize('origin', ['harness', 'command', 'adapter'])
+@pytest.mark.parametrize('origin', ['harness', 'command', 'adapter', 'plugin'])
 def test_a_known_origin_passes_through(origin):
     data = {**envelope(prompt_event('hi'), 'C:/Users/me/work'), 'prompt_origin': origin}
     assert payload.prompt_origin(data) == origin
@@ -226,6 +228,14 @@ def opencode_turn(bridge: Bridge, home: Path, origin: str | None) -> dict:
 def test_an_envelope_with_no_origin_cannot_authorize_a_governed_write(gate):
     bridge, home = gate
     answer = opencode_turn(bridge, home, None)
+    assert answer['decision'] == 'deny', answer
+    assert any('Owner-acts gate: denied' in reason for reason in answer['reasons']), answer
+
+
+def test_the_sentence_with_the_plugin_origin_cannot_authorize_a_governed_write(gate):
+    # The origin the opencode plugin gives a prompt it did not send, another plugin's injection among them.
+    bridge, home = gate
+    answer = opencode_turn(bridge, home, 'plugin')
     assert answer['decision'] == 'deny', answer
     assert any('Owner-acts gate: denied' in reason for reason in answer['reasons']), answer
 

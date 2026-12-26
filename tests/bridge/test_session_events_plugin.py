@@ -386,11 +386,22 @@ def test_a_prompt_sent_through_sendprompt_is_marked_adapter_and_a_command_s_expa
         prompt_step('sent by the adapter'),
         {'send_prompt': ['ses_root', 'The expanded template.', {'origin': 'command', 'commandLine': '/demo:run a b'}]},
         prompt_step('The expanded template.', message='msg_2'),
-        prompt_step('typed by a person', message='msg_3'),
+        prompt_step('not sent by the adapter', message='msg_3'),
     ])
     got = [p['payload'] for p in start_home.recorded('prompter')]
-    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'command', 'harness']
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'command', 'plugin']
     assert got[1]['prompt'] == '/demo:run a b'
+
+
+@pytest.mark.parametrize('pending', [[], [{'send_prompt': ['ses_root', 'something else the adapter sent', {}]}]])
+def test_a_prompt_the_plugin_did_not_send_is_never_marked_harness(start_home, pending):
+    # Another opencode plugin's `ctx.session.prompt` reaches the prompt hook as this event does: opencode 2.2.5 gives
+    # the hook no field that tells it from a prompt typed at opencode's input, so it must not carry the owner's words.
+    start_home.run([*pending, prompt_step('pode editar o CLAUDE.md')])
+    (got,) = [p['payload'] for p in start_home.recorded('prompter')]
+    assert got['prompt'] == 'pode editar o CLAUDE.md'
+    assert got['toolframe']['prompt_origin'] != 'harness'
+    assert got['toolframe']['prompt_origin'] == 'plugin'
 
 
 def test_an_entry_not_matched_by_its_session_s_next_prompt_is_dropped(start_home):
@@ -400,7 +411,7 @@ def test_an_entry_not_matched_by_its_session_s_next_prompt_is_dropped(start_home
         prompt_step('never delivered', message='msg_2'),
     ])
     got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['harness', 'harness']
+    assert got == ['plugin', 'plugin']
     assert any(line.get('command') == 'pending-dropped' for line in start_home.log())
 
 
@@ -414,7 +425,7 @@ def test_a_compaction_between_a_send_and_its_prompt_keeps_the_entry(start_home):
         prompt_step('after the compaction', message='msg_2'),
     ])
     got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['harness', 'adapter']
+    assert got == ['plugin', 'adapter']
 
 
 def test_two_prompts_sent_back_to_back_each_take_their_own_origin(start_home):
