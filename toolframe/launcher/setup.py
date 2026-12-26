@@ -26,6 +26,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
@@ -346,6 +347,15 @@ def _read(path: Path) -> bytes:
         return b''
 
 
+def names_ripgrep(path: Path) -> bool:
+    """Whether the policy at `path` sets the `ripgrep` field (a comment naming ripgrep, as every policy setup writes
+    has, does not count); a policy that is not TOML does not."""
+    try:
+        return 'ripgrep' in tomllib.loads(_read(path).decode('utf-8'))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+
+
 def _q(value: Path | str) -> str:
     import json
 
@@ -462,7 +472,7 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
                     synced=synced, ripgrep=rg.path if rg else None, ripgrep_sha256=rg.sha256 if rg else None)
     if policy_file.exists() or policy_file.is_symlink():
         out.write(f'setup: the policy {posix(policy_file)} exists; left as it is\n')
-        if rg is not None and b'ripgrep' not in _read(policy_file):
+        if rg is not None and not names_ripgrep(policy_file):
             out.write('setup: add these lines to it, so opencode\'s grep and glob work (the next start shows '
                       'the change and asks you to type "record"):\n')
             for line in ripgrep_lines(rg.path, rg.sha256, rg.note):

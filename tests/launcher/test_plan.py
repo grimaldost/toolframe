@@ -62,7 +62,11 @@ class Scratch:
         return path
 
     def plan(self, policy: Path, workdir: Path | None = None, **kwargs) -> run.Plan:
-        return run.plan(policy, kwargs.pop('home', self.home), workdir or self.work, [], self.environ, **kwargs)
+        """`run.plan`, with the home given back at once: these tests read the plan, and several plan one home in turn
+        (a test of the home's lock calls `run.plan` itself)."""
+        found = run.plan(policy, kwargs.pop('home', self.home), workdir or self.work, [], self.environ, **kwargs)
+        found.release()
+        return found
 
 
 @pytest.fixture
@@ -189,6 +193,89 @@ def test_a_change_during_the_canary_stops_the_canary_and_the_start(s, monkeypatc
     assert 'launcher: stopped:' in capsys.readouterr().err
 
 
+def test_a_failed_canary_refuses_the_start_and_opencode_never_starts(s, monkeypatch):
+    found = s.plan(s.test_policy())
+    stopped = []
+
+    def no_session(*a, **kw):
+        raise AssertionError('the session started')
+
+    real_watched = run.watched
+
+    def watched(plan):
+        watch = real_watched(plan)
+        real_stop = watch.stop
+        watch.stop = lambda: (stopped.append('watch'), real_stop())
+        return watch
+
+    monkeypatch.setattr(run, 'watched', watched)
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': False, 'reason': 'the canary saw the first call run'})
+    monkeypatch.setattr(run.subprocess, 'Popen', no_session)
+    with pytest.raises(Refused, match='the canary saw the first call run'):
+        run.start(found)
+    assert stopped == ['watch']
+
+
+class Session:
+    """A stand-in for the session's opencode: it runs until `canary.kill_tree` kills it, or ends by itself with exit
+    code 0 once the hang guard expires (so a start that never stops it fails instead of hanging)."""
+
+    def __init__(self) -> None:
+        self.killed = False
+        self.pid = 0
+        self.ends = time.monotonic() + HANG_GUARD_S
+
+    def wait(self, timeout=None):
+        if self.killed or time.monotonic() > self.ends:
+            return 1 if self.killed else 0
+        time.sleep(min(timeout or 0.0, 0.25))
+        raise subprocess.TimeoutExpired('opencode', timeout)
+
+
+def test_a_change_during_the_session_kills_opencode_and_stops_the_start(s, monkeypatch, capsys):
+    found = s.plan(s.test_policy())
+    session = Session()
+
+    def popen(*a, **kw):
+        # The session changes a file the launcher rendered, once it runs.
+        found.home.rules.write_text('a rule the session wrote', encoding='utf-8')
+        return session
+
+    def kill_tree(proc):
+        assert proc is session
+        session.killed = True
+
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+    monkeypatch.setattr(run.canary, 'kill_tree', kill_tree)
+    monkeypatch.setattr(run.subprocess, 'Popen', popen)
+    code = run.start(found)
+    assert session.killed, f'the session ran on after the change, until the {HANG_GUARD_S:g} s hang guard'
+    assert code == run.EXIT_STOPPED
+    assert 'launcher: stopped:' in capsys.readouterr().err
+    launch = json.loads((found.home.run / 'launch.json').read_text(encoding='utf-8'))
+    assert 'agents.md' in launch['stopped'].lower() and 'exit_code' not in launch
+
+
+@pytest.mark.parametrize('where', ['bridge', 'plugin-root', 'system-folder'])
+def test_the_start_watches_the_bridge_the_plugin_roots_and_opencode_s_system_folder(s, monkeypatch, where):
+    # The bridge folder is a scratch one here, so the test never writes in the repository's.
+    found = s.plan(s.test_policy())
+    bridge = s.tmp / 'bridge'
+    (bridge / 'opencode').mkdir(parents=True)
+    (bridge / 'runner.py').write_text('# the runner\n', encoding='utf-8')
+    monkeypatch.setattr(run, 'BRIDGE', bridge)
+    watch = run.watched(found)
+    assert watch.check() is None
+    target = {'bridge': bridge / 'opencode' / 'index.js', 'plugin-root': s.roots[1] / 'hooks' / 'hooks.json',
+              'system-folder': s.program_data / 'opencode' / 'opencode.json'}[where]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{}', encoding='utf-8')
+    change = watch.check()
+    # The first difference named: the new file, or the new folder that holds it.
+    assert change is not None and str(target.relative_to(s.tmp).parts[0]).lower() in change.lower(), change
+    assert target.parent.name.lower() in change.lower(), change
+
+
 def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
     # The stand-in opencode is a command file whose Python child writes its process id, sleeps 20 s and only then
     # writes its marker. The abort is set once the child has started; once the child has ended, the marker is absent.
@@ -275,6 +362,35 @@ def test_a_second_normal_start_over_one_home_is_accepted(s):
     second = s.plan(s.test_policy())
     assert first.home.dir == second.home.dir and first.home.run_id != second.home.run_id
     assert sorted(p.name for p in second.home.config_dir.iterdir()) == ['AGENTS.md', 'opencode.json', 'service.json']
+
+
+def test_a_second_start_in_a_home_whose_session_runs_is_refused_and_leaves_that_session_s_files(s):
+    # The first plan holds the home as its session would, until its start ends. A second start in that home (a
+    # second terminal) is refused before it removes the adapter's options file or rewrites any file of the home.
+    policy = s.test_policy()
+    first = run.plan(policy, s.home, s.work, [], s.environ)
+    first.home.options.write_text('{"written": "by the adapter"}', encoding='utf-8')
+    kept = {path: path.read_bytes() for path in (first.home.options, first.home.config, first.home.rules,
+                                                 first.home.git / 'config')}
+    with pytest.raises(Refused, match='another start holds the home'):
+        run.plan(policy, s.home, s.work, [], s.environ)
+    assert {path: path.read_bytes() for path in kept} == kept
+    first.release()
+    assert run.plan(policy, s.home, s.work, [], s.environ).home.dir == first.home.dir
+
+
+def test_the_home_is_free_again_once_the_start_ends(s, monkeypatch):
+    found = run.plan(s.test_policy(), s.home, s.work, [], s.environ)
+
+    class Done:
+        def wait(self, timeout=None):
+            return 0
+
+    with monkeypatch.context() as patched:
+        patched.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+        patched.setattr(run.subprocess, 'Popen', lambda *a, **kw: Done())
+        assert run.start(found) == 0
+    assert run.plan(s.test_policy(), s.home, s.work, [], s.environ).home.dir == found.home.dir
 
 
 def test_a_home_outside_the_test_roots_is_accepted(s):
