@@ -610,7 +610,9 @@ anything, and a block or exit 2 on a prompt is not honoured.
   request's `context` hook has fired, and `session.compaction.started` before it (measured), so the wait opens at
   `started`, once per compaction, and closes when the run ends or at `session.compaction.failed`. The hook waits for
   the run to start within the largest SessionStart timeout plus 30 s, then for the run within that budget plus 2 s
-  from the run's own start. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
+  from the run's own start; a wait whose run never started is dropped once a hook waited it out, and with no
+  SessionStart entry planned no hook waits. A start whose read or run failed at a prompt is tried again at the
+  session's next prompt. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
   context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
   is read as Claude Code reads one, by the function the parity replay uses (a list of exact names split on `|` or
   `,`, else a regular expression that may match anywhere in the source), and an empty matcher or `*` takes every

@@ -382,6 +382,22 @@ def test_a_failed_compaction_does_not_hold_the_next_context_hook(tmp_path):
     assert not [line for line in home.log() if line.get('command') == 'session-start-late']
 
 
+def test_a_compaction_that_never_ends_holds_only_the_next_context_hook(tmp_path):
+    # Budget 1 + 6 = 7 s. No end or failure event comes (the bus subscription may have ended): the first hook waits
+    # out the budget and logs the late start; the next one does not wait again.
+    home = counter_home(tmp_path, timeout=1, test_margin_s=6)
+    home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, CONTEXT, CONTEXT])
+    assert len([line for line in home.log() if line.get('command') == 'session-start-late']) == 1
+
+
+def test_a_compaction_with_no_session_start_entry_holds_no_context_hook(tmp_path):
+    home = make_home(tmp_path, {'UserPromptSubmit': [{'hooks': [marker_entry('prompter', 'PROMPT-MARK')]}]},
+                     test_margin_s=6)
+    home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, CONTEXT])
+    assert len(home.recorded('prompter')) == 1  # the control: the plan loaded and the prompt's entry ran
+    assert not [line for line in home.log() if line.get('command') == 'session-start-late']
+
+
 def test_a_subagent_s_compaction_runs_no_session_start(start_home):
     child_ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_child', 'reason': 'auto'}}
     root_ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'auto'}}
@@ -410,6 +426,15 @@ def test_a_session_start_whose_runner_fails_is_logged_and_the_prompt_goes_on(sta
     assert out['results'][1]['thrown'] is False
     assert 'session-start-failed' in commands_logged(start_home)
     assert start_home.recorded('starter') == []
+
+
+def test_a_session_start_that_cannot_read_the_session_is_logged_and_retried_at_the_next_prompt(start_home):
+    out = start_home.run([prompt_step('one'), prompt_step('two', message='msg_2')], throws={'context': 1})
+    assert [r['thrown'] for r in out['results']] == [False, False]
+    assert 'session-start-failed' in commands_logged(start_home)
+    assert len(start_home.recorded('prompter')) == 2
+    # The failed read did not count as the session's start in this process.
+    assert [s['payload']['source'] for s in start_home.recorded('starter')] == ['startup']
 
 
 def test_a_failed_put_is_logged_and_the_prompt_goes_on(start_home):

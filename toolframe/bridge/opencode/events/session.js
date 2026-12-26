@@ -129,13 +129,14 @@ const runAndPut = async (bridge, event, root, start, route) => {
 };
 
 // At a root session's prompt, before its UserPromptSubmit entries: SessionStart by the session's source, once per
-// session and process. Never throws.
+// session and process; a start whose read or run failed is tried again at the next prompt. Never throws.
 export const runSessionStart = async (bridge, event, root) => {
   if (!planned(bridge, "SessionStart") || typeof root?.id !== "string") return;
   let start;
   try {
     start = await startOf(bridge, root.id);
   } catch (error) {
+    sessionState(bridge).seen.delete(root.id);
     note(bridge, "session-start-failed", event, root, { error: `the session could not be read: ${text(error)}` });
     return;
   }
@@ -143,6 +144,7 @@ export const runSessionStart = async (bridge, event, root) => {
   try {
     await runAndPut(bridge, event, root, start, "prompt");
   } catch (error) {
+    sessionState(bridge).seen.delete(root.id);
     note(bridge, "session-start-failed", event, root, { start_source: start.source, error: text(error) });
   }
 };
@@ -223,7 +225,8 @@ const timer = (ms) => {
 
 // At a session's `context` hook: wait for the session's compaction run. Before the run starts, the wait is bounded by
 // the largest SessionStart timeout plus 30 s from the hook's start; once it starts, by the same budget plus 2 s from
-// the run's own start, so an entry near its timeout is not cut short. When the run was still open as the hook arrived,
+// the run's own start, so an entry near its timeout is not cut short. With no SessionStart entry planned nothing is
+// awaited. When the run was still open as the hook arrived,
 // its contexts are added to the hook's system parts: a run that ended before the hook already reached this request as
 // the checkpoint's update message.
 export const awaitCompaction = async (bridge, event) => {
@@ -231,6 +234,10 @@ export const awaitCompaction = async (bridge, event) => {
   const { compactions } = sessionState(bridge);
   const wait = compactions.get(sessionID);
   if (!wait) return;
+  if (!planned(bridge, "SessionStart")) {
+    compactions.delete(sessionID);
+    return;
+  }
   const openAtArrival = !wait.settled;
   const budget = budgetMs(bridge, "SessionStart");
   let outcome = "done";
@@ -246,7 +253,9 @@ export const awaitCompaction = async (bridge, event) => {
       outcome = "done";
     }
   }
-  if (compactions.get(sessionID) === wait && wait.settled) compactions.delete(sessionID);
+  // A wait whose run never started (no end event came: the bus subscription may have ended) is dropped once a hook
+  // waited it out, so the session's later hooks do not wait again; a later end event opens a new one.
+  if (compactions.get(sessionID) === wait && (wait.settled || !wait.ran)) compactions.delete(sessionID);
   if (outcome === "late") {
     note(bridge, "session-start-late", { sessionID }, null, { start_source: "compact" });
     return;
