@@ -57,7 +57,7 @@ FUNCTION_CALLS = (f'the functions in the command call each other more than {MAX_
 
 def advised(problem: str) -> bool:
     """Whether a reader's problem says what the model can do instead, so the refusal carries it as its second line."""
-    return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_AGAIN, PIPED_SCRIPT, FUNCTION_CALLS) or \
+    return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_PLAIN, PIPED_SCRIPT, FUNCTION_CALLS) or \
         problem.endswith(UNKNOWN_OPTION.split('{}')[-1])
 
 
@@ -222,6 +222,7 @@ class Inv:
     drives: dict = field(default_factory=dict)
     later: list[Inv] = field(default_factory=list)  # later stages of its pipeline
     unknown_cwd: bool = False
+    cwd_lost: bool = False  # the folder is not known because the reading left a branch that may have moved it
     # a word whose value is not known and that the shell may drop or split, standing before the program: in the
     # program position or among the words of a wrapper it runs inside
     lead: str | None = None
@@ -246,6 +247,7 @@ class State:
         self.drives: dict[str, str] = {}
         self.fresh = 0
         self.failing = False  # a `cd` into a folder that is not there: only what follows `&&` stays in it
+        self.lost = False  # the folder is not known because the reading left a branch that may have moved it
         self.cdable = False  # `shopt -s cdable_vars` ran in the call
         self.allexport = False  # bash's `set -a`: every later assignment is exported
 
@@ -254,6 +256,7 @@ class State:
         other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
         other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
+        other.lost = self.lost
         other.cdable, other.allexport = self.cdable, self.allexport
         return other
 
@@ -305,6 +308,7 @@ class State:
         self.oldcwd = self.cwd
         self.cwd = folder
         self.failing = failing
+        self.lost = False
 
 
 def nesting(commands: list, piped: set) -> list[frozenset]:
@@ -338,10 +342,11 @@ def changes(inner: frozenset, before: tuple, st: State) -> tuple | None:
     return inner, st.cwd != cwd, names
 
 
-def forget(st: State, change: tuple) -> None:
+def forget(st: State, change: tuple, branch: bool = False) -> None:
     _, moved, names = change
     if moved:
         st.move(None)
+        st.lost = branch
     for table, name in names:
         getattr(st, table)[name] = None
 
@@ -367,6 +372,7 @@ class Reader:
         # `$( )`, a `bash -c`, a function's body) and each subshell in it reads a copy, so what it defines stays in it
         self.functions: dict[str, list] = {}
         self.function_reads = 0  # the function bodies read so far, against MAX_FUNCTION_READS
+        self.defined: dict[str, int] = {}  # bash: each function name the call defines -> its body's identity
         # the next text read runs in the shell that reads it (a function's body at its call, `eval`'s text): what it
         # defines stays defined after it
         self.share_functions = False
@@ -699,9 +705,14 @@ class Reader:
                     function_scopes.append(self.functions)
                     self.functions = dict(self.functions)
                 if define and dialect == 'bash':
-                    name, body, conditional = define
-                    if conditional and name in self.functions:
-                        self.problems.append(lexers.FUNCTION_AGAIN)
+                    # a definition is followed only when it runs plainly in the caller's shell, is the call's only
+                    # definition of its name (in any reading), and hides no program the reader reads itself
+                    name, body = define
+                    again = self.defined.get(name, id(body)) != id(body)
+                    if not getattr(simple, 'plain', True) or again or reserved_function(name, self.ctx):
+                        if lexers.FUNCTION_PLAIN not in self.problems:
+                            self.problems.append(lexers.FUNCTION_PLAIN)
+                    self.defined[name] = id(body)
                     self.functions[name] = body
                 for _ in range(simple.closes):
                     if scopes:
@@ -742,7 +753,7 @@ class Reader:
             if not simple.background:
                 for item in list(branch_changes):
                     if not item[0] <= branches:
-                        forget(item[2], item[1])
+                        forget(item[2], item[1], branch=True)
                         branch_changes.remove(item)
             if active.failing and simple.after != '&&' and simple.stage == 0:
                 # the failed `cd`'s `&&` chain has ended: what follows runs where the call was, which is not known
@@ -872,7 +883,7 @@ class Reader:
         if not argv:
             inv = Inv(self.reading, dialect, None, Arg('', ''), [], redirs, cwd=st.cwd, stage=simple.stage,
                       pipeline=key, depth=depth, via=list(via), wrapped=list(wrapped), paren=simple.paren,
-                      unknown_cwd=st.cwd is None)
+                      unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost)
             for name, arg in assigns:
                 form = 'standalone'
                 allexport = st.allexport and dialect == 'bash'
@@ -951,7 +962,7 @@ class Reader:
                   stage=simple.stage if stage is None else stage, pipeline=key, depth=depth, via=list(via),
                   wrapped=list(wrapped), paren=simple.paren, assigned=bool(simple.assigned), xargs=xargs,
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
-                  unknown_cwd=st.cwd is None, sure=self.sure)
+                  unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost, sure=self.sure)
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
         inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
         kind, text, unread, partial = stdin if stdin else (None, None, (), None)
@@ -1715,6 +1726,18 @@ def judged_pattern(ctx) -> re.Pattern:
     alternatives = '|'.join(re.escape(name) for name in names if name)
     return re.compile(r'(?<![\w.$%!:`/\\-])(?:git-credential-[\w.-]+|claude-[\w.]+|opencode-[\w.]+|'
                       rf'{alternatives})(?:\.exe)?(?=$|[\s\'"`;&|(){{}}<>,])', re.IGNORECASE)
+
+
+def reserved_function(name: str, ctx) -> bool:
+    """Whether a bash function of this name would hide a program the reader reads itself: a shell, a wrapper, a builtin
+    that changes the state the reader follows, or a program the rules judge by name."""
+    names = (POSIX_SHELLS | PS_SHELLS | set(PREFIXES) | set(WRAPPER_OPTIONS) | PACKAGE_RUNNERS | JUDGED_BY_NAME |
+             MODEL_CLIENTS | set(CD_NAMES) | LITERAL_DECLARERS | NONLITERAL_ASSIGNERS |
+             {'env', 'eval', 'source', '.', 'trap', 'cmd', 'find', 'wsl', 'start', 'iex', 'invoke-expression',
+              'start-process', 'saps', 'npm', 'pnpm', 'yarn', 'bun', 'pipx', 'uv', 'popd', 'set', 'unset', 'shopt',
+              'alias', 'unalias', 'enable', 'hash'})
+    folded = program_name(name) or name.lower()
+    return folded in names or bool(judged_pattern(ctx).fullmatch(name))
 
 
 def text_regions(text: str, dialect: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:

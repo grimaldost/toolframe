@@ -26,8 +26,11 @@ UNCLOSED = ('a quote, a `$(`, a `${`, a backtick or a `[[` in the command is not
             'read: close it, or split the call and publish in a call of its own')
 FUNCTION_BODY = ("a function's body is not written in `{ }` or `( )`, so where its commands run cannot be read: write "
                  "the body in braces")
-FUNCTION_AGAIN = ('a function is defined again inside a branch, a loop or an `&&`/`||` list, so which body a call runs '
-                  'cannot be read: give the second function a name of its own')
+FUNCTION_PLAIN = ('a function is defined where the reader cannot tell whether or where it takes effect (in a branch, '
+                  'a loop, an `&&`/`||` list, a pipe, the background, a subshell or another function), or defined '
+                  'twice, or named like a program the guard reads: define the function plainly, once, under a name of '
+                  'its own, or run its commands directly')
+GLOB_CHARS = re.compile(r'[*?\[]')
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
 PS_DOUBLE = '"\u201c\u201d\u201e'
@@ -104,9 +107,13 @@ class Simple:
     extra: list[Word] = field(default_factory=list)
     cond: tuple = ()  # bash: the branches it sits in (an `if`'s or a `case`'s, or the command after `||`)
     function: str | None = None  # bash: the function whose body it is, run where the function is called
-    # bash: a function definition, which takes effect where it stands: the name, the body's commands, and whether it
-    # sits in a branch, a loop or an `&&`/`||` list (so it may not have run). It runs nothing itself
-    define: tuple[str, list, bool] | None = None
+    # bash: a function definition, which takes effect where it stands: the name and the body's commands. It runs
+    # nothing itself
+    define: tuple[str, list] | None = None
+    # bash, for a definition: whether it runs once, surely, in the caller's own shell (not in a branch, a loop, an
+    # `&&`/`||` list, a pipe stage, the background, a `coproc`, a subshell or another function's body), and is the
+    # text's only definition of its name. The reader follows only such a definition
+    plain: bool = True
 
 
 @dataclass
@@ -642,8 +649,14 @@ def parse_bash(text: str) -> Script:
     joining = False  # the last token was `|`, `|&`, `&&` or `||`: a newline after it continues the line
     after_time = False  # the last word was the reserved word `time`, whose `-p` and `--` are its own
     function_name: str | None = None  # a function was just named: the `{` or `(` that follows is its body
-    function_conditional = False  # that definition sits in a branch, a loop or an `&&`/`||` list
+    function_plain = True  # that definition is in no branch, loop, `&&`/`||` list or later pipe stage
     group_functions: list[tuple[str, bool] | None] = []  # for each open `{` or `(`, the function whose body it is
+    # for each open `{` or `(`, whether it runs apart from the caller's shell: a subshell that is no function's body,
+    # or a group in a later pipe stage or after `coproc` (a group feeding a pipe or put in the background is marked when
+    # it closes)
+    group_apart: list[bool] = []
+    coproc_seen = False
+    coproc_pending = False  # `coproc` was just read: the group that follows runs apart
     # the compound commands open around the command being read (a group, a subshell, an `if`, a `case`, a loop),
     # outermost first: for each, the region its current list's `&&` chain opened, and the region of a `while` or
     # `until` body (which may run no times), or 0. What the right side of an `&&` changes is not known once the list
@@ -695,24 +708,37 @@ def parse_bash(text: str) -> Script:
             list_start = groups.pop()
         close_level()
         defined = group_functions.pop() if group_functions else None
+        if group_apart:
+            group_apart.pop()
         if group_starts:
             start = group_starts.pop()
             closed = (start, len(script.commands))
             if defined:
-                name, conditional = defined
+                name, plain = defined
                 for command in script.commands[start:]:
                     if command.function is None:
                         command.function = name
                 body = [c for c in script.commands[start:] if c.function == name]
                 # the definition takes effect here, after its body; in another function's body, when that one is called
-                script.commands.append(Simple(pipeline=pipeline, stage=stage, define=(name, body, conditional)))
+                plain = plain and not any(group_apart) and not any(group_functions)
+                script.commands.append(Simple(pipeline=pipeline, stage=stage, define=(name, body), plain=plain))
+            j = k
+            while j < len(tokens) and tokens[j][0] == 'redir':
+                j += 1
+            if j < len(tokens) and tokens[j] in (('op', '|'), ('op', '|&'), ('op', '&')):
+                # the group or the definition feeds a pipe or runs in the background: apart from the caller's shell
+                for command in script.commands[start:]:
+                    if command.define:
+                        command.plain = False
 
-    def open_group() -> None:
-        nonlocal list_start, function_name
+    def open_group(subshell: bool = False) -> None:
+        nonlocal list_start, function_name, coproc_pending
         groups.append(list_start)
         list_start = len(script.commands)
         group_starts.append(len(script.commands))
-        group_functions.append((function_name, function_conditional) if function_name else None)
+        group_apart.append((subshell and not function_name) or current.stage > 0 or coproc_pending)
+        coproc_pending = False
+        group_functions.append((function_name, function_plain) if function_name else None)
         function_name = None
         open_level()
 
@@ -745,13 +771,14 @@ def parse_bash(text: str) -> Script:
                     # a function definition `name() { ... }`
                     gated = True
                     function_name = current.words[-1].literal()
-                    function_conditional = bool(regions or loops) or current.after in ('&&', '||')
+                    function_plain = not (regions or loops) and current.after not in ('&&', '||') and \
+                        current.stage == 0
                     current = Simple(pipeline=pipeline, stage=stage)
                     k += 1
                     continue
                 finish(True)
                 pending_scope += 1
-                open_group()
+                open_group(subshell=True)
             elif value == ')':
                 finish(True)
                 if script.commands:
@@ -812,6 +839,8 @@ def parse_bash(text: str) -> Script:
                     gated = True
                 if raw == 'time':
                     after_time = True
+                if raw == 'coproc':
+                    coproc_seen = coproc_pending = True
                 if raw in ('while', 'until'):
                     loop_count += 1
                     loops.append(loop_count)
@@ -843,7 +872,21 @@ def parse_bash(text: str) -> Script:
             if raw in ('for', 'select') and not word.quoted:
                 loop_count += 1
                 loops.append(loop_count)
-                open_level()
+                # a loop whose list holds a word that is surely there (literal, no glob) runs its body; another may
+                # run it no times, so what the body changes is not known after the loop, as for `while`
+                runs = raw == 'for' and k + 1 < len(tokens) and tokens[k][0] == 'word' and \
+                    tokens[k + 1][0] == 'word' and tokens[k + 1][1].raw == 'in' and any(  # type: ignore[union-attr]
+                        tokens[i][1].literal() is not None and not any(  # type: ignore[union-attr]
+                            not part.quoted and GLOB_CHARS.search(part.text)
+                            for part in tokens[i][1].parts)  # type: ignore[union-attr]
+                        for i in range(k + 2, next((j for j in range(k + 2, len(tokens)) if tokens[j][0] != 'word'),
+                                                   len(tokens))))
+                if runs:
+                    open_level()
+                else:
+                    region_count += 1
+                    regions.append(region_count)
+                    open_level(region_count)
                 if k < len(tokens) and tokens[k][0] == 'word':
                     name = tokens[k][1].raw  # type: ignore[union-attr]
                     current.nonliteral.append(name)
@@ -882,7 +925,8 @@ def parse_bash(text: str) -> Script:
                 gated = True
                 if k < len(tokens) and tokens[k][0] == 'word':
                     function_name = tokens[k][1].literal()  # type: ignore[union-attr]
-                    function_conditional = bool(regions or loops) or current.after in ('&&', '||')
+                    function_plain = not (regions or loops) and current.after not in ('&&', '||') and \
+                        current.stage == 0
                     k += 1
                     if tokens[k:k + 2] == [('op', '('), ('op', ')')]:
                         k += 2  # `function name() { ... }`
@@ -909,6 +953,17 @@ def parse_bash(text: str) -> Script:
         function_name = None
         current.words.append(word)
     finish(True)
+    # a definition in a later pipe stage or a backgrounded list, any definition when the text holds a `coproc`, and
+    # every definition of a name defined twice is not followed
+    piped = {c.pipeline for c in script.commands if c.stage > 0}
+    defines = [c for c in script.commands if c.define]
+    counts: dict[str, int] = {}
+    for command in defines:
+        counts[command.define[0]] = counts.get(command.define[0], 0) + 1  # type: ignore[index]
+    for command in defines:
+        if command.pipeline in piped or command.background or coproc_seen or \
+                counts[command.define[0]] > 1:  # type: ignore[index]
+            command.plain = False
     script.problems = lexer.problems
     return script
 

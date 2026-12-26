@@ -68,6 +68,8 @@ BRACED = ('a word of the push holds a brace expansion ({...}), which the shell m
           'out as its own word')
 GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
             'told: quote it ("{0}"), or write the value out')
+LOST_FOLDER = ('a `cd` after `&&` or `||`, in an `if` or `case` branch, or in a loop may not have run, so the folder this '
+               'command runs in is not known: chain the command to the `cd` with `&&`, or run it in a call of its own')
 NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
              'folder that exists, in a call of its own')
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
@@ -421,7 +423,11 @@ class Judge:
             if inv.name is None and not inv.redirs and not inv.assigns:
                 return
             if not quiet or inv.name is None and inv.assigns:
-                self.refuse('protected-folders')
+                if inv.cwd_lost:
+                    # the folder was lost by leaving a branch: say so, rather than name a protected folder
+                    self.refuse_naming('shell-reader', LOST_FOLDER)
+                else:
+                    self.refuse('protected-folders')
             return
         if inv.cwd not in self.cwd_cache:
             answer = self.ctx.canon(inv.cwd, inv.cwd)
@@ -563,7 +569,10 @@ class Judge:
         if any(a.braced for a in inv.args[g.index + 1:]):
             self.refuse_naming('shell-reader', BRACED)
         if folder is None:
-            self.refuse('owner-merge')  # where the push lands cannot be read
+            if inv.cwd_lost and not g.dir_unknown:
+                self.refuse_naming('shell-reader', LOST_FOLDER)
+            else:
+                self.refuse('owner-merge')  # where the push lands cannot be read
             return False
         if g.dir_value is not None and not os.path.isdir(folder):
             self.refuse('protected-folders', NO_FOLDER.format(g.dir_value))
