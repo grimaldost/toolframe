@@ -190,6 +190,15 @@ def test_a_name_outside_the_closed_list_refuses_the_start(s, name, profile):
             s.plan(s.test_policy(session_env=[name]))
 
 
+def test_a_plugin_home_name_the_launcher_already_sets_refuses_the_start(s):
+    # A plugin named `xdg-config` puts XDG_CONFIG_HOME on the closed list; the owner's value must not replace the
+    # isolated home's.
+    named_plugins(s, 'xdg-config')
+    s.environ['XDG_CONFIG_HOME'] = 'C:/Users/me/x'
+    with pytest.raises(Refused, match='session_env names XDG_CONFIG_HOME, which the launcher sets itself'):
+        real_plan(s, session_env=['XDG_CONFIG_HOME'])
+
+
 # ---- the secret-name pattern, for session_env and for the environment check
 
 
