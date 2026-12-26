@@ -435,9 +435,9 @@ pattern is part of the pattern, so `(#[0-9]+)` starts no comment. `time -p` is t
 `if`, `case`, function definition or `coproc` makes the command after it not sure to have run wherever it stands, as
 `!` does, so a switch inside one never stands for the branch a later push sends. A function is read where it is
 called, in the state of the call at that point, and its body changes nothing where it is defined. It is looked up
-after quote removal, as bash does, so `'g'`, `\g`, `"g"`, `$'g'` and `n=g; "$n"` call it, while `command g` and
-`builtin g` do not; a program word that cannot be read is refused, as before. Its positional
-parameters (`$1`, `$@`) are not bound to the call's words, so a word built from them is unreadable. The reader
+after quote removal, as bash does, so `'g'`, `\g`, `"g"`, `$'g'` and `n=g; "$n"` call it, while `command g`,
+`builtin g` and `exec g` run a program or a builtin of that name; a program word that cannot be read is refused, as
+before. Its positional parameters (`$1`, `$@`) are not bound to the call's words, so a word built from them is unreadable. The reader
 follows a definition only when it runs plainly in the caller's shell (not in an `if` or `case` branch, a loop, an
 `&&`/`||` list, a pipe stage, the background, a `coproc`, a `( )` subshell or another function's body), is the call's
 only definition of its name, and is not named like a program the reader reads itself (a shell, a wrapper such as

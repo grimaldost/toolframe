@@ -1013,8 +1013,8 @@ class Reader:
             if lexers.EXIT_UNSURE not in self.problems:
                 self.problems.append(lexers.EXIT_UNSURE)
             return
-        # bash looks a function up after quote removal (`'g'`, `\g`, `"$n"` call it); only `command` and `builtin`
-        # skip it
+        # bash looks a function up after quote removal (`'g'`, `\g`, `"$n"` call it); only `command`, `builtin` and
+        # `exec` skip it
         body = self.functions.get(program.value or '') if dialect == 'bash' and functions else None
         if body is not None:
             # a function the call defined: its body is read here, in the state of the call at this point
@@ -1229,7 +1229,8 @@ class Reader:
                         stage=inv.stage, xargs=inv, xargs_unreadable=unreadable, lead=handed(inv, args, rest))
             return
         self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
-                    stage=inv.stage, lead=handed(inv, args, rest), functions=name not in ('command', 'builtin'))
+                    stage=inv.stage, lead=handed(inv, args, rest),
+                    functions=name not in ('command', 'builtin', 'exec'))
 
     def env_wrapper(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         inner = st.copy()

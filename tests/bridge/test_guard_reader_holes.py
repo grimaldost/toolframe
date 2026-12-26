@@ -339,7 +339,7 @@ def test_a_function_that_feeds_a_shell_is_not_read_as_its_name(layout):
 
 
 # bash looks a function up after quote removal: a quoted or escaped name, or one held in a variable, calls it. Only
-# `command` and `builtin` skip the functions
+# `command`, `builtin` and `exec` skip the functions
 QUOTED_CALL_ROUTES = [
     ('single-quoted-name', "g() { git push origin main; }; 'g'"),
     ('escaped-name', 'g() { git push origin main; }; \\g'),
@@ -366,8 +366,9 @@ def test_a_program_word_that_may_name_a_function_and_cannot_be_read_is_refused(l
 QUOTED_CALL_NEAR_MISSES = [
     ('single-quoted-status', "g() { git status; }; 'g'"),
     ('status-name-in-a-variable', 'g() { git status; }; n=g; "$n"'),
-    # `command` runs the program `g`, not the function
+    # `command`, `builtin` and `exec` run the program `g` (or the builtin), not the function
     ('command-skips-the-function', 'g() { git push origin main; }; command g'),
+    ('exec-skips-the-function', 'g() { git push origin main; }; exec g'),
 ]
 
 
