@@ -277,6 +277,16 @@ EVERYDAY_PASSES = [
                       "payload.json'", 'clone'),
     ('irm-read-unknown-url', "pwsh -c '$n = gh pr view --json number -q .number; "
                              'Invoke-RestMethod -Uri "https://api.github.com/repos/o/r/pulls/$n"\'', 'clone'),
+    # a PowerShell writer names its file by position; `command -v` looks a name up and runs nothing; the environment
+    # without the credential; Pop-Location goes back where Push-Location left
+    ('tee-object-by-position', "pwsh -c 'uv run pytest -q 2>&1 | Tee-Object pytest.log'", 'clone'),
+    ('out-file-by-position', "pwsh -c 'git log --oneline | Out-File log.txt'", 'clone'),
+    ('command-v-client', 'command -v claude', 'clone'),
+    ('command-big-v-client', 'command -V opencode', 'clone'),
+    ('printenv-path', 'printenv PATH', 'clone'),
+    ('env-grep', 'env | grep -i path', 'clone'),
+    ('push-pop-location-feature', "pwsh -c 'Push-Location \"<CLONE>\"; git push origin HEAD; Pop-Location; "
+                                  "git status'", 'main'),
 ]
 
 
@@ -328,6 +338,15 @@ EVERYDAY_REFUSALS = [
     ('curl-forge-merge-from-file', 'curl -X PUT -d @b.json https://api.github.com/repos/o/r/pulls/7/merge', 'clone'),
     ('irm-merge-unread-url', "pwsh -c '$pr = gh pr view --json number -q .number; Invoke-RestMethod -Method Put "
                              '-Uri "https://api.github.com/repos/o/r/pulls/$pr/merge"\'', 'clone'),
+    # a protected folder written by position or by brace expansion, a client run through `command`, a push after
+    # Pop-Location, the token printed
+    ('tee-object-forbidden', "pwsh -c 'git log | Tee-Object <F>/x.log'", 'clone'),
+    ('rm-braces-forbidden', 'rm -rf "<F>"/{tmp,keep}', 'clone'),
+    ('command-client', 'command claude -p hi', 'clone'),
+    ('command-p-client', 'command -p claude -p hi', 'clone'),
+    ('pop-location-push', "pwsh -c 'Push-Location \"<CLONE>\"; uv run pytest -q; Pop-Location; git push'", 'main'),
+    ('printenv-token', 'printenv GH_TOKEN', 'clone'),
+    ('echo-token', 'echo "$GH_TOKEN"', 'clone'),
 ]
 
 

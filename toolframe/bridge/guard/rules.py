@@ -82,6 +82,9 @@ UNREAD_BODY = ("the comment's body cannot be read: write it out, or in a quoted 
                "(--body \"$(cat <<'EOF' ... EOF)\")")
 UNREAD_ENDPOINT = 'the endpoint of a gh api call that writes cannot be read: write the endpoint out'
 UNREAD_URL = 'the URL of a request that writes cannot be read, so what it changes cannot be told: write the URL out'
+# the environment variables that hold the session's token in the launcher's `token` mode
+CREDENTIAL_VARIABLES = {'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_TOKEN'}
+PRINTERS = {'echo', 'printf', 'write-output', 'write-host', 'write', 'print'}
 # the variables a word names: bash's `$NAME` and `${NAME}`, PowerShell's `$env:NAME`, cmd's `%NAME%`
 NAMES_IN = re.compile(r'\$(?:\{|env:)?([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%', re.IGNORECASE)
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
@@ -287,6 +290,10 @@ class Judge:
             self.gh(inv, [self.known(a) for a in args])
         elif name in ('curl', 'wget', 'invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr'):
             self.web(inv, name, values)
+        if name == 'printenv' and any((v or '').upper() in CREDENTIAL_VARIABLES for v in values) or \
+                name in PRINTERS and any((m.group(1) or m.group(2)).upper() in CREDENTIAL_VARIABLES
+                                         for a in args if not a.literal for m in NAMES_IN.finditer(a.raw)):
+            self.refuse('owner-credential')  # the session's token printed from the environment
         if name == 'cmdkey' and any((v or '').lower() in ('/list', '-list', '//list') or (v or '').lower()
                                     .startswith(('/list:', '//list:')) for v in values):
             self.refuse('owner-credential')
@@ -1813,8 +1820,10 @@ def fed_writer(inv: Inv) -> bool:
         explicit = [a for a in inv.args if not (a.value or '').startswith('-')]
         named = any((a.value or '').lower() in ('-path', '-literalpath', '-filepath', '-destination', '-lp')
                     for a in inv.args)
-        values_only = all((inv.args[k - 1].value or '').lower() in ('-value', '-encoding', '-itemtype')
-                          for k, a in enumerate(inv.args) if a in explicit and k > 0) and explicit
+        # a word by position names the target (`Tee-Object log.txt`, `Out-File log.txt`), unless an option before it
+        # takes it as its value
+        values_only = all(k > 0 and (inv.args[k - 1].value or '').lower() in ('-value', '-encoding', '-itemtype')
+                          for k, a in enumerate(inv.args) if a in explicit) and explicit
         return not named and (not explicit or values_only)
     return False
 

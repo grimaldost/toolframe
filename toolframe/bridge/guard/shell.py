@@ -1193,6 +1193,7 @@ class Reader:
         k = 0
         xargs_unreadable = False
         strict = name in WRAPPER_OPTIONS
+        lookup = False  # `command -v` and `command -V` print how a name resolves and run nothing
         if strict:
             k, unknown = wrapper_options(name, args)
             if unknown is not None:
@@ -1211,6 +1212,8 @@ class Reader:
                     xargs_unreadable = True
                 if name == 'exec' and v.startswith('-') and 'c' in v[1:] and not v.startswith('--'):
                     inv.wrapper = 'exec-c'
+                if name == 'command' and not v.startswith('--') and set(v[1:]) & {'v', 'V'}:
+                    lookup = True
                 k += 2 if v in value_opts else 1
                 continue
             if operands:
@@ -1220,6 +1223,8 @@ class Reader:
             break
         rest = args[k:]
         inv.wrapper = inv.wrapper or name
+        if lookup:
+            return
         if name in ('sudo', 'doas') and rest and any(re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', a.value or '')
                                                       for a in rest[:1]):
             # `sudo NAME=VALUE command` sets the variable for the command, as `env` does
@@ -1586,7 +1591,7 @@ class Reader:
         values = [a.value for a in args]
         if name in CD_NAMES:
             operands = cd_operands(args, dialect)
-            if name == 'pushd':
+            if name in ('pushd', 'push-location'):
                 st.stack.append(st.cwd)
             if not operands:
                 if dialect == 'cmd':
