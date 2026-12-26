@@ -3,6 +3,7 @@ confirmation typed at a terminal; without a terminal it refuses, and no flag ski
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import subprocess
@@ -280,6 +281,38 @@ def test_record_policy_decides_the_profile_from_the_bytes_it_records(s, monkeypa
     assert not policy_mod.hash_record(path).exists()
     assert not policy_mod.recorded_copy(path).exists()
     assert real_bytes != path.read_bytes()
+
+
+def test_the_start_records_the_bytes_it_showed_not_a_text_written_while_the_person_types(s):
+    path = changed_policy(s)
+    shown_bytes = path.read_bytes()
+
+    def confirm_while_rewritten(diff):
+        assert '+run_usd = 7.0' in diff
+        path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 7.0', 'run_usd = 9.0'), encoding='utf-8')
+
+    s.plan(path, confirm=confirm_while_rewritten)
+    assert policy_mod.hash_record(path).read_text(encoding='ascii').strip() == hashlib.sha256(shown_bytes).hexdigest()
+    assert policy_mod.recorded_copy(path).read_bytes() == shown_bytes
+
+
+def test_record_policy_records_the_bytes_it_showed_not_a_text_written_while_the_person_types(s, monkeypatch,
+                                                                                            capsys):
+    path = s.real_policy()
+    path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 1.0', 'run_usd = 9.0'), encoding='utf-8')
+    shown_bytes = path.read_bytes()
+
+    class Rewritten(Terminal):
+        def readline(self, *args):
+            path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 9.0', 'run_usd = 5.0'),
+                            encoding='utf-8')
+            return super().readline(*args)
+
+    code, err = record_policy(path, Rewritten('record\n'), monkeypatch, capsys)
+    assert code == 0, err
+    assert '+run_usd = 9.0' in err
+    assert policy_mod.hash_record(path).read_text(encoding='ascii').strip() == hashlib.sha256(shown_bytes).hexdigest()
+    assert policy_mod.recorded_copy(path).read_bytes() == shown_bytes
 
 
 def test_record_policy_has_no_option_that_skips_the_confirmation():
