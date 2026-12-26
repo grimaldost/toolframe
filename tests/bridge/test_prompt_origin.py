@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -196,12 +197,34 @@ def test_the_adapter_sends_a_prompt_only_through_send_prompt():
 
 
 JOINT_VARIABLES = ('TOOLFRAME_CRAFT_PROMPT_ORIGIN', 'TOOLFRAME_CRAFT_COLLECTION')
+# The first session-workflow whose owner-acts gate reads the extension.
+ORIGIN_READER = (0, 33)
+PINS = REPO / 'toolframe' / 'launcher' / 'pins.toml'
+LIST = REPO / 'toolframe' / 'bridge' / 'allowed' / 'opencode.toml'
+
+
+def version_of(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split('.')[:2])
 
 
 def test_the_readme_names_every_variable_the_joint_tests_read():
-    # The joint tests skip on the pinned craft-collection; a reader learns how to run them only from the README.
+    # The joint tests skip below the gate that reads the extension; a reader learns how to point them at one only
+    # from the README.
     table = (REPO / 'README.md').read_text(encoding='utf-8')
     assert [name for name in JOINT_VARIABLES if f'`{name}`' not in table] == []
+
+
+def test_the_pins_and_the_list_name_a_session_workflow_that_reads_the_origin():
+    # Setup installs the pinned versions, and the plan runs a plugin's entries only at a version its rows name, so the
+    # rule above holds as shipped only when both name a gate that reads the extension, and name the same version: a
+    # pin the rows do not name leaves every entry of that plugin unrun.
+    pins = tomllib.loads(PINS.read_text(encoding='utf-8'))['plugins']
+    rows = tomllib.loads(LIST.read_text(encoding='utf-8'))['row']
+    unpinned = sorted({(row['plugin'], row['plugin_version']) for row in rows
+                       if pins.get(row['plugin']) != row['plugin_version']})
+    assert unpinned == [], f'rows whose version is not the pin: {unpinned}; pins: {pins}'
+    assert version_of(pins['session-workflow']) >= ORIGIN_READER, pins['session-workflow']
+    assert any(row['entry'] == 'session-workflow/owner_acts_gate-prompt' for row in rows)
 
 
 def session_workflow_root() -> Path:
@@ -216,7 +239,7 @@ def session_workflow_root() -> Path:
         pytest.skip('uv is not on PATH: the published entry runs `uv run`')
     root = Path(craft) / 'plugins' / 'session-workflow'
     version = json.loads((root / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))['version']
-    if tuple(int(part) for part in version.split('.')[:2]) < (0, 33):
+    if version_of(version) < ORIGIN_READER:
         pytest.skip(f'session-workflow {version} under {variable} does not read the extension; '
                     'the gate that does is 0.33.0')
     return root

@@ -17,7 +17,9 @@ On opencode, nothing the owner types authorizes a change that session-workflow's
 sentence such as "pode editar o CLAUDE.md", and not a command run with that sentence. The protected changes are edits
 to the global `CLAUDE.md` and the settings files beside it, installing or changing plugins, setting user environment
 variables and writing the global git configuration. On opencode the owner makes those changes by hand, outside the
-session. Claude Code is unchanged: there a typed sentence still authorizes them.
+session. Claude Code is unchanged: there a typed sentence still authorizes them. The rule needs session-workflow
+0.33.0 or later, whose owner-acts gate reads the prompt's origin; that is the version the launcher's `pins.toml` pins
+and the committed list names.
 
 The reason is that opencode does not tell the plugin who sent a prompt. A prompt typed at the input, one another
 plugin sends and one a program sends through opencode's server look the same to the plugin, and anything that can
