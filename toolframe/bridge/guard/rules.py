@@ -70,6 +70,8 @@ GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the
             'told: quote it ("{0}"), or write the value out')
 LOST_FOLDER = ('a `cd` after `&&` or `||`, in an `if` or `case` branch, or in a loop may not have run, so the folder this '
                'command runs in is not known: chain the command to the `cd` with `&&`, or run it in a call of its own')
+UNKNOWN_DIR = ('the folder git runs in ({}) cannot be read, so its protections cannot be checked: write the folder out, '
+               'or run git there in a call of its own')
 NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
              'folder that exists, in a call of its own')
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
@@ -483,7 +485,10 @@ class Judge:
             gd = inv.env['GIT_DIR']
             folder = ntpath.dirname(ntpath.normpath(ntpath.join(inv.cwd or '', gd))) if inv.cwd else None
         if g.dir_unknown:
-            folder = None  # a folder the reader cannot tell: a publish there is refused (`push_folder`)
+            # a folder the reader cannot tell: its protected roots, hooks and hooks path cannot be checked
+            folder = None
+            self.refuse_naming('protected-folders', UNKNOWN_DIR.format(
+                next((word_shown(a) for a in inv.args[:g.index] if a.value is None), '-C')))
         configs = tuple(g.configs)
         opts, operands = gitread.sub_options(sub, rest)
         names = {o.name for o in opts}

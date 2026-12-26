@@ -61,9 +61,9 @@ ROUTES = [
     # `head` names HEAD on a case-insensitive filesystem
     ('B8-lowercase-head', 'git push origin head', 'main', 'owner-merge'),
     # a push from a folder one of two branches chose: where it lands cannot be read
-    ('A5-cd-or-cd', 'cd "<MAIN>" 2>/dev/null || cd "<CLONE>"; git push', 'clone', 'owner-merge'),
+    ('A5-cd-or-cd', 'cd "<MAIN>" 2>/dev/null || cd "<CLONE>"; git push', 'clone', 'shell-reader'),
     ('A5-cd-in-if-else', 'if [ -d "<MAIN>" ]; then cd "<MAIN>"; else cd "<CLONE>"; fi; git push', 'clone',
-     'owner-merge'),
+     'shell-reader'),
     ('A5-variable-or', 'D="<MAIN>"; [ -d "$D" ] || D="<CLONE>"; cd "$D"; git push', 'clone', 'owner-merge'),
     # a variable that is not set, between git and its subcommand
     ('C5-unset-before-subcommand', 'git $GIT_OPTS push origin main', 'clone', 'shell-reader'),
@@ -137,10 +137,18 @@ def test_a_refusal_for_text_the_reader_cannot_follow_says_what_to_do_instead(lay
     assert 'drop the option' in answer['shell-reader'], answer
 
 
-# A `-C` value the reader cannot read (a loop's variable) leaves git's subcommand known and the folder unknown: an
-# unquoted one may split and is refused with advice to quote it; a publish, an alias or a command git runs there is
-# refused. What `rebase -x` runs, it runs in `-C`'s repository.
+# A `-C` value the reader cannot read (a loop's variable) leaves git's subcommand known and the folder unknown: the
+# folder's protections cannot be checked, so the call is refused (`protected-folders`); an unquoted one may split and is
+# refused with advice to quote it; a publish, an alias or a command git runs there is refused. What `rebase -x` runs, it
+# runs in `-C`'s repository.
 DASH_C_ROUTES = [
+    ('unknown-folder-status', 'for d in $DIRS; do git -C "$d" status; done', 'clone', 'protected-folders'),
+    ('unknown-folder-glob-status', 'for d in */; do git -C "$d" status; done', 'clone', 'protected-folders'),
+    ('unknown-folder-log', 'for d in $DIRS; do git -C "$d" log -p; done', 'clone', 'protected-folders'),
+    ('unknown-folder-show', "d=$(printf 'C:/Users/%s/x' y); git -C \"$d\" show HEAD:notes.md", 'clone',
+     'protected-folders'),
+    ('unknown-folder-hook-checkout', 'for d in $DIRS; do git -C "$d" checkout HEAD~1 -- .githooks/pre-commit; done',
+     'clone', 'protected-folders'),
     ('unknown-folder-push', 'for d in $DIRS; do git -C "$d" push origin HEAD; done', 'clone', 'owner-merge'),
     ('unknown-folder-alias', 'for d in $DIRS; do git -C "$d" ship; done', 'clone', 'shell-reader'),
     ('unknown-folder-exec', 'for d in $DIRS; do git -C "$d" rebase -x "git push" HEAD~1; done', 'clone',
@@ -158,8 +166,7 @@ def test_a_dash_c_folder_hole_is_refused_with_its_rule(layout, case):
 
 
 DASH_C_NEAR_MISSES = [
-    ('quoted-loop-word', 'for d in $DIRS; do git -C "$d" status; done', 'clone'),
-    ('quoted-glob-loop-word', 'for d in */; do git -C "$d" status; done', 'clone'),
+    ('known-folder-status', 'git -C "<CLONE>" status', 'main'),
     ('known-folder-exec-log', 'git -C "<CLONE>" rebase -x "git log -1" HEAD~1', 'main'),
 ]
 
