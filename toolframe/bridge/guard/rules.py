@@ -35,6 +35,7 @@ from .shell import (
     git_dir_value,
     is_cmdlet,
     judged_pattern,
+    lost_in,
     msys_convert,
     program_name,
     slash_token,
@@ -68,10 +69,11 @@ BRACED = ('a word of the push holds a brace expansion ({...}), which the shell m
           'out as its own word')
 GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
             'told: quote it ("{0}"), or write the value out')
-LOST_FOLDER = ('a `cd` after `&&` or `||`, in an `if` or `case` branch, or in a loop may not have run, so the folder this '
-               'command runs in is not known: chain the command to the `cd` with `&&`, or run it in a call of its own')
-UNKNOWN_DIR = ('the folder git runs in ({}) cannot be read, so its protections cannot be checked: write the folder out, '
-               'or run git there in a call of its own')
+LOST_FOLDER = ('a `cd` or an assignment after `&&` or `||`, in an `if` or `case` branch, in a loop or after a `break`, '
+               '`continue` or `return` may not have run, so the folder or the value this command uses is not known: '
+               'chain the command to it with `&&`, or run it in a call of its own')
+UNKNOWN_DIR = (TAG + ' the folder git runs in ({}) cannot be read, so its protected roots, hooks and hooks path cannot be '
+               'checked: write the folder out, or run git there in a call of its own')
 NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
              'folder that exists, in a call of its own')
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
@@ -205,11 +207,13 @@ class Judge:
             moved = False
             # a loop's body is read once however often it runs: what any of its invocations does counts before each
             loops: dict = {}
-            for inv in reader.invs:
+            # what an earlier pass over a loop of literal words read outside the loop is judged in the last pass only
+            invs = [inv for inv in reader.invs if not inv.dup]
+            for inv in invs:
                 if inv.loop is not None:
                     stages, moves = loops.get(inv.loop, (False, False))
                     loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
-            for inv in reader.invs:
+            for inv in invs:
                 if inv.loop is not None and loops[inv.loop][0]:
                     self.staging = True
                 self.moved = moved or (inv.loop is not None and loops[inv.loop][1])
@@ -487,7 +491,7 @@ class Judge:
         if g.dir_unknown:
             # a folder the reader cannot tell: its protected roots, hooks and hooks path cannot be checked
             folder = None
-            self.refuse_naming('protected-folders', UNKNOWN_DIR.format(
+            self.refuse('protected-folders', UNKNOWN_DIR.format(
                 next((word_shown(a) for a in inv.args[:g.index] if a.value is None), '-C')))
         configs = tuple(g.configs)
         opts, operands = gitread.sub_options(sub, rest)
@@ -1269,6 +1273,10 @@ class Judge:
             self.refuse('protected-folders')
             return
         if arg.value is None:
+            if lost_in(arg, inv.lost_names) and (writes or role in ('read', 'redirect-read', 'link')):
+                # built from a variable a branch set: say so, rather than name a protected folder
+                self.refuse_naming('shell-reader', LOST_FOLDER)
+                return
             if writes or (role in ('read', 'redirect-read') and arg.var_led) or role == 'link':
                 self.refuse('protected-folders')
             if role in ('write', 'redirect') and arg.var_led:

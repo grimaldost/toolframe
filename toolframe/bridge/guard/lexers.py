@@ -30,7 +30,7 @@ FUNCTION_PLAIN = ('a function is defined where the reader cannot tell whether or
                   'a loop, an `&&`/`||` list, a pipe, the background, a subshell or another function), or defined '
                   'twice, or named like a program the guard reads: define the function plainly, once, under a name of '
                   'its own, or run its commands directly')
-GLOB_CHARS = re.compile(r'[*?\[]')
+GLOB_CHARS = re.compile(r'[*?\[{]')  # a glob, or a brace bash may expand to no word
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
 PS_DOUBLE = '"\u201c\u201d\u201e'
@@ -657,26 +657,39 @@ def parse_bash(text: str) -> Script:
     group_apart: list[bool] = []
     coproc_seen = False
     coproc_pending = False  # `coproc` was just read: the group that follows runs apart
-    # the compound commands open around the command being read (a group, a subshell, an `if`, a `case`, a loop),
-    # outermost first: for each, the region its current list's `&&` chain opened, and the region of a `while` or
-    # `until` body (which may run no times), or 0. What the right side of an `&&` changes is not known once the list
-    # ends, since the left side may have failed
-    levels: list[list[int]] = [[0, 0]]
+    # the compound commands open around the command being read (a group, a subshell, an `if`, a `case`, a loop, a
+    # function's body), outermost first: for each, the region its current list's `&&` chain opened, the region of a
+    # loop body that may run no times, the region a `break`, `continue` or `return` opened for the rest of it (or 0
+    # each), and its kind. What the right side of an `&&` changes is not known once the list ends, since the left side
+    # may have failed; nor what follows an early exit, once its loop or body ends
+    levels: list[list] = [[0, 0, 0, 'top']]
 
     def end_list() -> None:
         if levels[-1][0] in regions:
             regions.remove(levels[-1][0])
         levels[-1][0] = 0
 
-    def open_level(loop_region: int = 0) -> None:
-        levels.append([0, loop_region])
+    def open_level(loop_region: int = 0, kind: str = '') -> None:
+        levels.append([0, loop_region, 0, kind])
 
     def close_level() -> None:
         if len(levels) > 1:
             end_list()
-            if levels[-1][1] in regions:
-                regions.remove(levels[-1][1])
+            for region in levels[-1][1:3]:
+                if region in regions:
+                    regions.remove(region)
             levels.pop()
+
+    def early_exit(word: str) -> None:
+        """A `break` or `continue` ends its loop's pass early, a `return` its function's body: what follows it there may
+        not run, so it is a branch until that loop or body ends (the whole text when there is none)."""
+        nonlocal region_count
+        target = 'body' if word == 'return' else 'loop'
+        at = next((i for i in range(len(levels) - 1, 0, -1) if levels[i][3] == target), 0)
+        if not levels[at][2]:
+            region_count += 1
+            regions.insert(0, region_count)  # under the `if` and `case` regions an `elif` or a pattern replaces
+            levels[at][2] = region_count
 
     def finish(next_pipeline: bool) -> None:
         nonlocal current, pipeline, stage, pending_scope, negated, gated, region_count
@@ -693,6 +706,9 @@ def parse_bash(text: str) -> Script:
                 region_count += 1
                 current.cond += (region_count,)
             script.commands.append(current)
+            if current.words and not current.words[0].quoted and \
+                    current.words[0].raw in ('break', 'continue', 'return'):
+                early_exit(current.words[0].raw)
         if next_pipeline:
             pipeline += 1
             stage = 0
@@ -739,8 +755,8 @@ def parse_bash(text: str) -> Script:
         group_apart.append((subshell and not function_name) or current.stage > 0 or coproc_pending)
         coproc_pending = False
         group_functions.append((function_name, function_plain) if function_name else None)
+        open_level(kind='body' if function_name else 'group')
         function_name = None
-        open_level()
 
     k = 0
     while k < len(tokens):
@@ -847,9 +863,9 @@ def parse_bash(text: str) -> Script:
                     # its body may run no times: what it changes is not known after the loop
                     region_count += 1
                     regions.append(region_count)
-                    open_level(region_count)
+                    open_level(region_count, 'loop')
                 if raw == 'if':
-                    open_level()
+                    open_level(kind='if')
                 if raw == 'if':
                     region_count += 1
                     regions.append(region_count)
@@ -882,11 +898,11 @@ def parse_bash(text: str) -> Script:
                         for i in range(k + 2, next((j for j in range(k + 2, len(tokens)) if tokens[j][0] != 'word'),
                                                    len(tokens))))
                 if runs:
-                    open_level()
+                    open_level(kind='loop')
                 else:
                     region_count += 1
                     regions.append(region_count)
-                    open_level(region_count)
+                    open_level(region_count, 'loop')
                 if k < len(tokens) and tokens[k][0] == 'word':
                     name = tokens[k][1].raw  # type: ignore[union-attr]
                     current.nonliteral.append(name)
@@ -919,7 +935,7 @@ def parse_bash(text: str) -> Script:
                     current = Simple(pipeline=pipeline, stage=stage)
                 region_count += 1
                 regions.append(region_count)
-                open_level()
+                open_level(kind='case')
                 continue
             if raw == 'function' and not word.quoted:
                 gated = True

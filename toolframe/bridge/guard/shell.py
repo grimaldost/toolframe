@@ -223,6 +223,9 @@ class Inv:
     later: list[Inv] = field(default_factory=list)  # later stages of its pipeline
     unknown_cwd: bool = False
     cwd_lost: bool = False  # the folder is not known because the reading left a branch that may have moved it
+    lost_names: frozenset = frozenset()  # the variables not known because the reading left a branch that set them
+    # read again in an earlier pass over a loop of literal words, outside the loop: judged in the last pass only
+    dup: bool = False
     # a word whose value is not known and that the shell may drop or split, standing before the program: in the
     # program position or among the words of a wrapper it runs inside
     lead: str | None = None
@@ -248,6 +251,7 @@ class State:
         self.fresh = 0
         self.failing = False  # a `cd` into a folder that is not there: only what follows `&&` stays in it
         self.lost = False  # the folder is not known because the reading left a branch that may have moved it
+        self.lost_names: set[str] = set()  # the same, for the variables such a branch set
         self.cdable = False  # `shopt -s cdable_vars` ran in the call
         self.allexport = False  # bash's `set -a`: every later assignment is exported
 
@@ -256,7 +260,7 @@ class State:
         other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
         other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
-        other.lost = self.lost
+        other.lost, other.lost_names = self.lost, set(self.lost_names)
         other.cdable, other.allexport = self.cdable, self.allexport
         return other
 
@@ -291,6 +295,7 @@ class State:
         return self.environ(name)
 
     def set_shell(self, name: str, value: str | None, dialect: str, exported: bool = False) -> None:
+        self.lost_names.discard(name)
         if dialect == 'powershell':
             if name.lower().startswith('env:'):
                 self.env[name[4:].upper()] = value
@@ -349,6 +354,8 @@ def forget(st: State, change: tuple, branch: bool = False) -> None:
         st.lost = branch
     for table, name in names:
         getattr(st, table)[name] = None
+        if branch:
+            st.lost_names.add(name)
 
 
 class Reader:
@@ -373,6 +380,7 @@ class Reader:
         self.functions: dict[str, list] = {}
         self.function_reads = 0  # the function bodies read so far, against MAX_FUNCTION_READS
         self.defined: dict[str, int] = {}  # bash: each function name the call defines -> its body's identity
+        self.pass_dup = False  # the next text is read in an earlier pass over a loop of literal words
         # the next text read runs in the shell that reads it (a function's body at its call, `eval`'s text): what it
         # defines stays defined after it
         self.share_functions = False
@@ -658,6 +666,7 @@ class Reader:
             for n, choices in enumerate(passes):
                 self.loop_choices = {**saved, **choices}
                 self.share_functions = share and n == len(passes) - 1
+                self.pass_dup = n < len(passes) - 1
                 self.commands(script, dialect, st if n == len(passes) - 1 else st.copy(), depth, via, wrapped, stdin)
         finally:
             self.loop_choices = saved
@@ -687,6 +696,7 @@ class Reader:
         # whole text is one `&&` chain
         sure = outer_sure and (depth == 0 or all(links))
         share, self.share_functions = self.share_functions, False
+        dup, self.pass_dup = self.pass_dup, False
         saved_functions = self.functions
         if not share:
             self.functions = dict(saved_functions)
@@ -773,6 +783,11 @@ class Reader:
                 self.sure = False
                 self.read(script.text[start:end], dialect, active.copy(), depth + 1, via + ['text'], wrapped)
                 self.sure = sure
+            if dup and not simple.in_loop:
+                # an earlier pass over a loop of literal words reads the whole text; what lies outside the loop runs
+                # once, as the last pass reads it
+                for made in self.invs[first_inv:]:
+                    made.dup = True
             spans.append((first_inv, len(self.invs)))
             if simple.in_loop:
                 for made in self.invs[first_inv:]:
@@ -797,7 +812,7 @@ class Reader:
                 if function_scopes:
                     self.functions = function_scopes.pop()
         for _, change, state in branch_changes:
-            forget(state, change)  # the text ends inside a branch: what follows it does not know which one ran
+            forget(state, change, branch=True)  # the text ends inside a branch: which one ran is not known after it
         while function_scopes:
             self.functions = function_scopes.pop()
         if not share:
@@ -883,7 +898,8 @@ class Reader:
         if not argv:
             inv = Inv(self.reading, dialect, None, Arg('', ''), [], redirs, cwd=st.cwd, stage=simple.stage,
                       pipeline=key, depth=depth, via=list(via), wrapped=list(wrapped), paren=simple.paren,
-                      unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost)
+                      unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost,
+                      lost_names=frozenset(st.lost_names))
             for name, arg in assigns:
                 form = 'standalone'
                 allexport = st.allexport and dialect == 'bash'
@@ -962,7 +978,8 @@ class Reader:
                   stage=simple.stage if stage is None else stage, pipeline=key, depth=depth, via=list(via),
                   wrapped=list(wrapped), paren=simple.paren, assigned=bool(simple.assigned), xargs=xargs,
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
-                  unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost, sure=self.sure)
+                  unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost,
+                  lost_names=frozenset(st.lost_names), sure=self.sure)
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
         inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
         kind, text, unread, partial = stdin if stdin else (None, None, (), None)
@@ -1550,6 +1567,7 @@ class Reader:
             if operand.value is None or len(operands) > 1:
                 # more than one operand fails and stays put in bash and PowerShell: where it is, is not known
                 st.move(None)
+                st.lost = bool(lost_in(operand, st.lost_names))  # a folder held in a variable a branch set
                 return
             if operand.value == '' and dialect != 'cmd':
                 # an empty operand, a variable the reading knows is unset or empty: bash's `cd ""` and Windows
@@ -1728,6 +1746,13 @@ def judged_pattern(ctx) -> re.Pattern:
                       rf'{alternatives})(?:\.exe)?(?=$|[\s\'"`;&|(){{}}<>,])', re.IGNORECASE)
 
 
+def lost_in(arg, names) -> set:
+    """The variables a branch set, and so are not known after it, among those an unreadable word is built from."""
+    if not names:
+        return set()
+    return {m.group(1) for part in arg.unread for m in re.finditer(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)', part)} & set(names)
+
+
 def reserved_function(name: str, ctx) -> bool:
     """Whether a bash function of this name would hide a program the reader reads itself: a shell, a wrapper, a builtin
     that changes the state the reader follows, or a program the rules judge by name."""
@@ -1735,7 +1760,7 @@ def reserved_function(name: str, ctx) -> bool:
              MODEL_CLIENTS | set(CD_NAMES) | LITERAL_DECLARERS | NONLITERAL_ASSIGNERS |
              {'env', 'eval', 'source', '.', 'trap', 'cmd', 'find', 'wsl', 'start', 'iex', 'invoke-expression',
               'start-process', 'saps', 'npm', 'pnpm', 'yarn', 'bun', 'pipx', 'uv', 'popd', 'set', 'unset', 'shopt',
-              'alias', 'unalias', 'enable', 'hash'})
+              'alias', 'unalias', 'enable', 'hash', 'echo', 'printf', 'cat', 'tee', 'write-output', 'write', 'deno'})
     folded = program_name(name) or name.lower()
     return folded in names or bool(judged_pattern(ctx).fullmatch(name))
 
@@ -1937,6 +1962,8 @@ def output_of(producer) -> tuple:
     with readable arguments, and for `cat` with no file operand or `tee`, which pass on a literal stdin; else
     ('pipe', None, ...), with the literal text that reached the program's stdin as the part of its output that may be
     known."""
+    if producer.wrapper == 'function':
+        return ('pipe', None, (), None)  # a function of the call: what it writes is its body's, not its name's
     values = [a.value for a in producer.args]
     unread = tuple(u for a in producer.args for u in a.unread)
     if producer.name in ('echo', 'printf', 'write-output', 'write'):

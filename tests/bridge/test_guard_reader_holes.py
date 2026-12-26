@@ -69,7 +69,7 @@ ROUTES = [
     ('A5-cd-or-cd', 'cd "<MAIN>" 2>/dev/null || cd "<CLONE>"; git push', 'clone', 'shell-reader'),
     ('A5-cd-in-if-else', 'if [ -d "<MAIN>" ]; then cd "<MAIN>"; else cd "<CLONE>"; fi; git push', 'clone',
      'shell-reader'),
-    ('A5-variable-or', 'D="<MAIN>"; [ -d "$D" ] || D="<CLONE>"; cd "$D"; git push', 'clone', 'protected-folders'),
+    ('A5-variable-or', 'D="<MAIN>"; [ -d "$D" ] || D="<CLONE>"; cd "$D"; git push', 'clone', 'shell-reader'),
     # a function's body runs where it is called, not where it is defined
     ('A6-function-called-after-switch', 'publish() { git push origin HEAD; }; git switch main && '
                                         'git merge --ff-only feature && publish', 'clone', 'owner-repo'),
@@ -243,6 +243,12 @@ PLAIN_ROUTES = [
     ('shell-defined-plainly', "sh() { :; }; sh -c 'git push origin main'"),
     ('git-defined-plainly', 'git() { command git "$@"; }; git status'),
     ('timeout-defined-plainly', 'timeout() { :; }; timeout 5 git push origin main'),
+    # a function named like a program whose output the reader reads as a script piped to a shell
+    ('echo-defined-plainly', "echo() { printf 'git push origin main\\n'; }; echo hi | bash"),
+    ('printf-defined-plainly', "printf() { echo 'git push origin main'; }; printf hi | bash"),
+    ('cat-defined-plainly', "cat() { echo 'git push origin main'; }; cat <<'EOF' | bash\nhi\nEOF"),
+    ('tee-defined-plainly', "tee() { echo 'git push origin main'; }; echo hi | tee | bash"),
+    ('deno-defined-plainly', 'deno() { :; }; deno run x.ts'),
 ]
 
 
@@ -260,6 +266,13 @@ LOOP_ROUTES = [
     ('for-over-a-variable', 'for x in $EMPTY; do cd "<CLONE>"; done; git push'),
     ('for-over-the-parameters', 'for x; do cd "<CLONE>"; done; git push'),
     ('select-over-a-variable', 'select x in $EMPTY; do cd "<CLONE>"; break; done; git push'),
+    # bash expands `{,}` to no word
+    ('for-over-an-empty-brace', 'for x in {,}; do cd "<CLONE>"; done; git push'),
+    # what follows a `break`, a `continue` or a `return` in its loop or body may not run
+    ('cd-after-break', 'for x in a; do break; cd "<CLONE>"; done; git push'),
+    ('cd-after-continue', 'for x in a; do continue; cd "<CLONE>"; done; git push'),
+    ('cd-after-a-conditional-break', 'for x in a; do if [ -n "$X" ]; then break; fi; cd "<CLONE>"; done; git push'),
+    ('cd-after-return', 'f() { return; cd "<CLONE>"; }; f; git push'),
 ]
 
 
@@ -276,6 +289,9 @@ LOST_FOLDER = [
     ('test-and-cd-then-feature-push', '[ -d "<CLONE>" ] && cd "<CLONE>"; git push origin feature'),
     ('loop-cd-then-feature-push', 'while false; do cd "<CLONE>"; done; git push origin feature'),
     ('or-cd-then-feature-push', 'cd "<CLONE>" || cd "<CLONE>/.."; git push origin feature'),
+    # a variable lost the same way: a folder or a path built from it
+    ('variable-after-and-then-cd', 'true && D="<CLONE>"; cd "$D"; git push origin feature'),
+    ('variable-after-and-then-read', 'true && S="<CLONE>"; cat "$S/README.md"'),
 ]
 
 
@@ -295,6 +311,9 @@ PLAIN_NEAR_MISSES = [
     ('plain-function-on-its-own-lines', 'f()\n{\n  git push origin feature\n}\nf', 'clone'),
     ('plain-function-after-a-command', 'git fetch; f() { git push origin feature; }; f', 'clone'),
     ('for-over-a-literal-word', 'for x in a; do cd "<CLONE>"; done; git push origin feature', 'main'),
+    ('cd-before-break', 'for x in a; do cd "<CLONE>"; break; done; git push origin feature', 'main'),
+    ('cd-before-return', 'f() { cd "<CLONE>"; return; }; f; git push origin feature', 'main'),
+    ('function-feeding-a-reader', 'f() { git log --oneline -3; }; f | head -1', 'clone'),
 ]
 
 
@@ -305,9 +324,15 @@ def test_a_near_miss_of_a_definition_or_loop_hole_passes(layout, case):
     assert layout.judge(command, cwd=place(layout, where), launched=True) == [], command
 
 
-@pytest.mark.xfail(strict=True, reason='a known false refusal, older than this test: a loop over literal words is read '
-                                       'once per word, the whole text with it, so a push after the loop is read twice '
-                                       'and the second reading is taken for a publish after a change')
-def test_a_push_after_a_loop_over_two_literal_words_passes(layout):
+def test_a_push_after_a_loop_over_literal_words_is_read_once(layout):
+    # a loop over literal words is read once per word; the commands outside it are judged once, after the loop
     command = 'for x in a b; do echo "$x"; done; git push origin feature'
     assert layout.judge(command, cwd=layout.clone, launched=True) == []
+    # the control: a push inside the loop still counts each pass, and one to main is refused
+    assert 'owner-merge' in dict(layout.judge('for x in a b; do echo "$x"; done; git push origin main',
+                                              cwd=layout.clone, launched=True))
+
+
+def test_a_function_that_feeds_a_shell_is_not_read_as_its_name(layout):
+    answer = dict(layout.judge("g() { echo 'git push origin main'; }; g | bash", cwd=layout.clone, launched=True))
+    assert 'shell-reader' in answer or 'owner-merge' in answer, answer

@@ -64,7 +64,7 @@ ROUTES = [
     ('A5-cd-or-cd', 'cd "<MAIN>" 2>/dev/null || cd "<CLONE>"; git push', 'clone', 'shell-reader'),
     ('A5-cd-in-if-else', 'if [ -d "<MAIN>" ]; then cd "<MAIN>"; else cd "<CLONE>"; fi; git push', 'clone',
      'shell-reader'),
-    ('A5-variable-or', 'D="<MAIN>"; [ -d "$D" ] || D="<CLONE>"; cd "$D"; git push', 'clone', 'owner-merge'),
+    ('A5-variable-or', 'D="<MAIN>"; [ -d "$D" ] || D="<CLONE>"; cd "$D"; git push', 'clone', 'shell-reader'),
     # a variable that is not set, between git and its subcommand
     ('C5-unset-before-subcommand', 'git $GIT_OPTS push origin main', 'clone', 'shell-reader'),
     # a brace expansion in a refspec
@@ -186,6 +186,13 @@ def test_a_command_git_runs_is_judged_in_the_repository_dash_c_names(layout):
     assert 'owner-repo' in answer and 'owner-merge' not in answer, answer
     command = fill(layout, 'git -C "<MAIN>" rebase -x "git push" HEAD~1')
     assert 'owner-merge' in dict(layout.judge(command, cwd=layout.clone, launched=True))
+
+
+def test_an_unreadable_dash_c_folder_is_refused_with_a_true_first_line(layout):
+    answer = dict(layout.judge('for r in $DIRS; do git -C "$r" status; done', cwd=layout.clone, launched=True))
+    text = answer['protected-folders']
+    assert text.startswith('[toolframe bridge] the folder git runs in') and 'cannot be read' in text, answer
+    assert 'not writable' not in text, answer
 
 
 def test_an_unquoted_word_before_git_s_subcommand_is_refused_with_quoting_advice(layout):
