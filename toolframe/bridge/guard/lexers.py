@@ -31,8 +31,7 @@ FUNCTION_PLAIN = ('a function is defined where the reader cannot tell whether or
                   'twice, or named like a program the guard reads: define the function plainly, once, under a name of '
                   'its own, or run its commands directly')
 EXIT_WORDS = ('break', 'continue', 'return')
-EXIT_UNSURE = ('a `break`, `continue` or `return` is held in a variable, or run by `eval` from one or through a '
-               'wrapper, so where the loop or function it leaves ends cannot be read: write it as a plain word')
+NESTED = 'the command nests its groups too deeply to be read'
 GLOB_CHARS = re.compile(r'[*?\[{]')  # a glob, or a brace bash may expand to no word
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
@@ -89,37 +88,14 @@ class Simple:
     assigned: str | None = None  # PowerShell: the variable `$x = <this command>` assigns
     raw: str = ''
     nonliteral: list[str] = field(default_factory=list)  # names this statement assigns by a non-literal form
-    opens: int = 0  # the subshells `(` opened just before it
-    closes: int = 0  # the subshells `)` closed just after it
     arith: str | None = None
-    after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
-    # bash: a part the reader drops decides whether it runs or what its success means (a `[[ ]]` test, a `!`, an
-    # `if`, a `case`, a function body, a `coproc` just before it, at any position): it is not sure to have run
-    dropped: bool = False
-    background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
-    bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
-    inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
-    fed_by: tuple[int, int] | None = None  # bash: the commands of the group or subshell piped into it
-    loop: tuple[str, list[Word]] | None = None  # bash: a `for NAME in WORDS` loop's variable and its words
-    in_loop: int = 0  # bash and cmd: the outermost loop it sits in (numbered from 1), or 0
-    # PowerShell: a loop statement (`foreach`, `for`, `while`, `do`) or a `ForEach-Object` stage whose script blocks run
-    # once per pass; the commands read from its blocks and conditions sit in this loop (numbered from 1), or 0
-    loop_body: int = 0
+    after: str = ''  # PowerShell and cmd: '&&' when it runs only if the command before it succeeded
+    dropped: bool = False  # bash: a dropped part decides whether it runs or what success means (`[[ ]]`, `!`)
+    background: bool = False  # PowerShell and cmd: ended by `&`, run apart as a job
+    in_loop: int = 0  # cmd: the loop it sits in (numbered from 1), or 0
+    loop_body: int = 0  # PowerShell: the loop statement or `ForEach-Object` stage it sits in (from 1), or 0
     starts: list[int] = field(default_factory=list)  # PowerShell and cmd: where each word starts in the text read
-    # bash: words the command does not run but whose substitutions run (a `[[ ]]` test's, a case word, a loop's list)
-    extra: list[Word] = field(default_factory=list)
-    cond: tuple = ()  # bash: the branches it sits in (an `if`'s or a `case`'s, or the command after `||`)
-    function: str | None = None  # bash: the function whose body it is, run where the function is called
-    # bash: a function definition, which takes effect where it stands: the name and the body's commands. It runs
-    # nothing itself
-    define: tuple[str, list] | None = None
-    # bash, for a definition: whether it runs once, surely, in the caller's own shell (not in a branch, a loop, an
-    # `&&`/`||` list, a pipe stage, the background, a `coproc`, a subshell or another function's body), and is the
-    # text's only definition of its name. The reader follows only such a definition
-    plain: bool = True
-    # bash: the parser read it as a `break`, `continue` or `return` (in any form it follows: quoted, behind `command`
-    # or `builtin`, in `eval`'s literal text), whether or not it leaves a loop of the caller's shell
-    exits: bool = False
+    extra: list[Word] = field(default_factory=list)  # bash: words not run whose substitutions run (`[[ ]]`, a list)
 
 
 @dataclass
@@ -128,6 +104,7 @@ class Script:
     dialect: str = 'bash'
     problems: list[str] = field(default_factory=list)
     text: str = ''  # PowerShell and cmd: the text read, which `starts` index
+    tree: Node | None = None  # bash: the commands as the grammar nests them
 
 
 # ---------------------------------------------------------------- shared scanning
@@ -615,8 +592,22 @@ def balanced(text: str) -> bool:
     return depth == 0
 
 
-RESERVED_PREFIX = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', 'time', 'coproc'}
-RESERVED_END = {'fi', 'done', 'esac', '}'}
+MAX_NESTING = 64
+
+
+@dataclass
+class Node:
+    """A bash compound command, or a list, an `&&`/`||` list or a pipe of commands. Its `items`: a list's and an
+    `&&`/`||` list's parts, a pipe's stages, a group's or a subshell's commands (the redirections written after a
+    compound command come last, as a command of their own), an `if`'s conditions and bodies in turn (an `else` body
+    last), a `case`'s arms, a loop's condition (`while`, `until`) and body, a definition's body."""
+    kind: str  # 'list', 'andor', 'pipe', 'group', 'sub', 'if', 'case', 'loop', 'def'
+    items: list = field(default_factory=list)
+    ops: list = field(default_factory=list)  # 'list': each part run in the background; 'andor': each operator
+    head: Simple | None = None  # the command whose substitutions run first: a `for` list's, a `case` word's
+    loop: tuple | None = None  # 'loop': its keyword, its variable, and its words when each is literal (else None)
+    name: str | None = None  # 'def': the function's name
+    full: bool = False  # 'case': an arm's pattern is `*`, so some arm always runs
 
 
 def has_sub(word: Word) -> bool:
@@ -626,426 +617,262 @@ def has_sub(word: Word) -> bool:
 
 
 def exit_of(words: list[Word]) -> tuple[str, int | None] | None:
-    """The early exit a bash command makes, read after quote removal and behind `command` and `builtin`: its word and
-    the loops a `break` or `continue` leaves (1 with no operand, None when the operand cannot be read as a count, so
-    the outermost); `eval` with literal words makes the exit its text runs, reaching the outermost loop. None when the
-    command is no early exit the parser can see."""
+    """The early exit a bash command makes, read after quote removal and behind `command` and `builtin`: `exit`, or a
+    `break`, `continue` or `return` with the loops it leaves (1 with no operand, None when the operand cannot be read
+    as a count, so the outermost). None when the command makes no exit the parser can see."""
     k = 0
     while k < len(words) and words[k].literal() in ('command', 'builtin'):
         k += 1
         while k < len(words) and words[k].literal() in ('-p', '--'):
             k += 1
-    if k >= len(words):
+    head = words[k].literal() if k < len(words) else None
+    if head not in EXIT_WORDS and head != 'exit':
         return None
-    head = words[k].literal()
-    if head in EXIT_WORDS:
-        if k + 1 >= len(words):
-            return head, 1
-        count = words[k + 1].literal()
-        return head, int(count) if count is not None and count.isdigit() else None
-    if head == 'eval':
-        texts = [w.literal() for w in words[k + 1:]]
-        if any(t is None for t in texts):
-            return None  # the reader reads the expanded text and refuses an exit in it (`EXIT_UNSURE`)
-        found = text_exit(' '.join(texts))  # type: ignore[arg-type]
-        return (found, None) if found is not None else None
-    return None
+    count = words[k + 1].literal() if k + 1 < len(words) else '1'
+    return head, int(count) if count is not None and count.isdigit() else None  # type: ignore[return-value]
 
 
-def text_exit(text: str) -> str | None:
-    """The word of an early exit any command of a bash text makes (`return`, or `break` for a `break` or `continue`),
-    at any depth, or None."""
-    words = []
-    for command in parse_bash(text).commands:
-        found = exit_of(command.words)
-        if found is not None:
-            words.append(found[0])
-    if not words:
-        return None
-    return 'return' if 'return' in words else 'break'
+class BashParser:
+    """Bash's grammar over the lexer's tokens: lists of `&&`/`||` lists of pipes of commands, simple or compound.
+    Text that ends early (an `if` with no `fi`) is read up to its end."""
+
+    def __init__(self, tokens: list, lexer: BashLexer) -> None:
+        self.tokens, self.lexer, self.k, self.depth = tokens, lexer, 0, 0
+        self.leaves: list[Simple] = []  # the simple commands, in the order the text holds them
+
+    def peek(self) -> tuple:
+        return self.tokens[self.k] if self.k < len(self.tokens) else ('end', None)
+
+    def word(self, *names: str) -> str | None:
+        """The unquoted word at this point when it is one of `names`, else None."""
+        kind, value = self.peek()
+        return value.raw if kind == 'word' and not value.quoted and value.raw in names else None
+
+    def take(self, *names: str) -> bool:
+        if self.word(*names) is None and self.peek() not in [('op', n) for n in names]:
+            return False
+        self.k += 1
+        return True
+
+    def skip(self, *ops: str) -> None:
+        while self.peek() in [('op', op) for op in ops]:
+            self.k += 1
+
+    def leaf(self, **fields) -> Simple:
+        simple = Simple(**fields)
+        self.leaves.append(simple)
+        return simple
+
+    def parse_list(self, ends: tuple = ()) -> Node:
+        node = Node('list')
+        while True:
+            self.skip('\n', ';', '&')
+            kind, value = self.peek()
+            if kind == 'end' or kind == 'op' and value in (')', ';;', ';;&', ';&') or self.word(*ends):
+                return node
+            start = self.k
+            node.items.append(self.parse_andor())
+            node.ops.append(self.peek() == ('op', '&'))
+            if self.k == start:
+                self.k += 1  # a token no command starts with: read on past it
+
+    def parse_andor(self):
+        items, ops = [self.parse_pipeline()], []
+        while self.peek() in (('op', '&&'), ('op', '||')):
+            ops.append(self.peek()[1])
+            self.k += 1
+            self.skip('\n')  # bash reads on: `a &&` at a line's end continues on the next line
+            items.append(self.parse_pipeline())
+        return Node('andor', items, ops) if ops else items[0]
+
+    def parse_pipeline(self):
+        negated = False
+        while (prefix := self.word('!', 'time')) is not None:
+            self.k += 1
+            negated = negated or prefix == '!'
+            while prefix == 'time' and self.word('-p', '--'):
+                self.k += 1  # `time -p` and `time --`: the reserved word's own options
+        stages = [self.parse_command()]
+        while self.peek() in (('op', '|'), ('op', '|&')):
+            self.k += 1
+            self.skip('\n')
+            stages.append(self.parse_command())
+        for index, stage in enumerate(stages):
+            if isinstance(stage, Simple):
+                stage.stage = index
+        if negated and isinstance(stages[0], Simple):
+            stages[0].dropped = True
+        return Node('pipe', stages) if len(stages) > 1 else stages[0]
+
+    def parse_command(self):
+        self.depth += 1
+        try:
+            if self.depth > MAX_NESTING:
+                raise Unreadable(NESTED)
+            node = self.compound()
+        finally:
+            self.depth -= 1
+        if node is None:
+            return self.simple()
+        redirs = []
+        while self.peek()[0] == 'redir':
+            redirs.append(self.peek()[1])
+            self.k += 1
+        return Node('group', [node, self.leaf(redirs=redirs)]) if redirs else node
+
+    def compound(self):
+        kind, value = self.peek()
+        if (kind, value) == ('op', '('):
+            self.k += 1
+            body = self.parse_list()
+            self.take(')')
+            return Node('sub', [body])
+        if kind == 'arith':
+            self.k += 1
+            names = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)', value) + \
+                re.findall(r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)', value)
+            return self.leaf(arith=value, nonliteral=names)
+        reserved = self.word('{', 'if', 'while', 'until', 'for', 'select', 'case', 'function', 'coproc', '[[')
+        if reserved is None:
+            return None
+        self.k += 1
+        if reserved == '{':
+            body = self.parse_list(('}',))
+            self.take('}')
+            return Node('group', [body])
+        if reserved == 'if':
+            items = []
+            while True:
+                items.append(self.parse_list(('then',)))
+                self.take('then')
+                items.append(self.parse_list(('elif', 'else', 'fi')))
+                if not self.take('elif'):
+                    break
+            if self.take('else'):
+                items.append(self.parse_list(('fi',)))
+            self.take('fi')
+            return Node('if', items)
+        if reserved in ('while', 'until'):
+            cond = self.parse_list(('do',))
+            self.take('do')
+            body = self.parse_list(('done',))
+            self.take('done')
+            return Node('loop', [cond, body], loop=(reserved, None, None))
+        if reserved in ('for', 'select'):
+            return self.for_loop(reserved)
+        if reserved == 'case':
+            return self.case()
+        if reserved == 'function':
+            name = self.peek()[1].literal() if self.peek()[0] == 'word' else None
+            self.k += 1
+            if self.tokens[self.k:self.k + 2] == [('op', '('), ('op', ')')]:
+                self.k += 2  # `function name() { ... }`
+            return self.definition(name)
+        if reserved == 'coproc':
+            after = self.tokens[self.k + 1] if self.k + 1 < len(self.tokens) else ('end', None)
+            if self.peek()[0] == 'word' and (after == ('op', '(') or after[0] == 'word' and after[1].raw == '{'):
+                self.k += 1  # `coproc NAME { ... }`
+            return Node('list', [self.parse_command()], [True])  # it runs in the background
+        words = []  # `[[ ... ]]`: its words are no command, but their substitutions run to build the test
+        while self.k < len(self.tokens) and not (self.peek()[0] == 'word' and self.peek()[1].raw == ']]'):
+            if self.peek()[0] == 'word':
+                words.append(self.peek()[1])
+            self.k += 1
+        if self.k >= len(self.tokens):
+            self.lexer.problem(UNCLOSED)
+        self.k += 1
+        return self.leaf(extra=words if any(has_sub(w) for w in words) else [], dropped=True)
+
+    def for_loop(self, keyword: str) -> Node:
+        """`for NAME in WORDS`: the words are read by value when each is literal and holds no glob or brace, so the
+        loop surely runs once per word; `select`, a list with any other word, and `for NAME` (the parameters) may
+        run their body no times."""
+        kind, value = self.peek()
+        name, words, head = (value.raw if kind == 'word' else None), None, None
+        if kind == 'word':
+            self.k += 1
+            if self.take('in'):
+                found = []
+                while self.peek()[0] == 'word':
+                    found.append(self.peek()[1])
+                    self.k += 1
+                subs = [w for w in found if has_sub(w)]
+                head = self.leaf(extra=subs) if subs else None  # the list's substitutions run once, before the loop
+                literal = [w.literal() for w in found]
+                if keyword == 'for' and None not in literal and not any(
+                        not part.quoted and GLOB_CHARS.search(part.text) for w in found for part in w.parts):
+                    words = literal
+        else:
+            while self.k < len(self.tokens) and self.word('do') is None:
+                self.k += 1  # `for (( ...; ...; ... ))`
+        self.skip(';', '\n')
+        self.take('do')
+        body = self.parse_list(('done',))
+        self.take('done')
+        variable = name if name is not None and NAME.fullmatch(name) else None
+        return Node('loop', [body], head=head, loop=(keyword, variable, words))
+
+    def case(self) -> Node:
+        found = []
+        while self.peek()[0] == 'word' and self.word('in') is None:
+            found.append(self.peek()[1])
+            self.k += 1
+        self.take('in')
+        node = Node('case', head=self.leaf(extra=found) if any(has_sub(w) for w in found) else None)
+        self.skip('\n')
+        while self.k < len(self.tokens) and not self.take('esac'):
+            # a pattern's words are no command: the lexer marks its `(`, `|` and `)`
+            while self.k < len(self.tokens) and self.peek() != ('op', 'pat)'):
+                node.full = node.full or self.word('*') is not None
+                self.k += 1
+            self.k += 1
+            node.items.append(self.parse_list(('esac',)))
+            self.take(';;', ';;&', ';&')
+            self.skip('\n')
+        return node
+
+    def definition(self, name: str | None) -> Node:
+        """A function definition, which takes effect where it stands; its body runs where the function is called."""
+        self.skip('\n')
+        body = self.parse_command()
+        if not isinstance(body, Node) or body.kind not in ('group', 'sub'):
+            self.lexer.problem(FUNCTION_BODY)  # a body written as a loop, an `if`, a `case`, a test
+        return Node('def', [body], name=name)
+
+    def simple(self):
+        node = self.leaf()
+        while self.peek()[0] in ('word', 'redir', 'arith'):
+            kind, value = self.peek()
+            self.k += 1
+            if kind == 'redir':
+                node.redirs.append(value)
+            elif kind == 'arith':
+                node.arith = value
+            elif not node.words and (m := ASSIGNMENT.match(value.raw)) and value.parts and \
+                    not value.parts[0].quoted:
+                node.assigns.append((m.group(1), m.group(2), strip_prefix(value, len(m.group(0)))))
+            else:
+                node.words.append(value)
+        if len(node.words) == 1 and not node.assigns and self.tokens[self.k:self.k + 2] == [('op', '('), ('op', ')')]:
+            self.k += 2  # `name() { ... }`
+            self.leaves.remove(node)
+            return self.definition(node.words[0].literal())
+        return node
 
 
 def parse_bash(text: str) -> Script:
     lexer = BashLexer(text)
     try:
-        tokens = lexer.run()
-    except Unreadable:
-        return Script(dialect='bash', problems=lexer.problems + [UNREADABLE])
-    script = Script(dialect='bash')
-    pipeline = 0
-    stage = 0
-    current = Simple(pipeline=pipeline, stage=stage)
-    skip_to_separator = False
-    pending_scope = 0
-    list_start = 0  # the first command of the and-or list being read
-    groups: list[int] = []  # the list starts saved at each `{` or `(`
-    group_starts: list[int] = []  # the first command of each open `{` or `(`
-    closed: tuple[int, int] | None = None  # the commands of the group or subshell that just closed
-    loops: list[int] = []  # the loops open from their keyword to their `done`, outermost first
-    loop_count = 0
-    # a part the reader drops that decides whether what follows runs (a test, an `if`, a `case`, a function body, a
-    # `coproc`) was just seen, at any position; a `!` negates the next command's success. Either marks the next
-    # command read as not sure to have run
-    gated = False
-    negated = False
-    # the branches open around the command being read (an `if`'s, a `case`'s): what a command in one changes is not
-    # known once the branch is left, since the other branch may have run instead
-    regions: list[int] = []
-    region_count = 0
-    joining = False  # the last token was `|`, `|&`, `&&` or `||`: a newline after it continues the line
-    after_time = False  # the last word was the reserved word `time`, whose `-p` and `--` are its own
-    function_name: str | None = None  # a function was just named: the `{` or `(` that follows is its body
-    function_plain = True  # that definition is in no branch, loop, `&&`/`||` list or later pipe stage
-    group_functions: list[tuple[str, bool] | None] = []  # for each open `{` or `(`, the function whose body it is
-    # for each open `{` or `(`, whether it runs apart from the caller's shell: a subshell that is no function's body,
-    # or a group in a later pipe stage or after `coproc` (a group feeding a pipe or put in the background is marked when
-    # it closes)
-    group_apart: list[bool] = []
-    coproc_seen = False
-    coproc_pending = False  # `coproc` was just read: the group that follows runs apart
-    # the compound commands open around the command being read (a group, a subshell, an `if`, a `case`, a loop, a
-    # function's body), outermost first: for each, the region its current list's `&&` chain opened, the region of a
-    # loop body that may run no times, the region a `break`, `continue` or `return` opened for the rest of it (or 0
-    # each), and its kind. What the right side of an `&&` changes is not known once the list ends, since the left side
-    # may have failed; nor what follows an early exit, once its loop or body ends
-    levels: list[list] = [[0, 0, 0, 'top']]
-
-    def end_list() -> None:
-        if levels[-1][0] in regions:
-            regions.remove(levels[-1][0])
-        levels[-1][0] = 0
-
-    def open_level(loop_region: int = 0, kind: str = '') -> None:
-        levels.append([0, loop_region, 0, kind])
-
-    def close_level() -> None:
-        if len(levels) > 1:
-            end_list()
-            for region in levels[-1][1:3]:
-                if region in regions:
-                    regions.remove(region)
-            levels.pop()
-
-    def early_exit(word: str, count: int | None) -> None:
-        """A `break` or `continue` ends its loop's pass early (`count` loops out, the outermost when None), a `return`
-        its function's body: what follows it there may not run, so it is a branch until that loop or body ends (the
-        whole text when there is none). In a subshell inside that loop or body it leaves nothing."""
-        nonlocal region_count
-        target = 'body' if word == 'return' else 'loop'
-        at = 0
-        seen = 0
-        for i in range(len(levels) - 1, 0, -1):
-            kind = levels[i][3]
-            if kind == 'apart':
-                if not seen:
-                    return
-                break
-            if kind == 'body' and target == 'loop':
-                break
-            if kind == target:
-                at, seen = i, seen + 1
-                if target == 'body' or (count is not None and seen >= count):
-                    break
-        if not levels[at][2]:
-            region_count += 1
-            regions.insert(0, region_count)  # under the `if` and `case` regions an `elif` or a pattern replaces
-            levels[at][2] = region_count
-
-    def finish(next_pipeline: bool) -> None:
-        nonlocal current, pipeline, stage, pending_scope, negated, gated, region_count
-        if current.words or current.assigns or current.redirs or current.nonliteral or current.extra or \
-                current.arith is not None:
-            current.in_loop = loops[0] if loops else 0
-            current.dropped = negated or gated
-            negated = gated = False
-            current.opens += pending_scope
-            pending_scope = 0
-            current.cond = tuple(regions)
-            if current.after == '||':
-                # it runs only when the command before it failed: a branch of its own
-                region_count += 1
-                current.cond += (region_count,)
-            script.commands.append(current)
-            found = exit_of(current.words) if current.words else None
-            if found is not None:
-                current.exits = True
-                # in a pipe or the background it runs in a subshell of its own, and leaves no loop of the caller's
-                apart = current.stage > 0 or not next_pipeline or tokens[k - 1] == ('op', '&')
-                if not apart:
-                    early_exit(*found)
-        if next_pipeline:
-            pipeline += 1
-            stage = 0
-        else:
-            stage += 1
-        current = Simple(pipeline=pipeline, stage=stage)
-
-    def close_group() -> None:
-        """A `}` or `)` closed a group or a subshell: when it was a function's body, its commands are that function's,
-        run where the function is called."""
-        nonlocal list_start, closed
-        if groups:
-            list_start = groups.pop()
-        close_level()
-        defined = group_functions.pop() if group_functions else None
-        if group_apart:
-            group_apart.pop()
-        if group_starts:
-            start = group_starts.pop()
-            closed = (start, len(script.commands))
-            if defined:
-                name, plain = defined
-                for command in script.commands[start:]:
-                    if command.function is None:
-                        command.function = name
-                body = [c for c in script.commands[start:] if c.function == name]
-                # the definition takes effect here, after its body; in another function's body, when that one is called
-                plain = plain and not any(group_apart) and not any(group_functions)
-                script.commands.append(Simple(pipeline=pipeline, stage=stage, define=(name, body), plain=plain))
-            j = k
-            while j < len(tokens) and tokens[j][0] == 'redir':
-                j += 1
-            if j < len(tokens) and tokens[j] in (('op', '|'), ('op', '|&'), ('op', '&')):
-                # the group or the definition feeds a pipe or runs in the background: apart from the caller's shell
-                for command in script.commands[start:]:
-                    if command.define:
-                        command.plain = False
-
-    def open_group(subshell: bool = False) -> None:
-        nonlocal list_start, function_name, coproc_pending
-        groups.append(list_start)
-        list_start = len(script.commands)
-        group_starts.append(len(script.commands))
-        group_apart.append((subshell and not function_name) or current.stage > 0 or coproc_pending)
-        coproc_pending = False
-        group_functions.append((function_name, function_plain) if function_name else None)
-        open_level(kind='body' if function_name else 'apart' if group_apart[-1] else 'group')
-        function_name = None
-
-    k = 0
-    while k < len(tokens):
-        kind, value = tokens[k]
-        k += 1
-        if kind == 'op' and value == '\n' and joining:
-            continue  # bash reads on: `a |`, `a &&` and `a ||` at a line's end continue on the next line
-        joining = kind == 'op' and value in ('|', '|&', '&&', '||')
-        if kind == 'op':
-            after_time = False
-            if value in ('pat(', 'pat|', 'pat)'):
-                # a case pattern: its words are no command; each `)` opens another branch
-                current = Simple(pipeline=pipeline, stage=stage)
-                if value == 'pat)' and regions:
-                    region_count += 1
-                    regions[-1] = region_count
-                continue
-            if value in ('|', '|&'):
-                fed = closed if not (current.words or current.assigns or current.redirs) else None
-                finish(False)
-                current.fed_by = fed
-                closed = None
-                skip_to_separator = False
-                continue
-            closed = None
-            if value == '(':
-                if current.words and k < len(tokens) and tokens[k] == ('op', ')'):
-                    # a function definition `name() { ... }`
-                    gated = True
-                    function_name = current.words[-1].literal()
-                    function_plain = not (regions or loops) and current.after not in ('&&', '||') and \
-                        current.stage == 0
-                    current = Simple(pipeline=pipeline, stage=stage)
-                    k += 1
-                    continue
-                finish(True)
-                pending_scope += 1
-                open_group(subshell=True)
-            elif value == ')':
-                finish(True)
-                if script.commands:
-                    script.commands[-1].closes += 1
-                close_group()
-            else:
-                finish(True)
-                if value in ('&&', '||'):
-                    if value == '&&' and not levels[-1][0]:
-                        # the rest of the list runs only when the left side succeeded: a branch until the list ends
-                        region_count += 1
-                        regions.append(region_count)
-                        levels[-1][0] = region_count
-                else:
-                    end_list()
-                if value == '&':
-                    # `&` runs the whole and-or list (a group or subshell in it included) in the background
-                    for command in script.commands[list_start:]:
-                        if command.background and not command.inner_bg:
-                            command.inner_bg = command.bg_list  # its own `&` ran inside the group
-                        command.background = True
-                        command.bg_list = list_start + 1
-                if value not in ('&&', '||'):
-                    list_start = len(script.commands)
-                current.after = value if value in ('&&', '||') else ''
-                skip_to_separator = False
-            continue
-        if skip_to_separator:
-            continue
-        if kind != 'redir':
-            closed = None if kind != 'word' or current.words or value.raw != '}' else closed
-        if kind == 'arith':
-            if function_name is not None:
-                lexer.problem(FUNCTION_BODY)
-                function_name = None
-            names = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)', value) + \
-                re.findall(r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)', value)
-            current.arith = value
-            current.nonliteral.extend(names)
-            continue
-        if kind == 'redir':
-            current.redirs.append(value)  # type: ignore[arg-type]
-            continue
-        word: Word = value  # type: ignore[assignment]
-        if not current.words:
-            raw = word.raw
-            if function_name is not None and (raw != '{' or word.quoted):
-                lexer.problem(FUNCTION_BODY)  # a body written as a loop, an `if`, a `case`, a test
-                function_name = None
-            timed, after_time = after_time, False
-            if timed and raw in ('-p', '--') and not word.quoted:
-                after_time = True  # `time -p` and `time --`: the reserved word's own options
-                continue
-            if raw in RESERVED_PREFIX and not word.quoted:
-                if raw == '!':
-                    negated = True
-                elif raw not in ('{', 'time'):
-                    gated = True
-                if raw == 'time':
-                    after_time = True
-                if raw == 'coproc':
-                    coproc_seen = coproc_pending = True
-                if raw in ('while', 'until'):
-                    loop_count += 1
-                    loops.append(loop_count)
-                    # its body may run no times: what it changes is not known after the loop
-                    region_count += 1
-                    regions.append(region_count)
-                    open_level(region_count, 'loop')
-                if raw == 'if':
-                    open_level(kind='if')
-                if raw == 'if':
-                    region_count += 1
-                    regions.append(region_count)
-                if raw in ('elif', 'else') and regions:
-                    region_count += 1
-                    regions[-1] = region_count
-                if raw == '{':
-                    open_group()
-                continue
-            if raw in RESERVED_END and not word.quoted:
-                if raw == 'done' and loops:
-                    loops.pop()
-                if raw in ('done', 'fi', 'esac'):
-                    close_level()
-                if raw in ('fi', 'esac') and regions:
-                    regions.pop()
-                if raw == '}':
-                    close_group()
-                continue
-            if raw in ('for', 'select') and not word.quoted:
-                loop_count += 1
-                loops.append(loop_count)
-                # a loop whose list holds a word that is surely there (literal, no glob) runs its body; another may
-                # run it no times, so what the body changes is not known after the loop, as for `while`
-                runs = raw == 'for' and k + 1 < len(tokens) and tokens[k][0] == 'word' and \
-                    tokens[k + 1][0] == 'word' and tokens[k + 1][1].raw == 'in' and any(  # type: ignore[union-attr]
-                        tokens[i][1].literal() is not None and not any(  # type: ignore[union-attr]
-                            not part.quoted and GLOB_CHARS.search(part.text)
-                            for part in tokens[i][1].parts)  # type: ignore[union-attr]
-                        for i in range(k + 2, next((j for j in range(k + 2, len(tokens)) if tokens[j][0] != 'word'),
-                                                   len(tokens))))
-                if runs:
-                    open_level(kind='loop')
-                else:
-                    region_count += 1
-                    regions.append(region_count)
-                    open_level(region_count, 'loop')
-                if k < len(tokens) and tokens[k][0] == 'word':
-                    name = tokens[k][1].raw  # type: ignore[union-attr]
-                    current.nonliteral.append(name)
-                    if raw == 'for' and k + 1 < len(tokens) and tokens[k + 1][0] == 'word' and \
-                            tokens[k + 1][1].raw == 'in' and NAME.fullmatch(name):  # type: ignore[union-attr]
-                        j = k + 2
-                        while j < len(tokens) and tokens[j][0] == 'word':
-                            j += 1
-                        current.loop = (name, [tokens[i][1] for i in range(k + 2, j)])  # type: ignore[misc]
-                        # the commands in the list's substitutions run once, before the loop
-                        current.extra = [w for w in current.loop[1] if has_sub(w)]
-                finish(True)
-                skip_to_separator = True
-                continue
-            if raw == 'case' and not word.quoted:
-                gated = True
-                skip_to_separator = False
-                # `case WORD in`: the word's substitutions run; the patterns are skipped by the lexer's `pat)`
-                words: list[Word] = []
-                while k < len(tokens) and tokens[k][0] == 'word':
-                    w = tokens[k][1]
-                    k += 1
-                    if w.raw == 'in' and not w.quoted:  # type: ignore[union-attr]
-                        break
-                    words.append(w)  # type: ignore[arg-type]
-                if any(has_sub(w) for w in words):
-                    current.extra = words
-                    finish(True)
-                else:
-                    current = Simple(pipeline=pipeline, stage=stage)
-                region_count += 1
-                regions.append(region_count)
-                open_level(kind='case')
-                continue
-            if raw == 'function' and not word.quoted:
-                gated = True
-                if k < len(tokens) and tokens[k][0] == 'word':
-                    function_name = tokens[k][1].literal()  # type: ignore[union-attr]
-                    function_plain = not (regions or loops) and current.after not in ('&&', '||') and \
-                        current.stage == 0
-                    k += 1
-                    if tokens[k:k + 2] == [('op', '('), ('op', ')')]:
-                        k += 2  # `function name() { ... }`
-                continue
-            if raw == '[[' and not word.quoted:
-                gated = True
-                words = []
-                while k < len(tokens) and not (tokens[k][0] == 'word' and tokens[k][1].raw == ']]'):
-                    if tokens[k][0] == 'word':
-                        words.append(tokens[k][1])  # type: ignore[arg-type]
-                    k += 1
-                if k >= len(tokens):
-                    lexer.problem(UNCLOSED)
-                k += 1
-                if any(has_sub(w) for w in words):
-                    current.extra = words  # the test's substitutions run to build it
-                continue
-            m = ASSIGNMENT.match(raw)
-            if m and not word.parts[0].quoted if word.parts else False:
-                name, op = m.group(1), m.group(2)
-                value_word = strip_prefix(word, len(m.group(0)))
-                current.assigns.append((name, op, value_word))
-                continue
-        function_name = None
-        current.words.append(word)
-    finish(True)
-    # a definition in a later pipe stage or a backgrounded list, any definition when the text holds a `coproc`, and
-    # every definition of a name defined twice is not followed
-    piped = {c.pipeline for c in script.commands if c.stage > 0}
-    defines = [c for c in script.commands if c.define]
-    counts: dict[str, int] = {}
-    for command in defines:
-        counts[command.define[0]] = counts.get(command.define[0], 0) + 1  # type: ignore[index]
-    for command in defines:
-        if command.pipeline in piped or command.background or coproc_seen or \
-                counts[command.define[0]] > 1:  # type: ignore[index]
-            command.plain = False
-    script.problems = lexer.problems
-    return script
+        parser = BashParser(lexer.run(), lexer)
+        tree = parser.parse_list()
+        while parser.k < len(parser.tokens):  # a stray `)` or `;;` ends no list here: read on past it
+            parser.k += 1
+            more = parser.parse_list()
+            tree.items += more.items
+            tree.ops += more.ops
+    except Unreadable as error:
+        return Script(dialect='bash', problems=lexer.problems + [NESTED if error.args == (NESTED,) else UNREADABLE])
+    return Script(parser.leaves, 'bash', lexer.problems, tree=tree)
 
 
 def strip_prefix(word: Word, count: int) -> Word:
@@ -1245,7 +1072,6 @@ PS_LABEL = re.compile(r':[A-Za-z_][A-Za-z0-9_]*')
 PS_TIGHT_LOOP = re.compile(r'(?:foreach|for)(?=\()', re.IGNORECASE)
 # how deeply the reader reads `( )` groups standing for a command inside one another; deeper is refused
 PS_MAX_NESTING = 64
-NESTED = 'the command nests its groups too deeply to be read'
 # `$name` or `${name}` (a scope such as `env:` included) right before an assignment operator.
 PS_ASSIGN = re.compile(r'\$(?:\{([^}]+)\}|((?:[A-Za-z]+:)?[A-Za-z_][A-Za-z0-9_]*))(?=\s*[-+*/%]?=(?!=))')
 
@@ -1337,7 +1163,6 @@ def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
             finish(True)
             for command in script.commands[list_start:]:
                 command.background = True  # PowerShell 7's `&` starts the whole chain as a job
-                command.bg_list = list_start + 1
             list_start = len(script.commands)
             lexer.i += 1
             continue

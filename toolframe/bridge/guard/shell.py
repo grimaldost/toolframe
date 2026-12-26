@@ -31,6 +31,8 @@ Standard library only; loaded by the runner as part of the `guard` package.
 
 from __future__ import annotations
 
+import itertools
+import math
 import ntpath
 import os
 import re
@@ -43,8 +45,8 @@ from .lexers import Part, Word
 MAX_DEPTH = 8
 UNREADABLE = None
 PIPE_NAME = '/dev/fd/63'  # what bash puts in place of a process substitution
-PIPED_SCRIPT = ('a script handed to the shell from another program (`<( )`) cannot be read: write its commands in the '
-                'call itself, or split the call')
+PIPED_SCRIPT = ('a script handed to the shell from another program (`<( )`) or on stdin (`source /dev/stdin`) cannot '
+                'be read: write its commands in the call itself, or split the call')
 UNKNOWN_OPTION = ('the option {} of {} is not one the reader knows, so the command it runs cannot be told: drop the '
                   'option, or split the call')
 
@@ -55,9 +57,17 @@ FUNCTION_CALLS = (f'the functions in the command call each other more than {MAX_
                   'follow: run the commands without the functions')
 
 
+# the passes over loop bodies one call's reading reads, nested loops included; past it a loop is read once
+MAX_LOOP_READINGS = 64
+PATTERN_PROGRAM = ('a command name holds a brace or a glob, which the shell expands to a name the reader does not '
+                   'read: write the command name as a plain word')
+GLOB_WORD = re.compile(r'[*?]|\[[^\]]*\]')
+STDIN_FILES = ('/dev/stdin', '/dev/fd/0', '/proc/self/fd/0')
+
+
 def advised(problem: str) -> bool:
     """Whether a reader's problem says what the model can do instead, so the refusal carries it as its second line."""
-    return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_PLAIN, lexers.EXIT_UNSURE, PIPED_SCRIPT,
+    return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_PLAIN, PATTERN_PROGRAM, PIPED_SCRIPT,
                        FUNCTION_CALLS) or \
         problem.endswith(UNKNOWN_OPTION.split('{}')[-1])
 
@@ -83,10 +93,9 @@ PREFIXES = {
     'winpty': (set(), 0),
     'watch': ({'-n', '--interval', '-q', '--equexit'}, 0),
 }
-# The wrappers whose every option the reader knows, read as their option parsers read them: (short flags, short options
-# taking the bundle's rest or the next word, short options taking only the bundle's rest, long flags, long options
-# taking `=value` or the next word, long options taking only `=value`). Another option refuses the call, since it may
-# take a value and so hide which word is the command (xargs' `-i` takes no next word: `xargs -i gh pr merge {}`).
+# The wrappers whose every option the reader knows: (short flags, short options taking the bundle's rest or the next
+# word, short options taking only the bundle's rest, long flags, long options taking `=value` or the next word, long
+# options taking only `=value`). Another option refuses the call: it may take a value and hide the command.
 WRAPPER_OPTIONS = {
     'xargs': ('0oprtx', 'adEILnPs', 'eil',
               {'--null', '--open-tty', '--interactive', '--no-run-if-empty', '--show-limits', '--verbose', '--exit',
@@ -222,17 +231,14 @@ class Inv:
     git_alias: bool = False
     drives: dict = field(default_factory=dict)
     later: list[Inv] = field(default_factory=list)  # later stages of its pipeline
-    unknown_cwd: bool = False
-    cwd_lost: bool = False  # the folder is not known because the reading left a branch that may have moved it
-    lost_names: frozenset = frozenset()  # the variables not known because the reading left a branch that set them
-    # read again in an earlier pass over a loop of literal words, outside the loop: judged in the last pass only, but
-    # what it changes counts for the loop's commands after it in its own pass
-    dup: bool = False
+    cwd_lost: bool = False  # the folder is not known because paths that left it differently met
+    lost_names: frozenset = frozenset()  # the variables not known the same way
+    alt: bool = False  # a reading with a value a loop's body may leave in a variable: judged for its paths only
+    cands: frozenset = frozenset()  # the variables whose values those readings judge in this one's place
     # a word whose value is not known and that the shell may drop or split, standing before the program: in the
     # program position or among the words of a wrapper it runs inside
     lead: str | None = None
-    # the loop it sits in, read once however often it runs: (the script, the loop's number), or None
-    loop: tuple | None = None
+    loop: object = None  # the outermost loop it sits in: what any command of it does counts before each of them
     # whether it runs only when every command from the start of the call before it succeeded: each is joined to the
     # next by `&&`, none in a pipe, a loop, a condition or a list run apart, and so for the wrappers it sits inside
     sure: bool = False
@@ -250,21 +256,55 @@ class State:
         self.oldcwd: str | None = cwd
         self.stack: list[str | None] = []
         self.drives: dict[str, str] = {}
-        self.fresh = 0
         self.failing = False  # a `cd` into a folder that is not there: only what follows `&&` stays in it
-        self.lost = False  # the folder is not known because the reading left a branch that may have moved it
-        self.lost_names: set[str] = set()  # the same, for the variables such a branch set
+        self.lost = False  # the folder is not known because paths that left it differently met (`meet`)
+        self.lost_names: set[str] = set()  # the same, for the variables
         self.cdable = False  # `shopt -s cdable_vars` ran in the call
+        self.lastpipe = False  # `shopt -s lastpipe` ran: a pipe's last stage runs in this shell
         self.allexport = False  # bash's `set -a`: every later assignment is exported
+        self.cands: dict[str, frozenset] = {}  # the values a variable may hold in a loop's body, for paths only
+        # what was written since this line of states began: each variable -> the values it took (None for one not
+        # written literally), '' -> the folder. The paths of a branch share it; a state run apart starts its own
+        self.written: dict[str, set] = {}
 
-    def copy(self) -> State:
-        other = State(self.ctx, self.reading, self.cwd)
-        other.shell, other.env, other.ps = dict(self.shell), dict(self.env), dict(self.ps)
-        other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
-        other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
-        other.lost, other.lost_names = self.lost, set(self.lost_names)
-        other.cdable, other.allexport = self.cdable, self.allexport
+    def copy(self, share: bool = False) -> State:
+        """A state for what runs apart (a subshell, another shell), or with `share` for a path of a branch here."""
+        other = State.__new__(State)
+        other.__dict__ = {k: v.copy() if isinstance(v, (dict, list, set)) else v for k, v in self.__dict__.items()}
+        other.written = self.written if share else {}
         return other
+
+    def become(self, other: State) -> None:
+        self.__dict__.update(other.__dict__)
+
+    def meet(self, other: State) -> None:
+        """Where two paths meet: what both leave the same stays known; the rest is not known after them."""
+        if self.cwd != other.cwd:
+            self.cwd, self.lost = None, True
+        self.oldcwd = self.oldcwd if self.oldcwd == other.oldcwd else None
+        if self.stack != other.stack:
+            self.stack = [None] * max(len(self.stack), len(other.stack))
+        for mine, theirs in ((self.shell, other.shell), (self.env, other.env), (self.ps, other.ps)):
+            for name in set(mine) | set(theirs):
+                if name not in mine or name not in theirs or mine[name] != theirs[name]:
+                    mine[name] = None
+                    self.lost_names.add(name)
+        self.drives = {k: v for k, v in self.drives.items() if other.drives.get(k) == v}
+        self.cands = {k: v for k, v in self.cands.items() if other.cands.get(k) == v}
+        self.exported, self.lost_names = self.exported | other.exported, self.lost_names | other.lost_names
+        self.failing, self.lost = self.failing and other.failing, self.lost or other.lost
+        self.cdable, self.lastpipe = self.cdable or other.cdable, self.lastpipe or other.lastpipe
+        self.allexport = self.allexport or other.allexport
+
+    def unknown(self, written: dict) -> None:
+        """What a loop's body may write is not known: on entry to its passes, and after a body that may leave early."""
+        for name in written:
+            if name:
+                self.set_shell(name, None, 'bash', exported=name.upper() in self.exported)
+                self.lost_names.add(name)
+            else:
+                self.move(None)
+                self.lost, self.stack = True, [None] * len(self.stack)
 
     def environ(self, name: str) -> tuple[bool, str | None]:
         upper = name.upper()
@@ -296,8 +336,11 @@ class State:
             return True, None
         return self.environ(name)
 
-    def set_shell(self, name: str, value: str | None, dialect: str, exported: bool = False) -> None:
+    def set_shell(self, name: str, value: str | None, dialect: str, exported: bool = False,
+                  literal: bool = False) -> None:
         self.lost_names.discard(name)
+        self.cands.pop(name, None)
+        self.written.setdefault(name, set()).add(value if literal else None)
         if dialect == 'powershell':
             if name.lower().startswith('env:'):
                 self.env[name[4:].upper()] = value
@@ -316,48 +359,54 @@ class State:
         self.cwd = folder
         self.failing = failing
         self.lost = False
+        self.written.setdefault('', set())
 
 
-def nesting(commands: list, piped: set) -> list[frozenset]:
-    """For each command, the parts it is nested in: its subshells, its pipe, an inner list ended by `&`."""
-    out: list[frozenset] = []
-    open_ids: list[int] = []
-    counter = 0
-    for simple in commands:
-        for _ in range(simple.opens):
-            counter += 1
-            open_ids.append(counter)
-        marks = {('subshell', n) for n in open_ids}
-        if simple.pipeline in piped:
-            marks.add(('pipe', simple.pipeline))
-        if simple.inner_bg:
-            marks.add(('background', simple.inner_bg))
-        out.append(frozenset(marks))
-        for _ in range(simple.closes):
-            if open_ids:
-                open_ids.pop()
+class Ended(Exception):
+    """No path through the commands being read goes on past this point: an `exit`, or a `break`, `continue` or
+    `return`, recorded at the loop or function it leaves."""
+
+
+def join(*states: State | None) -> State | None:
+    """The state where paths meet (`State.meet`); None when no path goes on."""
+    live = [st for st in states if st is not None]
+    if not live:
+        return None
+    out = live[0].copy(share=True)
+    for other in live[1:]:
+        out.meet(other)
     return out
 
 
-def changes(inner: frozenset, before: tuple, st: State) -> tuple | None:
-    """What a command in a nested part changed: the folder, and the names it set, or None."""
-    cwd, shell, env, ps = before
-    names = [(table, name) for table, old, new in (('shell', shell, st.shell), ('env', env, st.env), ('ps', ps, st.ps))
-             for name in new if name not in old or old[name] != new[name]]
-    if st.cwd == cwd and not names:
-        return None
-    return inner, st.cwd != cwd, names
-
-
-def forget(st: State, change: tuple, branch: bool = False) -> None:
-    _, moved, names = change
-    if moved:
+def failed(st: State | None) -> State | None:  # where a `cd` into a folder not there failed, the folder is not known
+    if st is not None and st.failing:
+        st = st.copy(share=True)
         st.move(None)
-        st.lost = branch
-    for table, name in names:
-        getattr(st, table)[name] = None
-        if branch:
-            st.lost_names.add(name)
+    return st
+
+
+def flat_tree(script) -> lexers.Node:
+    """A PowerShell or cmd script as a list of `&&` chains of pipes; a chain PowerShell runs as a job runs apart."""
+    root = lexers.Node('list')
+    for simple in script.commands:
+        if simple.stage and root.items:
+            root.items[-1].items[-1].items.append(simple)
+        elif simple.after == '&&' and root.items:
+            root.items[-1].items.append(lexers.Node('pipe', [simple]))
+            root.items[-1].ops.append('&&')
+        else:
+            root.items.append(lexers.Node('andor', [lexers.Node('pipe', [simple])]))
+            root.ops.append(simple.background)
+    return root
+
+
+def one_chain(tree) -> bool:
+    """Whether a text is one `&&` chain of plain commands, so that its success says each of them succeeded."""
+    node = tree.items[0] if tree.kind == 'list' and len(tree.items) == 1 and not tree.ops[0] else tree
+    parts = node.items if getattr(node, 'kind', '') == 'andor' and '||' not in node.ops else [node]
+    parts = [p.items[0] if getattr(p, 'kind', '') == 'pipe' and len(p.items) == 1 else p for p in parts]
+    return all(isinstance(p, lexers.Simple) and not (p.dropped or p.in_loop or p.loop_body or p.paren or p.background)
+               for p in parts)
 
 
 class Reader:
@@ -369,30 +418,22 @@ class Reader:
         self.problems: list[str] = []
         self.counter = 0
         self.nonliteral_names: list[str] = []
-        self.detached = False  # the command being read runs apart (ended by `&`, or a stage of a bash or cmd pipe)
         self.assigning: set[str] = set()  # the names the command being expanded assigns before its program
         self.cmd_lines: list[str] = []  # the cmd command lines being read
-        self.loop_choices: dict[int, str] = {}  # a `for` loop's command -> the value its variable takes in this pass
         self.sure = True  # whether the command being read runs only when everything before it in the call succeeded
-        # under the unknown dialect, whether the bash reading read the call's text whole: the PowerShell and cmd
-        # readings then leave that text to the program positions they read (`judged_here`)
-        self.bash_whole = False
-        # bash: each function defined where the reading stands -> its body's commands. Each reading of a text (a
-        # `$( )`, a `bash -c`, a function's body) and each subshell in it reads a copy, so what it defines stays in it
-        self.functions: dict[str, list] = {}
+        self.bash_whole = False  # unknown dialect: the bash reading read the text whole (`judged_here`)
+        self.functions: dict[str, lexers.Node] = {}  # bash: each function defined where the reading stands -> its body
         self.function_reads = 0  # the function bodies read so far, against MAX_FUNCTION_READS
         self.defined: dict[str, int] = {}  # bash: each function name the call defines -> its body's identity
-        self.pass_dup = False  # the next text is read in an earlier pass over a loop of literal words
-        # where the passes over a loop of literal words start and end among `invs`: (the index of the first invocation
-        # after the mark, 'open' before the first pass, 'next' before each later one, 'close' after the last). The rules
-        # judge each pass from the state before the first, so a pass's commands follow only what ran before them
-        self.pass_marks: list[tuple[int, str]] = []
-        # the next text read runs in the shell that reads it (a function's body at its call, `eval`'s text): what it
-        # defines stays defined after it
-        self.share_functions = False
-        # the variables (lowercased) a command in a branch (an `if`'s or a `case`'s, the command after `||`) or in a loop
-        # set anywhere in the call: the rules read a refspec or a `gh` word held in one of them as unreadable
-        self.branch_names: set[str] = set()
+        self.share_functions = False  # the next text read runs in this shell (`eval`'s): its definitions stay
+        # the text being read: its dialect, depth, wrappers, quoted texts, script and the spans `hidden_programs` found
+        self.ctxt: tuple = ('bash', 0, [], [], None, {})
+        self.feed: tuple | None = None  # what the text's first stages read on stdin
+        self.frames: list[list] = []  # around the command, innermost last: [kind, states exits left there, any exit]
+        self.loops: list[int] = []  # the loops around the command being read, outermost first
+        self.readings = 0  # the passes over loop bodies read so far, against MAX_LOOP_READINGS
+        self.dry = 0  # reading a loop's body on a scratch state for what it writes (`changes`)
+        self.unplain = 0  # in a branch, a loop, a list's later part, a pipe, apart or a body: a definition may not hold
 
     # ---- expansion
 
@@ -663,179 +704,292 @@ class Reader:
             for part in lines:
                 self.read(part, dialect, st, depth, via, wrapped)
             return
-        passes = loop_passes(script)
-        if not passes:
-            self.share_functions = share
-            self.commands(script, dialect, st, depth, via, wrapped, stdin)
-            return
-        # a `for` loop over literal words: the commands are read once per value its variable takes (each loop's
-        # values in turn, every combination of them), the last pass in the call's own state
-        saved = self.loop_choices
-        self.pass_marks.append((len(self.invs), 'open'))
-        try:
-            for n, choices in enumerate(passes):
-                if n:
-                    self.pass_marks.append((len(self.invs), 'next'))
-                self.loop_choices = {**saved, **choices}
-                self.share_functions = share and n == len(passes) - 1
-                self.pass_dup = n < len(passes) - 1
-                self.commands(script, dialect, st if n == len(passes) - 1 else st.copy(), depth, via, wrapped, stdin)
-        finally:
-            self.loop_choices = saved
-            self.pass_marks.append((len(self.invs), 'close'))
-
-    def commands(self, script, dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
-                 stdin: tuple | None) -> None:
-        pipelines: dict = {}
-        scopes: list[State] = []
-        piped = {c.pipeline for c in script.commands if c.stage > 0}
-        saved = self.detached
-        nests = nesting(script.commands, piped if dialect != 'powershell' else set())
-        common: dict[int, frozenset] = {}
-        for simple, marks in zip(script.commands, nests):
-            if simple.background:
-                common[simple.bg_list] = common[simple.bg_list] & marks if simple.bg_list in common else marks
-        # the backgrounded list being read, its own state, and the changes its nested parts made
-        apart: tuple[int, State, list] | None = None
-        spans: list[tuple[int, int]] = []  # the invocations each command made
+        tree = (script.tree or lexers.Node('list')) if dialect == 'bash' else flat_tree(script)
         hidden = hidden_programs(script, judged_pattern(self.ctx)) if self.judged_here(dialect, via) else {}
-        outer_sure = self.sure
-        stages: dict = {}
-        for simple in script.commands:
-            stages[simple.pipeline] = stages.get(simple.pipeline, 0) + 1
-        links = [(index == 0 or s.after == '&&') and stages[s.pipeline] == 1 and not s.background and not s.in_loop
-                 and not s.loop_body and not s.paren and not s.dropped for index, s in enumerate(script.commands)]
-        # a wrapper's success says only that its text's last command succeeded: what it runs is sure only when its
-        # whole text is one `&&` chain
-        sure = outer_sure and (depth == 0 or all(links))
-        share, self.share_functions = self.share_functions, False
-        dup, self.pass_dup = self.pass_dup, False
-        saved_functions = self.functions
+        saved = self.functions
         if not share:
-            self.functions = dict(saved_functions)
-        function_scopes: list[dict] = []
-        # what a command in a branch (an `if`'s or a `case`'s, the command after `||`) changed, and the state it
-        # changed: once the call leaves that branch, the other branch may have run instead, so it is not known
-        branch_changes: list[tuple[frozenset, tuple, State]] = []
-        for index, (simple, marks) in enumerate(zip(script.commands, nests)):
-            define = getattr(simple, 'define', None)
-            if getattr(simple, 'function', None) or define:
-                # a function's body runs where the function is called, not where it is defined; the definition
-                # takes effect where it stands, inside the subshells around it
-                for _ in range(simple.opens):
-                    scopes.append(st)
-                    st = st.copy()
-                    function_scopes.append(self.functions)
-                    self.functions = dict(self.functions)
-                if define and dialect == 'bash':
-                    # a definition is followed only when it runs plainly in the caller's shell, is the call's only
-                    # definition of its name (in any reading), and hides no program the reader reads itself
-                    name, body = define
-                    again = self.defined.get(name, id(body)) != id(body)
-                    if not getattr(simple, 'plain', True) or again or reserved_function(name, self.ctx):
-                        if lexers.FUNCTION_PLAIN not in self.problems:
-                            self.problems.append(lexers.FUNCTION_PLAIN)
-                    self.defined[name] = id(body)
-                    self.functions[name] = body
-                for _ in range(simple.closes):
-                    if scopes:
-                        st = scopes.pop()
-                    if function_scopes:
-                        self.functions = function_scopes.pop()
-                spans.append((len(self.invs), len(self.invs)))
-                continue
-            # a command is sure to have its predecessors' success behind it only along an unbroken `&&` chain from
-            # the start of the text, outside pipes, loops and lists run apart
-            sure = sure and links[index]
+            # a text run apart keeps what it defines, and an exit in it leaves no loop or function outside it
+            self.functions = dict(saved)
+            self.frames.append(['apart', [], False])
+        try:
+            st.become(self.run_text(tree, st, (dialect, depth, via, wrapped, script, hidden), stdin))
+        except Ended:
+            if share:
+                raise
+        finally:
+            if not share:
+                self.frames.pop()
+                self.functions = saved
+
+    def run_text(self, tree, st: State, ctxt: tuple, feed: tuple | None) -> State:
+        saved = self.ctxt, self.feed, self.sure
+        self.ctxt, self.feed = ctxt, feed
+        # a wrapper's success says only that its text's last command succeeded: sure only along one `&&` chain
+        self.sure = self.sure and (ctxt[1] == 0 or one_chain(tree))
+        try:
+            return self.run(tree, st)
+        finally:
+            self.ctxt, self.feed, self.sure = saved
+
+    def run(self, node, st: State, line: list | None = None, key=None, feed=None) -> State:
+        """Read a command (a pipe's stage, with `line`) from the state it starts in: the state it ends in, or `Ended`
+        when no path through it goes on. The first command of a list or an `&&`/`||` list always runs; where paths meet
+        (`join`) a value stays known only when every path that goes on leaves it the same; an exit's path does not."""
+        kind = getattr(node, 'kind', 'simple')
+        if kind == 'simple':
+            fed = self.feed if line is None else feed
+            return self.leaf(node, st, [] if line is None else line, key or id(node), fed)
+        if line is not None:  # a compound stage: its first commands read what the stage before it writes
+            saved, self.feed = self.feed, feed
+            try:
+                return self.run(node, st)
+            finally:
+                self.feed = saved
+        if kind in ('list', 'group'):
+            for index, item in enumerate(node.items):
+                background = kind == 'list' and node.ops[index]
+                if index or background:
+                    self.sure = False  # what follows `;` or `&` runs whether or not what came before succeeded
+                if background:
+                    self.apart(item, st)
+                    continue
+                st = self.run(item, st)
+                if st.failing:
+                    st.move(None)  # a failed `cd`'s chain has ended: where the call is, is not known
+            return st
+        if kind == 'sub':
+            self.apart(lexers.Node('group', node.items), st)  # a `cd` in it stays there; a branch moved in it does not
+            return st
+        if kind == 'def':
+            self.define(node)
+            return st
+        if kind == 'pipe':
+            return self.pipe(node, st)
+        if kind == 'andor':
+            succ = fail = self.run(node.items[0], st)
+            self.unplain += 1
+            try:
+                for op, item in zip(node.ops, node.items[1:]):
+                    self.sure = self.sure and op == '&&'
+                    start = succ if op == '&&' else failed(fail)
+                    out = None if start is None else self.attempt(item, start.copy(share=True))
+                    succ, fail = (out, join(out, fail)) if op == '&&' else (join(succ, out), out)
+            finally:
+                self.unplain -= 1
+            return self.joined([succ, fail])
+        self.sure = False
+        self.unplain += 1
+        try:
+            if kind == 'loop':
+                return self.loop(node, st)
+            ends = []
+            if kind == 'case':
+                if node.head is not None:
+                    st = self.leaf(node.head, st, [], id(node.head), None)
+                return self.joined([self.attempt(arm, st.copy(share=True)) for arm in node.items] +
+                                   ([] if node.full else [st]))
+            # `if`: each condition runs where the one before failed, each body where its condition succeeded
+            for k in range(0, len(node.items) - 1, 2):
+                st = self.attempt(node.items[k], st)  # type: ignore[assignment]
+                if st is None:
+                    return self.joined(ends)
+                ends.append(self.attempt(node.items[k + 1], st.copy(share=True)))
+            return self.joined(ends + [self.attempt(node.items[-1], st) if len(node.items) % 2 else st])
+        finally:
+            self.unplain -= 1
+
+    def attempt(self, node, st: State) -> State | None:
+        try:
+            return self.run(node, st)
+        except Ended:
+            return None
+
+    def joined(self, states: list) -> State:
+        end = join(*states)
+        if end is None:
+            raise Ended
+        return end
+
+    def apart(self, node, st: State, line: list | None = None, key=None, feed=None) -> None:
+        """What runs apart from the caller's shell (a subshell, a pipe's stage, a list ended by `&`): read on a copy
+        of the state, with its own functions; an exit in it leaves no loop or function outside it."""
+        saved = self.functions
+        self.functions = dict(saved)
+        self.frames.append(['apart', [], False])
+        self.unplain += 1
+        try:
+            self.run(node, st.copy(), line, key, feed)
+        except Ended:
+            pass
+        finally:
+            self.frames.pop()
+            self.functions = saved
+            self.unplain -= 1
+
+    def pipe(self, node, st: State) -> State:
+        """A pipe: bash and cmd run each stage apart, bash under `lastpipe` the last one in the caller's shell;
+        PowerShell runs each in its own. A stage reads what the one before it writes."""
+        dialect, depth = self.ctxt[0], self.ctxt[1]
+        many = len(node.items) > 1
+        self.sure = self.sure and not many
+        self.unplain += many
+        line, feed, start = [], self.feed, len(self.invs)
+        try:
+            for k, stage in enumerate(node.items):
+                if k:
+                    simple = isinstance(node.items[k - 1], lexers.Simple)
+                    feed = producer_text(line, k - 1) if simple else group_feed(self.invs[start:], depth)
+                start = len(self.invs)
+                if not many or dialect == 'powershell' or k == len(node.items) - 1 and dialect == 'bash' and \
+                        st.lastpipe:
+                    st = self.run(stage, st, line, id(node), feed)
+                else:
+                    self.apart(stage, st, line, id(node), feed)
+        finally:
+            self.unplain -= many
+        return st
+
+    def leaf(self, simple: lexers.Simple, st: State, line: list, key, feed) -> State:
+        dialect, depth, via, wrapped, script, hidden = self.ctxt
+        if simple.dropped or simple.paren or simple.in_loop or simple.loop_body or simple.background:
+            self.sure = False
+        first = len(self.invs)
+        subs_end = self.simple(simple, dialect, st, depth, via, wrapped, line, key, feed)
+        # a wrapper's text (`cmd /c "..."`, `pwsh -c '...'`) is read in its own dialect, with this rule there
+        wrapper = subs_end < len(self.invs) and self.invs[subs_end].wrapper is not None
+        for start, end in () if wrapper else hidden.get(id(simple), ()):
+            # a judged program standing where the reader read no program: read from there on as a command
+            sure, self.sure = self.sure, False
+            self.read(script.text[start:end], dialect, st.copy(), depth + 1, via + ['text'], wrapped)
             self.sure = sure
-            first_inv = len(self.invs)
-            for _ in range(simple.opens):
-                scopes.append(st)
-                st = st.copy()
-                function_scopes.append(self.functions)
-                self.functions = dict(self.functions)
-            # bash and cmd run each stage of a pipe apart; bash and PowerShell run a list ended by `&` apart, its
-            # commands sharing one state that nothing after the list sees
-            self.detached = simple.background or (simple.pipeline in piped and dialect != 'powershell')
-            inner: frozenset = frozenset()
-            if simple.background:
-                if apart is None or apart[0] != simple.bg_list:
-                    apart = (simple.bg_list, st.copy(), [])
-                active = apart[1]
-                inner = marks - common[simple.bg_list]
-                for change in list(apart[2]):
-                    if not change[0] <= marks:
-                        # past a nested part (a subshell, a pipe stage, an inner `&`) that moved the folder or set a
-                        # variable: what it changed is not known for the rest of the list
-                        forget(active, change)
-                        apart[2].remove(change)
-            else:
-                apart = None
-                active = st.copy() if self.detached else st
-            branches = frozenset(getattr(simple, 'cond', ()) or ())
-            if not simple.background:
-                for item in list(branch_changes):
-                    if not item[0] <= branches:
-                        forget(item[2], item[1], branch=True)
-                        branch_changes.remove(item)
-            if active.failing and simple.after != '&&' and simple.stage == 0:
-                # the failed `cd`'s `&&` chain has ended: what follows runs where the call was, which is not known
-                active.move(None)
-            key = (id(script), simple.pipeline)
-            line = pipelines.setdefault(key, [])
-            before = (active.cwd, dict(active.shell), dict(active.env), dict(active.ps))
-            # a command run apart changes no state the rest of the call is judged with
-            feed = stdin if simple.stage == 0 else None
-            if getattr(simple, 'fed_by', None) is not None:
-                feed = group_feed(script.commands, spans, simple.fed_by, self.invs, depth)
-            subs_end = self.simple(simple, dialect, active, depth, via, wrapped, line, key, feed)
-            # a wrapper's text (`cmd /c "..."`, `pwsh -c '...'`) is read in its own dialect, with this rule there
-            wrapper = subs_end < len(self.invs) and self.invs[subs_end].wrapper is not None
-            for start, end in () if wrapper else hidden.get(index, ()):
-                # a judged program standing where the reader read no program: read from there on as a command
-                self.sure = False
-                self.read(script.text[start:end], dialect, active.copy(), depth + 1, via + ['text'], wrapped)
-                self.sure = sure
-            if dup and not simple.in_loop:
-                # an earlier pass over a loop of literal words reads the whole text; what lies outside the loop runs
-                # once, as the last pass reads it
-                for made in self.invs[first_inv:]:
-                    made.dup = True
-            spans.append((first_inv, len(self.invs)))
-            if simple.in_loop:
-                for made in self.invs[first_inv:]:
-                    if made.loop is None:
-                        made.loop = (id(script), simple.in_loop)
-            if simple.loop_body:
-                # a PowerShell loop: what its blocks and conditions run sits in the loop, the statement itself not
-                for made in self.invs[first_inv:subs_end]:
-                    if made.loop is None:
-                        made.loop = (id(script), 'body', simple.loop_body)
-            if inner and apart is not None:
-                change = changes(inner, before, active)
-                if change is not None:
-                    apart[2].append(change)
-            if branches and not simple.background and not self.detached:
-                change = changes(branches, before, active)
-                if change is not None:
-                    branch_changes.append((branches, change, active))
-            if branches or simple.in_loop or getattr(simple, 'loop_body', 0):
-                change = changes(branches, before, active)
-                if change is not None:
-                    self.branch_names.update(name.lower() for _, name in change[2])
-            for _ in range(simple.closes):
-                if scopes:
-                    st = scopes.pop()
-                if function_scopes:
-                    self.functions = function_scopes.pop()
-        for _, change, state in branch_changes:
-            forget(state, change, branch=True)  # the text ends inside a branch: which one ran is not known after it
-        while function_scopes:
-            self.functions = function_scopes.pop()
-        if not share:
-            self.functions = saved_functions
-        self.detached = saved
-        self.sure = outer_sure
+        mark = self.loops[0] if self.loops else (id(script), simple.in_loop) if simple.in_loop else None
+        for made in self.invs[first:]:
+            made.loop = made.loop or mark
+        if simple.loop_body:
+            # a PowerShell loop: what its blocks and conditions run sits in the loop, the statement itself not
+            for made in self.invs[first:subs_end]:
+                made.loop = made.loop or (id(script), 'body', simple.loop_body)
+        if st.cands:
+            self.alternatives(simple, st, key, feed, first)
+        found = lexers.exit_of(simple.words) if dialect == 'bash' else None
+        if found is not None:
+            self.leave(*found, st)
+        return st
+
+    def leave(self, word: str, count: int | None, st: State) -> None:
+        """An exit ends its path; a `break` or `continue` (`count` loops out, the outermost when None) is recorded at
+        the loop it leaves, a `return` at its function. With no such loop or function in this shell, bash goes on."""
+        targets = []
+        for frame in reversed(self.frames):
+            if frame[0] == 'apart' or frame[0] == 'function' and word != 'return':
+                break
+            if frame[0] == ('function' if word == 'return' else 'loop'):
+                targets.append(frame)
+                if word == 'return' or count is not None and len(targets) >= count:
+                    break
+        if word != 'exit':
+            if not targets:
+                return
+            if not self.dry:
+                targets[-1][1].append(st.copy(share=True))
+                targets[-1][2] = True
+        raise Ended
+
+    def loop(self, node, st: State) -> State:
+        """A loop: what its body may write is not known on entry to a pass. A `for` over literal words is read once per
+        word, each from that same entry state; another loop once, and it may run no pass. A body that may be left early
+        leaves what it writes not known, and the loop's variable is not known after it."""
+        keyword, var, words = node.loop
+        if node.head is not None:
+            st = self.leaf(node.head, st, [], id(node.head), None)
+        written = {} if self.dry else self.changes(node, st, var)
+        entry = st.copy(share=True)
+        names = [name for name in written if name and name != var]
+        # the values a variable may hold in a pass, for paths (`alternatives`): the words, the body's and the entry's
+        pool = set(words or ()) | {entry.lookup(n, 'bash')[1] for n in names} | {v for n in names for v in written[n]}
+        entry.unknown(written)
+        if None not in pool:
+            entry.cands.update({name: frozenset(pool) for name in names})
+        passes = words if words and not self.dry and self.readings + len(words) <= MAX_LOOP_READINGS else [None]
+        frame: list = ['loop', [], False]
+        self.frames.append(frame)
+        self.loops.append(id(node))
+        ends: list = []
+        try:
+            for word in passes:
+                self.readings += not self.dry
+                here: State | None = entry.copy(share=True)
+                if var:
+                    here.set_shell(var, word, 'bash', literal=True)  # type: ignore[union-attr]
+                if len(node.items) == 2:
+                    here = self.attempt(node.items[0], here)  # type: ignore[arg-type]
+                    ends.append(here)
+                ends.append(None if here is None else self.attempt(node.items[-1], here.copy(share=True)))
+            if passes == [None] and len(node.items) == 1:
+                ends.append(entry)  # no pass
+        finally:
+            self.frames.pop()
+            self.loops.pop()
+        end = self.joined(ends + frame[1])
+        if frame[2]:
+            end.unknown(written)
+        if var:
+            end.set_shell(var, None, 'bash')
+        end.lost_names.update(name for name in written if name and end.shell.get(name, '') is None)
+        end.lost = end.lost or '' in written and end.cwd is None
+        return end
+
+    def changes(self, node, st: State, var: str | None) -> dict:
+        """What a loop's condition and body may write, from a reading on a scratch copy of the state whose
+        invocations and problems are dropped."""
+        mark = len(self.invs), len(self.problems), self.function_reads, dict(self.defined), self.functions
+        scratch = st.copy()
+        if var:
+            scratch.set_shell(var, None, 'bash')
+        self.functions = dict(self.functions)
+        self.dry += 1
+        try:
+            for part in node.items:
+                self.attempt(part, scratch.copy(share=True))
+        finally:
+            self.dry -= 1
+            del self.invs[mark[0]:], self.problems[mark[1]:]
+            self.function_reads, self.defined, self.functions = mark[2:]
+        return scratch.written
+
+    def alternatives(self, simple: lexers.Simple, st: State, key, feed, first: int) -> None:
+        """A command that reads a variable a loop's body may change is read again with each value the variable may
+        hold there, each from the state before it; those readings are judged for the paths they name only."""
+        words = simple.words + [r.target for r in simple.redirs if r.target is not None]
+        names = sorted({p.text for w in words for p in w.parts if p.kind == 'var' and p.text in st.cands})
+        if not names or math.prod(len(st.cands[n]) for n in names) > MAX_LOOP_READINGS:
+            return
+        for made in self.invs[first:]:
+            made.cands = frozenset(names)
+        mark, problems = len(self.invs), len(self.problems)
+        for values in itertools.product(*(sorted(st.cands[n]) for n in names)):
+            other = st.copy()
+            other.cands = {}  # so no command it reads is read again
+            other.shell.update(zip(names, values))
+            try:
+                self.simple(simple, self.ctxt[0], other, self.ctxt[1], self.ctxt[2], self.ctxt[3], [], key, feed)
+            except Ended:
+                pass
+        del self.problems[problems:]
+        for made in self.invs[mark:]:
+            made.alt = True
+
+    def define(self, node) -> None:
+        """A definition is followed only when it runs plainly in the caller's shell, is the call's only definition of
+        its name (in any reading), and hides no program the reader reads itself."""
+        name, body = node.name, node.items[0]
+        again = self.defined.get(name, id(body)) != id(body)
+        if self.unplain or again or not name or reserved_function(name, self.ctx):
+            if lexers.FUNCTION_PLAIN not in self.problems:
+                self.problems.append(lexers.FUNCTION_PLAIN)
+        if name:
+            self.defined[name] = id(body)
+            self.functions[name] = body
 
     def judged_here(self, dialect: str, via: list[str]) -> bool:
         """Whether a judged program standing where no program position is read is read as a command in this text:
@@ -885,11 +1039,10 @@ class Reader:
         self.sure = sure
         subs_end = len(self.invs)
         nonliteral = list(simple.nonliteral) + list(self.nonliteral_names)
-        choice = self.loop_choices.get(id(simple))
-        if choice is not None:
-            # a `for` loop over literal words, in the pass where its variable takes this value
-            nonliteral.remove(simple.loop[0])
-            assigns.append((simple.loop[0], lit(choice)))
+        if dialect == 'bash' and simple.words and PATTERN_PROGRAM not in self.problems and any(
+                part.kind == 'lit' and not part.quoted and '=' not in part.text and
+                (BRACE.search(part.text) or GLOB_WORD.search(part.text)) for part in simple.words[0].parts):
+            self.problems.append(PATTERN_PROGRAM)
         feed: tuple = (None, None, (), None)
         if heredoc is not None:
             if heredoc[0] == 'herestring':
@@ -915,14 +1068,13 @@ class Reader:
         if not argv:
             inv = Inv(self.reading, dialect, None, Arg('', ''), [], redirs, cwd=st.cwd, stage=simple.stage,
                       pipeline=key, depth=depth, via=list(via), wrapped=list(wrapped), paren=simple.paren,
-                      unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost,
-                      lost_names=frozenset(st.lost_names))
+                      cwd_lost=st.cwd is None and st.lost, lost_names=frozenset(st.lost_names))
             for name, arg in assigns:
                 form = 'standalone'
                 allexport = st.allexport and dialect == 'bash'
                 exported = name.upper() in st.exported or st.environ(name)[0] or allexport
                 inv.assigns.append((name, arg, 'standalone-exported' if exported else form))
-                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd' or allexport)
+                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd' or allexport, literal=arg.literal)
             for name in nonliteral:
                 inv.assigns.append((name, Arg('', None), 'nonliteral'))
                 st.set_shell(name, None, dialect)
@@ -975,7 +1127,7 @@ class Reader:
     def invoke(self, argv: list[Arg], dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
                line: list, key, simple, redirs, assigns, stdin, outer: State, *, stage: int | None = None,
                xargs: Inv | None = None, xargs_unreadable: bool = False, package: str | None = None,
-               lead: str | None = None, functions: bool = True) -> None:
+               lead: str | None = None) -> None:
         if depth > MAX_DEPTH:
             self.problems.append('the command nests wrappers too deeply to be read')
             return
@@ -995,8 +1147,7 @@ class Reader:
                   stage=simple.stage if stage is None else stage, pipeline=key, depth=depth, via=list(via),
                   wrapped=list(wrapped), paren=simple.paren, assigned=bool(simple.assigned), xargs=xargs,
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
-                  unknown_cwd=st.cwd is None, cwd_lost=st.cwd is None and st.lost,
-                  lost_names=frozenset(st.lost_names), sure=self.sure)
+                  cwd_lost=st.cwd is None and st.lost, lost_names=frozenset(st.lost_names), sure=self.sure)
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
         inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
         kind, text, unread, partial = stdin if stdin else (None, None, (), None)
@@ -1014,32 +1165,48 @@ class Reader:
                 self.problems.append(f'the program {program.raw} cannot be read')
             return
         args = argv[1:]
-        if dialect == 'bash' and program.value in lexers.EXIT_WORDS and not getattr(simple, 'exits', False):
-            # a `break`, `continue` or `return` the parser did not see (its word held in a variable, `eval`'s text
-            # read from one, or behind a wrapper): where the loop or body it leaves ends cannot be read
-            if lexers.EXIT_UNSURE not in self.problems:
-                self.problems.append(lexers.EXIT_UNSURE)
+        # the shell runs it itself: a function, or a builtin with `command` or `builtin` before it (a wrapper that
+        # runs a program, `nohup` or `xargs`, runs no function and no builtin of this shell)
+        direct = via == self.ctxt[2]
+        same = direct or via[-1:] in (['command'], ['builtin'])
+        if dialect == 'bash' and same and program.value in lexers.EXIT_WORDS and lexers.exit_of(simple.words) is None:
+            # an exit the parser did not see (its word held in a variable): the loops and the function it may leave
+            # end in a state not known
+            for frame in reversed(self.frames):
+                if frame[0] == 'apart':
+                    break
+                if not self.dry:
+                    frame[1].append(outer.copy(share=True))
+                    frame[2] = True
             return
-        # bash looks a function up after quote removal (`'g'`, `\g`, `"$n"` call it); only `command`, `builtin` and
-        # `exec` skip it
-        body = self.functions.get(program.value or '') if dialect == 'bash' and functions else None
+        # bash looks a function up after quote removal (`'g'`, `\g`, `"$n"` call it)
+        body = self.functions.get(program.value or '') if dialect == 'bash' and direct else None
         if body is not None:
-            # a function the call defined: its body is read here, in the state of the call at this point
+            # a function the call defined: its body is read here, in the state of the call at this point; it ends
+            # where its body ends or a `return` leaves it
             inv.wrapper = 'function'
             self.function_reads += 1
             if self.function_reads > MAX_FUNCTION_READS:
                 if FUNCTION_CALLS not in self.problems:
                     self.problems.append(FUNCTION_CALLS)
                 return
-            commands = [replace(c, function=None, fed_by=None) for c in body]
-            self.share_functions = True
-            self.commands(lexers.Script(commands=commands, dialect='bash'), 'bash', st, depth + 1, via + [name],
-                          wrapped, None)
+            frame: list = ['function', [], False]
+            self.frames.append(frame)
+            self.unplain += 1
+            try:
+                tree = body.items[0] if body.kind == 'group' and len(body.items) == 1 else body
+                end = self.run_text(tree, st, ('bash', depth + 1, via + [name], wrapped, None, {}), None)
+            except Ended:
+                end = None
+            finally:
+                self.frames.pop()
+                self.unplain -= 1
+            st.become(self.joined([end] + frame[1]))
             return
         # state the command changes
         self.state_effects(inv, name, args, dialect, outer)
         nested_via = via + [name]
-        if name in ('source', '.') and dialect == 'bash' and args and args[0].piped:
+        if name in ('source', '.') and dialect == 'bash' and args and (args[0].piped or args[0].value in STDIN_FILES):
             self.problems.append(PIPED_SCRIPT)
             return
         # wrappers
@@ -1088,17 +1255,13 @@ class Reader:
             return
         if name == 'eval':
             inv.wrapper = 'eval'
-            text = ' '.join(a.text() for a in args)
-            if dialect == 'bash' and not getattr(simple, 'exits', False) and lexers.text_exit(text) is not None and \
-                    lexers.EXIT_UNSURE not in self.problems:
-                # `eval` runs an early exit its words held only once expanded (`eval $b`)
-                self.problems.append(lexers.EXIT_UNSURE)
-            self.body(inv, text, 'bash', st, depth, nested_via, wrapped, args)
+            self.body(inv, ' '.join(a.text() for a in args), 'bash', st, depth, nested_via, wrapped, args, same)
             return
         if name in ('iex', 'invoke-expression'):
             inv.wrapper = name
             parts = [a for a in args if not (a.value or '').lower().startswith('-command')]
-            self.body(inv, ' '.join(a.text() for a in parts), 'powershell', st, depth, nested_via, wrapped, parts)
+            self.body(inv, ' '.join(a.text() for a in parts), 'powershell', st, depth, nested_via, wrapped, parts,
+                      same)
             return
         if name in ('start-process', 'saps') or (name == 'start' and dialect == 'powershell'):
             self.start_process(inv, args, st, depth, nested_via, wrapped)
@@ -1175,15 +1338,16 @@ class Reader:
             return text
         return msys_convert(text, self.ctx)
 
-    def body(self, inv: Inv, text: str, dialect: str, st: State, depth, via, wrapped, args: list[Arg]) -> None:
+    def body(self, inv: Inv, text: str, dialect: str, st: State, depth, via, wrapped, args: list[Arg],
+             shared: bool = False) -> None:
         quoted = [a.raw for a in args if a.quoted] or [text]
         if any(a.value is None for a in args):
             self.problems.append(f'the text {inv.name} runs cannot be read')
         # the commands the text runs read the wrapper's own stdin
         feed = (inv.stdin, inv.stdin_text, inv.stdin_unread, inv.stdin_partial) if inv.stdin is not None else None
-        # only `eval` and `Invoke-Expression` run their text in the same shell; the others start another process (or,
-        # for `trap`, run it at the end), so what the text changes stays there
-        shared = dialect == inv.dialect and inv.wrapper in ('eval', 'iex', 'invoke-expression')
+        # only `eval` and `Invoke-Expression` the shell runs itself run their text in the same shell; the others start
+        # another process (or, for `trap`, run it at the end), so what the text changes stays there
+        shared = shared and dialect == inv.dialect
         self.share_functions = shared
         self.read(text, dialect, st if shared else st.copy(), depth + 1, via, wrapped + quoted, stdin=feed)
         self.share_functions = False
@@ -1241,8 +1405,7 @@ class Reader:
                         stage=inv.stage, xargs=inv, xargs_unreadable=unreadable, lead=handed(inv, args, rest))
             return
         self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
-                    stage=inv.stage, lead=handed(inv, args, rest),
-                    functions=name not in ('command', 'builtin', 'exec'))
+                    stage=inv.stage, lead=handed(inv, args, rest))
 
     def env_wrapper(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         inner = st.copy()
@@ -1308,6 +1471,11 @@ class Reader:
         if any(k + 1 < len(values) and values[k + 1] in (None, 'cdable_vars') for k in takes):
             st = st.copy()
             st.cdable = True  # `bash -O cdable_vars`, or a shell option that cannot be read
+        options = st.lookup('BASHOPTS', 'bash')[1]
+        if options is None or 'lastpipe' in options or any(
+                k + 1 < len(values) and values[k + 1] in (None, 'lastpipe') for k in takes):
+            st = st.copy()
+            st.lastpipe = True  # `bash -O lastpipe`, or `BASHOPTS` naming it or not read
         skip = {k + 1 for k in takes}
         for k, arg in enumerate(args):
             if k in skip:
@@ -1606,10 +1774,8 @@ class Reader:
                 st.lost = bool(lost_in(operand, st.lost_names))  # a folder held in a variable a branch set
                 return
             if operand.value == '' and dialect != 'cmd':
-                # an empty operand, a variable the reading knows is unset or empty: bash's `cd ""` and Windows
-                # PowerShell 5.1 stay where they are (measured), so the folder stays known and later paths are judged
-                # against it. Bash's unquoted `cd $X` and PowerShell 7 go to the home instead (measured); that folder
-                # is not judged yet, since the working-folder rule would refuse a home outside the allowed roots
+                # an empty operand: bash's `cd ""` and Windows PowerShell 5.1 stay where they are (measured). Bash's
+                # unquoted `cd $X` and PowerShell 7 go to the home (measured), which is not judged yet
                 return
             if operand.value == '-' and dialect == 'bash':
                 st.move(st.oldcwd)
@@ -1635,8 +1801,11 @@ class Reader:
         if name in ('popd', 'pop-location'):
             st.move(st.stack.pop() if st.stack else st.cwd)
             return
-        if name == 'shopt' and dialect == 'bash' and 'cdable_vars' in values:
-            st.cdable = '-s' in values or st.cdable and '-u' not in values
+        if name == 'shopt' and dialect == 'bash':
+            if 'cdable_vars' in values:
+                st.cdable = '-s' in values or st.cdable and '-u' not in values
+            if 'lastpipe' in values:
+                st.lastpipe = '-s' in values or st.lastpipe and '-u' not in values
             return
         if name in LITERAL_DECLARERS and dialect == 'bash':
             for arg in args:
@@ -1654,7 +1823,7 @@ class Reader:
                 if m.group(2):
                     value = None if m.group(2) == '+=' else m.group(3)
                     inv.assigns.append((var, Arg(arg.raw, value, arg.var_led, arg.quoted), name))
-                    st.set_shell(var, value, 'bash', exported=exported)
+                    st.set_shell(var, value, 'bash', exported=exported, literal=arg.literal)
                 elif exported:
                     st.exported.add(var.upper())
                     found, value = st.lookup(var, 'bash')
@@ -1740,37 +1909,6 @@ ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', "'": "'", '"': '"', 'a':
 
 def unescape(text: str) -> str:
     return re.sub(r'\\(.)', lambda m: ESCAPES.get(m.group(1), '\\' + m.group(1)), text)
-
-
-MAX_LOOP_PASSES = 64
-GLOB = re.compile(r'[*?\[]')
-
-
-def loop_passes(script) -> list[dict[int, str]]:
-    """The passes a script is read in: one per combination of the values its `for` loops over literal words take
-    (a loop's command -> its variable's value); none when it has no such loop, or more combinations than the reader
-    reads, in which case each loop's variable stays unreadable."""
-    loops = []
-    for simple in script.commands:
-        if getattr(simple, 'loop', None) is None:
-            continue
-        values = []
-        for word in simple.loop[1]:
-            text = word.literal()
-            if text is None or any(not p.quoted and GLOB.search(p.text) for p in word.parts):
-                values = []
-                break
-            values.append(text)
-        if values:
-            loops.append((id(simple), values))
-    if not loops:
-        return []
-    passes: list[dict[int, str]] = [{}]
-    for key, values in loops:
-        passes = [{**choice, key: value} for choice in passes for value in values]
-        if len(passes) > MAX_LOOP_PASSES:
-            return []
-    return passes
 
 
 def judged_pattern(ctx) -> re.Pattern:
@@ -1944,7 +2082,7 @@ def hidden_programs(script, pattern: re.Pattern) -> dict[int, list[tuple[int, in
             continue
         end = statement_end(text, k, script.dialect, strings)
         covered = end
-        found.setdefault(owner, []).append((k, end))
+        found.setdefault(id(script.commands[owner]), []).append((k, end))
     return found
 
 
@@ -2036,16 +2174,13 @@ def literal_output(producer, values: list) -> str:
     return (unescape(text) if escapes else text) + ('\n' if newline else '')
 
 
-def group_feed(commands: list, spans: list, fed_by: tuple, invs: list, depth: int) -> tuple:
-    """What a group or subshell piped into a command sends on its stdin: the output of each of its pipelines' last
+def group_feed(invs: list, depth: int) -> tuple:
+    """What a compound command piped into a command sends on its stdin: the output of each of its pipelines' last
     stage, in order; literal only when every part of it is."""
-    first, end = fed_by
     lasts: dict = {}
-    for index in range(first, min(end, len(spans))):
-        start, stop = spans[index]
-        top = [inv for inv in invs[start:stop] if inv.depth == depth]
-        if top:
-            lasts[commands[index].pipeline] = top[0]
+    for inv in invs:
+        if inv.depth == depth and (inv.pipeline not in lasts or inv.stage > lasts[inv.pipeline].stage):
+            lasts[inv.pipeline] = inv
     if not lasts:
         return ('pipe', None, (), None)
     outputs = [output_of(inv) for inv in lasts.values()]

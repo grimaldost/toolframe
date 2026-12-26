@@ -69,9 +69,9 @@ BRACED = ('a word of the push holds a brace expansion ({...}), which the shell m
           'out as its own word')
 GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
             'told: quote it ("{0}"), or write the value out')
-LOST_FOLDER = ('a `cd` or an assignment after `&&` or `||`, in an `if` or `case` branch, in a loop or after a `break`, '
-               '`continue` or `return` may not have run, so the folder or the value this command uses is not known: '
-               'chain the command to it with `&&`, or run it in a call of its own')
+LOST_FOLDER = ('the folder, the branch or a value this command uses is not known at this point of the call (a `cd` '
+               'or an assignment in a branch, a loop or a function, or after `&&` or `||`, may not have run): run it '
+               'in a call of its own, with the folder and the branch written out')
 UNKNOWN_DIR = (TAG + ' the folder git runs in ({}) cannot be read, so its protected roots, hooks and hooks path cannot be '
                'checked: write the folder out, or run git there in a call of its own')
 NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
@@ -168,9 +168,8 @@ class Judge:
         # whether an earlier invocation of the reading may have changed the repository in a way the guard does not
         # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
         self.moved = False
-        # the branches an earlier invocation of the reading created at the current position, which do not exist
-        # before the call, each with its repository and whether it surely ran (`Inv.sure`, a valid name): a publish
-        # of one of them sends what HEAD holds
+        # the branches an earlier invocation created at the current position, each with its repository and whether it
+        # surely ran (`Inv.sure`, a valid name): a publish of one of them sends what HEAD holds
         self.created: list[tuple[str, object, bool]] = []
         # the branches such an invocation also switched to, the same way: a later publish of HEAD sends the last
         # one that surely ran in its repository, and is judged for each one that may have run as well
@@ -178,8 +177,6 @@ class Judge:
         # the publish being judged and its repository, which `push_files` reads the created branches against
         self.push_inv: Inv | None = None
         self.push_top: object = None
-        # the variables a branch or a loop of the reading being judged set (`Reader.branch_names`)
-        self.branch_names: set[str] = set()
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
@@ -200,14 +197,8 @@ class Judge:
 
     def known(self, arg: Arg) -> str | None:
         """A word's value where a rule acts on what it names (a refspec, a `gh` word): a literal word's, and an expanded
-        word's when it reads whole, names no unset variable and no variable a branch or a loop of the call set (the
-        reading may hold the value of a branch that did not run); otherwise None, which the rule refuses."""
-        if arg.literal:
-            return arg.value
-        if not arg.value or arg.unread:
-            return None
-        names = {(m.group(1) or m.group(2)).lower() for m in NAMES_IN.finditer(arg.raw)}
-        return None if names & self.branch_names else arg.value
+        word's when it reads whole and names no unset variable; otherwise None, which the rule refuses."""
+        return arg.value if arg.literal or arg.value and not arg.unread else None
 
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
@@ -218,7 +209,6 @@ class Judge:
         if SET_ENV.search(text):
             self.refuse('owner-credential')
         for reader in readers:
-            self.branch_names = set(getattr(reader, 'branch_names', ()))
             if reader.problems:
                 # a problem that says what to do instead becomes the reason's second line
                 advice = next((problem for problem in reader.problems if advised(problem)), None)
@@ -230,36 +220,20 @@ class Judge:
             self.created = []
             self.switches = []
             moved = False
-            # a loop's body is read once however often it runs: what any of its invocations does counts before each
+            # what any command of a loop does counts before each of them, however often it was read
             loops: dict = {}
             for inv in reader.invs:
-                if inv.loop is not None and not inv.dup:
+                if inv.loop is not None and not inv.alt:
                     stages, moves = loops.get(inv.loop, (False, False))
                     loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
-            # each pass over a loop of literal words starts from the state before the loop's first pass, so its loop
-            # commands follow what ran before them. What a pass reads outside the loop (`Inv.dup`, every pass but the
-            # last) changes that state without being judged; the last pass judges it once
-            marks = list(getattr(reader, 'pass_marks', ()))
-            saved: list[tuple] = []
-            for index, inv in enumerate(reader.invs):
-                while marks and marks[0][0] <= index:
-                    _, kind = marks.pop(0)
-                    if kind == 'open':
-                        saved.append((moved, self.staging, list(self.created), list(self.switches)))
-                    elif kind == 'next' and saved:
-                        moved, self.staging, created, switches = saved[-1]
-                        self.created, self.switches = list(created), list(switches)
-                    elif kind == 'close' and saved:
-                        saved.pop()
-                if inv.loop is not None and loops.get(inv.loop, (False, False))[0]:
-                    self.staging = True
-                self.moved = moved or (inv.loop is not None and loops.get(inv.loop, (False, False))[1])
-                if inv.dup:
-                    found, self.found = self.found, {}
-                    self.invocation(inv, reader)
-                    self.found = found
-                else:
-                    self.invocation(inv, reader)
+            for inv in reader.invs:
+                if inv.alt:
+                    self.paths(inv, reader)  # a reading for a value a loop may leave: its paths only
+                    continue
+                stages, moves = loops.get(inv.loop, (False, False))
+                self.staging = self.staging or stages
+                self.moved = moved or moves
+                self.invocation(inv, reader)
                 moved = moved or moves_repository(inv)
             self.moved = False
 
@@ -470,8 +444,11 @@ class Judge:
         if not self.ctx.real_guard:
             return
         if inv.cwd is None:
-            quiet = inv.name in ('echo', 'printf', 'true', 'exit', None) and not inv.redirs and not any(
-                a.value is None or re.search(r'[\\/]|^\.|^~', a.value or '') for a in inv.args)
+            # a command that reads no folder, or a `cd` to a folder written out from its root
+            quiet = not inv.redirs and (inv.name in ('echo', 'printf', 'true', 'exit', 'break', 'continue', 'return',
+                                                     None) and not any(
+                a.value is None or re.search(r'[\\/]|^\.|^~', a.value or '') for a in inv.args) or inv.name in (
+                'cd', 'pushd') and inv.args and all(re.match(r'[\\/~]|\w:', a.value or '') for a in inv.args))
             if inv.name is None and not inv.redirs and not inv.assigns:
                 return
             if not quiet or inv.name is None and inv.assigns:
@@ -623,11 +600,12 @@ class Judge:
         make several by brace expansion."""
         if any(a.braced for a in inv.args[g.index + 1:]):
             self.refuse_naming('shell-reader', BRACED)
+        if None in (inv.env.get('GIT_DIR', ''), inv.env.get('GIT_WORK_TREE', '')):
+            self.refuse_naming('shell-reader', LOST_FOLDER)  # the repository a variable names is not known
+            return False
         if folder is None:
-            if inv.cwd_lost and not g.dir_unknown:
-                self.refuse_naming('shell-reader', LOST_FOLDER)
-            else:
-                self.refuse('owner-merge')  # where the push lands cannot be read
+            # where the push lands cannot be read
+            self.refuse_naming('shell-reader' if inv.cwd_lost and not g.dir_unknown else 'owner-merge', LOST_FOLDER)
             return False
         if g.dir_value is not None and not os.path.isdir(folder):
             self.refuse('protected-folders', NO_FOLDER.format(g.dir_value))
@@ -1329,15 +1307,18 @@ class Judge:
             # led by a variable nothing sets, the path cannot be read
             self.refuse('protected-folders')
             return
+        if arg.value is None and inv.cands and {u.strip('${}.') for u in arg.unread} <= inv.cands:
+            return  # read again with each value a loop's body may leave in it (`Inv.alt`)
+        if arg.value is None and lost_in(arg, inv.lost_names) and (writes or writer or role in (
+                'read', 'redirect-read', 'link')):
+            # built from a variable a branch or a loop set: say so, rather than name a protected folder
+            self.refuse_naming('shell-reader', LOST_FOLDER)
+            return
         if arg.value is None and writer:
             # any operand or option value of a writing command (a copier's source, `cp -t`'s folder) must be read
             self.refuse('protected-folders')
             return
         if arg.value is None:
-            if lost_in(arg, inv.lost_names) and (writes or role in ('read', 'redirect-read', 'link')):
-                # built from a variable a branch set: say so, rather than name a protected folder
-                self.refuse_naming('shell-reader', LOST_FOLDER)
-                return
             if writes or (role in ('read', 'redirect-read') and arg.var_led) or role == 'link':
                 self.refuse('protected-folders')
             if role in ('write', 'redirect') and arg.var_led:
@@ -1350,9 +1331,8 @@ class Judge:
             return
         msys = re.match(r'^/([A-Za-z])(/.*)$', arg.value) if inv.dialect in ('powershell', 'cmd') else None
         if msys:
-            # an MSYS program run from PowerShell or cmd converts `/c/x` to `C:\x`, while PowerShell's own commands
-            # resolve it on the working folder's drive (`C:\c\x`, what `text` holds): the native reading is held to
-            # the forbidden roots and the protected paths, and the drive reading is judged in full
+            # an MSYS program converts `/c/x` to `C:\x`, PowerShell resolves it on the folder's drive (`C:\c\x`):
+            # the first is held to the forbidden roots and the protected paths, the second judged in full
             native = ctx.canon(text, inv.cwd, provider=provider, drives=inv.drives)['path']
             excepted = native and role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(native) and \
                 qualifies(inv, role, native, ctx)

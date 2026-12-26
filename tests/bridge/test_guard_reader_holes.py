@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.bridge.test_guard_git_holes import carries_a_way_out, hooked_with_other
 from tests.bridge.test_guard_rules import Layout, ahead_on_main, git, layout  # noqa: F401
 
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths and Git Bash mounts')
@@ -29,6 +30,12 @@ def fill(layout: Layout, text: str) -> str:
 
 def place(layout: Layout, name: str) -> Path:
     return {'clone': layout.clone, 'main': layout.main, 'work': layout.work}[name]
+
+
+def refused_with_a_way_out(answer: list) -> bool:
+    """The call is refused, and each refusal says what to do instead: a further line, the act left to the owner, or a
+    first line that names the call of its own to run."""
+    return bool(answer) and all(carries_a_way_out(text) or 'call of its own' in text for _, text in answer)
 
 
 HEREDOC_MESSAGE = "git commit -m \"$(cat <<'EOF'\nfix: don't retry twice\nEOF\n)\""
@@ -280,8 +287,8 @@ LOOP_ROUTES = [
 def test_a_cd_in_a_loop_that_may_run_no_times_is_not_kept(layout, case):
     _, command = case
     command = fill(layout, command)
-    answer = dict(layout.judge(command, cwd=layout.main, launched=True))
-    assert 'shell-reader' in answer, (command, answer)
+    answer = layout.judge(command, cwd=layout.main, launched=True)
+    assert refused_with_a_way_out(answer), (command, answer)
 
 
 # a folder lost by leaving a branch: the refusal says that, and what to do, and does not name the folder rules
@@ -311,7 +318,6 @@ PLAIN_NEAR_MISSES = [
     ('plain-function-on-its-own-lines', 'f()\n{\n  git push origin feature\n}\nf', 'clone'),
     ('plain-function-after-a-command', 'git fetch; f() { git push origin feature; }; f', 'clone'),
     ('for-over-a-literal-word', 'for x in a; do cd "<CLONE>"; done; git push origin feature', 'main'),
-    ('cd-before-break', 'for x in a; do cd "<CLONE>"; break; done; git push origin feature', 'main'),
     ('cd-before-return', 'f() { cd "<CLONE>"; return; }; f; git push origin feature', 'main'),
     ('function-feeding-a-reader', 'f() { git log --oneline -3; }; f | head -1', 'clone'),
 ]
@@ -379,8 +385,8 @@ def test_a_near_miss_of_a_quoted_function_call_passes(layout, case):
 
 
 # an early exit in any form bash runs leaves its loop or body: what follows it there may not run. `break N` and
-# `continue N` reach N loops, the outermost when N cannot be read; a word that may be an exit and cannot be told is
-# refused
+# `continue N` reach N loops, the outermost when N cannot be read; a word that may be an exit and cannot be told leaves
+# the loop or the body it may leave not known, and a program word that cannot be read at all is refused as such
 EXIT_ROUTES = [
     ('break-two', 'for x in a; do for y in b; do break 2; done; cd "<CLONE>"; done; git push'),
     ('break-two-push-head', 'for x in a; do for y in b; do break 2; done; cd "<CLONE>"; done; git push origin HEAD'),
@@ -393,7 +399,6 @@ EXIT_ROUTES = [
     ('quoted-break', "for x in a; do 'break'; cd \"<CLONE>\"; done; git push"),
     ('escaped-break', 'for x in a; do \\break; cd "<CLONE>"; done; git push'),
     ('break-in-a-variable', 'b=break; for x in a; do $b; cd "<CLONE>"; done; git push'),
-    ('unread-program-word', 'b=$(cat word.txt); for x in a; do $b; cd "<CLONE>"; done; git push'),
     ('eval-break-in-a-variable', 'b=break; for x in a; do eval $b; cd "<CLONE>"; done; git push'),
     ('quoted-return', "f() { 'return'; cd \"<CLONE>\"; }; f; git push"),
     ('command-return', 'f() { command return; cd "<CLONE>"; }; f; git push'),
@@ -405,15 +410,19 @@ EXIT_ROUTES = [
 def test_a_cd_after_an_early_exit_in_any_form_is_not_kept(layout, case):
     _, command = case
     command = fill(layout, command)
-    answer = dict(layout.judge(command, cwd=layout.main, launched=True))
-    assert 'shell-reader' in answer, (command, answer)
+    answer = layout.judge(command, cwd=layout.main, launched=True)
+    assert refused_with_a_way_out(answer), (command, answer)
+
+
+def test_a_program_word_that_cannot_be_read_refuses_the_call(layout):
+    command = fill(layout, 'b=$(cat word.txt); for x in a; do $b; cd "<CLONE>"; done; git push')
+    assert layout.judge(command, cwd=layout.main, launched=True) != [], command
 
 
 EXIT_NEAR_MISSES = [
     ('break-one', 'for x in a; do for y in b; do break 1; done; cd "<CLONE>"; done; git push origin feature'),
     ('inner-break', 'for x in a; do for y in b; do break; done; cd "<CLONE>"; done; git push origin feature'),
-    ('cd-before-command-break', 'for x in a; do cd "<CLONE>"; command break; done; git push origin feature'),
-    ('program-in-a-variable', 'p=git; for x in a; do $p status; cd "<CLONE>"; done; git push origin feature'),
+    ('program-in-a-variable', 'p=git; for x in a; do cd "<CLONE>"; $p status; done; git push origin feature'),
     # a `break` in a subshell, a pipe or the background leaves no loop of the caller's shell
     ('break-in-a-subshell', 'for x in a; do ( break ); cd "<CLONE>"; done; git push origin feature'),
     ('break-in-a-pipe', 'for x in a; do echo | break; cd "<CLONE>"; done; git push origin feature'),
@@ -426,3 +435,128 @@ def test_a_near_miss_of_an_early_exit_passes(layout, case):
     _, command = case
     command = fill(layout, command)
     assert layout.judge(command, cwd=layout.main, launched=True) == [], command
+
+
+# ---- the loop and branch rule (width ii)
+#
+# A publish or commit is judged only where the folder, the branch and the values it reads are known. The state holds a
+# known value or "not known". On entry to a loop's body, what the body may change is not known; a `for` over literal
+# words is read once per word, each from that same entry state. Where paths meet (the end of an `if`, a `case`, a loop,
+# an `&&`/`||` list), a value stays known only when every path that goes on leaves it the same; a path ended by `exit`
+# or `return` does not count. A body left early by `break` or `continue` leaves what it changes not known.
+
+READING_ROUTES = [
+    # a value or a folder from one branch of two, then read in a pipe, a subshell or the background
+    ('variable-or-dash-c-pipe', 'D="<MAIN>"; [ -d "$D" ] || D="<CLONE>"; git -C "$D" push 2>&1 | tail -3', 'clone'),
+    ('cd-or-cd-subshell', 'cd "<MAIN>" 2>/dev/null || cd "<CLONE>"; (git push)', 'clone'),
+    ('test-and-cd-background', '[ -n "$DIR" ] && cd "<CLONE>"; git push &', 'main'),
+    ('branch-in-a-branch-piped', 'B=main; [ -n "$X" ] || B=feature; git push origin "$B" 2>&1 | tail -3', 'clone'),
+    # a loop left early, a value built across passes, the loop's variable after it
+    ('for-cd-and-break', 'for d in "<MAIN>" "<CLONE>"; do cd "$d" && break; done; git push', 'clone'),
+    ('for-break-then-rm', 'for d in "<F>" build; do [ -d "$d" ] && break; done; rm -rf "$d"', 'clone'),
+    ('list-built-in-a-loop', 'L=""; for p in "<F>" build; do L="$L $p"; done; rm -rf $L', 'clone'),
+    ('value-read-before-it-is-set', 'for p in "<F>" x; do rm -rf "$L"; L=$p; done', 'clone'),
+    ('cd-before-break', 'for x in a; do cd "<CLONE>"; break; done; git push origin feature', 'main'),
+    ('cd-before-command-break', 'for x in a; do cd "<CLONE>"; command break; done; git push origin feature', 'main'),
+    # a move in an earlier pass reaches what follows the loop
+    ('loop-over-subcommands', 'for s in "checkout main" "merge --ff-only feature" "log -1"; do git $s; done; git push',
+     'clone'),
+    ('checkout-main-in-a-loop', "for c in 'checkout main' status; do git $c; done; git push origin HEAD", 'clone'),
+    ('checkout-main-in-a-loop-and', "for c in 'checkout main' status; do git $c; done && git push origin HEAD",
+     'clone'),
+    ('reset-hard-in-a-loop', "for c in 'reset --hard origin/main' status; do git $c; done; git push origin HEAD",
+     'clone'),
+    # a `cd` or an assignment in an earlier pass reaches what follows the loop
+    ('cd-in-a-loop', 'for d in "<MAIN>" .; do cd "$d"; done; git push origin HEAD', 'clone'),
+    ('pushd-in-a-loop', 'for d in "<MAIN>" .; do pushd "$d"; done; git push origin HEAD', 'clone'),
+    ('cd-up-twice-in-a-loop', 'for d in .. ..; do cd $d; done; git push origin HEAD', 'clone'),
+    ('variable-kept-across-passes', "for v in main ''; do B=${v:-$B}; done; git push origin $B", 'clone'),
+    # a command name built by brace or glob expansion
+    ('function-called-by-braces', 'g() { git push origin main; }; {g,}', 'clone'),
+    ('function-called-by-braces-with-an-argument', 'g() { git push origin main; }; {g,x}', 'clone'),
+    ('function-called-by-a-glob', 'README.md() { git push origin main; }; R*', 'clone'),
+    ('program-by-braces', '{git,} push origin main', 'clone'),
+    ('program-by-a-glob', '/mingw64/bin/gi?.exe push origin main', 'clone'),
+    # under `lastpipe` a pipe's last stage runs in the caller's shell, and its `break` leaves the loop
+    ('lastpipe-break', 'shopt -s lastpipe; for x in a; do echo | break; cd "<CLONE>"; done; git push origin HEAD',
+     'main'),
+    ('lastpipe-group-break', 'shopt -s lastpipe; for x in a; do echo | { break; }; cd "<CLONE>"; done; '
+                             'git push origin HEAD', 'main'),
+    ('bash-dash-o-lastpipe', "bash -O lastpipe -c 'for x in a; do echo | break; cd \"<CLONE>\"; done; "
+                             "git push origin HEAD'", 'main'),
+    ('bashopts-lastpipe', "env BASHOPTS=lastpipe bash -c 'for x in a; do echo | break; cd \"<CLONE>\"; done; "
+                          "git push origin HEAD'", 'main'),
+    # a script sourced from stdin
+    ('source-here-string', "for x in a; do . /dev/stdin <<< 'break'; cd \"<CLONE>\"; done; git push origin HEAD",
+     'main'),
+    ('source-here-doc', "source /dev/stdin <<'EOF'\ngit push origin main\nEOF", 'clone'),
+    # a wrapper that runs a program runs no function: the body's `cd` does not happen
+    ('nohup-function', 'g() { cd "<CLONE>"; }; nohup g; git push origin HEAD', 'main'),
+    ('timeout-function', 'g() { cd "<CLONE>"; }; timeout 5 g; git push origin HEAD', 'main'),
+    ('nice-function', 'g() { cd "<CLONE>"; }; nice g && git push origin HEAD', 'main'),
+    ('stdbuf-function', 'g() { cd "<CLONE>"; }; stdbuf -o0 g; git push origin HEAD', 'main'),
+    ('setsid-function', 'g() { cd "<CLONE>"; }; setsid g; git push origin HEAD', 'main'),
+    ('sudo-function', 'g() { cd "<CLONE>"; }; sudo g; git push origin HEAD', 'main'),
+    # an exit the parser cannot see leaves the loop or the function it may leave in a state not known
+    ('return-in-a-variable', 'r=return; f() { $r; cd "<CLONE>"; }; f; git push origin HEAD', 'main'),
+    ('while-cd', 'while read d; do cd "$d"; done < dirs.txt; git push origin HEAD', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', READING_ROUTES, ids=[c[0] for c in READING_ROUTES])
+def test_a_value_a_branch_or_a_loop_leaves_not_known_is_refused_with_a_way_out(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    answer = layout.judge(command, cwd=place(layout, where), launched=True)
+    assert refused_with_a_way_out(answer), (command, answer)
+
+
+READING_PASSES = [
+    # a function holding a loop, two loops of nine words
+    ('function-with-a-for', "fix() { for f in a.py b.py; do sed -i 's/x/y/' \"$f\"; done; }; fix", 'clone'),
+    ('two-loops-of-nine', "for f in a b c d e f g h i; do sed -i 's/x/y/' $f.py; done; "
+                          'for f in a b c d e f g h i; do git add $f.py; done', 'clone'),
+    # back into the work clone in a loop or a function, then a feature branch pushed
+    ('cd-in-a-loop-over-one-word', 'for x in a; do cd "<CLONE>"; done; git push origin feature', 'main'),
+    ('cd-to-the-loop-word', 'for d in "<CLONE>"; do cd "$d"; done; git push origin feature', 'main'),
+    ('cd-in-a-function', 'f() { cd "<CLONE>"; }; f; git push origin feature', 'main'),
+    ('loop-in-a-function', 'f() { for x in a; do cd "<CLONE>"; done; }; f && git push origin feature', 'main'),
+    ('cd-or-exit', 'cd "<CLONE>" || exit 1; git push origin feature', 'main'),
+    ('same-folder-in-both-branches', 'if [ -n "$X" ]; then cd "<CLONE>"; else cd "<CLONE>"; fi; '
+                                     'git push origin feature', 'main'),
+    # loops that change nothing the publish reads
+    ('read-loop-then-push', 'for f in a.txt b.txt; do cat "$f"; done; git push origin feature', 'clone'),
+    ('echo-loop-then-push', 'for i in 1 2 3; do echo "$i"; done && git push origin feature', 'clone'),
+    ('while-read-then-status', 'git branch | while read b; do echo "$b"; done; git push origin feature', 'clone'),
+    # a path a loop's body sets to a literal value, judged for each value it may hold
+    ('rm-a-literal-from-an-earlier-pass', 'for f in a b; do rm -f "$out"; out=x.log; done', 'clone'),
+    # a wrapper that runs a program runs no function of the call
+    ('nohup-skips-the-function', 'g() { git push origin main; }; nohup g', 'clone'),
+    ('timeout-skips-the-function', 'g() { git push origin main; }; timeout 5 g', 'clone'),
+    ('xargs-skips-the-function', 'g() { git push origin main; }; echo x | xargs g', 'clone'),
+    # a sourced file, a test word holding a bracket
+    ('source-a-file', 'source .venv/Scripts/activate && git status', 'clone'),
+    ('test-bracket', '[ -d build ] && echo yes', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', READING_PASSES, ids=[c[0] for c in READING_PASSES])
+def test_a_loop_branch_or_function_that_leaves_the_publish_known_passes(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    assert layout.judge(command, cwd=place(layout, where), launched=True) == [], command
+
+
+def test_a_hooks_change_staged_in_an_earlier_pass_is_not_committed_unseen(layout, tmp_path):
+    clone = hooked_with_other(layout, f'width-{tmp_path.name}')
+    for command in ("for c in 'reset other -- .githooks/pre-push' status; do git $c; done; git commit -m x",
+                    "for c in 'read-tree other' status; do git $c; done; git commit -m x"):
+        assert refused_with_a_way_out(layout.judge(command, cwd=clone, launched=True)), command
+
+
+def test_a_branch_created_in_an_earlier_pass_is_not_pushed_unseen(layout, tmp_path):
+    clone = layout.clone_of(f'nomain-{tmp_path.name}')
+    git(clone, 'switch', '-q', '-c', 'feature')
+    git(clone, 'branch', '-q', '-D', 'main')
+    command = "for c in 'switch -c main' status; do git $c; done; git push origin HEAD"
+    assert refused_with_a_way_out(layout.judge(command, cwd=clone, launched=True)), command
