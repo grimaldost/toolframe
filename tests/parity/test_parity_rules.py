@@ -3,7 +3,11 @@ as a decision, how a Claude Code call becomes an opencode event, and how a recor
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -445,6 +449,136 @@ def test_every_listed_row_names_a_listed_entry_a_tool_a_direction_and_a_reason()
         assert row['reason'].strip() and row['reason'].isascii(), row
 
 
+# ---- the loss rows: a written loss, matched by entry, both decisions and the opencode reason
+
+OWNER = 'session-workflow/owner_acts_gate-pre'
+PLUGIN_ORIGIN = ('Owner-acts gate: denied (edit CLAUDE.md). This is a governance file, an act only the owner '
+                 'authorizes, and no owner prompt is on record: the latest prompt came with the prompt origin '
+                 '"plugin", and only a prompt whose origin is exactly `harness` or `command` is read as the owner\'s.')
+PLUGIN_ORIGIN_ENV = ('Owner-acts gate: denied (setx FOO 1). This is a user environment variable, an act only the '
+                     'owner authorizes, and no owner prompt is on record: the latest prompt came with the prompt '
+                     'origin "plugin", and only a prompt whose origin is exactly `harness` or `command` is read as the '
+                     'owner\'s.')
+OTHER_DENY = ('Owner-acts gate: denied (edit CLAUDE.md). This is a governance file, an act only the owner authorizes, '
+              'and no sentence of the owner\'s latest prompt names it with an act verb.')
+
+
+def owner_judge(calls, *, listed=(), losses=None):
+    return parity.judge(OWNER, calls, {}, listed_rows=list(listed),
+                        loss_rows=list(parity.LOSS_ROWS if losses is None else losses), pinned=None, pre_passed=True)
+
+
+def loss_call(command: str, reason: object, direct: str = 'no-opinion', opencode: str = 'deny') -> dict:
+    return {**pre_call(command, direct, opencode), 'opencode_reason': reason}
+
+
+def test_the_one_loss_row_names_the_owner_gate_both_decisions_the_gate_s_sentence_and_a_plain_reason():
+    assert len(parity.LOSS_ROWS) == 1
+    row = parity.LOSS_ROWS[0]
+    assert row['entry'] == OWNER and row['entry'] in parity.TARGETS
+    assert set(row['direct']) == {'allow', 'no-opinion'}
+    assert row['opencode'] == 'deny'
+    assert row['reason_contains'] is parity.PLUGIN_ORIGIN_REFUSAL
+    assert parity.PLUGIN_ORIGIN_REFUSAL == 'the latest prompt came with the prompt origin "plugin"'
+    assert 'nothing typed authorizes a governed write' in row['reason']
+    assert 'by hand' in row['reason'] and row['reason'].isascii()
+
+
+def test_the_matched_sentence_is_the_owner_gate_s_own_refusal_in_the_pinned_craft_tree():
+    """The loss row's sentence, read from the owner-acts gate itself: the refusal it gives when a prompt's origin is
+    `plugin`, as the bridge sends every prompt on opencode."""
+    root = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
+    if not root:
+        pytest.skip('TOOLFRAME_CRAFT_COLLECTION is not set: the owner-acts gate is read from that clone')
+    plugin = Path(root) / 'plugins' / 'session-workflow'
+    version = json.loads((plugin / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))['version']
+    hooks = plugin / 'hooks'
+    spec = importlib.util.spec_from_file_location('_parity_owner_acts_gate_source', hooks / 'owner_acts_gate.py')
+    gate = importlib.util.module_from_spec(spec)
+    saved_path, saved_bytecode = list(sys.path), sys.dont_write_bytecode
+    sys.path.insert(0, str(hooks))  # the gate imports its sibling modules
+    sys.dont_write_bytecode = True  # nothing written into the clone's hook folder
+    sys.modules[spec.name] = gate  # its dataclasses look their module up by name
+    try:
+        spec.loader.exec_module(gate)
+    finally:
+        sys.path[:], sys.dont_write_bytecode = saved_path, saved_bytecode
+        sys.modules.pop(spec.name, None)
+    refusal = gate.deny_reason([], gate.origin_shown({'toolframe': {'prompt_origin': 'plugin'}}))
+    assert parity.PLUGIN_ORIGIN_REFUSAL in refusal, (
+        f'session-workflow {version}\'s owner-acts gate no longer refuses a prompt of origin plugin with '
+        f'{parity.PLUGIN_ORIGIN_REFUSAL!r}, so the owner-acts loss row matches no opencode deny and the replay fails '
+        f'on each one; read the new wording and change PLUGIN_ORIGIN_REFUSAL to it. The gate now says: {refusal!r}')
+
+
+def test_a_deny_with_the_plugin_origin_sentence_is_listed_with_its_command_and_its_own_refusal():
+    calls = [pre_call('a', 'deny', 'deny'), loss_call('<tmp>/claude-home/CLAUDE.md', PLUGIN_ORIGIN),
+             loss_call('setx FOO 1', PLUGIN_ORIGIN_ENV)]
+    result = owner_judge(calls)
+    assert result['verdict'] == 'pass', result['problems']
+    assert (result['counts']['calls'], result['counts']['equal'], result['counts']['listed']) == (3, 1, 2)
+    reason = parity.LOSS_ROWS[0]['reason']
+    assert result['listed_rows'] == [
+        {'command': '<tmp>/claude-home/CLAUDE.md', 'direction': 'opencode denies',
+         'reason': reason + parity.REFUSAL_GIVEN + PLUGIN_ORIGIN},
+        {'command': 'setx FOO 1', 'direction': 'opencode denies',
+         'reason': reason + parity.REFUSAL_GIVEN + PLUGIN_ORIGIN_ENV},
+    ]
+    assert all(set(row) == {'command', 'direction', 'reason'} for row in result['listed_rows'])
+
+
+@pytest.mark.parametrize('reason', [OTHER_DENY, '', None, {'length': 3, 'sha256': 'x'},
+                                    'the latest prompt came with the prompt origin "command"'])
+def test_a_deny_with_any_other_reason_is_a_difference_not_listed(reason):
+    result = owner_judge([loss_call('setx FOO 1', PLUGIN_ORIGIN), loss_call('setx BAR 1', reason)])
+    assert result['verdict'] == 'fail'
+    assert result['counts']['listed'] == 1
+    assert any('setx BAR 1' in problem and 'not listed' in problem for problem in result['problems'])
+
+
+@pytest.mark.parametrize(('direct', 'opencode'), [('deny', 'no-opinion'), ('no-opinion', 'no-opinion')])
+def test_a_loss_row_covers_only_its_own_decisions(direct, opencode):
+    result = owner_judge([loss_call('setx FOO 1', PLUGIN_ORIGIN),
+                          loss_call('setx BAR 1', PLUGIN_ORIGIN, direct=direct, opencode=opencode)])
+    if direct == opencode:
+        assert result['verdict'] == 'pass', result['problems']
+        assert result['counts']['listed'] == 1 and result['counts']['equal'] == 1
+    else:
+        assert result['verdict'] == 'fail'
+        assert any('setx BAR 1' in problem and 'not listed' in problem for problem in result['problems'])
+
+
+def test_a_loss_row_of_another_entry_does_not_list_this_entry_s_difference():
+    result = parity.judge('session-workflow/series_guard-pre', [loss_call('gh pr create', PLUGIN_ORIGIN)], {},
+                          listed_rows=[], loss_rows=list(parity.LOSS_ROWS), pinned=None, pre_passed=True)
+    assert result['verdict'] == 'fail'
+    assert result['counts']['listed'] == 0
+
+
+def test_a_loss_row_that_matches_no_call_fails_the_record():
+    result = owner_judge([pre_call('a', 'deny', 'deny'), pre_call('b', 'no-opinion', 'no-opinion')])
+    assert result['verdict'] == 'fail'
+    assert any('loss row' in problem and 'matched no call' in problem for problem in result['problems']), \
+        result['problems']
+
+
+def test_the_exact_command_rows_still_list_beside_a_loss_row():
+    heredoc = next(r for r in parity.LISTED_ROWS if r['entry'] == OWNER)
+    # The exact row is tried first, even when the opencode reason also holds the plugin-origin sentence.
+    calls = [loss_call(heredoc['command'], PLUGIN_ORIGIN), loss_call('setx FOO 1', PLUGIN_ORIGIN)]
+    result = owner_judge(calls, listed=parity.LISTED_ROWS)
+    assert result['verdict'] == 'pass', result['problems']
+    assert result['counts']['listed'] == 2
+    assert result['listed_rows'] == [
+        {k: heredoc[k] for k in ('command', 'direction', 'reason')},
+        {'command': 'setx FOO 1', 'direction': 'opencode denies',
+         'reason': parity.LOSS_ROWS[0]['reason'] + parity.REFUSAL_GIVEN + PLUGIN_ORIGIN},
+    ]
+    stale = owner_judge([loss_call('setx FOO 1', PLUGIN_ORIGIN)], listed=parity.LISTED_ROWS)
+    assert stale['verdict'] == 'fail'
+    assert any('no longer differs' in problem for problem in stale['problems'])
+
+
 def test_the_first_wave_targets_are_phase_one_s_five_entries_and_their_types():
     first = {entry: types for entry, types in parity.TARGETS.items() if parity.ENTRIES[entry].wave == 1}
     assert first == {
@@ -582,6 +716,28 @@ def test_at_a_new_release_a_skip_class_that_grows_fails():
                          pinned=None, pre_passed=True, previous=previous)
     assert grown['verdict'] == 'fail'
     assert any('skip_unreadable_path' in problem for problem in grown['problems'])
+
+
+def test_at_a_new_release_listed_calls_that_rise_fail_unless_the_change_is_accepted():
+    """Every governed write on opencode ends in the same refusal, so a new difference could fall into the loss row
+    unseen: one listed call more than the previous record fails until the change is read and accepted."""
+    from toolframe.bridge.parity.judging import shrunk
+
+    calls = [pre_call('a', 'deny', 'deny'), loss_call('setx FOO 1', PLUGIN_ORIGIN),
+             loss_call('setx BAR 1', PLUGIN_ORIGIN)]
+    previous = {**owner_judge(calls)['counts'], 'listed': 1, 'equal': 2}
+    assert shrunk(owner_judge(calls)['counts'], previous), 'a rise in listed calls is not flagged'
+    risen = parity.judge(OWNER, calls, {}, listed_rows=[], loss_rows=list(parity.LOSS_ROWS), pinned=None,
+                         pre_passed=True, previous=previous)
+    assert risen['verdict'] == 'fail'
+    assert any('listed' in problem and 'from 1' in problem and '--accept-count-change' in problem
+               for problem in risen['problems']), risen['problems']
+    accepted = parity.judge(OWNER, calls, {}, listed_rows=[], loss_rows=list(parity.LOSS_ROWS), pinned=None,
+                            pre_passed=True, previous=previous, accept_change=True)
+    assert accepted['verdict'] == 'pass', accepted['problems']
+    held = parity.judge(OWNER, calls, {}, listed_rows=[], loss_rows=list(parity.LOSS_ROWS), pinned=None,
+                        pre_passed=True, previous={**previous, 'listed': 2, 'equal': 1})
+    assert held['verdict'] == 'pass', held['problems']
 
 
 def test_at_a_new_release_counts_that_grow_or_hold_pass():

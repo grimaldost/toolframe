@@ -49,9 +49,13 @@ exit 0 with no opinion, no reason and no context), and it is judged through the 
 fixture (the corpus that drives it) judged in the run: its record passes only when every such record passes, and, for an
 entry whose fixture has none, only when its named acceptance check cites a live record. A failure on either side, a call
 with no log line, or a line that lacks an entry the plan lists for the call's event and type, fails the entry's record.
-Every difference must be one of `LISTED_ROWS`; a difference not listed fails, and so does a listed row that no longer
-differs. A record of an entry with a named acceptance check cites it as `acceptance_check`: `{"name", "record"}`, the
-record being the file name of the check's live guard-cell record under `TOOLFRAME_RECORDS`, or null when none was found.
+Every difference must be one of `LISTED_ROWS`, matched by its command, or one of `LOSS_ROWS`, a written loss of
+opencode matched by its entry, both decisions and a sentence of the opencode reason (the reason of the entry's ending
+in the runner's log); a difference neither lists fails, and so does a listed row that no longer differs or a loss row
+that matches no call. A call a loss row matches counts as listed, and the record's listed rows name it, one per call,
+with the row's reason. A record of an entry with a named acceptance check cites it as `acceptance_check`:
+`{"name", "record"}`, the record being the file name of the check's live guard-cell record under
+`TOOLFRAME_RECORDS`, or null when none was found.
 
 The adapter's enforcing layer is compared too, on every replayed call: for a PreToolUse call the runner's log line must
 decide deny exactly when one of its endings is a deny, an ask or a failure, or its refusals are not empty; the plugin's
@@ -69,8 +73,8 @@ command its tests pass to `verdict` once; a command that is not a string is drop
 folders must show no change before the run, and no new path after it, ignored files included. The first passing run
 fixes each record's counts: a run whose counts differ from those of the record under `<adapter>/allowed/parity/` for
 the same plugin version and hooks digest fails. At a new plugin version or hooks digest the committed record is the
-previous release's: fewer replayed calls than it, or a larger skip class, fails unless `--accept-count-change` is given,
-and the record then names the previous counts as `accepted_count_change`.
+previous release's: fewer replayed calls than it, a larger skip class, or more listed calls, fails unless
+`--accept-count-change` is given, and the record then names the previous counts as `accepted_count_change`.
 
 The cache (`cache.py`): a passing record is reused only when its key is equal; a hit writes a fresh record with
 `cached_from` and the current `craft_collection_sha`. `--no-cache` reuses nothing.
@@ -92,19 +96,20 @@ from .cache import Cache, hit_record, package_digest
 from .classes import ENTRIES, LOSSES, Spec
 from .convert import SKIPS, classify, to_actions, to_event
 from .drivers import CORPORA, SEAMS
-from .judging import COUNTS, DIRECTIONS, enforcement_problems, judge
+from .judging import COUNTS, DIRECTIONS, REFUSAL_GIVEN, enforcement_problems, judge
 from .node import DRIVER, Instance, Node, RunError, node_env
 from .reading import direct_clean, direct_decision, direct_output, ending_clean, ending_decision
 from .engine import (
-    LISTED_ROWS, ROW_KEYS, VERSION, Run, candidate_rows, list_text, main, record_name, replay, write_adapter,
-    write_record,
+    LISTED_ROWS, LOSS_ROWS, PLUGIN_ORIGIN_REFUSAL, ROW_KEYS, VERSION, Run, candidate_rows, list_text, main, record_name,
+    replay, write_adapter, write_record,
 )
 
 TARGETS = {entry: list(spec.types) for entry, spec in ENTRIES.items()}
 
 __all__ = [
-    'CORPORA', 'COUNTS', 'DIRECTIONS', 'DRIVER', 'ENTRIES', 'LISTED_ROWS', 'LOSSES', 'ROW_KEYS', 'SEAMS', 'SKIPS',
-    'TARGETS', 'VERSION', 'Cache', 'Instance', 'Node', 'Run', 'RunError', 'Spec', 'candidate_rows', 'classify',
+    'CORPORA', 'COUNTS', 'DIRECTIONS', 'DRIVER', 'ENTRIES', 'LISTED_ROWS', 'LOSS_ROWS', 'LOSSES',
+    'PLUGIN_ORIGIN_REFUSAL', 'REFUSAL_GIVEN', 'ROW_KEYS', 'SEAMS', 'SKIPS', 'TARGETS', 'VERSION', 'Cache', 'Instance',
+    'Node', 'Run', 'RunError', 'Spec', 'candidate_rows', 'classify',
     'direct_clean', 'direct_decision', 'direct_output', 'ending_clean', 'ending_decision', 'enforcement_problems',
     'hit_record', 'judge', 'list_text', 'main', 'node_env', 'package_digest', 'record_name', 'replay', 'to_actions',
     'to_event', 'write_adapter', 'write_record',

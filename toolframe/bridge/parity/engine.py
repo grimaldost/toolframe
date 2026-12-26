@@ -67,6 +67,27 @@ LISTED_ROWS: tuple[dict, ...] = (
     },
 )
 
+# The owner-acts gate's refusal sentence for a prompt whose origin it does not read as the owner's, with the origin
+# the bridge gives every prompt on opencode; the parity tests read it from the gate's own source.
+PLUGIN_ORIGIN_REFUSAL = 'the latest prompt came with the prompt origin "plugin"'
+
+# The written losses of opencode: a difference matched not by its command but by its entry, Claude Code's decision
+# (`direct`, any of them; an allow reads as no opinion), opencode's decision and a sentence opencode's reason holds.
+# Each matching call counts as listed and is named in the record's listed rows with the row's reason followed by the
+# refusal opencode gave; a loss row that matches no call fails the record, so a stale row cannot hide a difference.
+LOSS_ROWS: tuple[dict, ...] = (
+    {
+        'entry': 'session-workflow/owner_acts_gate-pre',
+        'direct': ('allow', 'no-opinion'),
+        'opencode': 'deny',
+        'reason_contains': PLUGIN_ORIGIN_REFUSAL,
+        'reason': 'On opencode nothing typed authorizes a governed write (CLAUDE.md, settings, plugins, user '
+                  'environment variables, global git config): every prompt reaches the owner-acts gate with the '
+                  'prompt origin plugin, which authorizes nothing, so the gate denies the write that Claude Code '
+                  'allows after the owner typed an authorizing sentence. The owner makes this change by hand.',
+    },
+)
+
 ROW_KEYS = ('entry', 'plugin', 'plugin_version', 'hooks_digest', 'event', 'matcher', 'command', 'args', 'types',
             'parity_record', 'parity_classes')
 LIST_HEADER = (
@@ -406,7 +427,8 @@ class Run:
             opencode = reading.ending_decision(ending) if ending is not None else 'missing'
             self.calls[entry].append({'command': call[0], 'tool': 'Bash', 'direct': decided, 'opencode': opencode,
                                       'note': note, 'direct_exit': code,
-                                      'opencode_exit': ending.get('exit_code') if ending else None})
+                                      'opencode_exit': ending.get('exit_code') if ending else None,
+                                      'opencode_reason': ending.get('reason') if ending else None})
             self.enforced('engineering-discipline', 'PreToolUse', label({'command': call[0]}),
                           enforcement_problems('PreToolUse', instance.line('pre', call[1]), outcome))
         instance.drop()
@@ -539,7 +561,8 @@ class Run:
                 opencode = 'missing' if ending is None else ('clean' if reading.ending_clean(ending) else 'unclean')
             self.calls[entry].append({'command': text, 'tool': payload.get('tool_name'), 'direct': direct,
                                       'opencode': opencode, 'note': note, 'direct_exit': code,
-                                      'opencode_exit': ending.get('exit_code') if ending else None})
+                                      'opencode_exit': ending.get('exit_code') if ending else None,
+                                      'opencode_reason': ending.get('reason') if ending else None})
 
     # -- a fixture root's cases
 
@@ -884,7 +907,11 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
         result = judge(entry, run.calls.get(entry, []), skips, listed_rows=list(LISTED_ROWS),
                        pinned=pinned_counts(adapter, record_name(entry), plugin), pre_passed=pre_passed,
                        classes=spec.classes, acceptance=acceptance, previous=previous,
-                       accept_change=accept_change)
+                       accept_change=accept_change, loss_rows=list(LOSS_ROWS))
+        # A loss row's command and the refusal in its reason may name the run's folders: the record keeps the
+        # placeholders, as its problems do.
+        result['listed_rows'] = [{key: scrub(value) if isinstance(value, str) else value for key, value in row.items()}
+                                 for row in result['listed_rows']]
         problems = [p for name in names for p in run.problems.get(name, [])]
         problems += run.enforcement.get((plugin.name, spec.event), []) + result['problems']
         if after:
@@ -945,8 +972,9 @@ def main(argv: list[str] | None = None) -> int:
                              "wave above the adapter's own is refused, and with --write so is a current list holding "
                              'an entry of a later wave, whose row the write would remove')
     parser.add_argument('--accept-count-change', action='store_true',
-                        help='at a new plugin version or hooks digest, accept replayed calls that dropped or skip '
-                             'classes that grew beside the previous record; the record names the previous counts')
+                        help='at a new plugin version or hooks digest, accept replayed calls that dropped, skip '
+                             'classes that grew or listed calls that rose beside the previous record; the record '
+                             'names the previous counts')
     args = parser.parse_args(argv)
     if args.write and args.entry:
         print('--write writes the whole list, so it replays every entry: leave --entry out', file=sys.stderr)
