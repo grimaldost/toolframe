@@ -615,7 +615,7 @@ class Reader:
         for simple in script.commands:
             stages[simple.pipeline] = stages.get(simple.pipeline, 0) + 1
         links = [(index == 0 or s.after == '&&') and stages[s.pipeline] == 1 and not s.background and not s.in_loop
-                 and not s.loop_body and not s.paren for index, s in enumerate(script.commands)]
+                 and not s.loop_body and not s.paren and not s.dropped for index, s in enumerate(script.commands)]
         # a wrapper's success says only that its text's last command succeeded: what it runs is sure only when its
         # whole text is one `&&` chain
         sure = outer_sure and (depth == 0 or all(links))
