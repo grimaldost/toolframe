@@ -52,6 +52,7 @@ The code reads every machine path from these variables and from none written int
 | Variable | What it names |
 |---|---|
 | `TOOLFRAME_CRAFT_COLLECTION` | A clean clone of craft-collection at the pinned commit; its harness-kit stub and kit are read from it |
+| `TOOLFRAME_CRAFT_PROMPT_ORIGIN` | A craft-collection clone whose session-workflow is 0.33.0 or later; the tests of the prompt's origin with the real owner-acts gate read the gate from it, else from `TOOLFRAME_CRAFT_COLLECTION`, and skip below 0.33.0 (the pin is 0.32.1) |
 | `TOOLFRAME_PROBE_ROOT` | The folder the test homes go under; its last segment names the task (`pr01`) |
 | `TOOLFRAME_RECORDS` | The folder records go under, `<task>/` per task; records never enter this repository |
 | `TOOLFRAME_CLAUDE_BIN`, `TOOLFRAME_OPENCODE_BIN` | The harness copies, invoked by absolute path |

@@ -175,6 +175,15 @@ def test_the_adapter_sends_a_prompt_only_through_send_prompt():
 # ---- both sides together: session-workflow's owner-acts gate
 
 
+JOINT_VARIABLES = ('TOOLFRAME_CRAFT_PROMPT_ORIGIN', 'TOOLFRAME_CRAFT_COLLECTION')
+
+
+def test_the_readme_names_every_variable_the_joint_tests_read():
+    # The joint tests skip on the pinned craft-collection; a reader learns how to run them only from the README.
+    table = (REPO / 'README.md').read_text(encoding='utf-8')
+    assert [name for name in JOINT_VARIABLES if f'`{name}`' not in table] == []
+
+
 def session_workflow_root() -> Path:
     variable = 'TOOLFRAME_CRAFT_PROMPT_ORIGIN'
     craft = os.environ.get(variable)
