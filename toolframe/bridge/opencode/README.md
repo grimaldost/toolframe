@@ -15,9 +15,9 @@ carries the rules to real opencode sessions.
 
 On opencode, nothing the owner types authorizes a change that session-workflow's owner-acts gate protects: not a
 sentence such as "pode editar o CLAUDE.md", and not a command run with that sentence. The protected changes are edits
-to `CLAUDE.md` and the settings files, installing or changing plugins, setting user environment variables and writing
-the global git configuration. On opencode the owner makes those changes by hand, outside the session. Claude Code is
-unchanged: there a typed sentence still authorizes them.
+to the global `CLAUDE.md` and the settings files beside it, installing or changing plugins, setting user environment
+variables and writing the global git configuration. On opencode the owner makes those changes by hand, outside the
+session. Claude Code is unchanged: there a typed sentence still authorizes them.
 
 The reason is that opencode does not tell the plugin who sent a prompt. A prompt typed at the input, one another
 plugin sends and one a program sends through opencode's server look the same to the plugin, and anything that can
@@ -562,7 +562,7 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
   text with a plain `$`, with or without arguments; a backslash before any other `$` stays, and two backslashes both
   stay with the placeholder expanded; a template with no unescaped placeholder gets a final line
   `ARGUMENTS: <args>`) and sends the result to the session through the plugin's `sendPrompt`, with the
-  command line as the person wrote it. That is the only way content reaches a hook entry;
+  command line as it was run. That is the only way content reaches a hook entry;
 - agents, each as a subagent named by its `name`, its body as the system prompt, and its tool list as permissions:
   everything denied, then each mapped tool allowed (Read `read`, Grep `grep`, Glob `glob`, Bash `shell`, Edit `edit`,
   Write `write`, WebFetch `webfetch`, WebSearch `websearch`, Task `subagent`). A model alias takes its model from the
@@ -662,7 +662,7 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   only `sessionID`, `messageID`, `prompt` (`text`, `files`) and `delivery` (recorded), and another plugin's
   `ctx.session.prompt` chooses the text, the files and the delivery, so a typed prompt and one another plugin
   injected reach the hook alike. The runner never supplies an origin: an envelope that names none, or a value other
-  than `harness`, `command`, `adapter` and `plugin`, gives the payload's `toolframe.prompt_origin` null. A plugin
+  than `adapter` and `plugin`, `harness` and `command` included, gives the payload's `toolframe.prompt_origin` null. A plugin
   that counts `harness` and `command` as the owner's words reads `plugin`, `adapter` and null as no one's. Every
   prompt the adapter sends today is a command's expansion; a feature that sends prompts with origin `adapter` must
   replace the owner's record, as a scheduled or loop prompt does on Claude Code.
@@ -694,12 +694,14 @@ Written losses of the session events:
   command, authorizes a governed write on opencode; the owner makes those changes by hand ("What the owner changes by
   hand on opencode"). Whether another plugin or the model's shell reaches opencode's server API is unmeasured; only
   a measured "no" would let a command's expansion count as the owner's again.
-- The other hooks that read the owner's turn lose it too. session-workflow's pending-asks ledger
-  (`final_block_gate`) starts a new turn only on a prompt it reads as the owner's, so on opencode it never resets and
-  asks from earlier turns stay owed; its feedback nudge rides only an owner's prompt, so it never speaks.
-- Every prompt clears an earlier authorization. Under session-workflow 0.33.0, `plugin` is an origin the owner-acts
-  gate does not recognize, and such a prompt clears the session's authorization record, so a record an earlier
-  build left in the data folder does not outlive the session's next prompt.
+- The other hooks that read the owner's turn would lose it too, when their entries run; the committed list carries
+  neither today. session-workflow's pending-asks ledger (`final_block_gate`) starts a new turn only on a prompt it
+  reads as the owner's, so on opencode it would never reset and asks from earlier turns would stay owed; its feedback
+  nudge rides only an owner's prompt, so it would never speak.
+- Every prompt the adapter did not send of its own accord clears an earlier authorization. Under session-workflow
+  0.33.0, `plugin` is an origin the owner-acts gate does not recognize, and such a prompt clears the session's
+  authorization record, so a record an earlier build left in the data folder does not outlive the session's next
+  such prompt. An `adapter` prompt keeps the record; the adapter sends none today.
 - SessionStart's `clear` source is a written loss: opencode has no counterpart, so no SessionStart runs with it.
 - An empty SessionStart context after a non-empty one was measured: the plugin puts the empty value, opencode tells
   the model in an update message that the value under the key changed, and the earlier text stays in the system
