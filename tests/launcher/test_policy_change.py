@@ -152,6 +152,33 @@ def test_control_and_format_characters_are_escaped_in_the_diff(s):
     assert '\\x1b[2K' in out and '\\u202e' in out and '\\x9b2K' in out
 
 
+@pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\x85'])
+def test_a_line_separator_toml_reads_inside_a_comment_shows_in_the_diff(tmp_path, separator):
+    # TOML breaks a line only at a newline: a separator put in place of the newline before a field makes that field
+    # part of the comment, so the policy loads without it. The diff shows the change, and shows it escaped.
+    path = tmp_path / 'policy.toml'
+    path.write_bytes(b'profile = "real"\n# the folders no session reads\nforbidden_roots = ["C:/documents"]\n')
+    policy_mod.record(path)
+    data = path.read_bytes().replace(b'reads\n', f'reads{separator}'.encode('utf-8'))
+    path.write_bytes(data)
+    import tomllib
+
+    assert 'forbidden_roots' not in tomllib.loads(data.decode('utf-8'))
+    diff = policy_mod.change(path, data)
+    assert '-forbidden_roots = ["C:/documents"]' in diff, diff
+    escaped = f'\\u{ord(separator):04x}' if ord(separator) > 0xff else f'\\x{ord(separator):02x}'
+    assert escaped in diff and separator not in diff, diff
+
+
+def test_a_change_of_line_endings_alone_is_said_in_the_diff(tmp_path):
+    path = tmp_path / 'policy.toml'
+    path.write_bytes(b'profile = "real"\r\nhosts = ["a.invalid"]\r\n')
+    policy_mod.record(path)
+    path.write_bytes(b'profile = "real"\nhosts = ["a.invalid"]\n')
+    diff = policy_mod.change(path, path.read_bytes())
+    assert 'line endings' in diff, diff
+
+
 def test_the_console_s_pending_input_is_flushed_before_the_question(monkeypatch):
     events = []
 
