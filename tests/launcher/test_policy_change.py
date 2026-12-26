@@ -206,8 +206,20 @@ def record_policy(path: Path, stdin, monkeypatch, capsys) -> tuple[int, str]:
     from toolframe.launcher.__main__ import main
 
     monkeypatch.setattr(sys, 'stdin', stdin)
+    # `main` sets this variable in os.environ; set here first, so it is undone after the test.
+    monkeypatch.setenv('NoDefaultCurrentDirectoryInExePath', '1')
     code = main(['record-policy', '--policy', str(path)])
     return code, capsys.readouterr().err
+
+
+def test_a_record_policy_run_in_the_test_process_leaves_the_environment_as_it_was(s, monkeypatch, capsys):
+    # The command line sets this variable in its own environment; run inside the test process, it must not stay set
+    # for the tests that run after this one.
+    name = 'NoDefaultCurrentDirectoryInExePath'
+    monkeypatch.delenv(name, raising=False)
+    with monkeypatch.context() as inner:
+        record_policy(s.test_policy(), io.StringIO(''), inner, capsys)
+    assert name not in os.environ
 
 
 def test_record_policy_of_a_real_policy_without_a_terminal_refuses_and_records_nothing(s, monkeypatch, capsys):
