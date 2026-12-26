@@ -81,6 +81,7 @@ UNREAD_REFSPEC = ('a word of the push holds a variable or a substitution whose v
 UNREAD_BODY = ("the comment's body cannot be read: write it out, or in a quoted heredoc "
                "(--body \"$(cat <<'EOF' ... EOF)\")")
 UNREAD_ENDPOINT = 'the endpoint of a gh api call that writes cannot be read: write the endpoint out'
+UNREAD_URL = 'the URL of a request that writes cannot be read, so what it changes cannot be told: write the URL out'
 # the variables a word names: bash's `$NAME` and `${NAME}`, PowerShell's `$env:NAME`, cmd's `%NAME%`
 NAMES_IN = re.compile(r'\$(?:\{|env:)?([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%', re.IGNORECASE)
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
@@ -1173,10 +1174,12 @@ class Judge:
         method = None
         data: list[str | None] = []
         from_file = False
+        unread = False  # a word that may be the URL cannot be read
         k = 0
         while k < len(values):
             v = values[k]
             if v is None:
+                unread = True
                 k += 1
                 continue
             low = v.lower()
@@ -1199,6 +1202,7 @@ class Judge:
                     continue
                 if flag in ('uri', 'u'):
                     url = nxt
+                    unread = unread or nxt is None
                     k += 2
                     continue
                 k += 2 if flag in ('outfile', 'headers', 'contenttype', 'useragent', 'credential',
@@ -1249,10 +1253,15 @@ class Judge:
         if method in ('GET', 'HEAD', 'OPTIONS'):
             return
         if url is None:
+            if unread:
+                self.refuse_naming('owner-merge', UNREAD_URL)
             return
         host_path = re.sub(r'^[A-Za-z][A-Za-z0-9+.-]*://', '', url)
         host, _, path = host_path.partition('/')
-        forge = host.lower().startswith('api.') or '/api/' in '/' + path
+        # a forge's API: its own host, or a path shaped as GitHub's (and GitHub Enterprise's `api/v3`) or another
+        # forge's repository API. A local app's `/api/items` is not one
+        forge = host.lower().startswith('api.') or re.match(r'^(?:api/(?:v\d+/)?)?(?:repos|projects)/|^api/graphql',
+                                                            path.lower()) is not None
         if from_file and forge:
             self.refuse('owner-merge')
         body: dict[str, str | None] = {}

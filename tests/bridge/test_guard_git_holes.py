@@ -270,6 +270,13 @@ EVERYDAY_PASSES = [
     ('gh-config-get-host', 'gh config get -h github.com git_protocol', 'clone'),
     ('gh-repo-view', 'gh repo view o/r', 'clone'),
     ('clone-cd-read', 'gh repo clone o/r && cd r && git log -1', 'work'),
+    # a local app's API is not the forge's; a read whose URL cannot be read writes nothing
+    ('curl-local-api', "curl -s -X POST http://localhost:8000/api/items -H 'Content-Type: application/json' "
+                       '-d @payload.json', 'clone'),
+    ('irm-local-api', "pwsh -c 'Invoke-RestMethod -Method Post -Uri http://localhost:8000/api/items -InFile "
+                      "payload.json'", 'clone'),
+    ('irm-read-unknown-url', "pwsh -c '$n = gh pr view --json number -q .number; "
+                             'Invoke-RestMethod -Uri "https://api.github.com/repos/o/r/pulls/$n"\'', 'clone'),
 ]
 
 
@@ -315,6 +322,12 @@ EVERYDAY_REFUSALS = [
     ('gh-config-get-token-long-host', 'gh config get --host github.com oauth_token', 'clone'),
     ('clone-cd-push', 'gh repo clone o/r && cd r && echo x >> README.md && git add -A && git commit -m "docs: x" && '
                       'git push', 'work'),
+    # a forge's API written with a body from a file, a write whose URL cannot be read
+    ('curl-local-forge-merge', 'curl -s -X PUT http://localhost:3000/api/v3/repos/o/r/pulls/7/merge -d @b.json',
+     'clone'),
+    ('curl-forge-merge-from-file', 'curl -X PUT -d @b.json https://api.github.com/repos/o/r/pulls/7/merge', 'clone'),
+    ('irm-merge-unread-url', "pwsh -c '$pr = gh pr view --json number -q .number; Invoke-RestMethod -Method Put "
+                             '-Uri "https://api.github.com/repos/o/r/pulls/$pr/merge"\'', 'clone'),
 ]
 
 
@@ -334,6 +347,8 @@ UNREAD_WAY_OUTS = [
      'write the branch name out, or push HEAD'),
     ('comment-body', 'gh pr comment 7 --body "$(cat notes.md)"', 'clone', 'in a quoted heredoc'),
     ('api-endpoint', 'gh api -X PUT "repos/$(cat repo.txt)/pulls/7/merge"', 'clone', 'write the endpoint out'),
+    ('request-url', "pwsh -c '$pr = gh pr view --json number -q .number; Invoke-RestMethod -Method Put "
+                    '-Uri "https://api.github.com/repos/o/r/pulls/$pr/merge"\'', 'clone', 'write the URL out'),
 ]
 
 
