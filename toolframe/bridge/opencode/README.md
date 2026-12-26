@@ -503,8 +503,10 @@ has no profile, so it passes with no runner; the tools it runs arrive under thei
 
 A failed `post`, of an entry, of the runner or of the plugin at `execute.after` (a runner past its deadline
 included), leaves `series_guard`'s series record of a created pull request unwritten, so a later second create
-passes. The plugin writes the failure to the log as a `post-failed` line with its `error`. opencode gives a plugin no
-way to refuse after the call, and Claude Code does not block on a failed PostToolUse hook either.
+passes. The plugin writes the failure to the log as a `post-failed` line with its `error`; a failure inside the
+runner's command (an answer it could not finish) is the runner's own `post` line, with the refusal `failure` and its
+`error`. opencode gives a plugin no way to refuse after the call, and Claude Code does not block on a failed
+PostToolUse hook either.
 
 Every entry not on the list does not run; the plan writes it as a loss, which `status` shows.
 
@@ -597,7 +599,8 @@ UserPromptSubmit or SessionStart entry, a JSON `additionalContext` on exit 0, el
 a PostToolUse entry, a JSON `additionalContext` or a block's reason, never plain stdout; for a Stop entry, a block's
 reason or exit 2's stderr asks to continue, and a JSON `additionalContext` is a context; a PostToolBatch entry hands
 on nothing. An ending carries `context` and `continue`; the log line keeps each by its length and SHA-256, never its
-text. Nothing a session event gives refuses anything, and a block or exit 2 on a prompt is not honoured.
+text; an ending's `reason` that repeats either is kept the same way. Nothing a session event gives refuses
+anything, and a block or exit 2 on a prompt is not honoured.
 
 - SessionStart, at the prompt hook of a root session, before the prompt's UserPromptSubmit entries: `startup` when
   `ctx.session.context` holds no message; `resume` when the session has history and the plugin process has not seen
@@ -607,7 +610,9 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
   request's `context` hook has fired, and `session.compaction.started` before it (measured), so the wait opens at
   `started`, once per compaction, and closes when the run ends or at `session.compaction.failed`. The hook waits for
   the run to start within the largest SessionStart timeout plus 30 s, then for the run within that budget plus 2 s
-  from the run's own start. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
+  from the run's own start; a wait whose run never started is dropped once a hook waited it out, and with no
+  SessionStart entry planned no hook waits. A start whose read or run failed at a prompt is tried again at the
+  session's next prompt. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
   context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
   is read as Claude Code reads one, by the function the parity replay uses (a list of exact names split on `|` or
   `,`, else a regular expression that may match anywhere in the source), and an empty matcher or `*` takes every

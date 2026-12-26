@@ -118,6 +118,27 @@ def test_a_context_is_logged_by_its_length_and_sha256_never_its_text(bridge):
                                  'sha256': hashlib.sha256('plain start'.encode('utf-8')).hexdigest()}
 
 
+@pytest.mark.parametrize('event, args, text', [
+    ('Stop', ('--stdout', json.dumps({'decision': 'block', 'reason': 'secret stop reason'})), 'secret stop reason'),
+    ('Stop', ('--stderr', 'secret stop stderr\n', '--exit', '2'), 'secret stop stderr'),
+    ('PostToolUse', ('--stdout', json.dumps({'decision': 'block', 'reason': 'secret post reason'})),
+     'secret post reason'),
+])
+def test_a_block_s_reason_is_logged_by_its_length_and_sha256_never_its_text(tmp_path, event, args, text):
+    group = {'matcher': 'Bash'} if event == 'PostToolUse' else {}
+    root = helpers.make_plugin(tmp_path / 'roots', 'blocks', {event: [{**group, 'hooks': [
+        helpers.recording('b', *args)]}]})
+    bridge = Bridge(tmp_path / 'b', [root], helpers.rows_for(root, SESSION_TYPES))
+    if event == 'Stop':
+        bridge.run('stop', envelope_data=stop_envelope(bridge))
+    else:
+        bridge.post('echo hi')
+    line = runner_line(bridge, 'stop' if event == 'Stop' else 'post')
+    assert text not in json.dumps(line)
+    (ending,) = line['entries']
+    assert ending['reason'] == {'length': len(text), 'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+
+
 def test_a_failed_session_start_entry_gives_no_context_and_refuses_nothing(tmp_path):
     hooks = {'SessionStart': [{'hooks': [helpers.recording('broken', '--stdout', 'text', '--exit', '1')]}]}
     root = helpers.make_plugin(tmp_path / 'roots', 'broken', hooks)
@@ -322,6 +343,25 @@ def test_a_post_entry_s_context_is_its_json_context_or_its_block_reason_never_pl
     bridge = Bridge(tmp_path / 'b', [root], helpers.rows_for(root, SESSION_TYPES))
     answer = bridge.post('echo hi')
     assert [e['context'] for e in answer['entries']] == [context]
+
+
+# A context holding a lone surrogate (a JSON escape no UTF-8 text can carry) cannot be hashed, so the handler raises.
+LONE_SURROGATE = '{"hookSpecificOutput": {"hookEventName": "X", "additionalContext": "\\ud83d"}}'
+
+
+@pytest.mark.parametrize('event', ['PostToolUse', 'Stop'])
+def test_a_runner_that_fails_inside_a_command_writes_a_log_line_with_its_error(tmp_path, event):
+    group = {'matcher': 'Bash'} if event == 'PostToolUse' else {}
+    root = helpers.make_plugin(tmp_path / 'roots', 'odd', {event: [{**group, 'hooks': [
+        helpers.recording('o', '--stdout', LONE_SURROGATE)]}]})
+    bridge = Bridge(tmp_path / 'b', [root], helpers.rows_for(root, SESSION_TYPES))
+    command = 'post' if event == 'PostToolUse' else 'stop'
+    answer = bridge.post('echo hi') if command == 'post' else bridge.run('stop', envelope_data=stop_envelope(bridge))[0]
+    assert answer == {'entries': [], 'clean': False}
+    assert len(bridge.recorded('odd', 'o')) == 1  # the entry ran, so the failure came after it
+    line = runner_line(bridge, command)
+    assert line['refusals'] == ['failure']
+    assert 'UnicodeEncodeError' in line['error']
 
 
 # ---- the extension object

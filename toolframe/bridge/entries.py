@@ -542,10 +542,14 @@ def _digest_of(text: object) -> object:
 
 def logged(endings: list[dict]) -> list[dict]:
     """The endings as a log line keeps them: each context and continuation reason by its length and SHA-256, never
-    its text."""
+    its text; so is a `reason` that repeats one of them (a Stop's or PostToolUse's block reason, a Stop's exit 2
+    stderr)."""
     found = []
     for ending in endings:
         ending = dict(ending)
+        handed = [ending[key] for key in ('context', 'continue') if isinstance(ending.get(key), str)]
+        if ending.get('reason') in handed:
+            ending['reason'] = _digest_of(ending['reason'])
         for key in ('context', 'continue'):
             if key in ending:
                 ending[key] = _digest_of(ending[key])

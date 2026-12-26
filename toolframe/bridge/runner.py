@@ -22,8 +22,10 @@ reads nothing.
   watched type, since no known tool fills it.
 - `pre` answers one decision for a tool call (`events/pre.py`); `post` and `prompt` run the listed entries of their
   event and report the endings, since opencode cannot block there (`events/post.py`, `events/prompt.py`).
-- `session-start`, `stop` and `batch` answer with no entries and say so in the log: the plan writes the entries of
-  SessionStart, Stop and PostToolBatch as losses until the adapter carries those events.
+- `session-start`, `stop` and `batch` run the entries of SessionStart, Stop and PostToolBatch and report their
+  endings (`events/session_start.py`, `events/stop.py`, `events/batch.py`).
+- A command that fails inside its handler answers its failed answer and writes a log line with the refusal
+  `failure` and the `error`.
 - An envelope whose event is not an object, whose event names no tool (`pre`, `post`), or whose prompt text is not a
   string (`prompt`) breaks the plugin's contract: the call is refused with `[toolframe bridge] the envelope ...` and
   the refusal `failure`, and `prompt` leaves the session's mark.
@@ -94,6 +96,8 @@ def main(argv: list[str]) -> int:
     if command == 'status':
         _write(status.run(options_path))
         return 0
+    options: dict | None = None
+    envelope: object = None
     try:
         options = bridge_plan.load_options(options_path)
         # The plugin writes UTF-8, and the interpreter runs under `-I`, which ignores PYTHONUTF8 and PYTHONIOENCODING:
@@ -103,9 +107,25 @@ def main(argv: list[str]) -> int:
             raise ValueError('the envelope is not a JSON object')
         answer = HANDLERS[command](options, envelope, Path(options['data_folder']))
     except Exception as error:  # noqa: BLE001 - every failure is answered, so the plugin can refuse on it.
-        answer = FAILED_ANSWERS[command](f'{type(error).__name__}: {error}')
+        failure = f'{type(error).__name__}: {error}'
+        answer = FAILED_ANSWERS[command](failure)
+        _log_failure(command, options, envelope, failure)
     _write(json.dumps(answer) + '\n')
     return 0
+
+
+def _log_failure(command: str, options: dict | None, envelope: object, failure: str) -> None:
+    """Write the runner's own failure as its command's log line, with the refusal `failure` and the `error`, so no
+    failure inside a command is silent; nothing is written when the options never named a data folder."""
+    if not isinstance(options, dict):
+        return
+    try:
+        data = Path(options['data_folder'])
+        line = shared.log_line(None, command, envelope if isinstance(envelope, dict) else {}, refusals=['failure'])
+        line['error'] = failure
+        datafolder.append_log(data, line)
+    except Exception:  # noqa: BLE001 - the log is evidence beside the answer; a lost line changes no answer.
+        pass
 
 
 def _write(text: str) -> None:
