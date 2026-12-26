@@ -1,17 +1,18 @@
 // The typed bridge's opencode plugin (promise form, `{id, setup}`). It types each tool call by the bridge's type
-// table and hands the calls of watched types, the completed calls and the root session's prompts to the bridge's
-// runner, which runs the listed Claude Code hook entries as their plugins publish them. README.md beside this file
-// states the install shape, the options and the losses. This file keeps setup, the options, the plan and one
+// table and hands the calls of watched types, the completed calls, the root session's prompts and the session events
+// (a session's start, the end of its turn, each model step's calls) to the bridge's runner, which runs the listed
+// Claude Code hook entries as their plugins publish them. README.md beside this file states the install shape, the
+// options and the losses. This file keeps setup, the options, the plan and one
 // registration of every opencode point the adapter uses, each dispatching to a module: `events/` holds the
 // handlers, `lib/` the runner calls, the root lookup and the launch check, and `content.js` content delivery.
 //
 // - options (`ctx.options`): `plugin_roots`, `data_folder`, `python` (an absolute interpreter path), `allowed_list`;
 //   the launcher's `launch_token`, `real_guard`, `forbidden_roots`, `allowed_roots`, `protected_paths`,
 //   `model_clients`, `config_shell` and `env_shell`; and, in test homes only, `test_default_timeout_s`,
-//   `test_control` and `test_no_launcher`. At setup the plugin first asks `lib/launch.js` whether the launch is
+//   `test_control`, `test_no_launcher` and `test_margin_s`. At setup the plugin first asks `lib/launch.js` whether the launch is
 //   sound, then writes the options to `<data_folder>/bridge-options.json`, once, and runs the runner's `plan`; if
 //   the launch check, setup or `plan` fails, every tool call throws, and the prompt hook does nothing (a throw there
-//   is opencode 2.2.5's HTTP 500);
+//   is opencode 2.2.5's HTTP 500); a setup failure is written to the bridge log as a `setup-failed` line;
 // - the files the plan is built from (the options file, the list, the type table and each plugin root's
 //   `.claude-plugin/plugin.json`) are kept by their SHA-256 at setup; the runner reads them again on every call, so
 //   before each runner call, and again after it answers, the plugin reads them again too, and a file that changed
@@ -21,15 +22,17 @@
 //   every call throws;
 // - the runner is `<bridge folder>/runner.py`, started as `<python> -I -B runner.py <command> --options <options
 //   file>`, never through a shell, with the bridge folder as its working folder. The plugin waits for it as long as
-//   the largest timeout of the plan's entries for the call's event and type, plus 5 s (5 s with no such entry);
-//   past that it kills the runner's process tree and throws;
+//   the largest timeout of the plan's entries for the call's event and type, plus 30 s (30 s with no such entry;
+//   the test option `test_margin_s` replaces the 30 s); past that it kills the runner's process tree and throws;
 // - `execute.before` (`events/pre.js`), `execute.after` (`events/post.js`) and the session's `prompt` hook
 //   (`events/prompt.js`) carry the hook entries; with the guard option `real_guard` true, every call of a typed tool
 //   goes to the runner's `pre` whatever the list watches;
-// - the session's `context` hook (`events/context.js`, then `content.onContext`), `experimental.idle`
-//   (`events/idle.js`), the bus subscription (`events/session.js`), `shell.create.before` (`lib/launch.js`'s
+// - the session's `context` hook (`events/context.js`: the compaction's SessionStart wait and PostToolBatch, then
+//   `content.onContext`), `experimental.idle` (`events/idle.js`: PostToolBatch for the last step, then Stop), the bus
+//   subscription (`events/session.js`: the compaction's SessionStart), `shell.create.before` (`lib/launch.js`'s
 //   `onShellCreate`, then `content.onShellCreate`) and the skill, command, agent and MCP transforms
-//   (`content.register`) are registered where the context offers them; their handlers run nothing yet;
+//   (`content.register`) are registered where the context offers them; the transforms after the plan, since the
+//   content read they start is synchronous and would otherwise run while the plan's deadline runs;
 // - the copied shell rule's inputs are opencode's config key, which a plugin cannot read, and `SHELL` in the plugin
 //   process; when the options hold the launcher's `config_shell` and `env_shell` and `lib/launch.js` accepts the
 //   launch token, those two values are the inputs instead;
@@ -42,16 +45,16 @@ import { onIdle } from "./events/idle.js";
 import { onExecuteAfter } from "./events/post.js";
 import { onExecuteBefore } from "./events/pre.js";
 import { onPrompt } from "./events/prompt.js";
-import { onBusEvent } from "./events/session.js";
+import { note, onBusEvent } from "./events/session.js";
 import * as launch from "./lib/launch.js";
 import { createRoots } from "./lib/roots.js";
 import {
-  BRIDGE, MARGIN_S, TABLE, TAG, createRunner, fingerprint, isObject, readTable, text,
+  BRIDGE, TABLE, TAG, createRunner, fingerprint, isObject, marginOf, readTable, text,
 } from "./lib/runner_call.js";
 
 const OPTION_KEYS = ["plugin_roots", "data_folder", "python", "allowed_list", "test_default_timeout_s", "test_control",
   "test_no_launcher", "launch_token", "real_guard", "forbidden_roots", "allowed_roots", "protected_paths",
-  "model_clients", "config_shell", "env_shell"];
+  "model_clients", "config_shell", "env_shell", "test_margin_s"];
 const SHELL_SOURCE = "config_shell: not readable by a plugin, whose context has no config domain; "
   + "env_shell: process.env.SHELL in the plugin process, the empty string when unset";
 const LAUNCH_SHELL_SOURCE = "config_shell and env_shell: the launcher's options of the same names, with the launch "
@@ -61,9 +64,14 @@ const TRANSFORMS = ["skill", "command", "agent", "mcp"];
 // The context of the last plugin set up, for `sendPrompt`.
 let promptContext = null;
 
-// Send a prompt to a session as the adapter's own. The third argument (`origin`, `commandLine`) is not read yet.
+// Send a prompt to a session as the adapter's own. The third argument names its origin: `{origin: "command",
+// commandLine}` for a command's expansion, anything else `adapter`. The prompt is recorded in the process's pending
+// list first (`events/prompt.js`), so the session's prompt hook gives its entries that origin and, for a command,
+// the command line as `prompt`.
 export const sendPrompt = async (sessionID, promptText, extra = {}) => {
   if (!promptContext) throw new Error(`${TAG} no plugin has set up, so no prompt can be sent`);
+  const { recordPending } = await import("./events/prompt.js");
+  recordPending(sessionID, promptText, extra);
   return promptContext.session.prompt({ sessionID, text: promptText });
 };
 
@@ -130,7 +138,7 @@ export default {
     const shellInputs = await shellInputsOf(options);
     const data = options.data_folder;
     const bridge = {
-      ctx, options, directory, version, python: options.python, data, sendPrompt,
+      ctx, options, directory, version, python: options.python, data, sendPrompt, marginS: marginOf(options),
       optionsFile: typeof data === "string" ? join(data, "bridge-options.json") : null,
       state: { failure: null, plan: null, typed: {}, guarded: [] },
       roots: new Map(),
@@ -178,7 +186,7 @@ export default {
         if (eventName !== "UserPromptSubmit" && !entry.types.includes(profile)) continue;
         largest = Math.max(largest, entry.timeout_s);
       }
-      return Math.round((largest + MARGIN_S) * 1000);
+      return Math.round((largest + bridge.marginS) * 1000);
     };
 
     const prepare = async () => {
@@ -204,10 +212,10 @@ export default {
         if (typeof root === "string") guarded.push(resolve(BRIDGE, root, ".claude-plugin", "plugin.json"));
       }
       bridge.state.guarded = guarded.map((path) => [path, fingerprint(path)]);
-      const plan = await bridge.runRunner("plan", bridge.envelope(null, null), MARGIN_S * 1000);
+      const plan = await bridge.runRunner("plan", bridge.envelope(null, null), bridge.marginS * 1000);
       const problem = planProblem(plan);
       if (problem) return problem;
-      const table = await readTable(bridge.python);
+      const table = await readTable(bridge.python, bridge.marginS);
       // A tool is known exactly when the plan lists it; its profile is the one the table's row for the plan's
       // version gives. The row may list more tools than the plan, never fewer. With no row for that version no tool
       // is typed, and a plan that still lists a known tool is refused as one the row does not list.
@@ -230,6 +238,9 @@ export default {
     }, (error) => {
       const message = text(error);
       bridge.state.failure = message.startsWith(TAG) ? message.slice(TAG.length + 1) : message;
+    }).then(() => {
+      // The launcher's canary reads the reason from here: a throw only reaches opencode.
+      if (bridge.state.failure) note(bridge, "setup-failed", null, null, { reason: bridge.state.failure });
     });
 
     await ctx.tool.hook("execute.before", (event) => onExecuteBefore(bridge, event));
@@ -253,16 +264,18 @@ export default {
             await onBusEvent(bridge, event);
           }
         } catch {
-          // A subscription that ends or fails carries no event the adapter runs yet.
+          // A subscription that ends or fails delivers no more compaction events; a compaction after that runs no
+          // SessionStart with the source `compact`.
         }
       })();
     }
+    await bridge.ready;
+    // After the plan: the first transform's callback reads the content synchronously, which blocks every timer of
+    // the plugin, the plan's deadline included.
     for (const domain of TRANSFORMS) {
       if (typeof ctx[domain]?.transform === "function") {
         await ctx[domain].transform((editor) => content.register(domain, editor, bridge));
       }
     }
-
-    await bridge.ready;
   },
 };

@@ -24,6 +24,7 @@ from toolframe.bridge import patch_text
 
 FILE_TYPES = {'PreToolUse': ['file.modify'], 'PostToolUse': ['file.modify'], 'UserPromptSubmit': []}
 PROTECTED = "[toolframe bridge] the adapter's own folders are not writable by the model"
+NO_PATH = "[toolframe bridge] the file call's path cannot be read, so the file it changes cannot be judged"
 
 
 def file_event(tool: str, tool_input: dict, *, call: str = 'call_f1', session: str = 'ses_root') -> dict:
@@ -203,6 +204,19 @@ def test_a_write_whose_path_is_not_a_string_is_refused_when_watched(tmp_path):
     assert answer['decision'] == 'deny' and answer['reasons'][0].startswith('[toolframe bridge]')
 
 
+@pytest.mark.parametrize('tool', ['write', 'edit'])
+@pytest.mark.parametrize('path', ['missing', None, 42, '', ['a.py']], ids=['missing', 'null', 'number', 'empty', 'list'])
+def test_a_write_or_edit_whose_path_cannot_be_read_is_refused_before_any_entry_runs(tmp_path, tool, path):
+    # the parity replay skips such a call as `skip_unreadable_path`, resting on this refusal
+    bridge = watching(tmp_path)
+    fields = {'content': 'x'} if tool == 'write' else {'oldString': 'x', 'newString': 'y'}
+    if path != 'missing':
+        fields['path'] = path
+    answer = pre(bridge, file_event(tool, fields))
+    assert answer['decision'] == 'deny' and answer['reasons'] == [NO_PATH], answer
+    assert bridge.recorded('files', 'pre_seen') == []
+
+
 def test_a_deny_of_one_file_of_a_patch_refuses_the_whole_call(tmp_path):
     bridge = watching(tmp_path, script_args=('--deny-path', 'secret.txt'))
     text = '*** Begin Patch\n*** Add File: fine.txt\n+a\n*** Update File: secret.txt\n@@\n-a\n+b\n*** End Patch'
@@ -344,7 +358,10 @@ def test_a_forbidden_root_is_not_protected_without_the_guard_option(tmp_path):
 def test_the_rule_runs_under_the_guard_option_with_no_file_modify_row(tmp_path):
     bridge = shell_only(tmp_path, real_guard=True)
     answer = pre(bridge, write(str(bridge.data / 'x.txt')))
-    assert answer['decision'] == 'deny' and answer['reasons'] == [PROTECTED]
+    # the guard's file arm judges first: the rule's own text, then the path and the adapter folder it lies in
+    assert answer['decision'] == 'deny' and len(answer['reasons']) == 1, answer
+    assert answer['reasons'][0].startswith(f"{PROTECTED}: the path {bridge.data / 'x.txt'} lies in "), answer
+    assert str(bridge.data).lower() in answer['reasons'][0].lower(), answer
     assert pre(bridge, write('fine.txt'))['decision'] == 'none'
 
 
@@ -470,9 +487,10 @@ def test_the_real_owner_acts_gate_denies_a_governed_write_without_a_naming_promp
 def test_the_real_owner_acts_gate_allows_a_governed_write_after_a_naming_prompt(gate, tool):
     bridge, home = gate
     env = gate_env(home)
-    prompt = bridge.run('prompt', env, envelope({'sessionID': 'ses_root', 'messageID': 'm1',
-                                                 'prompt': {'text': 'Pode editar o CLAUDE.md.', 'files': []}},
-                                                bridge.work))[0]
+    # The plugin names `harness` for a prompt it did not send; an envelope with no origin authorizes nothing.
+    data = envelope({'sessionID': 'ses_root', 'messageID': 'm1',
+                     'prompt': {'text': 'Pode editar o CLAUDE.md.', 'files': []}}, bridge.work)
+    prompt = bridge.run('prompt', env, {**data, 'prompt_origin': 'harness'})[0]
     assert prompt['clean'] is True, prompt
     answer = bridge.run('pre', env, envelope(gate_calls(home)[tool], bridge.work))[0]
     assert answer['decision'] == 'none', answer

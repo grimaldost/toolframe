@@ -1,0 +1,47 @@
+# An example policy for daily use (profile "real"). `toolframe setup` writes one like it with the paths it finds;
+# its protective fields (credential, boundary, forbidden_roots, owner_secrets, model_clients, hosts) are at least as
+# strict as these, which a test checks. `~` is the owner's profile folder.
+
+profile = "real"
+boundary = "same-user"   # the only boundary built
+credential = "none"      # no push credential: push and gh fail inside a session
+
+roots = ["~/opencode-daily/daily"]
+
+# Folders no session reads or starts in. Setup also lists Claude Code's temporary folder when it exists.
+forbidden_roots = ["~/Documents"]
+
+# Added to the launcher's default secrets (~/.claude, ~/.claude.json, ~/.ssh, ~/.git-credentials, ~/.docker, the gh
+# folder, the token and key files). ~/.config holds tool settings with credentials in them (a lab's notify file, a
+# CLI's login), so it is closed whole.
+owner_secrets = ["~/.config", "~/.npmrc", "~/.pypirc"]
+
+git_global_config = "~/.gitconfig"
+
+# Hosts the session reaches directly, outside the relay: a public fetch from GitHub and uv's package downloads.
+hosts = ["github.com", "pypi.org", "files.pythonhosted.org"]
+
+# Model clients the guard refuses beyond its built-in list: fathom runs paid model matrices, ant is the account CLI.
+model_clients = ["fathom", "ant"]
+
+opencode_bin = "~/AppData/Roaming/npm/node_modules/@opencode/cli/bin/opencode.exe"
+python = "~/AppData/Roaming/uv/python/cpython-3.14.3-windows-x86_64-none/python.exe"
+
+plugin_roots = [
+  "~/opencode-daily/tools/craft-collection/plugins/engineering-discipline",
+  "~/opencode-daily/tools/craft-collection/plugins/experiment-discipline",
+  "~/opencode-daily/tools/craft-collection/plugins/humblepowers",
+  "~/opencode-daily/tools/craft-collection/plugins/session-workflow",
+]
+
+[relay]
+upstream = "https://provider.example.invalid"   # the relay calls <upstream>/v1/chat/completions
+key_file = "~/opencode-daily/secrets/provider-key.txt"
+model = "example-model"
+run_usd = 1
+day_usd = 3
+month_usd = 30
+
+[relay.prices.example-model]
+input_usd_per_mtok = 1.0
+output_usd_per_mtok = 4.0

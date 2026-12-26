@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,30 @@ RECORD_NAMES = sorted([
     'session-workflow--owner_acts_gate-pre.json',
     'session-workflow--owner_acts_gate-prompt.json',
 ])
+
+
+# The header line a list written with `--wave N` carries (the replay's `wave_notice`).
+DECLARED_WAVE = re.compile(r'^# Written by the parity replay with `--wave (\d+)`', re.MULTILINE)
+
+
+def declared_wave(text: str) -> int | None:
+    """The wave a list's header says it was written with, or None when it names none."""
+    found = DECLARED_WAVE.search(text)
+    return int(found.group(1)) if found else None
+
+
+def replay_arguments(path: Path) -> list[str]:
+    """The whole replay's wave arguments for the list at `path`: its declared wave, or none."""
+    wave = declared_wave(Path(path).read_text(encoding='utf-8'))
+    return ['--wave', str(wave)] if wave is not None else []
+
+
+def listed_records() -> list[str]:
+    """The parity record names of the committed list's rows."""
+    import tomllib
+
+    data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
+    return sorted(row['parity_record'] for row in data.get('row', []))
 
 
 def craft_root() -> Path:
@@ -85,5 +110,7 @@ def craft() -> Path:
 
 @pytest.fixture(scope='session')
 def replay(craft, tmp_path_factory) -> dict:
-    """One whole replay of the committed adapter against the clone, into a temporary folder."""
-    return run_parity(craft, BRIDGE, tmp_path_factory.mktemp('parity-out'))
+    """One whole replay of the committed adapter against the clone, into a temporary folder, with the wave the
+    committed list's header declares (none: no cap)."""
+    return run_parity(craft, BRIDGE, tmp_path_factory.mktemp('parity-out'),
+                      *replay_arguments(BRIDGE / 'allowed' / 'opencode.toml'))

@@ -13,28 +13,39 @@ in the profile's fields or the relay table, is refused. `state_dir` (the relay's
   stub on a loopback address.
 - `profile = "real"`: `roots`, `forbidden_roots`, `boundary` (required, exactly `"same-user"`), `owner_secrets`,
   `credential` (required: `"none"`, `"token"` or `"owner"`), `token_file` (for `token`), `git_global_config`,
-  `git_system_config` (optional), `hosts`, `model_clients` (optional), `feedback_targets_file` (optional) and
-  `opencode_bin`.
+  `git_system_config` (optional), `hosts`, `model_clients` (optional), `feedback_targets_file` (optional),
+  `opencode_bin` and `python` (required here: its folder comes first on the session's PATH and is protected).
 
 Optional in both: `plugin_roots` (the plugin folders, all under one parent; by default every plugin folder of
 `$TOOLFRAME_CRAFT_COLLECTION/plugins`), `allowed_list` (the adapter's list, by default the committed one),
-`python` (the interpreter the adapter's runner uses, by default `$TOOLFRAME_PYTHON`, else this interpreter),
-`state_dir` (the relay's ledger), `mcp_servers` (a table from each plugin MCP server the session may use to the list
+`python` (the interpreter the adapter's runner uses; in `test`, by default `$TOOLFRAME_PYTHON`, else this
+interpreter),
+`state_dir` (the relay's ledger), `session_env` (names of variables taken from the launcher's own
+environment into the session's; none by default; only `<NAME>_HOME` for a plugin of `plugin_roots`, and a name that
+looks like a secret refuses the start), `mcp_servers` (a table from each plugin MCP server the session may use to the list
 of its tools it may call, `["*"]` for all of them; without it every server stays denied; an empty list, a wildcard
-other than a lone `"*"`, or a server no plugin root declares refuses the start), and, in `test`, `opencode_bin` (by
-default `$TOOLFRAME_OPENCODE_BIN`).
+other than a lone `"*"`, or a server no plugin root declares refuses the start), `ripgrep` and `ripgrep_sha256` (a
+copy of `rg.exe`, which opencode's `grep` and `glob` tools run, and its SHA-256, 64 lowercase hex digits; the two come
+together; a start checks the copy against the hash and refuses when it changed; without them opencode's search does
+not work, and the start says so in one line), and, in `test`, `opencode_bin` (by default `$TOOLFRAME_OPENCODE_BIN`).
 
 `load` raises `Refused` naming the first problem; the launcher prints it as its one refusal line.
+
+`record` writes the policy's SHA-256 to `<file>.sha256` and a copy of the recorded policy to `<file>.recorded`, so a
+later start can show what changed (`change`) before the person confirms it. The copy is trusted only when its own
+hash is the recorded one.
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import ipaddress
 import os
 import re
 import sys
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -48,7 +59,16 @@ DEFAULT_MAX_OUTPUT_TOKENS = 4096
 # is the loopback stub: nothing can be spent, and a positive price keeps a ceiling of 0 refusing the first request.
 TEST_STUB_PRICE = (0.01, 0.01)
 COMMON_KEYS = ('profile', 'plugin_roots', 'allowed_list', 'python', 'state_dir', 'opencode_bin', 'relay',
-               'mcp_servers')
+               'mcp_servers', 'session_env', 'ripgrep', 'ripgrep_sha256')
+SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+# A variable name that looks like a secret: never carried into a session unless the credential mode sets it. The
+# secret words match with or without an underscore before them (`APIKEY`, `PGPASSWORD`, `MYSQL_PWD`) and with words
+# after them (`GITHUB_TOKEN_FILE`, `DB_PASSWORD_PATH`, `AWS_ACCESS_KEY_ID`), but not with a number after them
+# (`GIT_CONFIG_KEY_0`, the none mode's command-scope reset); `PWD` and `OLDPWD`, the shells' working folders, are not
+# secrets.
+SECRET_NAME = re.compile(r'^(?!(?:OLD)?PWD$)(?:GH_(?!CONFIG_DIR$)|.*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|'
+                         r'SSHPASS|PWD|CREDENTIALS?|AUTH|JWT|PEM)(?:_[A-Z][A-Z0-9]*)*$)', re.IGNORECASE)
+VARIABLE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 PROFILE_KEYS = {
     'test': COMMON_KEYS + ('test_roots',),
     'real': COMMON_KEYS + ('roots', 'forbidden_roots', 'boundary', 'owner_secrets', 'credential', 'token_file',
@@ -105,7 +125,14 @@ class Policy:
     # The plugins' MCP servers the session may use, each with the tools it may call (`('*',)` for all of them);
     # empty when the policy names none (all denied).
     mcp_servers: dict = field(default_factory=dict)
+    # Names of variables taken from the launcher's environment into the session's.
+    session_env: tuple[str, ...] = ()
+    # The copy of ripgrep opencode's grep and glob run, and its SHA-256; None when the policy names none.
+    ripgrep: Path | None = None
+    ripgrep_sha256: str | None = None
     raw: dict = field(default_factory=dict, repr=False)
+    # The policy file's bytes as read, the ones its hash is taken of.
+    data: bytes = field(default=b'', repr=False)
 
     @property
     def real(self) -> bool:
@@ -207,6 +234,50 @@ def _mcp_servers(value: object) -> dict:
                               f'followed by "_" begins {other!r}, so the rules of one would match the tools of the '
                               'other')
     return found
+
+
+def _session_env(value: object) -> tuple[str, ...]:
+    """The policy's `session_env`: names of variables taken from the launcher's environment."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(name, str) and VARIABLE_NAME.fullmatch(name)
+                                              for name in value):
+        raise Refused('the policy field session_env is not a list of environment variable names')
+    for name in value:
+        if SECRET_NAME.search(name):
+            raise Refused(f'the policy field session_env names {name}, which looks like a secret; a secret never '
+                          'reaches the session')
+    return tuple(value)
+
+
+def ripgrep_fields(raw: dict, base: Path) -> tuple[Path | None, str | None]:
+    """The policy's `ripgrep` and `ripgrep_sha256`: both or neither."""
+    path, digest = raw.get('ripgrep'), raw.get('ripgrep_sha256')
+    if path is None and digest is None:
+        return None, None
+    if digest is None:
+        raise Refused('the policy names ripgrep and no ripgrep_sha256 (the SHA-256 a start checks the copy against)')
+    if path is None:
+        raise Refused('the policy names ripgrep_sha256 and no ripgrep')
+    if not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
+        raise Refused('the policy field ripgrep_sha256 is not a SHA-256 (64 lowercase hex digits)')
+    return _path(path, 'ripgrep', base), digest
+
+
+def start_roots_of(raw: dict, base: Path) -> tuple[Path, ...]:
+    """The folders a session may start in, read from a policy's raw table: `roots` in `real`, else `test_roots`."""
+    return _paths(raw, 'roots' if raw.get('profile') == 'real' else 'test_roots', base)
+
+
+def ripgrep_problem(path: Path, digest: str) -> str | None:
+    """Why the ripgrep copy at `path` is not the one whose SHA-256 is `digest`, or None when it is."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        return f'the ripgrep copy {path} the policy names cannot be read: {type(error).__name__}'
+    if hashlib.sha256(data).hexdigest() != digest:
+        return f'the ripgrep copy {path} differs from the SHA-256 the policy records (ripgrep_sha256)'
+    return None
 
 
 def _usd(table: dict, key: str) -> float:
@@ -328,6 +399,7 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
     plugin_roots = _paths(raw, 'plugin_roots', base) or default_plugin_roots(environ)
     allowed = raw.get('allowed_list')
     python = raw.get('python') or environ.get('TOOLFRAME_PYTHON') or sys.executable
+    ripgrep, ripgrep_sha256 = ripgrep_fields(raw, base)
     common = dict(
         path=path,
         sha256=hashlib.sha256(data).hexdigest(),
@@ -339,7 +411,11 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         state_dir=(_path(raw['state_dir'], 'state_dir', base) if 'state_dir' in raw
                    else path.parent / f'{path.stem}.relay-state'),
         mcp_servers=_mcp_servers(raw.get('mcp_servers')),
+        session_env=_session_env(raw.get('session_env')),
+        ripgrep=ripgrep,
+        ripgrep_sha256=ripgrep_sha256,
         raw=raw,
+        data=data,
     )
     if profile == 'test':
         binary = raw.get('opencode_bin') or environ.get('TOOLFRAME_OPENCODE_BIN')
@@ -363,6 +439,9 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         raise Refused('the policy field roots is empty')
     if 'opencode_bin' not in raw:
         raise Refused('the policy has no opencode_bin')
+    if not raw.get('python'):
+        raise Refused('the policy has no python (required in the real profile: its folder comes first on the '
+                      "session's PATH, so the policy names it and the launcher protects it)")
     token_file = raw.get('token_file')
     if credential == 'token' and token_file is None:
         raise Refused('credential is "token" and the policy has no token_file')
@@ -396,23 +475,116 @@ def hash_record(path: Path) -> Path:
     return Path(str(path) + '.sha256')
 
 
+def recorded_copy(path: Path) -> Path:
+    return Path(str(path) + '.recorded')
+
+
 def record(path: Path | str) -> Path:
-    """Write the policy file's SHA-256 beside it; the record written."""
+    """Write the policy file's SHA-256 beside it, and a copy of what was recorded; the record written."""
     path = Path(os.path.abspath(path))
-    digest = hashlib.sha256(read_bytes(path)).hexdigest()
+    return record_bytes(path, read_bytes(path))
+
+
+def _write_fresh(path: Path, data: bytes) -> None:
+    """Write `data` to a new file at `path`: a file, a hard link or a link already there is unlinked first, so the
+    write never goes through it to another file."""
+    path.unlink(missing_ok=True)
+    with open(path, 'xb') as handle:
+        handle.write(data)
+
+
+def record_bytes(path: Path, data: bytes) -> Path:
+    """Record `data` as the policy at `path`: its SHA-256 in `<file>.sha256`, the bytes in `<file>.recorded`. A copy
+    is trusted only when its own hash is the recorded one, so a stop between the two writes leaves no trusted copy."""
+    path = Path(os.path.abspath(path))
+    _write_fresh(recorded_copy(path), data)
     out = hash_record(path)
-    out.write_text(digest + '\n', encoding='ascii')
+    _write_fresh(out, (hashlib.sha256(data).hexdigest() + '\n').encode('ascii'))
     return out
+
+
+def recorded_hash(path: Path) -> str | None:
+    """The hash `<file>.sha256` records, or None when there is no record; Refused when the record cannot be read or
+    holds no hash."""
+    record_path = hash_record(Path(os.path.abspath(path)))
+    try:
+        data = record_path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Refused(f'the policy hash record {record_path} cannot be read: {type(error).__name__}') from None
+    text = data.strip()
+    if not re.fullmatch(rb'[0-9a-f]{64}', text):
+        raise Refused(f'the policy hash record {record_path} holds no SHA-256 (64 lowercase hex digits)')
+    return text.decode('ascii')
+
+
+def changed(policy: Policy) -> bool:
+    """Whether a record exists and names another hash than the policy's."""
+    recorded = recorded_hash(policy.path)
+    return recorded is not None and recorded != policy.sha256
+
+
+def shown(line: str) -> str:
+    """`line` with every control and format character (Unicode categories Cc and Cf) escaped, so what the terminal
+    shows is what the file holds: no escape sequence moves the cursor and no direction mark reorders the text."""
+    out = []
+    for char in line:
+        if unicodedata.category(char) in ('Cc', 'Cf'):
+            code = ord(char)
+            out.append(f'\\x{code:02x}' if code < 0x100 else f'\\u{code:04x}' if code < 0x10000 else f'\\U{code:08x}')
+        else:
+            out.append(char)
+    return ''.join(out)
+
+
+def change(path: Path, data: bytes) -> str:
+    """What changed since the policy was recorded, as a unified diff of the recorded copy and `data`. The copy is used
+    only when its hash is the recorded one; otherwise (no record, no copy, or a copy that does not match) the whole
+    file is shown as added, saying why. Control and format characters are escaped on both sides."""
+    path = Path(os.path.abspath(path))
+    new = [shown(line) for line in data.decode('utf-8', errors='replace').splitlines()]
+    recorded = recorded_hash(path)
+    old: list[str] = []
+    try:
+        copy = recorded_copy(path).read_bytes()
+    except OSError:
+        copy = None
+    if recorded is None:
+        before = f'{path.name} (no record: the whole file is shown)'
+    elif copy is None:
+        before = f'{path.name} (no copy of the recorded policy is kept: the whole file is shown)'
+    elif hashlib.sha256(copy).hexdigest() != recorded:
+        before = (f'{path.name} (the kept copy does not match the recorded hash, so it is not shown: the whole file '
+                  'is shown)')
+    else:
+        old = [shown(line) for line in copy.decode('utf-8', errors='replace').splitlines()]
+        before = f'{path.name} (as recorded)'
+    lines = difflib.unified_diff(old, new, fromfile=before, tofile=f'{path.name} (now)', lineterm='')
+    return '\n'.join(lines) + '\n'
 
 
 def check_recorded(policy: Policy) -> None:
     """The policy's hash against its record: required in `real`, checked in `test` when a record exists."""
     record_path = hash_record(policy.path)
-    try:
-        recorded = record_path.read_text(encoding='ascii').strip()
-    except OSError:
+    recorded = recorded_hash(policy.path)
+    if recorded is None:
         if policy.real:
-            raise Refused(f'the policy hash is not recorded ({record_path}); run record-policy') from None
+            raise Refused(f'the policy hash is not recorded ({record_path}); run record-policy')
         return
     if recorded != policy.sha256:
         raise Refused(f'the policy file differs from its recorded hash ({record_path})')
+
+
+def read_profile(path: Path, data: bytes) -> str:
+    """The `profile` of the policy text `data` read from `path`, without the rest of its checks; Refused when it is
+    not TOML. The caller passes the bytes it read, so the profile and whatever it does with the text come from one
+    read of the file."""
+    try:
+        raw = tomllib.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise Refused(f'the policy file {path} is not TOML: {error}') from None
+    profile = raw.get('profile')
+    if profile not in PROFILES:
+        raise Refused(f'the policy field profile is {profile!r}, not "test" or "real"')
+    return profile

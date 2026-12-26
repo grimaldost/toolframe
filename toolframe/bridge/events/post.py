@@ -1,5 +1,7 @@
 """`post`: run the listed PostToolUse entries of the call's type and report their endings, since opencode cannot
-block after a call. The log line of a `file.modify` call names its operations, and the line names the plugin's number
+block after a call. Each ending carries the context it hands on (a JSON `additionalContext`, or a `decision`
+`block`'s reason; plain stdout is not context here), which the plugin delivers by its post route. The log line of a
+`file.modify` call names its operations, keeps each context by its length and SHA-256, and names the plugin's number
 of the call, `call_seq`, when the envelope carries one.
 """
 
@@ -34,7 +36,8 @@ def run(options: dict, envelope: dict, data: Path) -> dict:
         endings = entries.run_all(shared.jobs_for(plan, 'PostToolUse', kind, data, body,
                                                   envelope.get('agent_folder')))
         clean = all(e['exit_code'] == 0 for e in endings) and not shared.unrun_listed(plan, 'PostToolUse', kind)
-    line = shared.log_line(plan, 'post', envelope, call_id=call_id, tool=tool, kind=kind, endings=endings)
+    line = shared.log_line(plan, 'post', envelope, call_id=call_id, tool=tool, kind=kind,
+                           endings=entries.logged(endings))
     if kind == 'file.modify':
         line['operations'] = payload.file_operations(event, plan.typed.get(tool), envelope.get('agent_folder'))
     shared_call_seq(line, envelope)

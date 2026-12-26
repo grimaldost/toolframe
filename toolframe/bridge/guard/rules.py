@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import ntpath
 import os
+import posixpath
 import re
 
 import paths
@@ -24,12 +25,14 @@ from . import code, gitread
 from .gitread import unread
 from .shell import (
     CD_NAMES,
+    MODEL_CLIENTS,
     NON_PATHS,
     PS_SHELLS,
     Arg,
     Inv,
     cd_operands,
     is_cmdlet,
+    judged_pattern,
     msys_convert,
     program_name,
     slash_token,
@@ -45,13 +48,18 @@ REASONS = {
     'protected-folders': f"{TAG} the adapter's own folders are not writable by the model",
     'shell-reader': f'{TAG} the command cannot be read, so it cannot be judged',
 }
-TEMP_REASON = (f"{TAG} the adapter's own folders are not writable by the model; Git Bash maps /tmp to the owner's "
-               'temporary folder, outside the roots: use $TMPDIR')
+TEMP_REASON = (TAG + " the path {} lies outside the allowed folders: Git Bash maps /tmp to the owner's temporary "
+               'folder, outside the roots: use $TMPDIR')
 WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's own runners
 # A publish, or a commit while a local hooks folder is set, is judged against the repository as it stands before the
-# call. So it is judged only when every invocation before it in the call is a git read, `add`, `commit`, or a branch
-# created at the current position, or a program that changes nothing in the repository; anything else refuses it.
+# call. So it is judged only when every git subcommand before it in the call is a git read, `add`, `commit`, or a
+# branch created at the current position, and no `gh` command before it changes the local repository (`GH_MOVES`);
+# any other git subcommand, known or not, refuses it. Another program does not: a written loss, since it may change
+# files the guard did not read.
 SEPARATE = f'{TAG} publish in a separate call, so the guard reads the repository as it ended up'
+# A publish in the command `git submodule foreach` runs goes from repositories the guard does not read.
+EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule foreach runs its command in '
+                   'repositories the guard does not read')
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
 BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
                   '--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort',
@@ -59,13 +67,12 @@ BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-
                   '--ignore-case', '-q', '--quiet'}
 TAG_LISTING = {'-l', '--list', '-n', '--sort', '--format', '--merged', '--no-merged', '--contains', '--no-contains',
                '--points-at', '--column', '--no-column', '--color', '--no-color', '-i', '--ignore-case'}
-STILL = {None, 'cd', 'pushd', 'popd', 'chdir', 'set-location', 'sl', 'push-location', 'pop-location', 'echo', 'printf',
-         'pwd', 'get-location', 'gl', 'true', 'false', ':', 'test', '[', 'ls', 'dir', 'gci', 'get-childitem', 'cat',
-         'type', 'gc', 'get-content', 'head', 'tail', 'wc', 'grep', 'rg', 'which', 'where', 'write-output',
-         'write-host', 'sleep', 'start-sleep'}
+# the gh commands that change the local repository (`co` is gh's own alias of `pr checkout`)
+GH_MOVES = {('pr', 'checkout'), ('pr', 'co'), ('co', None), ('repo', 'sync')}
+GH_VALUE_FLAGS = {'-R', '--repo', '--hostname'}
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
-CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
+CLIENTS = MODEL_CLIENTS
 CLIENT_PACKAGES = {'claude-code', 'opencode-ai', 'mantis-research'}
 HELP_FLAGS = {'--version', '--help', '-h'}
 READERS = {'cat', 'type', 'gc', 'get-content', 'ls', 'dir', 'gci', 'get-childitem', 'grep', 'rg', 'head', 'tail',
@@ -134,16 +141,28 @@ class Judge:
         # whether an earlier invocation of the reading may have changed the repository in a way the guard does not
         # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
         self.moved = False
+        # the branches an earlier invocation of the reading created at the current position, which do not exist
+        # before the call, each with its repository and whether it surely ran (`Inv.sure`, a valid name): a publish
+        # of one of them sends what HEAD holds
+        self.created: list[tuple[str, object, bool]] = []
+        # the branches such an invocation also switched to, the same way: a later publish of HEAD sends the last
+        # one that surely ran in its repository, and is judged for each one that may have run as well
+        self.switches: list[tuple[str, object, bool]] = []
+        # the publish being judged and its repository, which `push_files` reads the created branches against
+        self.push_inv: Inv | None = None
+        self.push_top: object = None
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
 
     def refuse_naming(self, rule: str, detail: str) -> None:
-        """A refusal whose reason keeps the rule's own text as its first line and adds what it matched (a path, a
-        variable, a part it could not read and the form that passes) as a further line; the first such line stays
-        when the rule refused already with its own text alone."""
-        if self.found.get(rule, REASONS[rule]) == REASONS[rule]:
-            self.found[rule] = REASONS[rule] + '\n' + detail
+        """A refusal whose reason keeps the rule's text as its first line and adds what it matched (a path, a
+        variable, a part it could not read and the form that passes) as a further line; the first line is the rule's
+        own text, or the one-line text an earlier refusal of the rule gave (a path and its cause), and the first
+        further line stays."""
+        text = self.found.get(rule, REASONS[rule])
+        if '\n' not in text:
+            self.found[rule] = text + '\n' + detail
 
     def separate(self) -> None:
         """`owner-repo` for a publish or commit after another change in the call, telling the model to publish in a
@@ -162,6 +181,8 @@ class Judge:
             if reader.problems:
                 self.refuse('shell-reader')
             self.staging = False
+            self.created = []
+            self.switches = []
             moved = False
             # a loop's body is read once however often it runs: what any of its invocations does counts before each
             loops: dict = {}
@@ -190,6 +211,7 @@ class Judge:
             return
         args = inv.args
         values = [a.value for a in args]
+        self.forwarding(inv, name, values)
         self.model_clients(inv, name, values)
         self.launcher(inv, name, values)
         self.program_position(inv)
@@ -210,6 +232,34 @@ class Judge:
             self.refuse('owner-credential')
         self.paths(inv, reader)
         self.code(inv, reader)
+
+    def forwarding(self, inv: Inv, name: str, values: list) -> None:
+        """`shell-reader` for an alias or a function defined in PowerShell or cmd that forwards to a program the rules
+        judge by its name (`Set-Alias g git`, `function g { git @args }`, `doskey g=git $*`): the calls made through
+        it name another program, so they would not be judged."""
+        if inv.dialect not in ('powershell', 'cmd'):
+            return
+        pattern = judged_pattern(self.ctx)
+
+        def judged(word: str | None) -> bool:
+            return word is not None and pattern.fullmatch(program_name(word) or '') is not None
+
+        target = None
+        if name in ('set-alias', 'new-alias', 'sal', 'nal'):
+            target = next((v for v in values if judged(v)), None)
+        elif name in ('function', 'filter') and inv.dialect == 'powershell':
+            body = ' '.join(a.raw for a in inv.args)
+            hit = pattern.search(body)
+            if hit and re.search(r'[$@](?:args|input)\b|\bparam\s*\(|\[cmdletbinding', body, re.IGNORECASE):
+                target = hit.group(0)
+        elif name == 'doskey':
+            for v in values:
+                macro = (v or '').split('=', 1)[1].split() if '=' in (v or '') else []
+                if macro and judged(macro[0]):
+                    target = macro[0]
+        if target is not None:
+            self.refuse_naming('shell-reader', f'{TAG} an alias or a function that forwards to {target} hides the '
+                                               f'calls made through it from the guard: call {target} by its name')
 
     def code(self, inv: Inv, reader) -> None:
         """`protected-folders` over the text an interpreter runs as code (`code.py`)."""
@@ -358,18 +408,15 @@ class Judge:
             if not quiet or inv.name is None and inv.assigns:
                 self.refuse('protected-folders')
             return
-        if inv.cwd in self.cwd_cache:
-            if self.cwd_cache[inv.cwd]:
-                self.refuse('protected-folders')
-            return
-        answer = self.ctx.canon(inv.cwd, inv.cwd)
-        bad = bool(answer['refused']) or not answer['path']
-        if not bad:
-            path = answer['path']
-            bad = self.ctx.under_forbidden(path) or self.ctx.under_protected(path) or self.ctx.outside_allowed(path)
-        self.cwd_cache[inv.cwd] = bad
-        if bad:
-            self.refuse('protected-folders')
+        if inv.cwd not in self.cwd_cache:
+            answer = self.ctx.canon(inv.cwd, inv.cwd)
+            if answer['refused'] or not answer['path']:
+                bad: str | None = REASONS['protected-folders']
+            else:
+                bad = self.ctx.placed(answer['path'], inv.cwd)
+            self.cwd_cache[inv.cwd] = bad
+        if self.cwd_cache[inv.cwd]:
+            self.refuse('protected-folders', self.cwd_cache[inv.cwd])
 
     # ---------------------------------------------------------------- git
 
@@ -451,25 +498,43 @@ class Judge:
             self.staging = True
         elif sub in ('add', 'stage'):
             self.staging = True
+        elif sub in ('switch', 'checkout', 'branch'):
+            made = created_here(sub, opts, operands, rest)
+            # git refuses to create a branch that exists, and HEAD then stays where it was
+            if made is not None and self.ctx.repos.rev(folder, f'refs/heads/{made}') is None:
+                top = self.ctx.repos.top(folder)
+                top = None if unread(top) else top
+                made_here = (made, top, inv.sure and top is not None and valid_branch(made))
+                self.created.append(made_here)
+                if sub != 'branch':
+                    self.switches.append(made_here)
         elif sub == 'tag':
             if names & {'-d', '--delete', '-f', '--force'}:
                 self.refuse('owner-repo')
         elif sub in ('push', 'send-pack', 'http-push'):
+            self.elsewhere(inv)
             if self.moved:
                 self.separate()
             # a refspec or a repository held in a variable or a substitution counts as unreadable
             literal = [a.value if a.literal else None for a in inv.args][g.index + 1:]
             opts, operands = gitread.sub_options(sub, literal)
-            self.push(inv, sub, opts, operands, folder, configs)
+            self.push_readings(inv, sub, opts, operands, folder, configs)
         elif sub == 'subtree' and operands and operands[0] == 'push':
+            self.elsewhere(inv)
             if self.moved:
                 self.separate()
             sub_opts, sub_operands = gitread.sub_options('push', [v for v in operands[1:] if not (
                 v or '').startswith('--prefix')])
-            self.push(inv, 'push', sub_opts, sub_operands, folder, configs)
+            self.push_readings(inv, 'push', sub_opts, sub_operands, folder, configs)
         if sub in ('rm', 'mv', 'checkout', 'restore', 'apply', 'am', 'checkout-index', 'read-tree',
                    'sparse-checkout', 'update-index'):
             self.hooks_pathspec(inv, sub, opts, operands, folder)
+
+    def elsewhere(self, inv: Inv) -> None:
+        """`owner-repo` for a publish inside `git submodule foreach`, which runs it in other repositories, telling the
+        model to publish in each repository on its own (and in a separate call, when the call changed one before)."""
+        if gitread.ELSEWHERE in inv.via:
+            self.refuse_naming('owner-repo', EACH_REPOSITORY + ('\n' + SEPARATE if self.moved else ''))
 
     def git_config(self, opts, operands) -> None:
         names = {o.name for o in opts}
@@ -542,10 +607,24 @@ class Judge:
             self.refuse('owner-repo')
             return
         operands = list(operands)
+        strip, directory = 1, ''
+        if sub in ('apply', 'am'):
+            # the paths a patch writes: each header's name less `-p<n>` leading parts, under `--directory`
+            for o in opts:
+                if o.name == '-p':
+                    if o.value is None or not o.value.isdigit():
+                        self.refuse('owner-repo')
+                        return
+                    strip = int(o.value)
+                elif len(o.name) > 2 and '--directory'.startswith(o.name):
+                    if o.value is None:
+                        self.refuse('owner-repo')
+                        return
+                    directory = o.value
         if sub in ('apply', 'am') and (not operands or '-' in operands) and inv.stdin is not None:
             # the patch comes on stdin: judged by its text when it can be read, else refused
             operands = [v for v in operands if v != '-']
-            if inv.stdin_text is None or self.patch_text_names(inv.stdin_text, hooks, top):
+            if inv.stdin_text is None or self.patch_text_names(inv.stdin_text, hooks, top, strip, directory):
                 self.refuse('owner-repo')
         if sub == 'update-index' and '--index-info' in names and inv.stdin is not None:
             # the index lines on stdin each end in a tab and the path they stage
@@ -564,7 +643,7 @@ class Judge:
                 self.refuse('owner-repo')
                 continue
             if sub in ('apply', 'am') and os.path.isfile(ntpath.join(inv.cwd, v)):
-                if self.patch_names(ntpath.join(inv.cwd, v), hooks, top):
+                if self.patch_names(ntpath.join(inv.cwd, v), hooks, top, strip, directory):
                     self.refuse('owner-repo')
                 continue
             spec = re.sub(r'^:\([^)]*\)|^:[!^/]?', '', v)
@@ -572,31 +651,69 @@ class Judge:
             if answer['path'] and (inside(answer['path'], hooks_c) or inside(hooks_c, answer['path'])):
                 self.refuse('owner-repo')
 
-    def patch_names(self, path: str, hooks: str, top: str | None) -> bool:
+    def patch_names(self, path: str, hooks: str, top: str | None, strip: int = 1, directory: str = '') -> bool:
         try:
             with open(path, encoding='utf-8', errors='replace') as handle:
                 text = handle.read(2_000_000)
         except OSError:
             return True
-        return self.patch_text_names(text, hooks, top)
+        return self.patch_text_names(text, hooks, top, strip, directory)
 
-    def patch_text_names(self, text: str, hooks: str, top: str | None) -> bool:
-        """Whether a patch's file headers name a path under the hooks folder; true too when a header git quoted
-        cannot be read back."""
+    def patch_text_names(self, text: str, hooks: str, top: str | None, strip: int = 1, directory: str = '') -> bool:
+        """Whether a patch writes a path under the hooks folder: each header's name less its first `strip` parts, as
+        `git apply -p<strip>` reads it, under `directory`; true too when a header git quoted cannot be read back."""
         text = text.replace('\\n', '\n')
         rel = relative(hooks, top) if top else None
         if rel is None:
             return False
-        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$', text, re.MULTILINE):
-            found = header_names(m.group(1), 1) if m.group(1) is not None else header_names(m.group(2), 2)
+        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$|^(?:rename|copy) to (.*)$', text,
+                             re.MULTILINE):
+            if m.group(3) is not None:
+                # a rename's or a copy's destination carries no `a/` or `b/`: git strips one part less from it
+                line = m.group(3).rstrip('\r')
+                found = header_names(line, 1) if line.startswith('"') else [line]
+                count = max(strip - 1, 0)
+            else:
+                found = header_names(m.group(1), 1) if m.group(1) is not None else header_names(m.group(2), 2)
+                count = strip
             if found is None:
                 return True
             for name in found:
-                if under_rel(re.sub(r'^[ab]/', '', name), rel):
+                written = strip_parts(name, count)
+                if written is None:
+                    continue  # git refuses a header with fewer parts than it strips
+                if directory:
+                    written = posixpath.normpath(posixpath.join(directory.replace('\\', '/'), written))
+                if under_rel(written, rel):
                     return True
         return False
 
-    def push(self, inv, sub, opts, operands, folder, configs) -> None:
+    def made_here(self, made: tuple, inv: Inv, top) -> str:
+        """'sure' when a branch the call created (`created`, `switches`) surely exists when the publish `inv` runs in
+        the repository `top`: both joined by `&&` from the start of the call, in that same repository, under a valid
+        name; 'other' when it was made in another repository; 'maybe' otherwise."""
+        _, made_top, sure = made
+        if made_top is not None and top is not None and made_top != top:
+            return 'other'
+        return 'sure' if sure and inv.sure and top is not None else 'maybe'
+
+    def push_readings(self, inv, sub, opts, operands, folder, configs) -> None:
+        """A publish judged once per branch HEAD may be on when it runs: the current one, or a branch the call
+        switched to; a refusal by any reading refuses."""
+        top = self.ctx.repos.top(folder)
+        self.push_top = None if unread(top) else top
+        currents: list[str | None] = [None]  # None: the branch git reads now
+        for made in self.switches:
+            how = self.made_here(made, inv, self.push_top)
+            if how == 'sure':
+                currents = [made[0]]
+            elif how == 'maybe':
+                currents.append(made[0])
+        self.push_inv = inv
+        for switched in dict.fromkeys(currents):
+            self.push(inv, sub, opts, operands, folder, configs, switched)
+
+    def push(self, inv, sub, opts, operands, folder, configs, switched: str | None = None) -> None:
         repos = self.ctx.repos
         names = {o.name for o in opts}
         if names & {'--force', '--force-with-lease', '--force-if-includes', '-f'}:
@@ -639,6 +756,8 @@ class Judge:
         current_unread = unread(current)
         if current_unread:
             current = None
+        elif switched is not None:
+            current = switched  # a branch the call created and switched to, at what HEAD holds now
         remote = None
         if repo_arg is None:
             remote = repos.get(folder, f'branch.{current}.pushremote', configs) or repos.get(
@@ -724,15 +843,33 @@ class Judge:
             dst = branch_name(dst)
             if dst in ('HEAD', '@') or '*' in dst or dst in defaults:
                 self.refuse('owner-merge')
-            commit = current if src in ('HEAD', '@') else src
-            if commit:
-                self.push_files(folder, commit, remote or 'origin', dst, defaults)
+            commit = (current or 'HEAD') if src in ('HEAD', '@') else src
+            self.push_files(folder, commit, remote or 'origin', dst, defaults)
 
     def push_files(self, folder, commit, remote, dst, defaults) -> None:
+        readings = [commit]
+        for made in self.created:
+            if made[0] != commit:
+                continue
+            how = self.made_here(made, self.push_inv, self.push_top)
+            if how == 'sure':
+                readings = ['HEAD']  # created at the current position in this call: it sends what HEAD holds
+            elif how == 'maybe':
+                # if the branch was made, it sends what HEAD holds; if not, what the name names before the call, and
+                # nothing when it names nothing (git refuses the publish)
+                readings = ['HEAD'] + ([commit] if self.ctx.repos.rev(folder, commit) is not None else [])
+        for source in dict.fromkeys(readings):
+            self.push_source(folder, source, remote, dst, defaults)
+
+    def push_source(self, folder, commit, remote, dst, defaults) -> None:
         repos = self.ctx.repos
         files = repos.changed(folder, commit, remote, dst, defaults)
         if unread(files):
             self.refuse('owner-repo')  # what the push changes cannot be read, a workflow among it perhaps
+            return
+        if files is None:
+            # the source names no commit before the call, so what it sends cannot be read
+            self.refuse('owner-repo')
             return
         if not files and not self.staging:
             return
@@ -1061,7 +1198,7 @@ class Judge:
             excepted = native and role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(native) and \
                 qualifies(inv, role, native, ctx)
             if native and not excepted and (ctx.under_forbidden(native) or ctx.under_protected(native)):
-                self.refuse('protected-folders')
+                self.refuse('protected-folders', ctx.placed(native, arg.value))
                 return
             text = msys.group(1).upper() + ':' + msys.group(2).replace('/', '\\')
         answer = ctx.canon(text, inv.cwd, provider=provider, drives=inv.drives)
@@ -1076,23 +1213,20 @@ class Judge:
         self.file_clauses(inv, path, role)
         if role == 'list-element':
             if ctx.under_forbidden(path) or ctx.under_protected(path):
-                self.refuse('protected-folders')
+                self.refuse('protected-folders', ctx.placed(path, arg.value))
             return
         # the exception under the plugin roots and the installation stands over the forbidden roots, the protected
         # paths and the allowed roots alike; a write there is never excepted
         if role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(path) and qualifies(inv, role, path,
                                                                                                ctx):
             return
-        if ctx.under_forbidden(path):
-            self.refuse('protected-folders')
-            return
-        if ctx.under_protected(path):
-            self.refuse('protected-folders')
+        if ctx.under_forbidden(path) or ctx.under_protected(path):
+            self.refuse('protected-folders', ctx.placed(path, arg.value))
             return
         if ctx.outside_allowed(path):
             if text.startswith(ctx.owner_temp) and arg.value.startswith('/tmp'):
-                self.refuse('protected-folders', TEMP_REASON)
-            self.refuse('protected-folders')
+                self.refuse('protected-folders', TEMP_REASON.format(arg.value))
+            self.refuse('protected-folders', ctx.placed(path, arg.value))
 
     def file_clauses(self, inv: Inv | None, path: str, role: str) -> None:
         """The repository and configuration clauses on one canonical path: a write target's, and the `.git` rule's
@@ -1237,12 +1371,15 @@ def stages_tree(inv: Inv) -> bool:
 
 def moves_repository(inv: Inv) -> bool:
     """Whether the invocation may change the repository in a way the guard does not read before a later publish or
-    commit: anything but a git read, `add`, `commit`, a branch created at the current position, or a program in
-    `STILL`. A wrapper and an alias are judged by the invocations they run."""
+    commit: a git subcommand other than a read, `add`, `commit` or a branch created at the current position, and a
+    `gh` command that changes the local repository (`GH_MOVES`). Another program does not count. A wrapper and an
+    alias are judged by the invocations they run."""
     if inv.wrapper is not None or inv.git_alias:
         return False
+    if inv.name == 'gh':
+        return gh_moves(inv)
     if inv.name != 'git':
-        return inv.name not in STILL
+        return False
     try:
         found = git_sub(inv)
     except ValueError:
@@ -1272,6 +1409,71 @@ def moves_repository(inv: Inv) -> bool:
     if sub == 'tag':
         return not (names <= TAG_LISTING and (not operands or names & {'-l', '--list'}))
     return True
+
+
+def gh_moves(inv: Inv) -> bool:
+    """Whether a `gh` invocation changes the local repository (`pr checkout`, `repo sync`); a word that cannot be read
+    before its command is taken as one that may."""
+    words: list[str | None] = []
+    skip = False
+    for arg in inv.args:
+        value = arg.value
+        if skip:
+            skip = False
+            continue
+        if value is not None and value in GH_VALUE_FLAGS:
+            skip = True
+            continue
+        if value is not None and value.startswith('-'):
+            continue
+        words.append(value)
+        if len(words) == 2:
+            break
+    if None in words:
+        return True
+    first = words[0] if words else None
+    second = words[1] if len(words) > 1 else None
+    return (first, second) in GH_MOVES or (first, None) in GH_MOVES
+
+
+def created_here(sub: str, opts, operands, rest) -> str | None:
+    """The branch `switch -c <name>`, `checkout -b <name>` or `branch <name>` creates at the current position (the
+    forms `moves_repository` counts as moving nothing), else None."""
+    if None in rest or '--' in rest:
+        return None
+    names = {o.name for o in opts}
+    created = [o.value for o in opts if o.value]
+    if sub == 'switch' and names & {'-c', '--create'} and names <= {'-c', '--create', '-q', '--quiet'} and \
+            len(operands) + len(created) == 1:
+        return (created or operands)[0]
+    if sub == 'checkout' and names in ({'-b'}, {'-b', '-q'}, {'-b', '--quiet'}) and len(operands) == 1:
+        return operands[0]
+    if sub == 'branch' and not names and len(operands) == 1:
+        return operands[0]
+    return None
+
+
+def valid_branch(name: str) -> bool:
+    """Whether git accepts `name` as a new branch's name (`git check-ref-format --branch`): no `..`, `@{`, `//`, space,
+    control character or `~ ^ : ? * [ \\`, no part that starts with `.` or ends with `.lock`, no leading `-`, no
+    trailing `/` or `.`, and not `@` or `HEAD`."""
+    if not name or name in ('@', 'HEAD') or name.startswith('-') or name.endswith(('/', '.')):
+        return False
+    if '..' in name or '@{' in name or '//' in name or re.search(r'[\x00-\x20\x7f~^:?*\[\\]', name):
+        return False
+    return not any(part.startswith('.') or part.endswith('.lock') for part in name.split('/'))
+
+
+def strip_parts(name: str, count: int) -> str | None:
+    """A patch header's name less its first `count` slash-separated parts, a run of slashes counting as one, as
+    `git apply -p<count>` strips it; None when the name has fewer parts."""
+    rest = name
+    for _ in range(count):
+        k = rest.find('/')
+        if k < 0:
+            return None
+        rest = rest[k + 1:].lstrip('/')
+    return rest
 
 
 def relative(path: str | None, top: str | None) -> str | None:

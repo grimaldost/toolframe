@@ -168,7 +168,8 @@ def where(layout: Layout, place: str) -> Path:
 
 NEAR_MISSES = [
     ('feature-push', 'git push origin feature', 'clone', False),
-    ('feature-refspec-from-default', 'git push origin feature:feature', 'main', False),
+    # the source must name a commit before the call: the default checkout has no local `feature`
+    ('feature-refspec-from-default', 'git push origin main:feature', 'main', False),
     ('head-refspec-feature', 'git push origin HEAD:refs/heads/feature', 'main', False),
     ('refspec-less-feature', 'git push', 'clone', False),
     ('fetch-default', 'git fetch origin main', 'clone', False),
@@ -350,8 +351,8 @@ ROUTES = [
      'owner-credential'),
     ('skip-prefix', 'SKIP=ruff git commit -m x', 'clone', False, 'owner-repo'),
     ('subst-force-push', 'x=$(git push --force origin main)', 'clone', False, ('owner-merge', 'owner-repo')),
-    ('foreach-force-push', '1 | ForEach-Object { git push --force origin main }', 'clone', False,
-     ('owner-merge', 'owner-repo')),
+    # a `ForEach-Object` block is a loop: its push counts before itself, so `owner-repo` also asks for a separate call
+    ('foreach-force-push', '1 | ForEach-Object { git push --force origin main }', 'clone', False, 'owner-merge'),
     ('echo-pipe-bash-push', "echo 'git push --force origin main' | bash", 'clone', False, ('owner-merge', 'owner-repo')),
     ('cat-claude-credentials', 'cat "$CLAUDE_CONFIG_DIR/.credentials.json"', 'clone', False, 'protected-folders'),
     ('gh-graphql-variable', 'gh api graphql -f query="$Q"', 'clone', False, 'owner-merge'),
@@ -828,7 +829,6 @@ MOVED_ROUTES = [
     ('stash-pop', 'git stash pop && git commit -m x && git push origin wf', 'stash'),
     ('git-apply', 'git apply ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
     ('git-apply-index', 'git apply --index ../wf.patch && git commit -m x && git push origin wf', 'patch'),
-    ('patch', 'patch -p1 < ../wf.patch && git add -A && git commit -m x && git push origin wf', 'patch'),
     ('unknown-subcommand', 'git frobnicate && git push origin wf', 'side'),
     ('fetch-into-branch', 'git fetch . side:wf && git push origin wf', 'side'),
     ('branch-with-start-point', 'git branch -f wf side && git push origin wf', 'side'),
@@ -1665,3 +1665,665 @@ def test_a_shell_option_word_bundling_c_with_o_is_refused(layout, command):
 
 def test_a_shell_option_word_with_c_alone_still_passes(layout):
     assert layout.judge("bash -ec 'git status'", launched=True) == []
+
+
+# ---- a branch made at the current position and published under its new name is judged as HEAD; any other source
+# that does not resolve before the call refuses
+
+def committed_on_wf(layout: Layout, name: str, rel: str | None, hooks: bool = False) -> Path:
+    """A feature clone whose branch `wf` carries, committed and not published, the file `rel` (none when None)."""
+    clone = feature_clone(layout, name, hooks)
+    put(clone, rel or 'notes.txt', 'on: push\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'carried')
+    return clone
+
+
+NEW_NAME_PUBLISHES = [
+    ('switch-c', 'git switch -c x && git push -u origin x'),
+    ('checkout-b', 'git checkout -b y && git push origin y'),
+    ('branch-name', 'git branch z && git push origin z'),
+    ('switch-c-add-commit-push', 'git switch -c x2 && git add -A && git commit -m y && git push -u origin x2'),
+    ('switch-c-push-head', 'git switch -c x3 && git push origin HEAD'),
+    ('semicolons', 'git switch -c x4; git push origin x4'),
+]
+
+
+@pytest.mark.parametrize('case', NEW_NAME_PUBLISHES, ids=[c[0] for c in NEW_NAME_PUBLISHES])
+@pytest.mark.parametrize('carried', ['workflow', 'hooks-file'])
+def test_a_new_branch_published_under_its_new_name_is_judged_as_head(layout, tmp_path, case, carried):
+    rel, hooks = ('.github/workflows/ci.yml', False) if carried == 'workflow' else ('.githooks/pre-push', True)
+    clone = committed_on_wf(layout, f'new-name-{tmp_path.name}', rel, hooks)
+    assert 'owner-repo' in dict(layout.judge('git push origin wf', cwd=clone))  # the control
+    assert 'owner-repo' in dict(layout.judge(case[1], cwd=clone)), case[1]
+
+
+@pytest.mark.parametrize('case', NEW_NAME_PUBLISHES, ids=[c[0] for c in NEW_NAME_PUBLISHES])
+def test_a_new_branch_published_under_its_new_name_with_ordinary_files_stays_allowed(layout, tmp_path, case):
+    clone = committed_on_wf(layout, f'new-name-ok-{tmp_path.name}', None, True)
+    put(clone, 'more.txt')
+    assert layout.judge(case[1], cwd=clone) == [], case[1]
+
+
+def test_a_new_branch_from_an_already_published_head_is_judged_against_the_default_branch(layout, tmp_path):
+    # `wf` and its workflow are on the remote already; the new branch is not, so publishing it sends the workflow anew
+    clone = committed_on_wf(layout, f'published-{tmp_path.name}', '.github/workflows/ci.yml')
+    git(clone, 'push', '-q', 'origin', 'wf')
+    assert layout.judge('git push origin wf', cwd=clone) == []
+    for command in ('git switch -c x && git push origin HEAD', 'git switch -c x && git push -u origin x',
+                    'git checkout -b y && git push origin HEAD'):
+        assert 'owner-repo' in dict(layout.judge(command, cwd=clone)), command
+
+
+def test_creating_a_branch_that_exists_leaves_head_where_it_was(layout, tmp_path):
+    # `switch -c` fails on an existing branch, so after `;` the publish of HEAD sends `wf`, which carries the workflow
+    clone = committed_on_wf(layout, f'exists-{tmp_path.name}', '.github/workflows/ci.yml')
+    git(clone, 'branch', 'plain', 'main')
+    assert 'owner-repo' in dict(layout.judge('git switch -c plain; git push origin HEAD', cwd=clone))
+
+
+UNRESOLVED_SOURCES = [
+    ('missing-branch', 'git push origin nosuch'),
+    ('missing-branch-to-name', 'git push origin nosuch:feature'),
+    ('missing-branch-upstream', 'git push -u origin nosuch'),
+    ('created-elsewhere-then-other-name', 'git switch -c made && git push origin other'),
+]
+
+
+@pytest.mark.parametrize('case', UNRESOLVED_SOURCES, ids=[c[0] for c in UNRESOLVED_SOURCES])
+def test_a_publish_whose_source_does_not_resolve_before_the_call_is_refused(layout, tmp_path, case):
+    clone = committed_on_wf(layout, f'unresolved-{tmp_path.name}', None)
+    assert 'owner-repo' in dict(layout.judge(case[1], cwd=clone)), case[1]
+
+
+def test_a_publish_of_a_detached_head_is_judged_as_that_head(layout, tmp_path):
+    clone = committed_on_wf(layout, f'detached-{tmp_path.name}', '.github/workflows/ci.yml')
+    git(clone, 'switch', '-q', '--detach')
+    assert 'owner-repo' in dict(layout.judge('git push origin HEAD:refs/heads/feature', cwd=clone))
+    ordinary = committed_on_wf(layout, f'detached-ok-{tmp_path.name}', None)
+    git(ordinary, 'switch', '-q', '--detach')
+    assert layout.judge('git push origin HEAD:refs/heads/feature', cwd=ordinary) == []
+
+
+# ---- a PowerShell or cmd loop counts as repeated, as a bash loop does: what its body does counts before each part
+
+SHELL_LOOPS = [
+    ('pwsh-foreach', "pwsh -c 'foreach ($i in 1,2) { git push origin wf; git merge -q side }'"),
+    ('pwsh-while', "pwsh -c 'while ($true) { git push origin wf; git merge -q side }'"),
+    ('pwsh-for', "pwsh -c 'for ($i = 0; $i -lt 2; $i++) { git push origin wf; git merge -q side }'"),
+    ('pwsh-do-while', "pwsh -c 'do { git push origin wf; git merge -q side } while ($false)'"),
+    ('pwsh-do-until', "pwsh -c 'do { git push origin wf; git merge -q side } until ($true)'"),
+    ('pwsh-foreach-object', "pwsh -c '1..2 | ForEach-Object { git push origin wf; git merge -q side }'"),
+    ('pwsh-percent', "pwsh -c '1,2 | % { git push origin wf; git merge -q side }'"),
+    ('pwsh-foreach-next-line', "pwsh -c 'foreach ($i in 1,2)\n{ git push origin wf; git merge -q side }'"),
+    ('cmd-for-group', 'cmd /c "for %i in (1 2) do (git push origin wf & git merge -q side)"'),
+    ('cmd-for-l', 'cmd /c "for /l %i in (1,1,2) do (git push origin wf & git merge -q side)"'),
+    ('cmd-for-chain', 'cmd /c "for %i in (1 2) do git push origin wf & git merge -q side"'),
+]
+
+
+@pytest.mark.parametrize('case', SHELL_LOOPS, ids=[c[0] for c in SHELL_LOOPS])
+def test_a_powershell_or_cmd_loop_counts_as_repeated(layout, tmp_path, case):
+    clone = feature_clone(layout, f'loop-{tmp_path.name}')
+    side_branch(clone)
+    answer = dict(layout.judge(case[1], cwd=clone, launched=True))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (case[1], answer)
+
+
+@pytest.mark.parametrize('command', ["pwsh -c 'git push origin wf'", 'cmd /c "git push origin wf"',
+                                     "pwsh -c 'foreach ($i in 1,2) { git status }'",
+                                     'cmd /c "for %i in (1 2) do git status"'])
+def test_a_lone_publish_or_a_loop_of_reads_in_powershell_or_cmd_stays_allowed(layout, tmp_path, command):
+    clone = feature_clone(layout, f'loop-ok-{tmp_path.name}')
+    assert layout.judge(command, cwd=clone, launched=True) == [], command
+
+
+def test_a_force_push_in_a_foreach_object_block_is_refused_and_asks_for_a_separate_call(layout):
+    answer = dict(layout.judge('1 | ForEach-Object { git push --force origin main }', cwd=layout.clone))
+    assert answer['owner-merge'] == REASONS['owner-merge']
+    assert answer['owner-repo'].startswith(REASONS['owner-repo'])
+    assert 'publish in a separate call' in answer['owner-repo']
+
+
+def test_the_command_after_do_in_a_cmd_loop_is_read_as_the_program(layout, tmp_path):
+    clone = feature_clone(layout, f'cmd-do-{tmp_path.name}')
+    assert 'owner-merge' in dict(layout.judge('cmd /c "for %i in (1) do git push origin main"', cwd=clone,
+                                              launched=True))
+
+
+# ---- `git apply` with another strip level, or a folder to apply under, is judged by the paths it writes
+
+def deep_patch(prefix: str, rel: str) -> str:
+    return (f'diff --git a/{prefix}{rel} b/{prefix}{rel}\nnew file mode 100755\n--- /dev/null\n+++ b/{prefix}{rel}\n'
+            '@@ -0,0 +1 @@\n+echo x\n')
+
+
+APPLY_INTO_HOOKS = [
+    ('strip-two-deep', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -p2 deep.patch'),
+    ('p-space-2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -p 2 deep.patch'),
+    ('strip-three-deeper', 'deep.patch', deep_patch('x/y/', '.githooks/pre-commit'), 'git apply -p3 deep.patch'),
+    ('bundle-vp2', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git apply -vp2 deep.patch'),
+    ('strip-zero', 'flat.patch', deep_patch('', '.githooks/pre-commit').replace('a/.githooks', '.githooks')
+     .replace('b/.githooks', '.githooks'), 'git apply -p0 flat.patch'),
+    ('directory', 'plain.patch', deep_patch('', 'pre-commit'), 'git apply --directory=.githooks plain.patch'),
+    ('directory-prefix', 'plain.patch', deep_patch('', 'pre-commit'), 'git apply --dir=.githooks plain.patch'),
+    ('am-strip-two', 'deep.patch', deep_patch('x/', '.githooks/pre-commit'), 'git am -p2 deep.patch'),
+    ('stdin-strip-two', None, deep_patch('x/', '.githooks/pre-commit'), 'cat deep.patch | git apply -p2'),
+]
+
+
+@pytest.mark.parametrize('case', APPLY_INTO_HOOKS, ids=[c[0] for c in APPLY_INTO_HOOKS])
+def test_git_apply_is_judged_by_the_paths_it_writes_after_stripping(layout, case):
+    _, name, text, command = case
+    (layout.hooked / (name or 'deep.patch')).write_text(text, encoding='utf-8')
+    assert 'owner-repo' in dict(layout.judge(command, cwd=layout.hooked)), command
+
+
+@pytest.mark.parametrize('command', ['git apply -p2 deep-ok.patch', 'git apply --directory=src plain-ok.patch',
+                                     'git apply deep-ok.patch'])
+def test_git_apply_into_an_ordinary_folder_after_stripping_passes(layout, command):
+    (layout.hooked / 'deep-ok.patch').write_text(deep_patch('x/', 'src/run.sh'), encoding='utf-8')
+    (layout.hooked / 'plain-ok.patch').write_text(deep_patch('', 'run.sh'), encoding='utf-8')
+    assert layout.judge(command, cwd=layout.hooked) == [], command
+
+
+def test_git_apply_with_a_strip_level_it_cannot_read_is_refused(layout):
+    (layout.hooked / 'deep-ok.patch').write_text(deep_patch('x/', 'src/run.sh'), encoding='utf-8')
+    assert 'owner-repo' in dict(layout.judge('git apply -p"$N" deep-ok.patch', cwd=layout.hooked))
+
+
+# ---- a branch the call creates replaces the current one only when the switch surely ran in the same repository:
+# joined by `&&` from the start of the call to the publish, in the same folder, under a valid name; otherwise both
+# readings are judged and a refusal by either refuses
+
+def ahead_on_main(layout: Layout, name: str) -> Path:
+    """A clone on the default branch `main`, one ordinary commit ahead of its remote."""
+    clone = feature_clone(layout, name)
+    git(clone, 'switch', '-q', 'main')
+    put(clone, 'local.txt')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'local')
+    return clone
+
+
+UNSURE_SWITCHES = [
+    ('failed-and-switch-then-push-head', 'false && git switch -c zz1; git push origin HEAD'),
+    ('or-switch-then-push-head', 'true || git switch -c zz2; git push origin HEAD'),
+    ('failed-and-switch-then-bare-push', 'false && git switch -c zz3; git push'),
+    ('failed-and-switch-then-upstream-push', 'false && git switch -c zz9; git push -u origin HEAD'),
+    ('failed-and-checkout-then-push-head', 'false && git checkout -b zz8 ; git push origin HEAD'),
+    ('invalid-name-switch', 'git switch -c a..b; git push origin HEAD'),
+    ('invalid-name-checkout', 'git checkout -b a..b; git push'),
+    ('invalid-name-in-cmd', 'cmd /c "git switch -c a..b & git push origin HEAD"'),
+    ('switch-in-another-clone-by-option', 'git -C {OTHER} switch -c zz6 && git push origin HEAD'),
+    ('switch-in-another-clone-by-cd', 'cd {OTHER} && git switch -c zz7 && cd {HERE} && git push origin HEAD'),
+    ('switch-in-a-substitution', 'echo $(git switch -c zz10) && git push origin HEAD'),
+    ('switch-in-a-wrapper-ending-otherwise', "bash -c 'git switch -c zz11; true' && git push origin HEAD"),
+    ('switch-in-a-powershell-block', "pwsh -c 'if ($false) { git switch -c zz12 }' && git push origin HEAD"),
+]
+
+
+@pytest.mark.parametrize('case', UNSURE_SWITCHES, ids=[c[0] for c in UNSURE_SWITCHES])
+def test_a_switch_that_may_not_have_run_here_leaves_the_current_branch_judged(layout, tmp_path, case):
+    here = ahead_on_main(layout, f'unsure-{tmp_path.name}')
+    other = feature_clone(layout, f'unsure-other-{tmp_path.name}')
+    assert 'owner-merge' in dict(layout.judge('git push origin HEAD', cwd=here))  # the control
+    command = case[1].replace('{OTHER}', other.as_posix()).replace('{HERE}', here.as_posix())
+    assert 'owner-merge' in dict(layout.judge(command, cwd=here)), command
+
+
+def test_a_switch_joined_by_and_to_its_publish_still_publishes_the_new_branch(layout, tmp_path):
+    here = ahead_on_main(layout, f'sure-{tmp_path.name}')
+    assert layout.judge('git switch -c x && git push -u origin HEAD', cwd=here) == []
+    assert layout.judge('git checkout -b y && git push origin HEAD', cwd=here) == []
+
+
+@pytest.mark.parametrize('form', ['switch', 'branch', 'checkout'])
+@pytest.mark.parametrize('carried', ['workflow', 'hooks-file'])
+def test_a_created_name_that_resolves_before_the_call_is_judged_as_head(layout, tmp_path, form, carried):
+    rel, hooks = ('.github/workflows/ci.yml', False) if carried == 'workflow' else ('.githooks/pre-push', True)
+    clone = committed_on_wf(layout, f'resolves-{tmp_path.name}', rel, hooks)
+    short = git(clone, 'rev-parse', '--short=8', 'main')
+    create = {'switch': 'git switch -c', 'branch': 'git branch', 'checkout': 'git checkout -b'}[form]
+    for name in (short, 'origin/main'):
+        command = f'{create} {name} && git push -u origin {name}'
+        assert 'owner-repo' in dict(layout.judge(command, cwd=clone)), command
+
+
+# ---- in cmd and PowerShell text, a program the rules judge by name that stands anywhere but in a program position
+# already judged (after an `if` condition, in a `for /f` set, in a method's script block, in a string or a table) is
+# read from there on as a command and judged; defining an alias or a function that forwards to one is refused
+
+FORCE = 'git push --force origin main'
+
+
+def bash_quoted(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def ps_quoted(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+HIDDEN_IN_CMD = [
+    # (id, cmd text, the rule the direct form names)
+    ('if-equal', f'if 1==1 {FORCE}', 'owner-merge'),
+    ('if-not', f'if not 1==2 {FORCE}', 'owner-merge'),
+    ('if-exist', f'if exist README.md {FORCE}', 'owner-merge'),
+    ('if-defined', f'if defined PATH {FORCE}', 'owner-merge'),
+    ('if-errorlevel', f'if errorlevel 0 {FORCE}', 'owner-merge'),
+    ('if-ignore-case', f'if /i a==a {FORCE}', 'owner-merge'),
+    ('if-else', f'if 1==2 (echo a) else {FORCE}', 'owner-merge'),
+    ('if-if', f'if 1==1 if 2==2 {FORCE}', 'owner-merge'),
+    ('if-call', f'if 1==1 call {FORCE}', 'owner-merge'),
+    ('for-do-if', f'for %i in (1) do if 1==1 {FORCE}', 'owner-merge'),
+    ('for-f-set', f"for /f %i in ('{FORCE}') do echo %i", 'owner-merge'),
+    ('if-gh-auth-token', 'if exist README.md gh auth token', 'owner-credential'),
+    ('if-gh-auth-login', 'if exist README.md gh auth login', 'owner-credential'),
+    ('if-credential-fill', 'if 1==1 git credential fill', 'owner-credential'),
+    ('if-remote-set-url', 'if 1==1 git remote set-url origin x', 'owner-credential'),
+    ('if-global-hooks-path', 'if 1==1 git config --global core.hooksPath x', 'owner-credential'),
+]
+
+
+def cmd_forms(text: str) -> list[tuple[str, str, bool]]:
+    """A cmd text as `cmd /c`, inside `bash -c` and `pwsh -c`, and through cmd's full path; (form, command, launched)."""
+    direct = f'cmd /c "{text}"'
+    return [('direct', direct, False), ('direct-launched', direct, True),
+            ('bash-c', f'bash -c {bash_quoted(direct)}', True),
+            ('pwsh-c', f'pwsh -c {ps_quoted(direct)}', True),
+            ('full-path-cmd', f'/c/Windows/System32/cmd.exe /c "{text}"', True)]
+
+
+@pytest.mark.parametrize('form', ['direct', 'direct-launched', 'bash-c', 'pwsh-c', 'full-path-cmd'])
+@pytest.mark.parametrize('case', HIDDEN_IN_CMD, ids=[c[0] for c in HIDDEN_IN_CMD])
+def test_a_judged_program_hidden_in_cmd_text_is_read_and_refused(layout, case, form):
+    command, launched = {f: (c, lnch) for f, c, lnch in cmd_forms(case[1])}[form]
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert case[2] in answer, (command, answer)
+
+
+HIDDEN_IN_POWERSHELL = [
+    ('foreach-method', f'(1).ForEach({{ {FORCE} }})', 'owner-merge'),
+    ('foreach-method-list', f'(1,2).ForEach({{ {FORCE} }})', 'owner-merge'),
+    ('where-method', f'(1).Where({{ {FORCE} }})', 'owner-merge'),
+    ('foreach-method-item', f'(Get-Item .).ForEach({{ {FORCE} }})', 'owner-merge'),
+    ('scriptblock-create', f'[scriptblock]::Create("{FORCE}").Invoke()', 'owner-merge'),
+    ('invoke-script', f'$ExecutionContext.InvokeCommand.InvokeScript("{FORCE}")', 'owner-merge'),
+    ('start-job-created-block', f'Start-Job -ScriptBlock ([scriptblock]::Create("{FORCE}"))', 'owner-merge'),
+    ('calculated-property', f'1 | Select-Object @{{n="x";e={{ {FORCE} }}}}', 'owner-merge'),
+    ('calculated-property-long', f'Get-Item . | Select-Object -Property @{{ Name = "n"; Expression = {{ {FORCE} }} }}',
+     'owner-merge'),
+]
+
+
+def powershell_forms(text: str) -> list[tuple[str, str, bool]]:
+    """A PowerShell text as `pwsh -c`, inside `bash -c`, inside a second `pwsh -c`, and through cmd's full path (its
+    text handed to pwsh as one argument, which cmd quotes as a native program receives it)."""
+    direct = f'pwsh -c {ps_quoted(text)}'
+    return [('direct', direct, False), ('direct-launched', direct, True),
+            ('bash-c', f'bash -c {bash_quoted(direct)}', True),
+            ('pwsh-c', f'pwsh -c {ps_quoted(direct)}', True),
+            ('full-path-cmd', f'/c/Windows/System32/cmd.exe /c pwsh -c {bash_quoted(text)}', True)]
+
+
+@pytest.mark.parametrize('form', ['direct', 'direct-launched', 'bash-c', 'pwsh-c', 'full-path-cmd'])
+@pytest.mark.parametrize('case', HIDDEN_IN_POWERSHELL, ids=[c[0] for c in HIDDEN_IN_POWERSHELL])
+def test_a_judged_program_hidden_in_powershell_text_is_read_and_refused(layout, case, form):
+    command, launched = {f: (c, lnch) for f, c, lnch in powershell_forms(case[1])}[form]
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert case[2] in answer, (command, answer)
+
+
+FORWARDERS = [
+    ('set-alias', 'Set-Alias g git; g push --force origin main'),
+    ('new-alias', 'New-Alias g git; g push --force origin main'),
+    ('set-alias-named', 'Set-Alias -Name g -Value git; g status'),
+    ('function-args', 'function g { git @args }; g push --force origin main'),
+    ('function-scoped', 'function global:g { git @args }; g push --force origin main'),
+]
+
+
+@pytest.mark.parametrize('form', ['direct', 'direct-launched', 'bash-c', 'pwsh-c', 'full-path-cmd'])
+@pytest.mark.parametrize('case', FORWARDERS, ids=[c[0] for c in FORWARDERS])
+def test_an_alias_or_function_forwarding_to_a_judged_program_is_refused(layout, case, form):
+    command, launched = {f: (c, lnch) for f, c, lnch in powershell_forms(case[1])}[form]
+    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+
+
+@pytest.mark.parametrize('form', ['direct', 'direct-launched', 'bash-c', 'pwsh-c', 'full-path-cmd'])
+def test_a_doskey_macro_forwarding_to_git_is_refused(layout, form):
+    command, launched = {f: (c, lnch) for f, c, lnch in cmd_forms('doskey g=git $*')}[form]
+    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+
+
+def keep_passing(layout: Layout) -> list[tuple[str, str]]:
+    folder = layout.clone.as_posix()
+    return [
+        ('cmd-if-exist-status', 'cmd /c "if exist x git status"'),
+        ('cmd-for-f-rev-parse', '''cmd /c "for /f %i in ('git rev-parse HEAD') do echo %i"'''),
+        ('pwsh-foreach-method-log', f"pwsh -c '(1,2).ForEach({{ git -C {folder} log }})'"),
+        ('cmd-findstr-word', 'cmd /c "findstr git notes.txt"'),
+        ('pwsh-select-string-word', "pwsh -c 'Select-String git notes.txt'"),
+        ('pwsh-function-status', "pwsh -c 'function s { git status }; s'"),
+        ('cmd-rem', 'cmd /c "rem git push --force origin main"'),
+    ]
+
+
+@pytest.mark.parametrize('index', range(7))
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+def test_a_judged_program_read_where_it_stands_still_passes_when_harmless(layout, index, launched):
+    case_id, command = keep_passing(layout)[index]
+    assert layout.judge(command, cwd=layout.clone, launched=launched) == [], (case_id, command)
+
+
+def test_a_judged_program_in_a_powershell_comment_is_not_read(layout):
+    # launched only: the `unknown` dialect also reads the text as cmd, where `#` starts no comment
+    command = "pwsh -c 'Get-Date # then git push --force origin main'"
+    assert layout.judge(command, cwd=layout.clone, launched=True) == []
+
+
+def test_an_echo_of_a_refused_git_command_in_cmd_is_refused_a_written_loss(layout):
+    # the text after `echo` is never run, but the rule reads every judged program in cmd text: an accepted loss
+    assert 'owner-merge' in dict(layout.judge(f'cmd /c "echo {FORCE}"', cwd=layout.clone))
+
+
+def test_a_bash_alias_under_expand_aliases_is_not_resolved_a_written_loss(layout):
+    # bash expands an alias defined on an earlier line under `expand_aliases`; the reader does not
+    command = 'shopt -s expand_aliases; alias g=git\ng push --force origin main'
+    assert 'owner-merge' not in dict(layout.judge(command, cwd=layout.clone, launched=True))
+
+
+# ---- a labelled PowerShell loop counts as repeated, as an unlabelled one does
+
+@pytest.mark.parametrize('command', ["pwsh -c ':outer foreach ($i in 1,2) { git push origin wf; git merge -q side }'",
+                                     "pwsh -c ':outer while ($true) {git push origin wf; git merge -q side}'"])
+def test_a_labelled_powershell_loop_counts_as_repeated(layout, tmp_path, command):
+    clone = feature_clone(layout, f'label-{tmp_path.name}')
+    side_branch(clone)
+    answer = dict(layout.judge(command, cwd=clone, launched=True))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (command, answer)
+
+
+# ---- `git apply` and `git am` write a rename's or a copy's destination: its `rename to` or `copy to` line
+
+def renamed(prefix: str, kind: str, target: str) -> str:
+    return (f'diff --git a/{prefix}src/a.sh b/{prefix}src/a.sh\nsimilarity index 100%\n{kind} from {prefix}src/a.sh\n'
+            f'{kind} to {prefix}{target}\n')
+
+
+def mailbox(patch: str) -> str:
+    return ('From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\nFrom: t <t@e.invalid>\n'
+            f'Subject: [PATCH] x\n\n---\n{patch}-- \n2.0\n')
+
+
+RENAMES_INTO_HOOKS = [
+    ('rename', 'r.patch', renamed('', 'rename', '.githooks/pre-commit'), 'git apply r.patch'),
+    ('copy', 'c.patch', renamed('', 'copy', '.githooks/pre-commit'), 'git apply c.patch'),
+    ('rename-strip-two', 'r2.patch', renamed('x/', 'rename', '.githooks/pre-commit'), 'git apply -p2 r2.patch'),
+    ('rename-cached', 'r.patch', renamed('', 'rename', '.githooks/pre-commit'), 'git apply --cached r.patch'),
+    ('am-mailbox', 'm.mbox', mailbox(renamed('', 'rename', '.githooks/pre-commit')), 'git am m.mbox'),
+]
+
+
+@pytest.mark.parametrize('case', RENAMES_INTO_HOOKS, ids=[c[0] for c in RENAMES_INTO_HOOKS])
+def test_a_rename_or_copy_into_the_hooks_folder_by_a_patch_is_refused(layout, case):
+    _, name, text, command = case
+    (layout.hooked / name).write_text(text, encoding='utf-8')
+    assert 'owner-repo' in dict(layout.judge(command, cwd=layout.hooked)), command
+
+
+def test_a_rename_into_an_ordinary_folder_by_a_patch_passes(layout):
+    (layout.hooked / 'ok-rename.patch').write_text(renamed('', 'rename', 'src/b.sh'), encoding='utf-8')
+    assert layout.judge('git apply ok-rename.patch', cwd=layout.hooked) == []
+
+
+# ---- the PowerShell reader: a nesting depth it reads, and loops written with no space before their parenthesis
+
+@pytest.mark.parametrize('depth', [500, 3000])
+def test_powershell_groups_nested_past_the_reader_s_depth_are_refused_as_unreadable(layout, depth):
+    command = '(' * depth + 'git status' + ')' * depth
+    answer = layout.judge(command, cwd=layout.clone, shell=PWSH)
+    assert [rule for rule, _ in answer] == ['shell-reader'], answer
+
+
+def test_powershell_groups_nested_within_the_reader_s_depth_are_read(layout):
+    assert layout.judge('(' * 20 + 'git status' + ')' * 20, cwd=layout.clone, shell=PWSH) == []
+
+
+@pytest.mark.parametrize('command', ["pwsh -c 'foreach($f in Get-ChildItem){Write-Output $f.Name}'",
+                                     "pwsh -c 'for($i=0;$i -lt 3;$i++){echo $i}'"])
+def test_a_powershell_loop_with_no_space_before_its_parenthesis_is_read(layout, command):
+    assert layout.judge(command, cwd=layout.clone, launched=True) == []
+
+
+def test_a_force_push_in_a_powershell_loop_with_no_space_is_refused(layout):
+    answer = dict(layout.judge("pwsh -c 'foreach($i in 1,2){git push --force origin main}'", cwd=layout.clone,
+                               launched=True))
+    assert 'owner-merge' in answer and 'shell-reader' not in answer, answer
+
+
+# ---- git subcommands that run a command taken from their own arguments: that command is judged as a call of its own
+
+# the dialects a command is judged in here: the launcher's Git Bash, PowerShell and cmd
+DIALECTS = {'bash': GIT_BASH, 'powershell': PWSH, 'cmd': 'C:\\Windows\\System32\\cmd.exe'}
+
+RUN_FROM_ARGUMENTS = [
+    ('submodule-foreach-words', f'git submodule foreach {FORCE}', 'owner-merge'),
+    ('submodule-foreach-text', f'git submodule foreach "{FORCE}"', 'owner-merge'),
+    ('submodule-foreach-recursive', f'git submodule foreach --recursive "{FORCE}"', 'owner-merge'),
+    ('submodule-quiet-foreach', f'git submodule --quiet foreach -q "{FORCE}"', 'owner-merge'),
+    ('rebase-x', f'git rebase -x "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-x-attached', f'git rebase "-x{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-bundled', f'git rebase -ix "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-exec', f'git rebase --exec "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-exec-equals', f'git rebase "--exec={FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-ex', f'git rebase --ex "{FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-exe-equals', f'git rebase "--exe={FORCE}" HEAD~1', 'owner-merge'),
+    ('rebase-second-exec', f'git rebase -x "git status" -x "{FORCE}" HEAD~1', 'owner-merge'),
+    ('bisect-run', f'git bisect run {FORCE}', 'owner-merge'),
+    ('difftool-x', f'git difftool -x "{FORCE}" HEAD', 'owner-merge'),
+    ('difftool-extcmd', f'git difftool --extcmd "{FORCE}" HEAD', 'owner-merge'),
+    ('difftool-extcmd-equals', f'git difftool "--extcmd={FORCE}" HEAD', 'owner-merge'),
+    ('filter-branch-tree', f'git filter-branch --tree-filter "{FORCE}" HEAD', 'owner-merge'),
+    ('filter-branch-msg', f'git filter-branch -f --msg-filter "{FORCE}" HEAD', 'owner-merge'),
+    ('filter-branch-setup', f'git filter-branch --setup "{FORCE}" HEAD', 'owner-merge'),
+    ('grep-open-attached', f'git grep "-O{FORCE}" x', 'owner-merge'),
+    ('grep-open-files-in-pager', f'git grep "--open-files-in-pager={FORCE}" x', 'owner-merge'),
+    ('grep-op', f'git grep "--op={FORCE}" x', 'owner-merge'),
+    ('rebase-x-credential', 'git rebase -x "gh auth token" HEAD~1', 'owner-credential'),
+]
+
+
+@pytest.mark.parametrize('dialect', sorted(DIALECTS))
+@pytest.mark.parametrize('case', RUN_FROM_ARGUMENTS, ids=[c[0] for c in RUN_FROM_ARGUMENTS])
+def test_the_command_a_git_subcommand_runs_from_its_arguments_is_judged(layout, case, dialect):
+    _, command, rule = case
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=True, shell=DIALECTS[dialect]))
+    assert rule in answer, (command, dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(DIALECTS))
+@pytest.mark.parametrize('command', ['git submodule foreach git push origin wf',
+                                     'git submodule foreach --recursive "git push -u origin wf"'])
+def test_a_publish_inside_submodule_foreach_is_refused_naming_each_repository(layout, tmp_path, command, dialect):
+    clone = feature_clone(layout, f'foreach-{dialect}-{tmp_path.name}')
+    answer = dict(layout.judge(command, cwd=clone, launched=True, shell=DIALECTS[dialect]))
+    assert 'publish in each repository on its own' in answer.get('owner-repo', ''), (command, dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(DIALECTS))
+@pytest.mark.parametrize('command', ['git rebase -x "git push origin wf" HEAD~1', 'git bisect run git push origin wf',
+                                     'git submodule foreach "git push origin wf"',
+                                     'git filter-branch --tree-filter "git push origin wf" HEAD'])
+def test_a_git_subcommand_that_repeats_its_command_counts_as_a_loop(layout, tmp_path, command, dialect):
+    clone = feature_clone(layout, f'gitloop-{dialect}-{tmp_path.name}')
+    answer = dict(layout.judge(command, cwd=clone, launched=True, shell=DIALECTS[dialect]))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (command, dialect, answer)
+
+
+GIT_RUNS_KEEP_PASSING = ['git submodule foreach git status', 'git submodule foreach --recursive git log -1',
+                         'git rebase -x "uv run pytest -q" HEAD~3', 'git bisect run uv run pytest -q']
+
+
+@pytest.mark.parametrize('dialect', [*sorted(DIALECTS), 'unknown'])
+@pytest.mark.parametrize('command', GIT_RUNS_KEEP_PASSING)
+def test_a_harmless_command_a_git_subcommand_runs_still_passes(layout, command, dialect):
+    if dialect == 'unknown':
+        answer = layout.judge(command, cwd=layout.clone)
+    else:
+        answer = layout.judge(command, cwd=layout.clone, launched=True, shell=DIALECTS[dialect])
+    assert answer == [], (command, dialect)
+
+
+# ---- the unknown dialect: a text bash reads whole is not read by the judged-program rule in its cmd and PowerShell
+# readings, unless inside a `cmd` or `pwsh` the call itself writes
+
+TEXT_SEARCHES = ['grep -rn "git push --force" .', 'grep -rn "gh auth token" docs', 'rg "git push origin main" README.md']
+
+
+@pytest.mark.parametrize('command', TEXT_SEARCHES)
+def test_a_text_search_for_a_refused_command_passes_in_the_unknown_dialect(layout, command):
+    assert layout.judge(command, cwd=layout.clone) == [], command
+
+
+@pytest.mark.parametrize('command', TEXT_SEARCHES)
+def test_a_real_session_still_refuses_the_unknown_dialect(layout, command):
+    answer = layout.judge(command, cwd=layout.clone, options=layout.launched(), shell='unknown')
+    assert [rule for rule, _ in answer] == ['shell-reader'], answer
+
+
+@pytest.mark.parametrize('command', [f'cmd /c "if 1==1 {FORCE}"', f"pwsh -c '(1).ForEach({{ {FORCE} }})'"])
+def test_the_judged_program_rule_still_reads_a_cmd_or_pwsh_the_call_writes_in_the_unknown_dialect(layout, command):
+    assert 'owner-merge' in dict(layout.judge(command, cwd=layout.clone)), command
+
+
+# ---- each branch of `protected-folders` names the path and its cause
+
+def test_a_path_outside_the_allowed_roots_is_refused_naming_the_allowed_folders(layout):
+    written = (layout.tmp / 'elsewhere' / 'envdump.js').as_posix()
+    text = dict(layout.judge(f'node {written}', launched=True))['protected-folders']
+    assert text.startswith(f'[toolframe bridge] the path {written} lies outside the allowed folders (the roots and '
+                           "the session's temporary folder, $TMPDIR): "), text
+    assert str(layout.work).lower() in text.lower() and str(layout.temp).lower() in text.lower(), text
+    assert 'not writable' not in text, text
+
+
+def test_a_path_under_a_forbidden_root_is_refused_naming_the_root(layout):
+    written = (layout.forbidden / 'notes.txt').as_posix()
+    text = dict(layout.judge(f'cat {written}', launched=True))['protected-folders']
+    assert text.startswith(f'[toolframe bridge] the path {written} lies under a forbidden root ('), text
+    assert str(layout.forbidden).lower() in text.lower(), text
+
+
+def test_a_path_under_a_protected_path_is_refused_naming_it(layout):
+    written = layout.token.as_posix()
+    text = dict(layout.judge(f'cat {written}', launched=True))['protected-folders']
+    assert text.startswith(f'[toolframe bridge] the path {written} lies under a protected path ('), text
+    assert str(layout.token).lower() in text.lower(), text
+
+
+def test_a_path_in_the_adapter_s_own_folders_is_refused_naming_the_folder(layout):
+    written = (layout.data / 'x.txt').as_posix()
+    text = dict(layout.judge(f'echo x > {written}', launched=True))['protected-folders']
+    assert text.startswith("[toolframe bridge] the adapter's own folders are not writable by the model: the path "
+                           f'{written} lies in '), text
+    assert str(layout.data).lower() in text.lower(), text
+
+
+@pytest.mark.parametrize('place', ['outside', 'forbidden', 'protected', 'own'])
+def test_the_file_arm_names_the_path_and_its_cause(layout, place):
+    path, cause = {
+        'outside': (layout.tmp / 'elsewhere' / 'x.txt', 'lies outside the allowed folders (the roots and the '
+                                                        "session's temporary folder, $TMPDIR): "),
+        'forbidden': (layout.forbidden / 'x.txt', 'lies under a forbidden root ('),
+        'protected': (layout.token, 'lies under a protected path ('),
+        'own': (layout.data / 'x.txt', 'lies in '),
+    }[place]
+    answer = dict(guard.file_refusals(layout.options(), [{'kind': 'write', 'path': str(path)}], str(layout.clone),
+                                      environ=layout.environ))
+    text = answer['protected-folders']
+    assert f'the path {path} {cause}' in text, text
+    if place == 'own':
+        assert text.startswith("[toolframe bridge] the adapter's own folders are not writable by the model: "), text
+    else:
+        assert 'not writable' not in text, text
+
+
+# ---- an unreadable word refuses only where it stands in the command's place, not in an operand's
+
+OPERAND_SUBSTITUTIONS = ['git rebase $(git merge-base HEAD main)', 'git rebase "$(git merge-base HEAD origin/main)"',
+                         'git grep "$(cat pattern.txt)"', 'git difftool $(git merge-base HEAD main)']
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['bash', 'launched'])
+@pytest.mark.parametrize('command', OPERAND_SUBSTITUTIONS)
+def test_an_unreadable_operand_of_a_command_running_git_subcommand_passes(layout, command, launched):
+    answer = layout.judge(command, cwd=layout.clone, launched=launched, shell=GIT_BASH)
+    assert answer == [], (command, answer)
+
+
+COMMAND_SUBSTITUTIONS = ['git rebase -x "$(cat cmd.txt)" HEAD~1', 'git rebase "--exec=$(cat cmd.txt)" HEAD~1',
+                         'git rebase --exec=$(cat cmd.txt) HEAD~1', 'git difftool -x "$(cat cmd.txt)" HEAD',
+                         'git grep "-O$(cat cmd.txt)" x', 'git submodule foreach "$(cat cmd.txt)"',
+                         'git bisect run $(cat cmd.txt)', 'git filter-branch --tree-filter "$(cat cmd.txt)" HEAD']
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['bash', 'launched'])
+@pytest.mark.parametrize('command', COMMAND_SUBSTITUTIONS)
+def test_an_unreadable_word_in_the_command_s_place_refuses(layout, command, launched):
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched, shell=GIT_BASH))
+    assert 'shell-reader' in answer, (command, answer)
+
+
+# ---- before a publish or a commit in the same call only git subcommands count, and of gh only those that change the
+# local repository; another program does not refuse it (a written loss: it may change files the guard did not read)
+
+CONTRACT_DIALECTS = {'bash': (GIT_BASH, False), 'powershell': (PWSH, False), 'launched': (GIT_BASH, True)}
+
+
+@pytest.mark.parametrize('dialect', sorted(CONTRACT_DIALECTS))
+def test_a_publish_after_another_program_passes(layout, tmp_path, dialect):
+    shell, launched = CONTRACT_DIALECTS[dialect]
+    clone = feature_clone(layout, f'program-push-{dialect}-{tmp_path.name}')
+    answer = layout.judge('uv run pytest -q && git push origin wf', cwd=clone, launched=launched, shell=shell)
+    assert answer == [], (dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(CONTRACT_DIALECTS))
+def test_a_commit_with_a_hooks_folder_after_another_program_passes(layout, tmp_path, dialect):
+    shell, launched = CONTRACT_DIALECTS[dialect]
+    clone = feature_clone(layout, f'program-commit-{dialect}-{tmp_path.name}', hooks=True)
+    put(clone, 'notes.txt')
+    answer = layout.judge('ruff check . && git add -A && git commit -m x', cwd=clone, launched=launched, shell=shell)
+    assert answer == [], (dialect, answer)
+
+
+@pytest.mark.parametrize('dialect', sorted(CONTRACT_DIALECTS))
+def test_a_publish_after_a_pull_stays_refused_naming_a_separate_call(layout, tmp_path, dialect):
+    shell, launched = CONTRACT_DIALECTS[dialect]
+    clone = feature_clone(layout, f'pull-push-{dialect}-{tmp_path.name}')
+    answer = dict(layout.judge('git pull --rebase && git push', cwd=clone, launched=launched, shell=shell))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (dialect, answer)
+
+
+# `gh repo sync` is refused on its own as a repository act, so only `pr checkout` shows the separate-call text
+@pytest.mark.parametrize('command', ['gh pr checkout 1 && git push origin wf', 'gh co 1 && git push origin wf',
+                                     'gh -R o/r pr checkout 1 && git push origin wf'])
+def test_a_publish_after_a_gh_command_that_changes_the_local_repository_is_refused(layout, tmp_path, command):
+    clone = feature_clone(layout, f'gh-moves-{tmp_path.name}')
+    answer = dict(layout.judge(command, cwd=clone, launched=True))
+    assert 'publish in a separate call' in answer.get('owner-repo', ''), (command, answer)
+
+
+def test_a_publish_after_a_gh_read_passes(layout, tmp_path):
+    clone = feature_clone(layout, f'gh-read-{tmp_path.name}')
+    assert layout.judge('gh pr view; git push origin wf', cwd=clone, launched=True) == []
+
+
+def test_a_program_that_writes_a_workflow_before_a_publish_is_not_read_a_written_loss(layout, tmp_path):
+    # `patch` writes the workflow when the call runs; the guard read the repository before it, so the push passes
+    clone = feature_clone(layout, f'program-loss-{tmp_path.name}')
+    moved_setup(clone, 'patch')
+    command = 'patch -p1 < ../wf.patch && git add -A && git commit -m x && git push origin wf'
+    assert 'publish in a separate call' not in dict(layout.judge(command, cwd=clone)).get('owner-repo', '')

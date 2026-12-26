@@ -2,7 +2,9 @@
 
 Checked repositories: the start folder's repository and every repository under the start roots (a walk for `.git`
 entries that never follows a link, submodule configurations included). Each check runs git under the session's
-rendered configuration (`env`), so `insteadOf` rewriting and the included global file apply as in the session.
+rendered configuration (`env`), so `insteadOf` rewriting and the included global file apply as in the session. git is
+found on the session's PATH by absolute entries only (`programs`), never in the current folder, and a git inside a
+root refuses the start.
 
 - every mode and profile: a repository whose local or worktree configuration (or a submodule's) sets a key that runs
   a program or reaches a credential (`LOCAL_KEYS`) is refused; a `core.hooksPath` naming a relative, tracked folder
@@ -23,7 +25,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from toolframe.launcher import tree
+from toolframe.launcher import programs, tree
 from toolframe.launcher.policy import Refused, is_loopback_host
 
 GIT_TIMEOUT_S = 30
@@ -37,8 +39,9 @@ SCP_LIKE = re.compile(r'^[^/\\:]+@[^/\\:]+:')
 
 
 def git(args: list[str], cwd: Path, env: dict) -> subprocess.CompletedProcess:
+    program = programs.resolve('git', env)
     try:
-        return subprocess.run(['git', *args], cwd=str(cwd), env=env, capture_output=True, text=True,
+        return subprocess.run([str(program), *args], cwd=str(cwd), env=env, capture_output=True, text=True,
                               encoding='utf-8', errors='replace', timeout=GIT_TIMEOUT_S, check=False,
                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -247,6 +250,7 @@ def effective_values(top: Path, env: dict, pattern: str, plain: str) -> list[str
 def check(policy, start: Path, env: dict) -> list[dict]:
     """Every repository check of `policy` for a start in `start`; Refused naming the repository. The repositories
     checked, with their remotes' push capability."""
+    programs.resolve('git', env, policy.start_roots)
     top = work_tree_top(start, env)
     # The real profile walks every repository under its roots; the test profile checks the start's work tree only
     # (everything else under the test roots is scratch a test session holds no credential for).

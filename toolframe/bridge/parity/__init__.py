@@ -2,7 +2,7 @@
 through the bridge's plugin, compared by the entry's parity class.
 
     python -m toolframe.bridge.parity --craft <craft-collection root> --adapter <a bridge folder> --out <folder>
-        [--write] [--entry <entry id> ...] [--no-cache]
+        [--write] [--entry <entry id> ...] [--no-cache] [--accept-count-change]
 
 The entries and their classes (`classes.py`): the thirteen hook entries of craft-collection's four plugins that are
 not written losses, each with its parity classes (`decision`, `output`, `state`), its named acceptance check when it
@@ -60,10 +60,17 @@ Any other hook must not throw. A mismatch fails every record of the call's plugi
 must report the opencode version the replay drives, and the records take their opencode version from it.
 
 Skipped calls are counted by class in every record of the test module that made them (`convert.SKIPS`); a file-tool
-call is skipped only while the adapter's type table does not type its tool. Any other call that is not replayed
-fails the run. The clone's plugin folders must show no change before the run, and no new path after it, ignored files
-included. The first passing run fixes each record's counts: a run whose counts differ from those of the record under
-`<adapter>/allowed/parity/` for the same plugin version and hooks digest fails.
+call is skipped only while the adapter's type table does not type its tool. A call that reaches the patched seam and is
+neither replayed nor skipped fails the run. A call a test makes around the patched seam is not seen, so it is neither
+replayed nor counted: a test that runs a gate's in-process helper or its `main` directly (some owner gate tests do, to
+swap the gate's readers or clock), a rig run of a script other than the corpus's, a subprocess call to the script made
+outside the wrapped helper, and a `main` call without the corpus's flag. The uv driver replays each distinct string
+command its tests pass to `verdict` once; a command that is not a string is dropped and not counted. The clone's plugin
+folders must show no change before the run, and no new path after it, ignored files included. The first passing run
+fixes each record's counts: a run whose counts differ from those of the record under `<adapter>/allowed/parity/` for
+the same plugin version and hooks digest fails. At a new plugin version or hooks digest the committed record is the
+previous release's: fewer replayed calls than it, or a larger skip class, fails unless `--accept-count-change` is given,
+and the record then names the previous counts as `accepted_count_change`.
 
 The cache (`cache.py`): a passing record is reused only when its key is equal; a hit writes a fresh record with
 `cached_from` and the current `craft_collection_sha`. `--no-cache` reuses nothing.

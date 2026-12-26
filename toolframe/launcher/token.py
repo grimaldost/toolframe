@@ -30,10 +30,17 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode('ascii')).hexdigest()
 
 
-def write(data_folder: Path, value: str) -> Path:
-    """Write the token's digest to the data folder; the file written."""
+def write(data_folder: Path, value: str, *, home: Path | None = None) -> Path:
+    """Write the token's digest to the data folder; the file written. With `home`, the rendered home the folder lies
+    in, the file is written new through `homewrite` (no link on the way, a hard link replaced)."""
     folder = Path(data_folder)
-    folder.mkdir(parents=True, exist_ok=True)
     path = folder / FILE
-    path.write_text(json.dumps({'sha256': digest(value)}) + '\n', encoding='utf-8')
+    text = json.dumps({'sha256': digest(value)}) + '\n'
+    if home is not None:
+        from toolframe.launcher import homewrite
+
+        homewrite.write(home, path, text)
+        return path
+    folder.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
     return path

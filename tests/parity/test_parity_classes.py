@@ -145,6 +145,8 @@ def test_the_list_a_passing_run_writes_has_the_new_fields_and_is_accepted_by_the
     for entry in ('parity-gate/start-session-start', 'parity-gate/stop-stop', 'parity-gate/batch-post-tool-batch'):
         assert rows[entry]['types'] == [], entry
     assert rows['parity-gate/batch-post-tool-batch']['acceptance_check'] == 'fixture-batch'
+    # Written with no `--wave`, the header names no wave.
+    assert not [line for line in text.splitlines() if line.startswith('#') and 'wave' in line]
     env = dict(os.environ, TOOLFRAME_RECORDS=str(control['records_folder']))
     done = subprocess.run([sys.executable, '-B', '-I', str(adapter / 'allowed.py'), '--check'], capture_output=True,
                           text=True, encoding='utf-8', env=env, timeout=120, check=False)

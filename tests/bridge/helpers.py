@@ -152,7 +152,9 @@ def make_plugin(folder: Path, name: str, hooks: dict, *, version: str = '1.0.0')
 
 
 def rows_for(root: Path, types: dict | None = None, *, only: set[str] | None = None) -> list[dict]:
-    """The list rows of every command entry of a plugin root (or of the entry ids in `only`), by the rule."""
+    """The list rows of every command entry of a plugin root (or of the entry ids in `only`), by the rule. A
+    UserPromptSubmit row carries `marks_session = true`, so its entry's failure leaves the session's prompt mark, as
+    every prompt entry's did before the mark was narrowed to such rows."""
     types = SHELL_TYPES if types is None else types
     meta = json.loads((Path(root) / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))
     hooks = json.loads((Path(root) / 'hooks' / 'hooks.json').read_text(encoding='utf-8'))['hooks']
@@ -172,6 +174,8 @@ def rows_for(root: Path, types: dict | None = None, *, only: set[str] | None = N
                        'parity_record': ident.replace('/', '--') + '.json'}
                 if 'args' in entry:
                     row['args'] = list(entry['args'])
+                if event == 'UserPromptSubmit':
+                    row['marks_session'] = True
                 rows.append(row)
     return rows
 

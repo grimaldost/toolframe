@@ -20,7 +20,15 @@
   `hookSpecificOutput.permissionDecision` is `deny`, or whose `decision` is `block`, is a deny with its reason;
   `ask` is reported as `ask`; `allow`, no decision, empty or non-JSON stdout is no opinion; any other exit code, a
   start failure or a timeout is a failure, and so is an entry whose output a process it started still holds open
-  after it exited (its process tree is then killed, as on a timeout).
+  after it exited (its process tree is then killed, as on a timeout). On Windows the tree is the entry's job object,
+  which holds every process the entry starts, through `uv` or any other process between them, from its start.
+- The ending of an entry of any event but PreToolUse also says what it hands on, as `context` (null or the text) and
+  `continue` (null or the reason): for UserPromptSubmit and SessionStart, on exit 0, the context is
+  `hookSpecificOutput.additionalContext` when stdout is a JSON object holding it as a string, and the whole stdout,
+  trimmed, when stdout is not JSON and not empty (a JSON object without it gives none); for PostToolUse, only a JSON
+  `additionalContext`, or a `decision` `block`'s reason, on exit 0; for Stop, a JSON `decision` `block` with its
+  reason, or exit 2 with its stderr, asks to continue, and a JSON `additionalContext` is a context; PostToolBatch
+  hands on nothing. Any other ending hands on nothing.
 
 Standard library only; imported by the runner as a sibling module, and loaded by file by `allowed.py`.
 """
@@ -287,19 +295,37 @@ def row_matches(row: dict, entry: Entry) -> bool:
 # ---- running entries
 
 
+# a matcher of these characters only is a list of exact names, as Claude Code reads it
+EXACT_MATCHER = re.compile(r'[A-Za-z0-9_\- ,|]*')
+
+
+def matcher_covers(matcher: object, subject: object) -> tuple[bool, str | None]:
+    """Whether a hook entry's `matcher` covers `subject` (a tool's name, a session start's source) as Claude Code's
+    hooks documentation states the rule, and why not when it cannot be read: no matcher, an empty one or `*` covers
+    everything; one of letters, digits, `_`, `-`, spaces, `,` and `|` only is a list of exact names separated by `|`
+    or `,`, spaces around them dropped; any other is a regular expression that may match anywhere in the name. An
+    expression Python's `re` cannot read (a JavaScript-only form among them) covers nothing, with its reason. The
+    runner's plan and the parity replay both read matchers through this function."""
+    if matcher is None or str(matcher).strip() in ('', '*'):
+        return True, None
+    text = str(matcher)
+    if EXACT_MATCHER.fullmatch(text):
+        return str(subject) in {name.strip() for name in re.split(r'[|,]', text)}, None
+    try:
+        return re.search(text, str(subject)) is not None, None
+    except re.error as error:
+        return False, f'the matcher {text!r} is not a regular expression the adapter can read ({error})'
+
+
 def expand(value: str, root: str, data: str) -> str:
     return str(value).replace('${CLAUDE_PLUGIN_ROOT}', root).replace('${CLAUDE_PLUGIN_DATA}', data)
 
 
 def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill an entry's process group, then the entry itself (POSIX; on Windows its job object is closed instead)."""
     try:
-        if os.name == 'nt':
-            system = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
-            subprocess.run([str(Path(system) / 'System32' / 'taskkill.exe'), '/F', '/T', '/PID', str(process.pid)],
-                           capture_output=True, timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
+        os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
         pass
     try:
         process.kill()
@@ -307,55 +333,66 @@ def _kill_tree(process: subprocess.Popen) -> None:
         pass
 
 
-def _windows_children(pid: int) -> list[int]:
-    """The ids of the running processes whose parent is `pid`, read from a process snapshot (Windows only)."""
-    import ctypes
-    from ctypes import wintypes
+class _Job:
+    """A Windows job object that holds an entry's whole process tree from its first instruction.
 
-    class Entry32(ctypes.Structure):
-        _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ProcessID', wintypes.DWORD),
-                    ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', wintypes.DWORD),
-                    ('cntThreads', wintypes.DWORD), ('th32ParentProcessID', wintypes.DWORD),
-                    ('pcPriClassBase', ctypes.c_long), ('dwFlags', wintypes.DWORD),
-                    ('szExeFile', ctypes.c_wchar * 260)]
+    The entry is created suspended, put in the job, then resumed, so every process it starts, and every process those
+    start, is in the job whatever process stands between them (`uv`, a virtual environment's `python.exe`, a shell)
+    and whether or not that process has already exited. Closing the job on a timeout, or on an output left open,
+    ends them all. The job sets no limit: an entry that ends normally leaves its job and its processes as they are."""
 
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry32)]
-    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry32)]
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
-    if not snapshot or snapshot == wintypes.HANDLE(-1).value:
-        return []
-    found = []
-    entry = Entry32()
-    entry.dwSize = ctypes.sizeof(Entry32)
-    try:
-        more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-        while more:
-            if entry.th32ParentProcessID == pid and entry.th32ProcessID != pid:
-                found.append(int(entry.th32ProcessID))
-            more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-    finally:
-        kernel32.CloseHandle(snapshot)
-    return found
+    CREATE_SUSPENDED = 0x00000004
+    _ACCESS = 0x0001 | 0x0100 | 0x0800  # PROCESS_TERMINATE | PROCESS_SET_QUOTA | PROCESS_SUSPEND_RESUME
 
+    def __init__(self, pid: int) -> None:
+        import ctypes
+        from ctypes import wintypes
 
-def _kill_descendants(process: subprocess.Popen) -> None:
-    """Kill the processes an entry that has exited left behind: its process group, or on Windows each of its
-    children's trees, since the exited entry's own tree can no longer be named by its id."""
-    try:
-        if os.name == 'nt':
-            system = os.environ.get('SystemRoot') or os.environ.get('SYSTEMROOT') or r'C:\Windows'
-            for child in _windows_children(process.pid):
-                subprocess.run([str(Path(system) / 'System32' / 'taskkill.exe'), '/F', '/T', '/PID', str(child)],
-                               capture_output=True, timeout=10,
-                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
-        pass
+        self._ctypes = ctypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        ntdll = ctypes.WinDLL('ntdll')
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        self._kernel32 = kernel32
+        self._job = kernel32.CreateJobObjectW(None, None)
+        if not self._job:
+            raise OSError(ctypes.get_last_error(), 'the entry\'s job object cannot be created')
+        process = kernel32.OpenProcess(self._ACCESS, False, pid)
+        if not process:
+            error = ctypes.get_last_error()
+            self.close()
+            raise OSError(error, 'the entry\'s process cannot be opened to put it in its job object')
+        try:
+            if not kernel32.AssignProcessToJobObject(self._job, process):
+                error = ctypes.get_last_error()
+                self.close()
+                raise OSError(error, 'the entry\'s process cannot be put in its job object')
+            status = ntdll.NtResumeProcess(process)
+            if status < 0:
+                self.terminate()
+                self.close()
+                raise OSError(status & 0xFFFFFFFF, 'the entry\'s process cannot be resumed in its job object')
+        finally:
+            kernel32.CloseHandle(process)
+
+    def terminate(self) -> None:
+        """End every process in the job: the entry and all it started, however they hang together."""
+        if self._job:
+            self._kernel32.TerminateJobObject(self._job, 1)
+
+    def close(self) -> None:
+        if self._job:
+            self._kernel32.CloseHandle(self._job)
+            self._job = None
 
 
 def _write_payload(stream, payload: bytes) -> None:
@@ -386,7 +423,8 @@ def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None
     started = time.monotonic()
     flags = {}
     if os.name == 'nt':
-        flags['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | subprocess.CREATE_NEW_PROCESS_GROUP
+        flags['creationflags'] = (getattr(subprocess, 'CREATE_NO_WINDOW', 0) | subprocess.CREATE_NEW_PROCESS_GROUP
+                                  | _Job.CREATE_SUSPENDED)
     else:
         flags['start_new_session'] = True
     try:
@@ -394,6 +432,31 @@ def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None
                                    env=env, cwd=cwd, shell=shell, **flags)
     except (OSError, ValueError) as error:
         return {'start_error': str(error), 'ms': round((time.monotonic() - started) * 1000)}
+    job = None
+    if os.name == 'nt':
+        try:
+            job = _Job(process.pid)
+        except OSError as error:
+            # An entry whose tree cannot be held cannot be ended whole: it does not run (it is still suspended).
+            process.kill()
+            process.communicate()
+            return {'start_error': str(error), 'ms': round((time.monotonic() - started) * 1000)}
+    try:
+        return _run_started(process, job, payload, timeout_s, started)
+    finally:
+        if job is not None:
+            job.close()
+
+
+def _end_tree(process: subprocess.Popen, job: _Job | None) -> None:
+    if job is not None:
+        job.terminate()
+    else:
+        _kill_tree(process)
+
+
+def _run_started(process: subprocess.Popen, job: _Job | None, payload: bytes, timeout_s: float,
+                 started: float) -> dict:
     out: list = []
     err: list = []
     readers = [_reader(process.stdout, out), _reader(process.stderr, err)]
@@ -404,7 +467,7 @@ def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None
         process.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill_tree(process)
+        _end_tree(process, job)
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -414,7 +477,7 @@ def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None
     output_open = not timed_out and any(thread.is_alive() for thread in readers)
     if output_open:
         # A process the entry started still holds its output: kill what is left of the tree, as on a timeout.
-        _kill_descendants(process)
+        _end_tree(process, job)
         for thread in readers:
             thread.join(PIPE_GRACE_S)
     ms = round((time.monotonic() - started) * 1000)
@@ -423,8 +486,83 @@ def run_one(argv: list[str] | str, payload: bytes, *, env: dict, cwd: str | None
             'stdout': text(out), 'stderr': text(err), 'ms': ms}
 
 
-def read_ending(entry_id: str, result: dict, timeout_s: float) -> dict:
-    """The ending of one entry's run, by the reading rules above."""
+# The events whose entries hand something on; a PreToolUse ending keeps the first phase's fields alone.
+HANDING_ON = ('UserPromptSubmit', 'SessionStart', 'PostToolUse', 'Stop', 'PostToolBatch')
+
+
+def _json_object(stdout: str) -> tuple[bool, dict | None]:
+    """Whether stdout is JSON, and the object it holds (None when it is not an object)."""
+    try:
+        answer = json.loads(stdout)
+    except ValueError:
+        return False, None
+    return True, answer if isinstance(answer, dict) else None
+
+
+def _additional_context(answer: dict | None) -> str | None:
+    specific = answer.get('hookSpecificOutput') if isinstance(answer, dict) else None
+    value = specific.get('additionalContext') if isinstance(specific, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def handed_on(event: str, result: dict) -> tuple[str | None, str | None]:
+    """What an entry of `event` hands on, (context, continue), by the reading rules above."""
+    if 'start_error' in result or result.get('timed_out') or result.get('output_open'):
+        return None, None
+    code, stdout, stderr = result.get('code'), result.get('stdout', ''), result.get('stderr', '')
+    if event == 'Stop' and code == 2:
+        return None, stderr.strip() or 'exited 2 with no reason on stderr'
+    if code != 0:
+        return None, None
+    is_json, answer = _json_object(stdout) if stdout.strip() else (False, None)
+    if event in ('UserPromptSubmit', 'SessionStart'):
+        if is_json:
+            return _additional_context(answer), None
+        return (stdout.strip() or None), None
+    if event == 'PostToolUse':
+        context = _additional_context(answer)
+        if context is None and isinstance(answer, dict) and answer.get('decision') == 'block':
+            reason = answer.get('reason')
+            context = str(reason) if reason else 'blocked with no reason'
+        return context, None
+    if event == 'Stop':
+        cont = None
+        if isinstance(answer, dict) and answer.get('decision') == 'block':
+            reason = answer.get('reason')
+            cont = str(reason) if reason else 'blocked with no reason'
+        return _additional_context(answer), cont
+    return None, None
+
+
+def _digest_of(text: object) -> object:
+    if not isinstance(text, str):
+        return text
+    return {'length': len(text), 'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+
+
+def logged(endings: list[dict]) -> list[dict]:
+    """The endings as a log line keeps them: each context and continuation reason by its length and SHA-256, never
+    its text."""
+    found = []
+    for ending in endings:
+        ending = dict(ending)
+        for key in ('context', 'continue'):
+            if key in ending:
+                ending[key] = _digest_of(ending[key])
+        found.append(ending)
+    return found
+
+
+def read_ending(entry_id: str, result: dict, timeout_s: float, event: str | None = None) -> dict:
+    """The ending of one entry's run, by the reading rules above; an entry of an event that hands something on gets
+    `context` and `continue` too."""
+    ending = _read_ending(entry_id, result, timeout_s)
+    if event in HANDING_ON:
+        ending['context'], ending['continue'] = handed_on(event, result)
+    return ending
+
+
+def _read_ending(entry_id: str, result: dict, timeout_s: float) -> dict:
     ending = {'entry': entry_id, 'ending': 'failure', 'exit_code': result.get('code'), 'cause': None,
               'ms': result.get('ms', 0), 'reason': ''}
     if 'start_error' in result:
@@ -507,12 +645,12 @@ def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict
     entry_env = dict(no_current_folder_search(env), CLAUDE_PLUGIN_ROOT=root_text, CLAUDE_PLUGIN_DATA=data_text)
     if entry.kind != 'command':
         return read_ending(entry.id, {'start_error': f'an entry of type {entry.kind} cannot run here', 'ms': 0},
-                           timeout_s)
+                           timeout_s, entry.event)
     if entry.args is None:
         # Run through a shell, the command would be searched for in the current folder first; no published entry
         # has this form.
         return read_ending(entry.id, {'start_error': 'an entry with no args would run through a shell, which the '
-                                                     'bridge does not do', 'ms': 0}, timeout_s)
+                                                     'bridge does not do', 'ms': 0}, timeout_s, entry.event)
     command = expand(entry.command, root_text, data_text)
     path_value = next((value for key, value in entry_env.items() if key.upper() == 'PATH'), os.defpath)
     found = find_command(command, path_value)
@@ -521,7 +659,7 @@ def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict
     else:
         argv = [found, *(expand(arg, root_text, data_text) for arg in entry.args)]
         result = run_one(argv, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s)
-    return read_ending(entry.id, result, timeout_s)
+    return read_ending(entry.id, result, timeout_s, entry.event)
 
 
 def run_all(jobs: list[dict]) -> list[dict]:
@@ -532,7 +670,8 @@ def run_all(jobs: list[dict]) -> list[dict]:
         try:
             endings[index] = run_entry(**job)
         except Exception as error:  # noqa: BLE001 - an entry the runner could not run is that entry's failure.
-            endings[index] = read_ending(job['entry'].id, {'start_error': repr(error), 'ms': 0}, job['timeout_s'])
+            endings[index] = read_ending(job['entry'].id, {'start_error': repr(error), 'ms': 0}, job['timeout_s'],
+                                         job['entry'].event)
 
     threads = [threading.Thread(target=work, args=(i, job), daemon=True) for i, job in enumerate(jobs)]
     for thread in threads:

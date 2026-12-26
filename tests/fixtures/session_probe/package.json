@@ -1,0 +1,8 @@
+{
+  "name": "toolframe-session-measure",
+  "version": "0.1.0",
+  "description": "A measuring plugin for opencode test homes: it logs session hook points and bus events.",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT"
+}

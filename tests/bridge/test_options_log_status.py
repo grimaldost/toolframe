@@ -95,6 +95,17 @@ def test_test_control_shows_in_status_and_in_every_log_line(tmp_path):
     assert all(line['test_options'] == {'test_control': True} for line in bridge.log())
 
 
+def test_test_margin_shows_in_status_and_in_every_log_line(tmp_path):
+    # A shortened margin makes the plugin give up on the runner sooner, and a late PostToolUse is lost: the plan
+    # declares it, so status and every log line name it.
+    root = plugin(tmp_path, standin('gate'))
+    bridge = Bridge(tmp_path, [root], rows_for(root), test_margin_s=2, test_no_launcher=None)
+    assert bridge.plan()['test_options'] == {'test_margin_s': 2}
+    bridge.pre('echo x')
+    assert 'test option: test_margin_s = 2' in bridge.status().splitlines()
+    assert all(line['test_options'] == {'test_margin_s': 2} for line in bridge.log())
+
+
 def test_without_test_options_status_and_log_show_none(tmp_path):
     root = plugin(tmp_path, standin('gate'))
     bridge = Bridge(tmp_path, [root], rows_for(root), test_no_launcher=None)

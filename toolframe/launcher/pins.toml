@@ -1,0 +1,19 @@
+# The plugins `toolframe setup` installs: one craft-collection commit, cloned from `source` unless the command names
+# another, and the version each plugin's manifest must hold at that commit. This table is the only place they are
+# pinned; a new pin is a new release of toolframe.
+source = "https://github.com/grimaldost/craft-collection.git"
+commit = "7316f6693d20b4190de22ac7c68b3a2bfcbfe3ef"
+# The interpreter the policy names: its folder comes first on the session's PATH.
+python = "3.14.3"
+# The opencode version whose grep and glob tools run ripgrep 15.1.0, and the SHA-256 of the rg.exe opencode extracts
+# from that ripgrep's archive: measured on the file opencode extracted, not published by ripgrep (opencode itself
+# checks the archive's SHA-256, a different value). setup takes the copy in opencode's cache only when it has this hash.
+opencode = "2.2.5"
+ripgrep_version = "15.1.0"
+ripgrep_sha256 = "decdd4992f3f1b9a5ef9898f1b40ab16886d579d6516b4efd3d5eaa19364e408"
+
+[plugins]
+engineering-discipline = "0.6.5"
+experiment-discipline = "0.3.8"
+humblepowers = "0.18.5"
+session-workflow = "0.32.1"

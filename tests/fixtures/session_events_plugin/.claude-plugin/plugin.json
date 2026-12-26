@@ -1,0 +1,5 @@
+{
+  "name": "session-events",
+  "version": "0.1.0",
+  "description": "A fixture Claude Code plugin for the opencode adapter's session events: one hook script that prints a fresh marker per event, a command and an agent."
+}

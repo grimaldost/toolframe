@@ -24,7 +24,18 @@ and the root session's id or the failed lookup. From it this module builds:
   errored one, and the profile carries the result `{}` for a completed call and `{"error": <message>}` for an errored
   one;
 - `UserPromptSubmit`: `prompt`, the text of the event's prompt, with the one pair of double quotes opencode adds
-  around a prompt given on its command line removed on the versions where that was measured.
+  around a prompt given on its command line removed on the versions where that was measured; for a prompt the
+  adapter sent as a command's expansion, the command line as the person wrote it (the envelope's `command_line`),
+  while the model still receives the expanded text;
+- `SessionStart`: `source` (`startup`, `resume` or `compact`, as the envelope gives it); `cwd` is the agent's folder.
+  Claude Code's per-source fields are not supplied, and neither is a transcript path;
+- `Stop`: `stop_hook_active` (true when this idle ends a continuation the adapter started for the same session),
+  `last_assistant_message` (the text parts of the session's last assistant message at idle) and `background_tasks`
+  (the idle event's `background` list as opencode gave it, an empty list when it has none);
+- `PostToolBatch`: `tool_calls`, one element per call of the model step in the order the calls started, a call the
+  adapter refused included: `tool_name`, `tool_input` and `tool_use_id` as `PreToolUse` gives them,
+  `tool_response`, the result's text as a string (a refused call's is its refusal text), and `tool_profile` for a
+  typed tool (`PostToolUse`'s, with its result, for a call that ran; `PreToolUse`'s for a refused one).
 
 Every payload carries the extension object `toolframe`. Its fields and their sources:
 
@@ -41,6 +52,27 @@ Every payload carries the extension object `toolframe`. Its fields and their sou
 - adapter: toolframe's commit, read from the bridge folder's git files when the plan was made, and again when the
   kept commit was read for another bridge folder; null outside a repository, and when the bridge folder is not
   that repository's `toolframe/bridge`.
+- route: the opencode point that carried the event, as the plugin names it in the envelope (`execute.before`,
+  `execute.after`, `prompt`, `session.compaction.ended`, `context` or `experimental.idle`); when the envelope names
+  none, the point that carries the payload's event (`execute.before` for PreToolUse, `execute.after` for
+  PostToolUse, `prompt` for UserPromptSubmit and SessionStart, `experimental.idle` for Stop, `context` for
+  PostToolBatch).
+- prompt_origin: for a prompt, `harness` when opencode's prompt hook delivered a prompt the adapter did not send,
+  `command` for the adapter's own expansion of a command the person ran, `adapter` for any other prompt the adapter
+  sent, as the plugin read it from its own list of the prompts it sent (the envelope's `prompt_origin`); null when
+  the envelope names none or names another value, since a plugin may count `harness` and `command` as the owner's
+  words and the runner never supplies either; null for any other payload.
+- start_folder: for a session start, the folder the session started in, `location.directory` from the plugin's
+  `ctx.session.get` of the session (the envelope's `start_folder`); null for any other payload.
+- session_start_detail: for a session start, `new` (a session with no history), `continued` (a session with history
+  this plugin process had not seen), `fork` (a session opencode shows as a fork) or `compaction` (after the
+  session's compaction), as the plugin found it (the envelope's `session_start_detail`); null for any other payload.
+- call_outcomes: for a PostToolBatch payload, one entry per element of `tool_calls`, in the same order, taken from
+  the call's recorded state and never from its text: `refused` when the plugin kept a refusal text for the call (the
+  call's `refused`), `ok` when its `execute.after` event has `status` `completed`, `error` when that status is
+  `error` (opencode triggers `execute.after` with one of the two, the error's object in `error`), `interrupted` when
+  the call has neither an `execute.after` event nor a refusal (it started and never ended), and `unknown` for any
+  other state; a shell call's exit code does not change its outcome. Null for any other payload.
 
 Standard library only; imported by the runner as a sibling module.
 """
@@ -59,7 +91,13 @@ else:
 
 HARNESS = 'opencode'
 EXTENSION_FIELDS = ('harness', 'harness_version', 'shell', 'agent', 'native_session_id', 'root_lookup',
-                    'agent_folder', 'adapter')
+                    'agent_folder', 'adapter', 'route', 'prompt_origin', 'start_folder', 'session_start_detail',
+                    'call_outcomes')
+# The point that carries each event when the envelope names none.
+ROUTES = {'PreToolUse': 'execute.before', 'PostToolUse': 'execute.after', 'UserPromptSubmit': 'prompt',
+          'SessionStart': 'prompt', 'Stop': 'experimental.idle', 'PostToolBatch': 'context'}
+ORIGINS = ('harness', 'command', 'adapter')
+SOURCES = ('startup', 'resume', 'compact', 'clear')
 # Versions on which a prompt given to `opencode run` was measured to arrive wrapped in one pair of double quotes.
 PROMPT_QUOTED = {'2.2.5': True}
 
@@ -104,8 +142,20 @@ def root_lookup(envelope: dict) -> str:
     return 'ok' if envelope.get('root_lookup') in ('ok', 'not-needed') else 'failed'
 
 
-def extension(envelope: dict, *, shell: str | None, adapter: str | None) -> dict:
+def _text_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def prompt_origin(envelope: dict) -> str | None:
+    """The envelope's origin when it is one of `ORIGINS`; None when it is missing or anything else, never a guess."""
+    origin = envelope.get('prompt_origin')
+    return origin if isinstance(origin, str) and origin in ORIGINS else None
+
+
+def extension(envelope: dict, *, shell: str | None, adapter: str | None, event_name: str = 'PreToolUse') -> dict:
     event = _event(envelope)
+    route = envelope.get('route')
+    starting = event_name == 'SessionStart'
     return {
         'harness': HARNESS,
         'harness_version': envelope.get('harness_version'),
@@ -115,6 +165,11 @@ def extension(envelope: dict, *, shell: str | None, adapter: str | None) -> dict
         'root_lookup': root_lookup(envelope),
         'agent_folder': envelope.get('agent_folder'),
         'adapter': adapter,
+        'route': route if isinstance(route, str) and route else ROUTES.get(event_name),
+        'prompt_origin': prompt_origin(envelope) if event_name == 'UserPromptSubmit' else None,
+        'start_folder': _text_or_none(envelope.get('start_folder')) if starting else None,
+        'session_start_detail': _text_or_none(envelope.get('session_start_detail')) if starting else None,
+        'call_outcomes': None,
     }
 
 
@@ -249,7 +304,7 @@ def post_tool_use(envelope: dict, *, typed: dict | None, shell: str | None, adap
     payload = _tool_fields(envelope, 'PostToolUse', typed)
     if typed and typed.get('profile') == 'file.modify':
         _file_post(envelope, payload, typed)
-        payload['toolframe'] = extension(envelope, shell=shell, adapter=adapter)
+        payload['toolframe'] = extension(envelope, shell=shell, adapter=adapter, event_name='PostToolUse')
         return payload
     text = output_text(event)
     code = exit_code(event)
@@ -259,7 +314,7 @@ def post_tool_use(envelope: dict, *, typed: dict | None, shell: str | None, adap
     if typed and isinstance(command, str) and code is not None:
         payload['tool_profile'] = {'name': typed['profile'], 'input': {'command': command},
                                    'result': {'output': text, 'exit_code': code}}
-    payload['toolframe'] = extension(envelope, shell=shell, adapter=adapter)
+    payload['toolframe'] = extension(envelope, shell=shell, adapter=adapter, event_name='PostToolUse')
     return payload
 
 
@@ -267,10 +322,101 @@ def user_prompt_submit(envelope: dict, *, adapter: str | None) -> dict:
     event = _event(envelope)
     prompt = event.get('prompt')
     text = prompt.get('text') if isinstance(prompt, dict) else prompt
+    command_line = envelope.get('command_line')
+    if prompt_origin(envelope) == 'command' and isinstance(command_line, str):
+        shown = command_line
+    else:
+        shown = strip_quotes(text, envelope.get('harness_version'))
     return {
         'hook_event_name': 'UserPromptSubmit',
         'session_id': session_id(envelope),
         'cwd': envelope.get('agent_folder'),
-        'prompt': strip_quotes(text, envelope.get('harness_version')),
-        'toolframe': extension(envelope, shell=None, adapter=adapter),
+        'prompt': shown,
+        'toolframe': extension(envelope, shell=None, adapter=adapter, event_name='UserPromptSubmit'),
+    }
+
+
+def session_start(envelope: dict, *, adapter: str | None) -> dict:
+    return {
+        'hook_event_name': 'SessionStart',
+        'session_id': session_id(envelope),
+        'cwd': envelope.get('agent_folder'),
+        'source': envelope.get('source'),
+        'toolframe': extension(envelope, shell=None, adapter=adapter, event_name='SessionStart'),
+    }
+
+
+def stop(envelope: dict, *, adapter: str | None) -> dict:
+    background = _event(envelope).get('background')
+    last = envelope.get('last_assistant_message')
+    return {
+        'hook_event_name': 'Stop',
+        'session_id': session_id(envelope),
+        'cwd': envelope.get('agent_folder'),
+        'stop_hook_active': envelope.get('stop_hook_active') is True,
+        'last_assistant_message': last if isinstance(last, str) else '',
+        'background_tasks': background if isinstance(background, list) else [],
+        'toolframe': extension(envelope, shell=None, adapter=adapter, event_name='Stop'),
+    }
+
+
+def batch_call(envelope: dict, call: dict, typed: dict | None) -> dict:
+    """One element of `tool_calls`: a call's `execute.before` event, its `execute.after` event (None for a refused
+    call) and its refusal text (None for a call that ran)."""
+    before = call.get('before') if isinstance(call.get('before'), dict) else {}
+    after = call.get('after') if isinstance(call.get('after'), dict) else None
+    refused = call.get('refused')
+    event = after or before
+    inner = dict(envelope, event=event)
+    element = {
+        'tool_name': event.get('tool'),
+        'tool_input': event.get('input') if 'input' in event else before.get('input'),
+        'tool_use_id': event.get('id'),
+    }
+    if isinstance(refused, str) or after is None:
+        element['tool_response'] = refused if isinstance(refused, str) else ''
+        profile = pre_tool_use(dict(envelope, event=before), typed=typed, shell=None, adapter=None).get('tool_profile')
+    else:
+        element['tool_response'] = output_text(after)
+        profile = post_tool_use(inner, typed=typed, shell=None, adapter=None).get('tool_profile')
+    if typed and profile is not None:
+        element['tool_profile'] = profile
+    return element
+
+
+def call_outcome(call: dict) -> str:
+    """A batch call's outcome, from its recorded state alone: its refusal, its `execute.after` event and that event's
+    `status`; no text is read."""
+    after = call.get('after')
+    if isinstance(call.get('refused'), str):
+        return 'refused'
+    if after is None:
+        return 'interrupted'
+    status = after.get('status') if isinstance(after, dict) else None
+    if status == 'completed':
+        return 'ok'
+    if status == 'error':
+        return 'error'
+    return 'unknown'
+
+
+def post_tool_batch(envelope: dict, *, typed_of, adapter: str | None) -> dict:
+    """The PostToolBatch payload of one model step; `typed_of(tool)` is the type table's row for a tool, or None."""
+    calls = envelope.get('calls') if isinstance(envelope.get('calls'), list) else []
+    elements, outcomes = [], []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        before = call.get('before') if isinstance(call.get('before'), dict) else {}
+        after = call.get('after') if isinstance(call.get('after'), dict) else {}
+        elements.append(batch_call(envelope, call, typed_of(after.get('tool') or before.get('tool'))))
+        outcomes.append(call_outcome(call))
+    toolframe = extension(envelope, shell=None, adapter=adapter, event_name='PostToolBatch')
+    toolframe['call_outcomes'] = outcomes
+    return {
+        'hook_event_name': 'PostToolBatch',
+        'session_id': session_id(envelope),
+        'cwd': envelope.get('agent_folder'),
+        'tool_calls': elements,
+        'toolframe': toolframe,
     }

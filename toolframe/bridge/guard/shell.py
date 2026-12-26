@@ -10,6 +10,14 @@ their own dialect, nested: `bash -c`, `sh -c`, `env`, `cmd /c` and `cmd //c`, `p
 `$( )`, backticks and script blocks, and a script fed to a shell by a heredoc, a here-string or literal text piped
 from `printf` or `echo`.
 
+In PowerShell and cmd text, a program the rules judge by its name (`JUDGED_BY_NAME`, the model clients) that stands
+anywhere but in a program position the reader judges already (after an `if` condition, in a `for /f` set, in a method's
+script block, in a string or a table) is read from there on as a command, to the end of its statement or of the string
+it stands in, and judged with the rest of the call (`hidden_programs`). A comment, a word among the arguments of a
+judged program (judged by that program's rule) and a word that ends a path are not read. So a text search for the
+word or an `echo` of such a command is judged as that command too: the reader keeps no list of the forms that run
+their text.
+
 Variables are read by value: from the session's environment, which the runner inherits from opencode as the model's
 shell does, or from a literal assignment earlier in the call; a name assigned by any other form is unreadable from
 then on. `cd`, `pushd`, `Set-Location` and `sl` move the working folder; after one whose operand cannot be read the
@@ -69,6 +77,10 @@ PACKAGE_RUNNERS = {'npx', 'bunx', 'uvx', 'pnpx'}
 SHELL_CREATE_NAMES = {'TERM', 'OPENCODE_TERMINAL', 'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA'}
 NONLITERAL_ASSIGNERS = {'read', 'mapfile', 'readarray', 'getopts', 'let', 'select'}
 LITERAL_DECLARERS = {'export', 'declare', 'typeset', 'local', 'readonly'}
+MODEL_CLIENTS = {'claude', 'opencode', 'codex', 'mantis'}
+# the programs the rules judge by their name, besides the model clients and `git-credential-*`
+JUDGED_BY_NAME = {'git', 'gh', 'cmdkey', 'vaultcmd', 'curl', 'wget', 'irm', 'iwr', 'invoke-restmethod',
+                  'invoke-webrequest'}
 
 
 def program_name(value: str | None, environ: dict | None = None) -> str | None:
@@ -177,6 +189,9 @@ class Inv:
     lead: str | None = None
     # the loop it sits in, read once however often it runs: (the script, the loop's number), or None
     loop: tuple | None = None
+    # whether it runs only when every command from the start of the call before it succeeded: each is joined to the
+    # next by `&&`, none in a pipe, a loop, a condition or a list run apart, and so for the wrappers it sits inside
+    sure: bool = False
 
 
 class State:
@@ -304,6 +319,10 @@ class Reader:
         self.assigning: set[str] = set()  # the names the command being expanded assigns before its program
         self.cmd_lines: list[str] = []  # the cmd command lines being read
         self.loop_choices: dict[int, str] = {}  # a `for` loop's command -> the value its variable takes in this pass
+        self.sure = True  # whether the command being read runs only when everything before it in the call succeeded
+        # under the unknown dialect, whether the bash reading read the call's text whole: the PowerShell and cmd
+        # readings then leave that text to the program positions they read (`judged_here`)
+        self.bash_whole = False
 
     # ---- expansion
 
@@ -590,7 +609,21 @@ class Reader:
         # the backgrounded list being read, its own state, and the changes its nested parts made
         apart: tuple[int, State, list] | None = None
         spans: list[tuple[int, int]] = []  # the invocations each command made
-        for simple, marks in zip(script.commands, nests):
+        hidden = hidden_programs(script, judged_pattern(self.ctx)) if self.judged_here(dialect, via) else {}
+        outer_sure = self.sure
+        stages: dict = {}
+        for simple in script.commands:
+            stages[simple.pipeline] = stages.get(simple.pipeline, 0) + 1
+        links = [(index == 0 or s.after == '&&') and stages[s.pipeline] == 1 and not s.background and not s.in_loop
+                 and not s.loop_body and not s.paren for index, s in enumerate(script.commands)]
+        # a wrapper's success says only that its text's last command succeeded: what it runs is sure only when its
+        # whole text is one `&&` chain
+        sure = outer_sure and (depth == 0 or all(links))
+        for index, (simple, marks) in enumerate(zip(script.commands, nests)):
+            # a command is sure to have its predecessors' success behind it only along an unbroken `&&` chain from
+            # the start of the text, outside pipes, loops and lists run apart
+            sure = sure and links[index]
+            self.sure = sure
             first_inv = len(self.invs)
             for _ in range(simple.opens):
                 scopes.append(st)
@@ -623,12 +656,24 @@ class Reader:
             feed = stdin if simple.stage == 0 else None
             if getattr(simple, 'fed_by', None) is not None:
                 feed = group_feed(script.commands, spans, simple.fed_by, self.invs, depth)
-            self.simple(simple, dialect, active, depth, via, wrapped, line, key, feed)
+            subs_end = self.simple(simple, dialect, active, depth, via, wrapped, line, key, feed)
+            # a wrapper's text (`cmd /c "..."`, `pwsh -c '...'`) is read in its own dialect, with this rule there
+            wrapper = subs_end < len(self.invs) and self.invs[subs_end].wrapper is not None
+            for start, end in () if wrapper else hidden.get(index, ()):
+                # a judged program standing where the reader read no program: read from there on as a command
+                self.sure = False
+                self.read(script.text[start:end], dialect, active.copy(), depth + 1, via + ['text'], wrapped)
+                self.sure = sure
             spans.append((first_inv, len(self.invs)))
             if simple.in_loop:
                 for made in self.invs[first_inv:]:
                     if made.loop is None:
                         made.loop = (id(script), simple.in_loop)
+            if simple.loop_body:
+                # a PowerShell loop: what its blocks and conditions run sits in the loop, the statement itself not
+                for made in self.invs[first_inv:subs_end]:
+                    if made.loop is None:
+                        made.loop = (id(script), 'body', simple.loop_body)
             if inner and apart is not None:
                 change = changes(inner, before, active)
                 if change is not None:
@@ -637,9 +682,20 @@ class Reader:
                 if scopes:
                     st = scopes.pop()
         self.detached = saved
+        self.sure = outer_sure
+
+    def judged_here(self, dialect: str, via: list[str]) -> bool:
+        """Whether a judged program standing where no program position is read is read as a command in this text:
+        in PowerShell and cmd text, but not in the PowerShell and cmd readings of a text the unknown dialect also read
+        whole as bash, unless inside a `cmd` or a PowerShell the call itself writes."""
+        if dialect not in ('powershell', 'cmd'):
+            return False
+        return not self.bash_whole or any(name == 'cmd' or name in PS_SHELLS for name in via)
 
     def simple(self, simple: lexers.Simple, dialect: str, st: State, depth: int, via: list[str],
-               wrapped: list[str], line: list, key, stdin: tuple | None) -> None:
+               wrapped: list[str], line: list, key, stdin: tuple | None) -> int:
+        """Read one command; the number of invocations made once its substitutions and script blocks were read,
+        before its own."""
         subs: list = []
         self.nonliteral_names = []
         assigning = {name for name, _, _ in simple.assigns}
@@ -666,10 +722,13 @@ class Reader:
                 heredoc = ('herestring', target)
                 continue
             redirs.append((redir.op, target))
+        sure, self.sure = self.sure, False  # a substitution or a block runs whether or not what it holds succeeds
         for body, sub_dialect in subs:
             if sub_dialect == 'expr':
                 continue
             self.read(body, sub_dialect, st.copy(), depth + 1, via + ['$()'], wrapped)
+        self.sure = sure
+        subs_end = len(self.invs)
         nonliteral = list(simple.nonliteral) + list(self.nonliteral_names)
         choice = self.loop_choices.get(id(simple))
         if choice is not None:
@@ -686,7 +745,9 @@ class Reader:
                 body, expand = heredoc
                 if expand:
                     self.assigning = assigning
+                    sure, self.sure = self.sure, False
                     arg = self.expand_heredoc(body, st, dialect, depth, via, wrapped)
+                    self.sure = sure
                     feed = ('heredoc', arg.value, arg.unread, body if arg.value is None else None)
                 else:
                     feed = ('heredoc', body, (), None)
@@ -712,7 +773,7 @@ class Reader:
             if simple.assigned:
                 st.set_shell(simple.assigned, None, 'powershell')
             self.add(inv, line)
-            return
+            return subs_end
         inner_st = st
         prefix = []
         if assigns:
@@ -726,6 +787,7 @@ class Reader:
             st.set_shell(name, None, dialect)
         if simple.assigned:
             st.set_shell(simple.assigned, None, 'powershell')
+        return subs_end
 
     def expand_heredoc(self, body: str, st: State, dialect: str, depth, via, wrapped) -> Arg:
         """An unquoted heredoc's body, expanded as the shell would expand it: its value None when a part cannot be
@@ -769,7 +831,7 @@ class Reader:
                   stage=simple.stage if stage is None else stage, pipeline=key, depth=depth, via=list(via),
                   wrapped=list(wrapped), paren=simple.paren, assigned=bool(simple.assigned), xargs=xargs,
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
-                  unknown_cwd=st.cwd is None)
+                  unknown_cwd=st.cwd is None, sure=self.sure)
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
         inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
         kind, text, unread, partial = stdin if stdin else (None, None, (), None)
@@ -907,6 +969,7 @@ class Reader:
                             simple, [], [], None, outer, stage=inv.stage, package=spec, lead=handed(inv, args, rest))
             return
         if name == 'git':
+            self.git_runs(inv, args, dialect, st, depth, via, wrapped, line, key, simple)
             self.git_alias(inv, args, dialect, st, depth, nested_via, wrapped, line, key, simple, outer)
             return
 
@@ -1208,6 +1271,44 @@ class Reader:
             return package_opt, args[k:], False
         return spec, args[k + 1:], False
 
+    def git_runs(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple) -> None:
+        """The command a git subcommand takes from its own arguments (`gitread.RUNS_COMMAND`: `submodule foreach`,
+        `rebase -x`, `bisect run`, `difftool -x`, `filter-branch`'s filters, `grep -O`), read and judged as a call of
+        its own in this dialect: one word as a command line, several as the program and its arguments. What it runs
+        sits in a loop when git repeats it, and is marked when it runs in other repositories."""
+        from . import gitread
+        parsed = gitread.global_options([a.value for a in args])
+        if parsed is None or parsed.sub is None:
+            return
+        rest = args[parsed.index + 1:]
+        answer = gitread.run_commands(parsed.sub, [a.value for a in rest], [a.raw for a in rest])
+        if answer is None:
+            return
+        found, unreadable = answer
+        if unreadable:
+            self.problems.append(f'a word of git {parsed.sub} that may name the command it runs cannot be read')
+        runner = gitread.RUNS_COMMAND[parsed.sub]
+        mark = via + [gitread.ELSEWHERE if runner.elsewhere else f'git {parsed.sub}']
+        first = len(self.invs)
+        sure, self.sure = self.sure, False  # git runs it only when its own work gets that far
+        for index, cut in found:
+            words = rest[index:] if cut < 0 else [rest[index]]
+            if len(words) > 1:
+                self.invoke(words, dialect, st.copy(), depth + 1, mark, wrapped, line, key, simple, [], [], None,
+                            st.copy(), stage=inv.stage, lead=inv.lead)
+                continue
+            word = words[0]
+            if word.value is None:
+                self.problems.append(f'the command git {parsed.sub} runs cannot be read')
+                continue
+            text = word.value[max(cut, 0):]
+            self.read(text, dialect, st.copy(), depth + 1, mark, wrapped + [text])
+        self.sure = sure
+        if runner.loop:
+            for made in self.invs[first:]:
+                if made.loop is None:
+                    made.loop = (id(inv), 'git')
+
     def git_alias(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         from . import gitread
         parsed = gitread.global_options([a.value for a in args])
@@ -1415,6 +1516,162 @@ def loop_passes(script) -> list[dict[int, str]]:
         if len(passes) > MAX_LOOP_PASSES:
             return []
     return passes
+
+
+def judged_pattern(ctx) -> re.Pattern:
+    """A word that names a program the rules judge by its name, with or without `.exe` (a word that ends a path is
+    a path's part, not read)."""
+    names = sorted(JUDGED_BY_NAME | MODEL_CLIENTS | set(getattr(ctx, 'clients', ()) or ()), key=len, reverse=True)
+    alternatives = '|'.join(re.escape(name) for name in names if name)
+    return re.compile(r'(?<![\w.$%!:`/\\-])(?:git-credential-[\w.-]+|claude-[\w.]+|opencode-[\w.]+|'
+                      rf'{alternatives})(?:\.exe)?(?=$|[\s\'"`;&|(){{}}<>,])', re.IGNORECASE)
+
+
+def text_regions(text: str, dialect: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """The strings of a PowerShell or cmd text, each (its opening quote, its closing quote or the text's end), and its
+    comments, each (start, end): PowerShell's quotes (here-strings included, doubled quotes and backtick escapes
+    kept) and `#` and `<# #>` comments; cmd's double quotes, a `for /f` set's `('...')`, and `rem` and `::` lines."""
+    strings: list[tuple[int, int]] = []
+    comments: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    starts_command = True
+    while i < n:
+        c = text[i]
+        if dialect == 'powershell':
+            if text.startswith(('@"', "@'"), i):
+                close = text.find('\n' + text[i + 1] + '@', i + 2)
+                end = n if close < 0 else close + 1
+                strings.append((i + 1, end))
+                i = end + 2
+                continue
+            if c in lexers.PS_SINGLE or c in lexers.PS_DOUBLE:
+                double = c in lexers.PS_DOUBLE
+                quotes = lexers.PS_DOUBLE if double else lexers.PS_SINGLE
+                k = i + 1
+                while k < n:
+                    if double and text[k] == '`':
+                        k += 2
+                        continue
+                    if text[k] in quotes:
+                        if k + 1 < n and text[k + 1] in quotes:
+                            k += 2
+                            continue
+                        break
+                    k += 1
+                strings.append((i, min(k, n)))
+                i = k + 1
+                continue
+            if text.startswith('<#', i):
+                close = text.find('#>', i)
+                end = n if close < 0 else close + 2
+                comments.append((i, end))
+                i = end
+                continue
+            if c == '#' and (i == 0 or text[i - 1] in ' \t\n;|&({'):
+                close = text.find('\n', i)
+                end = n if close < 0 else close
+                comments.append((i, end))
+                i = end
+                continue
+            i += 1
+            continue
+        if c == '"':
+            close = text.find('"', i + 1)
+            end = n if close < 0 else close
+            strings.append((i, end))
+            i = end + 1
+            starts_command = False
+            continue
+        if c == "'" and i > 0 and text[i - 1] == '(':
+            close = text.find("'", i + 1)
+            end = n if close < 0 else close
+            strings.append((i, end))
+            i = end + 1
+            continue
+        if c in '\n&|(':
+            starts_command = True
+            i += 1
+            continue
+        if c in ' \t@':
+            i += 1
+            continue
+        if starts_command and (re.match(r'rem(?:$|[\s.])', text[i:i + 4], re.IGNORECASE) or text.startswith('::', i)):
+            close = text.find('\n', i)
+            end = n if close < 0 else close
+            comments.append((i, end))
+            i = end
+            continue
+        starts_command = False
+        i += 1
+    return strings, comments
+
+
+def statement_end(text: str, k: int, dialect: str, strings: list[tuple[int, int]]) -> int:
+    """Where the command read from `k` ends: at the closing quote of the string `k` stands in, else at the first list
+    or pipe operator, line end or unmatched closing bracket after it, strings after it skipped whole; inside a
+    string at an unmatched closing bracket (the end of a `$( )`) too."""
+    inside = [s for s in strings if s[0] < k <= s[1]]
+    limit = inside[-1][1] if inside else len(text)
+    opened = {s[0]: s[1] for s in strings if k <= s[0] < limit}
+    stops = '\n;|&' if dialect == 'powershell' else '\n|&'
+    depth = 0
+    i = k
+    while i < limit:
+        if i in opened:
+            i = opened[i] + 1
+            continue
+        c = text[i]
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            if depth == 0:
+                return i
+            depth -= 1
+        elif depth == 0 and not inside and c in stops:
+            return i
+        i += 1
+    return limit
+
+
+def hidden_programs(script, pattern: re.Pattern) -> dict[int, list[tuple[int, int]]]:
+    """Per command of a PowerShell or cmd script, the spans of its text to read as commands: each from a word naming
+    a judged program that does not stand in a program position, outside comments, to `statement_end`. A span inside
+    an earlier one is read with it; a word among the arguments of a judged program is judged by that program's rule
+    (`git commit -m "..."`, and in cmd what follows a `;`, which cmd hands to the program as its arguments)."""
+    text = script.text
+    if not text or not script.commands:
+        return {}
+    strings, comments = text_regions(text, script.dialect)
+    programs = set()
+    firsts = []
+    judged_owner = set()
+    for index, simple in enumerate(script.commands):
+        if simple.starts:
+            at = 1 if len(simple.starts) > 1 and simple.words[0].raw.lower() in ('&', '.', 'call') else 0
+            programs.add(simple.starts[0])
+            programs.add(simple.starts[at])
+            firsts.append((simple.starts[0], index))
+            if pattern.fullmatch(program_name(simple.words[at].literal()) or ''):
+                judged_owner.add(index)
+    firsts.sort()
+    found: dict[int, list[tuple[int, int]]] = {}
+    covered = -1
+    for m in pattern.finditer(text):
+        k = m.start()
+        if k < covered or k in programs or any(a <= k < b for a, b in comments):
+            continue
+        owner = 0
+        for start, index in firsts:
+            if start > k:
+                break
+            owner = index
+        if owner in judged_owner:
+            continue
+        end = statement_end(text, k, script.dialect, strings)
+        covered = end
+        found.setdefault(owner, []).append((k, end))
+    return found
 
 
 def never_parses(script, dialect: str) -> bool:
@@ -1713,9 +1970,10 @@ def owner_temp(environ: dict) -> str:
 
 def read(text: str, ctx) -> list[Reader]:
     """One reader per reading the call's dialect allows, each holding its invocations and the problems it met."""
-    readers = []
+    readers: list[Reader] = []
     for reading in ctx.readings:
         reader = Reader(ctx, reading, ctx.unknown)
+        reader.bash_whole = ctx.unknown and any(r.reading == 'bash' and not r.problems for r in readers)
         st = State(ctx, reading, ctx.cwd)
         reader.read(text, reading, st, 0, [], [])
         readers.append(reader)

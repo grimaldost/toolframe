@@ -1,8 +1,9 @@
 # The typed bridge's opencode plugin
 
 `index.js` is an opencode V2 plugin, `{id: "toolframe-bridge", setup(ctx)}`. It types each tool call by the bridge's
-type table (`../tables/opencode.toml`) and hands the calls of watched types, the completed calls and the root
-session's prompts to the bridge's runner (`../runner.py`). The runner runs the Claude Code hook entries on the list
+type table (`../tables/opencode.toml`) and hands the calls of watched types, the completed calls, the root
+session's prompts and the session events (a session's start, the end of its turn, each model step's calls) to the
+bridge's runner (`../runner.py`). The runner runs the Claude Code hook entries on the list
 (`../allowed/opencode.toml`) as their plugins publish them, in Claude Code's payload shape, with opencode's own tool
 name and the call's type in `tool_profile`.
 
@@ -43,6 +44,7 @@ file's own location, so a copy of the bridge folder runs its own runner.
 | `allowed_list` | The absolute path of the list of entries that may run. |
 | `test_default_timeout_s` | Test homes only: replaces the 60 s timeout of an entry that has none. |
 | `test_control` | Test homes only: switches off the adapter's refusals for a paired control. |
+| `test_margin_s` | Test homes only: replaces the plugin's 30 s margin beyond an entry's timeout, so a test of a deadline need not wait it out. |
 
 At setup the plugin writes these options, once, to `<data_folder>/bridge-options.json`, and passes that file to every
 runner command. `status` and every log line show a test-only option whenever it is set.
@@ -62,8 +64,12 @@ runner command. `status` and every log line show a test-only option whenever it 
   starts no runner, writes no mark and returns without throwing: opencode 2.2.5 answers a prompt hook that throws
   with `UnexpectedStatus: 500` before any model request, so the turn would make no tool call, and the refusal's
   reason would reach neither the person nor the model.
-- Setup awaits `plan` and the table read, each within 5 s and each followed, past that, by up to 5 s of stopping the
-  process: about 20 s at worst. Whether opencode bounds a plugin's setup is unmeasured.
+- Setup awaits `plan` and the table read, each within 30 s and each followed, past that, by up to 5 s of stopping
+  the process: about 70 s at worst. A setup failure is written to the log as a `setup-failed` line with its
+  `reason`, which the launcher's canary quotes. The skill, command, agent and MCP transforms are registered after
+  the plan and the table read: the content read their first callback starts is synchronous and blocks every timer
+  of the plugin, so run beside the plan it could spend the plan's deadline.
+  Whether opencode bounds a plugin's setup is unmeasured.
 - At setup the plugin also keeps the SHA-256 of each file the plan is built from: the options file, the list
   `allowed_list`, the type table and each plugin root's `.claude-plugin/plugin.json` (an absent file kept as
   absent). The runner reads them again on every call, so the plugin reads them again before every runner call
@@ -75,14 +81,21 @@ runner command. `status` and every log line show a test-only option whenever it 
   session's mark, its one way left to fail closed.
 - Each call that needs the runner starts its own runner process; parallel calls run their own runners at once.
 - The plugin waits for a runner command as long as the largest `timeout_s` among the plan's entries for the call's
-  event and type (for `prompt`, the UserPromptSubmit entries), plus 5 s; with no such entry, as for `plan`, 5 s. Past
+  event and type (for `prompt`, the UserPromptSubmit entries), plus 30 s; with no such entry, as for `plan`, 30 s.
+  The 30 s margin covers the interpreter's start, the plan's building, the guard's git reads, the log lock's wait and
+  the ending of a timed-out entry, all on top of the entry's own timeout. Past
   that it kills the runner's process tree (`taskkill /F /T` on Windows, the process group elsewhere) and throws; no
   call is left waiting.
+- The runner starts each entry in its own process tree: on Windows a job object the entry is put in before its first
+  instruction, so every process it starts belongs to it, through `uv` or a virtual environment's `python.exe`
+  between them; elsewhere its process group. An entry past its timeout, or one that exits while a process it started
+  still holds its output, has that whole tree ended and counts as a failure.
 - An answer counts only when the runner exited 0 and its stdout is exactly one JSON object. For `pre`, `decision`
   `none` lets the call through, `deny` throws with the runner's reasons, and any other shape throws with
   `[toolframe bridge]`. A `post` or `prompt` answer is clean only when its `clean` is exactly `true`; the plugin reads
   no other key of it.
-- The plugin writes its own log lines (`unknown-tool`, `prompt-not-sent`, `lookup-failed`) to the same
+- The plugin writes its own log lines (`unknown-tool`, `prompt-not-sent`, `lookup-failed`, `setup-failed`,
+  `post-failed`) to the same
   `bridge-log.jsonl`, appending each line in one write, without the runner's lock file. In a synthetic test of
   heavy concurrent runner appends beside plugin appends, some were lost: a few plugin lines, never a runner line.
 - The prompt hook: the prompts of one session are judged one after another, in the order opencode delivered them,
@@ -107,10 +120,15 @@ Every runner command gets one JSON object on stdin:
   context has no config domain), and `env_shell`, `process.env.SHELL` in the plugin process, the empty string when
   it is not set; with the key unreadable, the copied shell rule answers `unknown`;
 - `root_session_id` and `root_lookup`: the root session found by walking `parentID` through `ctx.session.get`, at
-  most 4 levels within 1 s, kept per session for tool calls and walked again for every prompt. `not-needed` for a
+  most 4 levels within 10 s, kept per session for tool calls and walked again for every prompt. `not-needed` for a
   root session (its own id), `ok` for a subagent's session (the root's id), `failed` when the walk failed (the
   session's own id, or null when the event's session id is not a string). A failed lookup is logged and tried again
   on the session's next call.
+- `prompt_origin`, in `prompt` only: `harness`, or `adapter` and `command` for a prompt the plugin sent itself, with
+  `command_line` beside a command's expansion (see "Session events");
+- in `session-start`: `source`, `session_start_detail`, `start_folder` and `route`; in `stop`: `stop_hook_active`,
+  `last_assistant_message` and `route`; in `batch`: `route` and `calls`, each call's `execute.before` event, its
+  `execute.after` event (null for a refused call) and its refusal text (null for a call that ran);
 - `call_seq`, in `pre` and `post` only: the plugin's number of the call, which the runner's log lines name;
   `execute.before` takes the next number of a counter and keeps it under the call's id and tool name until
   `execute.after` takes it, and a `post` carries null when no number was kept.
@@ -148,7 +166,8 @@ knows Code Mode's `execute` with no profile: under Code Mode each tool `execute`
 - The `protected-folders` rule, built into the runner: when `file.modify` is watched or `real_guard` is true, a
   file call any of whose paths lies in the bridge's data folder, the bridge folder or a plugin root is refused before
   any entry runs, with `[toolframe bridge] the adapter's own folders are not writable by the model`. Under
-  `real_guard` the folders the option `forbidden_roots` names are protected too. A UNC or device path
+  `real_guard` the folders the option `forbidden_roots` names are protected too, and the guard's file arm judges
+  first, with a text that names the path and why it is refused (see the guard rules below). A UNC or device path
   (`\\server\share`, `\\?\UNC\`, `\\?\Volume{`, `\\?\GLOBALROOT`, `\\.\`, `\??\`, with either slash, a
   loopback host such as `\\localhost\c$` included) is refused whenever the rule runs, with or without `real_guard`,
   judged from its text before any filesystem call, so no host is looked up. Each path and each folder is
@@ -199,14 +218,30 @@ own text:
   not ignored), since the repository is read before the call runs; a lone commit or push reads only what it takes.
   Under `.github/workflows/` and the hooks folder, ignored untracked files count as well, since a forced add or a
   `.gitignore` the call changes takes them. In a call of more than one part, a push (or a commit while a hooks folder
-  is set) is judged only when every invocation before it is a git read (`status`, `log`, `diff`, `show`,
+  is set) is judged only when every git subcommand before it is a git read (`status`, `log`, `diff`, `show`,
   `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
-  `add`, `commit`, a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
-  start point), or a program that writes nothing (`cd`, `echo`, `ls`, `cat` and the like); anything else before it,
-  a git subcommand known or not or another program, refuses it with "publish in a separate call, so the guard reads
-  the repository as it ended up". A loop's body counts whole before each of its invocations, as if repeated, and its
+  `add`, `commit`, or a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
+  start point), and no `gh` command before it changes the local repository (`gh pr checkout`, `gh repo sync`); any
+  other git subcommand before it, known or not, refuses it with "publish in a separate call, so the guard reads the
+  repository as it ended up". Another program does not count: `uv run pytest -q && git push origin <branch>` and
+  `ruff check . && git add -A && git commit -m x` pass (a written loss: such a program can change files the guard did
+  not read, below). A loop's body counts whole before each of its invocations, as if repeated, and its
   working tree is read when the body adds or commits anywhere. So `git pull --rebase && git push` is refused, and the
-  same two in two calls pass.
+  same two in two calls pass. A PowerShell loop (`foreach`, `for`, `while`, `do`, a `ForEach-Object` or `%` stage,
+  with or without a label such as `:outer`) and a cmd `for` loop count as repeated in the same way (a written loss: a
+  method loop, `.ForEach({ })` or `.Where({ })`, is not read as a loop, so `pwsh -c '(1,2).ForEach({ git push origin
+  wf; git merge -q side })'` passes, as it did before), and the command
+  after cmd's `do` is read as the program.
+  A branch created at the current position and published under its new name in the same call (`git switch -c x &&
+  git push -u origin x`) is judged as HEAD, which it points at, even when the name named another commit before the
+  call; any other push source that names no commit before the call refuses the push, since what it sends cannot be
+  read. A branch the call switched to replaces the current one for a later push only when the switch surely ran in
+  the push's repository: joined to the push by `&&` from the start of the call, in the same folder, under a name git
+  accepts. Otherwise (after `;`, `||`, a failed condition, in another clone, under an invalid name) the push is judged
+  as sent from each branch HEAD may be on, and a refusal by either refuses.
+  `git apply` and `git am` are judged by the paths the patch writes: each header's name less the `-p<n>` leading parts
+  (one by default), and each `rename to` or `copy to` name less one part fewer, under the `--directory` folder; a
+  strip level or a folder that cannot be read refuses.
   git's file lists are read with `-z`, without rename detection and over the whole tree, so a name git would quote
   (an accented one), a workflow moved out of its folder, or a push judged from a subfolder is still seen; a quoted
   name in a patch header is read back, and one that cannot be read refuses the patch.
@@ -223,17 +258,27 @@ own text:
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
   `-h`.
-- `protected-folders`, with the built-in rule's text, `[toolframe bridge] the adapter's own folders are not writable
-  by the model` (a write under Git Bash's `/tmp` adds that `/tmp` is outside the roots and names `$TMPDIR`): a
-  working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths` path (plugin roots
-  are covered when `protected_paths` names them, as the `real` profile does), the adapter's data folder or the
-  toolframe installation, or, when `allowed_roots` is set, outside every allowed root. Under the plugin roots and the
+- `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a
+  `protected_paths` path (plugin roots are covered when `protected_paths` names them, as the `real` profile does),
+  in the adapter's own folders (its data folder, the bridge folder and the toolframe installation), or, when
+  `allowed_roots` is set, outside every allowed root. Each cause has its own text, naming the path as written and
+  the folder: `[toolframe bridge] the path <path> lies under a forbidden root (<root>)`; `... lies under a
+  protected path (<path>)`; `[toolframe bridge] the adapter's own folders are not writable by the model: the path
+  <path> lies in <folder>`; and `... lies outside the allowed folders (the roots and the session's temporary folder,
+  $TMPDIR): <the allowed roots>`, for a read as for a write (a path under Git Bash's `/tmp` says instead that Git
+  Bash maps `/tmp` to the owner's temporary folder, outside the roots, and to use `$TMPDIR`). The file arm uses the
+  same texts. A path that cannot be read, and the code arm's refusals, keep the rule's first text, `[toolframe
+  bridge] the adapter's own folders are not writable by the model`. Under the plugin roots and the
   installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
   of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
   source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
-  outside the allowed roots, and the PowerShell provider and drive forms as written (a file tool resolves no
-  provider). curl's file forms are path arguments too, under any spelling of the option (bundled short letters
+  outside the allowed roots. Through the runner, a file call's path with no drive letter is first joined to the agent
+  folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the
+  agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root
+  whatever the drive names, and is refused as a relative path when the agent folder is unknown. A provider form
+  (`FileSystem::C:\x`) is refused even once joined. The arm itself refuses the drive forms as written, but through the
+  runner none reaches it unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters
   such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
   `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
   `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
@@ -287,11 +332,43 @@ own text:
   '...' | (python)`, `if ...; then echo '...'; fi | python`, `for ...; do echo '...'; done | python`), which the
   reader does not link to the stage it feeds; and code that reaches an interpreter through `xargs` (`echo '...' |
   xargs -0 python -c`) or through cmd's own pipe inside `cmd /c "echo ... | python"`.
-- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash lexer cannot move past
-  (every pass of its loop must consume a character, so no input makes it loop without end), a script fed to a shell
+- `shell-reader`: a command the reader cannot read, so no rule can judge it: text the bash, PowerShell or cmd reader
+  cannot move past (every pass of each reader's loop must consume a character, so no input makes it loop without end),
+  a script fed to a shell
   from a file or another program, an encoded PowerShell command, a program word whose value cannot be read, wrappers nested too
-  deeply, a command longer than the reader reads (200,000 characters), and, in a session the launcher started, a
-  call whose shell dialect is still unknown.
+  deeply, PowerShell groups `( )` nested more than 64 deep, a command longer than the reader reads (200,000
+  characters), and, in a session the launcher started, a call whose shell dialect is still unknown. Also an alias or
+  a function defined in PowerShell or cmd that forwards to a program the rules judge by name (`Set-Alias g git`,
+  `function g { git @args }`, `doskey g=git $*`): the calls made through it would name another program.
+
+In PowerShell and cmd text, a program the rules judge by its name (`git`, `gh`, `git-credential-*`, `curl`, `wget`,
+`Invoke-RestMethod`, `Invoke-WebRequest`, `cmdkey`, `vaultcmd` and the model clients) that stands anywhere but in a
+program position the reader judges already is read from there on as a command, to the end of its statement or of
+the string it stands in, and judged with the rest of the call: after an `if` condition, in a `for /f` set, in a
+method's script block (`(1,2).ForEach({ ... })`), in a calculated property, in a string handed to
+`[scriptblock]::Create` or `InvokeScript`. One rule covers them all; the reader keeps no list of the forms that run
+their text. A comment, a word among the arguments of a judged program (judged by that program's own rule) and a word
+that ends a path are not read this way. So `if exist x git status`, `for /f %i in ('git rev-parse HEAD') do ...` and
+a text search for the word `git` pass, and the same forms around a refused command are refused. Under the `unknown`
+dialect of a test session, a text the bash reading reads whole is not read this way in its PowerShell and cmd
+readings, unless inside a `cmd` or a PowerShell the call itself starts, so `grep -rn "git push --force" .` passes
+there; a session the launcher started refuses the `unknown` dialect outright, as before.
+
+The git subcommands that run a command taken from their own arguments are one table in the reader (`../guard/`):
+`submodule foreach` (with `--recursive`), `rebase -x` and `--exec` (and `--ex`, `--exe`, the abbreviations git takes;
+`--e` is ambiguous to git), `bisect run`, `difftool -x` and `--extcmd` (whole only: difftool passes unknown options to
+`diff`, so git takes no abbreviation there), `filter-branch`'s filters and `--setup`, and `grep -O` and
+`--open-files-in-pager=` (and `--op`, the shortest abbreviation git takes). That command is read and judged as a call
+of its own, in the dialect the git call was read in: one word as a command line, several as the program and its
+arguments. So `git rebase -x "git push --force origin main" HEAD~1` is refused, and `git rebase -x "uv run pytest
+-q" HEAD~3`, `git bisect run uv run pytest -q` and `git submodule foreach git status` pass. A publish inside `git
+submodule foreach` is always refused, telling the model to publish in each repository on its own, since it runs in
+repositories the guard does not read. `rebase -x`, `bisect run`, `submodule foreach` and `filter-branch` repeat their
+command, so it counts as a loop's body for the separate-call rule. A word that cannot be read refuses the call only
+where it stands in the command's place (`-x "$(...)"`, `--exec=$(...)`, after `foreach` or `run`); in an operand's
+place it passes, so `git rebase "$(git merge-base HEAD origin/main)"` and `git grep "$(cat pattern.txt)"` pass. A
+written loss: a variable that hides a whole option (`git rebase $OPTS HEAD~3`, with `OPTS` holding `--exec=...`) is not
+read.
 
 The shell reader reads each command in the dialect the copied shell rule names: Git Bash in a session the launcher
 started. Where the dialect is unknown (a test session the launcher did not start), it reads the command as bash, as
@@ -341,16 +418,64 @@ it; either reading under a forbidden root or a protected path refuses, and the a
 
 The entries that run are the rows of the list the options name whose plugin version and hooks digest match the
 plugin's. The committed list is held to its parity records by `python -m toolframe.bridge.allowed --check`
-as a gate, not at run time: the runner does not read the parity records.
+as a gate, not at run time: the runner does not read the parity records. The parity replay reads a hook
+matcher as Claude Code's hooks documentation states it (a list of exact names, or else a regular expression that may
+match anywhere in the tool name), through the adapter's own matcher function, the one the runner's plan uses for
+SessionStart; a matcher that function cannot read is a problem of the replay, never an exception. At a new plugin
+release the replay fails when the replayed calls drop or a skip class grows beside the previous record, unless
+`--accept-count-change` accepts it and the record names the previous counts.
 
 ## Written losses of the adapter
 
 opencode's user shell, a line the person types starting with `!`, runs with no `execute.before` event, so no entry
 judges it.
 
-A file written through `shell` (a redirection, `cp`, `sed -i`) is judged as a shell call, by the command's text, and
-not as `file.modify`: the owner-acts gate's file arm does not see it, though its shell arm still reads the command.
-Claude Code judges such a write the same way.
+Written losses of the rule that reads a judged program wherever it stands in PowerShell and cmd text: text that only
+names a refused command is refused as that command (`cmd /c "echo git push --force origin main"`, a string or a
+commit message written in PowerShell that holds one); a judged program reached by a path, or spelled with cmd's `^` or
+PowerShell's backtick, where no program position stands is not read; and in bash an alias defined on an earlier line
+under `shopt -s expand_aliases` is not resolved, so the calls made through it are not judged as the program it names.
+Three more, each a rare spelling the rule does not reach:
+
+- A PowerShell method's script block (`.ForEach({ })`, `.Where({ })`), a calculated property's block and code built
+  from a string are read only for the names of judged programs, not as blocks: an act the rules judge by its path or
+  by a variable passes there, as in `(1).ForEach({ Remove-Item -Recurse -Force <a plugin root> })`, and so does a
+  program held in a variable, as in `$g = "git"; (1).ForEach({ & $g push --force origin main })`.
+- A judged program written in quotes, or with another extension than `.exe`, where no program position stands is not
+  read: `cmd /c "if 1==1 \"git\" push --force origin main"` and `(1).ForEach({ git.cmd push --force origin main })`
+  pass.
+- A forwarding definition that does not name its arguments the way the refusal reads is not refused: a function with
+  a parameter list after its name (`function g($a,$b) { git $a $b }; g push origin main`), an alias whose value is
+  computed (`Set-Alias g (Get-Command git)`), and an alias made through the alias drive (`New-Item -Path alias:g
+  -Value git`).
+
+Written losses of the reading of the commands git runs from its own arguments:
+
+- The command git hands to `sh` is read in the dialect the git call was read in, not as `sh` reads it, so in cmd or
+  PowerShell a command line `sh` would split differently can pass: `cmd /c "git submodule foreach \"git status; git
+  push --force origin main\""` passes, and so does the same with `rebase -x`, while bash refuses them.
+- An option name split by a quote is not read: `git rebase --ex"ec=$(...)"` and `git rebase "--exec"="$(...)"`.
+- A cmd `for /f` variable used as the command is not read: `for /f %i in (cmd.txt) do git rebase -x %i HEAD~1`.
+- `git fetch --upload-pack=...` and `git ls-remote --upload-pack=...`, which run a program on the remote's side of
+  the connection, are not judged.
+
+A program run earlier in the same call than a publish or a commit can change files the guard did not read: only git
+subcommands and the `gh` commands that change the local repository ask for a separate call, so in `patch -p1 <
+../ci.patch && git add -A && git commit -m x && git push origin <branch>` a workflow the patch writes is not seen,
+since the guard read the repository before the call ran. A gh alias the owner defined beforehand that expands to
+`pr checkout` (any but gh's own `co`) is read as a gh command that changes nothing, so a publish after it in the same
+call is not asked to go in a separate call.
+
+A `git push` inside a PowerShell `if (...) { ... }` or `try { ... }` block is refused with "publish in a separate
+call", although neither is a loop, as in `if ($true) { git push origin feature }`. Earlier versions of the guard passed
+these forms; the refusal came in with a later change to the guard. Run the push on its own, or from Git Bash, where the
+`if` form passes. This loss is listed to be fixed before the list is next rewritten.
+
+A tool that writes files through `shell` (a redirection, `cp`, `sed -i`, `tee`, an interpreter that writes a file,
+such as `python -c` with an `open(..., 'w')`) is judged as a shell call: by the guard's shell reading of the
+command's text and by the entries listed for `shell`, never as a file tool. No `file.modify` operation is built for
+it, so the owner-acts gate's file arm does not see it, though its shell arm still reads the command. Claude Code
+judges such a write the same way.
 
 A deny or a block from a PreToolUse entry for a tool that Code Mode's `execute` runs is unmeasured: whether opencode
 2.2.5 refuses that inner tool when `execute.before` throws for it was not observed.
@@ -364,12 +489,11 @@ and no guard to judge it, nothing refuses it, and opencode refuses a patch whose
 Reads are not guarded: the `protected-folders` rule judges the file tools that write (`write`, `edit`, `patch`), and
 a read of a protected or forbidden folder by `read`, `grep`, `glob` or a shell command is not refused by it.
 
-session-workflow's other hooks (its SessionStart, Stop and other entries) do not run on opencode in this phase; the
-runner's plan writes each as a loss.
+A listed SessionStart, Stop or PostToolBatch entry runs as "Session events" says; an entry of any other event the
+adapter does not carry (PreCompact, SubagentStop, Notification and the rest) does not run, and the plan writes it as
+a loss.
 
 `owner_acts_gate` guards Claude Code's governed home (its settings, hooks and plugins), not opencode's configuration.
-
-`PostToolBatch` and `Stop` are not emulated: an entry of either event does not run.
 
 cmd is not read: the copied shell rule never names cmd, and the gates read a command in the bash and PowerShell
 dialects only.
@@ -377,9 +501,10 @@ dialects only.
 A shell call made through Code Mode's `execute` tool is unmeasured on opencode 2.2.5. `execute` itself is known and
 has no profile, so it passes with no runner; the tools it runs arrive under their own names.
 
-A failed `post`, of an entry, of the runner or of the plugin at `execute.after`, leaves `series_guard`'s series record
-of a created pull request unwritten, so a later second create passes. opencode gives a plugin no way to refuse after
-the call, and Claude Code does not block on a failed PostToolUse hook either.
+A failed `post`, of an entry, of the runner or of the plugin at `execute.after` (a runner past its deadline
+included), leaves `series_guard`'s series record of a created pull request unwritten, so a later second create
+passes. The plugin writes the failure to the log as a `post-failed` line with its `error`. opencode gives a plugin no
+way to refuse after the call, and Claude Code does not block on a failed PostToolUse hook either.
 
 Every entry not on the list does not run; the plan writes it as a loss, which `status` shows.
 
@@ -464,6 +589,89 @@ Losses of content delivery:
   denies opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource`, which would read an allowed
   server's resources whatever its tool list; these names were read in opencode 2.2.5's binary, not measured.
 
+## Session events
+
+The runner's commands `session-start`, `stop` and `batch` carry SessionStart, Stop and PostToolBatch; `prompt` and
+`post` also hand on what their entries give the model. What each entry hands on is read from its ending: for a
+UserPromptSubmit or SessionStart entry, a JSON `additionalContext` on exit 0, else its non-empty stdout, trimmed; for
+a PostToolUse entry, a JSON `additionalContext` or a block's reason, never plain stdout; for a Stop entry, a block's
+reason or exit 2's stderr asks to continue, and a JSON `additionalContext` is a context; a PostToolBatch entry hands
+on nothing. An ending carries `context` and `continue`; the log line keeps each by its length and SHA-256, never its
+text. Nothing a session event gives refuses anything, and a block or exit 2 on a prompt is not honoured.
+
+- SessionStart, at the prompt hook of a root session, before the prompt's UserPromptSubmit entries: `startup` when
+  `ctx.session.context` holds no message; `resume` when the session has history and the plugin process has not seen
+  it before (each `opencode run` is a new process, so `--continue` and `--session` start a resume), with the detail
+  `fork` when the session is a fork, else `continued`. `compact` starts at the bus event `session.compaction.ended`
+  of a root session, and the session's next `context` hook awaits it. The bus delivers that event after the next
+  request's `context` hook has fired, and `session.compaction.started` before it (measured), so the wait opens at
+  `started`, once per compaction, and closes when the run ends or at `session.compaction.failed`. The hook waits for
+  the run to start within the largest SessionStart timeout plus 30 s, then for the run within that budget plus 2 s
+  from the run's own start. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
+  context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
+  is read as Claude Code reads one, by the function the parity replay uses (a list of exact names split on `|` or
+  `,`, else a regular expression that may match anywhere in the source), and an empty matcher or `*` takes every
+  source; an entry whose matcher cannot be read as a regular expression never runs and the plan names it as a loss
+  with the reason. The payload's `cwd` is the agent's folder and
+  `toolframe.start_folder` the session's own folder. No subagent session gets a SessionStart.
+- The session route: each SessionStart context is put as the session's instruction entry of its hook entry, inside
+  the prompt hook that runs it (for `compact`, before the awaiting `context` hook returns). An entry put while a
+  `context` hook runs reaches only the request after that hook's own (measured), so for `compact` an awaiting hook
+  that found the run still open also adds each context to its own request's system parts, written as opencode
+  renders an instruction entry; a run that ended before the hook reached that request through the checkpoint. Put
+  before the session's first request, it lands in that request's system prompt; later it arrives as a
+  `<system-update>` user message, and after a compaction in the checkpoint message. It persists across processes.
+  opencode 2.2.5 refuses an instruction key that does not match `^[a-z0-9][a-z0-9._-]*$` (measured), so the key
+  is not `toolframe/<entry id>` but `toolframe.` and the entry id lowercased,
+  `/` written `.` and any other character outside the set written `-`, then `.` and the first 8 hex digits of the
+  id's SHA-256, then `.` and the source (`startup`, `resume` or `compact`). One key per source keeps an earlier
+  start's context: with one key per entry, a compaction at the end of a run was superseded by the next run's resume
+  before any request showed it (measured). An entry that hands on nothing after it put a text under the same key in
+  the same process puts the empty value.
+- The prompt route: each UserPromptSubmit context is appended to the prompt's text, after a blank line, as
+  `<hook-context entry="<entry id>">` text `</hook-context>`, so it is part of that user message; the id's `&`, `<`,
+  `>` and `"` are written as entities.
+- The prompt's origin: before each prompt the plugin sends (`sendPrompt`, which content delivery uses to run a
+  command), it records the session, the exact text and the origin in a list kept per process. The session's next
+  prompt hook takes the first entry of that session with the same text and drops the session's entries recorded
+  before it; with none, every entry of the session is dropped and the origin is `harness`. Each drop is logged. A
+  command's expansion is `command`, and the payload's `prompt` is the command line the person wrote. The runner
+  never supplies an origin: an envelope that names none, or a value other than these three, gives the payload's
+  `toolframe.prompt_origin` null, which a plugin that counts `harness` and `command` as the owner's words reads as
+  no one's. Every prompt the adapter sends today is a command's expansion; a feature that sends prompts with origin
+  `adapter` must replace the owner's record, as a scheduled or loop prompt does on Claude Code.
+- The prompt mark: only a UserPromptSubmit row with `marks_session = true` (an entry whose recorded state a listed
+  PreToolUse entry reads) leaves the session's mark when it fails; any other prompt entry's failure is logged and
+  refuses nothing.
+- The post route, measured: the PostToolUse contexts of one call, joined by blank lines, are admitted in
+  `execute.after` as one synthetic message, which reaches the same execution's next model request without starting
+  a new turn. An instruction entry put there reached it too; the synthetic message was taken because it is
+  one-shot, as Claude Code's PostToolUse context is, while an instruction entry stays in the system prompt after the
+  call it was about, even once emptied (measured).
+- Stop, at `experimental.idle` of a root session: `last_assistant_message` is the text parts of the last assistant
+  message in `ctx.session.context`, joined by line breaks; `background_tasks` is the idle event's `background` list;
+  `stop_hook_active` is true when the idle ends a continuation the plugin started. A block, exit 2 or a context
+  continues the same execution through one synthetic message holding the texts, joined by blank lines. At most 3
+  continuations run in a row per session before a new prompt; a further one is logged and not admitted.
+- PostToolBatch: every `execute.after` of one model step shares the step's message id and comes before the next
+  request's `context` hook (measured with two calls in one response). At each `context` hook the plugin runs the
+  entries once per step of that session that ended since the last request, and at idle once for the last step,
+  before Stop. `tool_calls` are in the order of `execute.before`, which was the response's order (measured, though
+  the second call ended first), a refused call included, its `tool_response` the refusal text. A call that started
+  and never ended (an aborted call) joins no batch: it is dropped at the next step's batch or at idle, and logged.
+
+Written losses of the session events:
+
+- SessionStart's `clear` source is a written loss: opencode has no counterpart, so no SessionStart runs with it.
+- An empty SessionStart context after a non-empty one was measured: the plugin puts the empty value, opencode tells
+  the model in an update message that the value under the key changed, and the earlier text stays in the system
+  prompt of the session's later requests, so a withdrawn SessionStart context stays until the session ends (a
+  written loss).
+- A step whose calls ran inside Code Mode's `execute` tool is unmeasured: its inner calls may not reach the batch.
+- The origin list is a reading of "the session's next prompt hook": an entry sent and never delivered is dropped at
+  the session's next prompt. A prompt the plugin sent with the same text as one typed in the meantime takes the
+  typed prompt's place.
+
 ## Losses against harness-kit's opencode contract
 
 One line per `[[loss]]` id of harness-kit's opencode contract (`harness-kit/src/harness_kit/contracts/opencode.toml`
@@ -489,6 +697,12 @@ differently, as the line says.
 - project-file-removes-plugin-after-switch: not carried in this phase — the checks of a project switched to in the interface come with the launcher.
 
 ## Tests
+
+`tests/bridge/test_session_events_plugin.py` runs the session events under Node with a stand-in context that also
+has the session's history, its synthetic messages, its instruction entries and a bus the test feeds;
+`tests/bridge/test_session_events_runner.py` runs the runner's side. `tests/bridge/session_measure.py` holds the
+measurements the session events rest on and `tests/bridge/session_live.py` the live checks, both run by hand in test
+homes against the stub model.
 
 `tests/bridge/test_opencode_plugin.py` runs the plugin under Node, which must be on `PATH`, with a stand-in of the
 plugin context, in front of the committed runner and of a copy of the bridge folder whose runner can be made to fail.
