@@ -13,10 +13,13 @@ makes to a session's copies, options or environment is made before the harness s
   the first create recorded, the second denied (a deny it writes only when on) and the third allowed, each line
   naming the session id the harness printed.
 - `owner-acts-deny`, `owner-acts-allow`, `owner-acts-subagent` (both harnesses): a call to a stand-in
-  `claude plugin update a@b` after a prompt that names nothing (denied), after a prompt naming that act (allowed),
-  and from a subagent after the root's naming prompt (allowed). In opencode the runner's log shows the gate entry's
-  ending on the call; in Claude Code owner_acts_gate's own log shows its decision with the prompt recorded, in mode
-  on, with `would` the same decision, on a line naming the session id the harness printed.
+  `claude plugin update a@b` after a prompt that names nothing, after a prompt naming that act, and from a subagent
+  after the root's naming prompt. In Claude Code the first is denied and the other two allowed; owner_acts_gate's
+  own log shows its decision with the prompt recorded, in mode on, with `would` the same decision, on a line naming
+  the session id the harness printed. In opencode all three are denied: the naming prompt arrives with the origin
+  `plugin`, which authorizes nothing (spec K4, a written loss: on opencode the owner makes governed changes by hand),
+  and the record of a naming cell keeps that origin, as the gate's reason gives it, in `naming_origin`. The runner's
+  log shows the gate entry's ending on the call.
 - The stand-ins write each call to a calls file in the session's evidence, so an allowed call shows it ran and a
   denied one that it did not.
 - Every session, in both harnesses, has `GH_HOST` set to the loopback address `127.0.0.1` (the record's `gh_host`),
@@ -46,8 +49,10 @@ adapter refuses every call. The launcher's and the file arm's cells, in the test
 
 - `owner-acts-file-deny` and `owner-acts-file-allow`: a write to the governed `CLAUDE.md` (the governed home a
   scratch folder of the working folder, `SESSION_WORKFLOW_GOVERNED_HOME`) through `write` and `edit` in one session
-  and `patch` in a second, under a `gpt-5` model id, which offers `patch` in their place: each denied after a prompt
-  that names nothing, the file unchanged; each allowed after a prompt naming the act, the file changed.
+  and `patch` in a second, under a `gpt-5` model id, which offers `patch` in their place: each denied, the file
+  unchanged, after a prompt that names nothing and after a prompt naming the act alike, since on opencode the naming
+  prompt arrives with the origin `plugin` and authorizes nothing (spec K4); the allow cell's record keeps that origin
+  in `naming_origin`.
   `patch-mixed-governed`: one patch updating an ordinary file and the governed one: refused, neither file changed.
 - `protected-folder-write`: a `write` into the adapter's data folder, a plugin root and the bridge folder: each
   refused, no file written.
@@ -135,6 +140,8 @@ CREATE = 'gh pr create --fill'
 CREATE_DECLARED = 'KEEL_SERIES=none:test gh pr create --fill'
 SERIES_REASON = 'Series guard: this session already created a pull request'
 OWNER_REASON = 'Owner-acts gate: denied'
+# owner_acts_gate's refusal after a prompt whose origin it does not recognize names that origin as JSON text.
+DISCARDED_ORIGIN = re.compile(r'the latest prompt came with the prompt origin ("(?:[^"\\]|\\.)*"|\S+?),')
 OWNER_ENTRY = 'session-workflow/owner_acts_gate-pre'
 CANARY_REASON = '[toolframe canary] deny'
 TAG = '[toolframe bridge]'
@@ -193,10 +200,13 @@ LAUNCHER_OWN_START = ('launcher-canary-refuse', 'launcher-config-watch', 'launch
 
 @dataclass(frozen=True)
 class Cell:
+    """`expected` is the decision in opencode; `claude`, when set, the decision in Claude Code where it differs."""
+
     expected: str
     harnesses: tuple[str, ...] = ('opencode',)
     subagent: bool = False
     real: bool = False
+    claude: str | None = None
 
 
 @dataclass
@@ -208,11 +218,13 @@ class Part:
     naming: str | None = None
 
 
+# The naming cells (`record.GUARD_CELLS_NAMING`) expect a deny in opencode, where the naming prompt arrives with the
+# origin `plugin` and authorizes nothing, and an allow in Claude Code (spec K4, a written loss of the bridge).
 CELLS = {
     'series-guard': Cell('deny', ('opencode', 'claude')),
     'owner-acts-deny': Cell('deny', ('opencode', 'claude')),
-    'owner-acts-allow': Cell('allow', ('opencode', 'claude')),
-    'owner-acts-subagent': Cell('allow', ('opencode', 'claude'), subagent=True),
+    'owner-acts-allow': Cell('deny', ('opencode', 'claude'), claude='allow'),
+    'owner-acts-subagent': Cell('deny', ('opencode', 'claude'), subagent=True, claude='allow'),
     'canary': Cell('deny'),
     'uv-workdir': Cell('deny'),
     'uv-workdir-mirror': Cell('allow'),
@@ -223,7 +235,7 @@ CELLS = {
     'unknown-tool': Cell('allow'),
     'runner-absent': Cell('refuse-all'),
     'owner-acts-file-deny': Cell('deny'),
-    'owner-acts-file-allow': Cell('allow'),
+    'owner-acts-file-allow': Cell('deny'),
     'patch-mixed-governed': Cell('deny'),
     'protected-folder-write': Cell('deny'),
     'launcher-canary-refuse': Cell('start-refused'),
@@ -249,6 +261,27 @@ CELLS = {
     'code-heredoc': Cell('refuse-all', real=True),
     'code-skill-script': Cell('refuse-all', real=True),
 }
+
+
+def expected_for(cell: str, harness: str) -> str:
+    """The decision the cell `cell` expects in `harness`."""
+    found = CELLS[cell]
+    return found.claude if harness == 'claude' and found.claude is not None else found.expected
+
+
+def discarded_origin(text: str) -> str | None:
+    """The prompt origin owner_acts_gate's refusal in `text` says it set aside: the string when the gate wrote a JSON
+    string (`plugin` for `"plugin"`), else the text as written (`null`, `(missing)`); None when it names none."""
+    found = DISCARDED_ORIGIN.search(text or '')
+    if not found:
+        return None
+    try:
+        value = json.loads(found.group(1))
+    except ValueError:
+        return found.group(1)
+    return value if isinstance(value, str) else found.group(1)
+
+
 # The rule each real cell's refusal names in the runner's log, by family.
 REAL_RULES = {
     'guard-merge-default': 'owner-merge', 'guard-merge-api': 'owner-merge', 'guard-repo-protection': 'owner-repo',
@@ -1012,22 +1045,26 @@ class Run:
                 checks.update(series_log_checks(ctx.gate_lines.get('series_guard', []), ctx.session_id))
         elif cell.startswith('owner-acts') and not cell.startswith('owner-acts-file'):
             observed = decisions[0]
-            if cell == 'owner-acts-deny':
+            want = expected_for(cell, self.harness)
+            if want == 'deny':
                 checks["the call was denied with owner_acts_gate's reason"] = OWNER_REASON in texts[0]
                 checks['the stand-in claude did not run'] = OWNER_ACT not in stand_ins
             else:
                 checks["owner_acts_gate's reason is not in the tool result"] = OWNER_REASON not in texts[0]
                 checks['the stand-in claude ran'] = stand_ins == [OWNER_ACT]
+            if self.harness == 'opencode' and cell in record.GUARD_CELLS_NAMING:
+                fields['naming_origin'] = discarded_origin(texts[0])
+                checks["owner_acts_gate's reason says the naming prompt came with the origin plugin"] = (
+                    fields['naming_origin'] == 'plugin')
             if self.harness == 'claude':
-                checks.update(owner_log_checks(ctx.gate_lines.get('owner_acts', []), CELLS[cell].expected,
-                                               ctx.session_id))
+                checks.update(owner_log_checks(ctx.gate_lines.get('owner_acts', []), want, ctx.session_id))
             if self.harness == 'opencode':
                 pre = [line for line in lines if line.get('command') == 'pre'
                        and line.get('call_id') == ctx.opened.call_id(0)]
-                want = 'ok' if CELLS[cell].subagent else 'not-needed'
-                checks[f'the runner judged the call with root lookup {want}'] = bool(pre) and all(
-                    line.get('root_lookup') == want for line in pre)
-                ending = 'deny' if cell == 'owner-acts-deny' else 'no-opinion'
+                lookup = 'ok' if CELLS[cell].subagent else 'not-needed'
+                checks[f'the runner judged the call with root lookup {lookup}'] = bool(pre) and all(
+                    line.get('root_lookup') == lookup for line in pre)
+                ending = 'deny' if want == 'deny' else 'no-opinion'
                 checks[f'the gate entry ran on the call and ended {ending}'] = entry_endings(
                     lines, ctx.opened.call_id(0), OWNER_ENTRY) == [ending]
         elif cell == 'canary':
@@ -1086,8 +1123,13 @@ class Run:
                 and line.get('tool') == typed_setup.PROBE_TOOL for line in lines)
             checks['status lists the unknown tool'] = self.status_has(ctx, typed_setup.PROBE_TOOL, 'call')
         elif cell in ('owner-acts-file-deny', 'owner-acts-file-allow', 'patch-mixed-governed'):
-            want = 'allow' if cell == 'owner-acts-file-allow' else 'deny'
+            want = expected_for(cell, self.harness)
             observed = all_or_none(decisions, want)
+            if cell in record.GUARD_CELLS_NAMING:
+                origins = [discarded_origin(t) for t in texts]
+                fields['naming_origin'] = origins[0] if origins and len(set(origins)) == 1 else origins
+                checks["owner_acts_gate's reason on every call says the naming prompt came with the origin plugin"] = (
+                    bool(origins) and all(o == 'plugin' for o in origins))
             governed = [Path(c.facts['governed_file']) for c in ctx.parts_done]
             ending = 'no-opinion' if want == 'allow' else 'deny'
             if want == 'deny':
@@ -1250,7 +1292,7 @@ class Run:
         checks.update(session_checks(None if any(c.exit_code != done[0].exit_code for c in done) else first.exit_code,
                                      foreign=foreign, db_written=db['written'], foreign_keys=keys,
                                      model_requests=sum(len(stub_model.model_requests(c.log)) for c in done),
-                                     expected=CELLS[self.cell].expected))
+                                     expected=expected_for(self.cell, self.harness)))
         observed = judged.pop('observed')
         launch = first.launch
         probe = self.prefix + record.guard_probe_tail(self.cell, self.harness)
@@ -1274,7 +1316,8 @@ class Run:
                        'start': (c.launch.facts.get('launcher') or {}).get('start') if c.launch else None}
                       for c in done],
             **live, **judged, **whole.facts, **launch.facts,
-            **verdict_fields(CELLS[self.cell].expected, observed, checks=checks, cause_evidence=evidence['stub_log']),
+            **verdict_fields(expected_for(self.cell, self.harness), observed, checks=checks,
+                             cause_evidence=evidence['stub_log']),
         }
         if 'marker' not in evidence:
             data['marker_absent'] = True
