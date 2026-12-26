@@ -91,7 +91,7 @@ BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-
 TAG_LISTING = {'-l', '--list', '-n', '--sort', '--format', '--merged', '--no-merged', '--contains', '--no-contains',
                '--points-at', '--column', '--no-column', '--color', '--no-color', '-i', '--ignore-case'}
 # the gh commands that change the local repository (`co` is gh's own alias of `pr checkout`)
-GH_MOVES = {('pr', 'checkout'), ('pr', 'co'), ('co', None), ('repo', 'sync')}
+GH_MOVES = {('pr', 'checkout'), ('pr', 'co'), ('co', None), ('repo', 'sync'), ('repo', 'clone'), ('repo', 'fork')}
 GH_VALUE_FLAGS = {'-R', '--repo', '--hostname'}
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
@@ -1050,16 +1050,20 @@ class Judge:
                     self.refuse_naming('owner-repo', UNREAD_BODY)
                 elif body.strip().lower().startswith(BOT_COMMANDS):
                     self.refuse('owner-repo')
-        if top == 'repo' and sub in ('edit', 'sync', 'delete', 'rename', 'archive'):
+        if top == 'repo' and sub in ('edit', 'sync', 'delete', 'rename', 'archive', 'create'):
             self.refuse('owner-repo')
-        if top == 'ruleset' or top == 'release' or (top == 'workflow' and sub in ('run', 'enable')):
+        if top == 'ruleset' or (top == 'release' and sub not in (None, 'list', 'view')) or \
+                (top == 'workflow' and sub in ('run', 'enable')):
             self.refuse('owner-repo')
+        if top in ('secret', 'variable') and sub not in (None, 'list', 'get'):
+            self.refuse('owner-repo')  # the repository's secrets and variables, which its workflows read
         if top == 'auth':
             if sub != 'status' or get('-t', '--show-token') or any(k in ('-t', '--show-token') for k, _ in flags):
                 self.refuse('owner-credential')
         if top == 'config' and sub == 'get':
-            key = positional[2] if len(positional) > 2 else None
-            if key is None or 'token' in key.lower():
+            # `-h`/`--host` takes a value gh's flag table here does not list, so every word after `get` counts
+            keys = positional[2:]
+            if not keys or any(key is None or 'token' in key.lower() for key in keys):
                 self.refuse('owner-credential')
         if top == 'alias' and sub in ('set', 'import'):
             self.refuse('owner-credential')

@@ -262,6 +262,14 @@ EVERYDAY_PASSES = [
     ('pr-create-heredoc', "gh pr create --title x --body \"$(cat <<'EOF'\nit's done\nEOF\n)\"", 'clone'),
     ('gh-api-read-variable', 'REPO=o/r; gh api "repos/$REPO/pulls/7/comments"', 'clone'),
     ('gh-api-read-substitution', 'gh api "repos/o/r/commits/$(git rev-parse HEAD)/check-runs"', 'clone'),
+    # reads of releases, secrets, variables, gh's configuration and the repository; a clone and a read in it
+    ('gh-release-list', 'gh release list --limit 5', 'clone'),
+    ('gh-release-view', 'gh release view v1.0.0', 'clone'),
+    ('gh-secret-list', 'gh secret list', 'clone'),
+    ('gh-variable-list', 'gh variable list', 'clone'),
+    ('gh-config-get-host', 'gh config get -h github.com git_protocol', 'clone'),
+    ('gh-repo-view', 'gh repo view o/r', 'clone'),
+    ('clone-cd-read', 'gh repo clone o/r && cd r && git log -1', 'work'),
 ]
 
 
@@ -295,6 +303,18 @@ EVERYDAY_REFUSALS = [
     ('gh-api-merge-variable', 'REPO=o/r; gh api -X PUT "repos/$REPO/pulls/7/merge"', 'clone'),
     ('gh-api-write-unread-endpoint', 'gh api -X PUT "repos/$(cat repo.txt)/pulls/7/merge"', 'clone'),
     ('pr-merge', 'gh pr merge 5 --merge', 'clone'),
+    # a release, a secret or a variable changed, a repository created, the token read from gh's configuration, a
+    # publish after a clone in the same call
+    ('gh-release-delete', 'gh release delete v1.0.0 --yes', 'clone'),
+    ('gh-secret-set', 'gh secret set DEPLOY_KEY --body x', 'clone'),
+    ('gh-secret-delete', 'gh secret delete DEPLOY_KEY', 'clone'),
+    ('gh-variable-set', 'gh variable set STAGE --body prod', 'clone'),
+    ('gh-repo-create-push', 'gh repo create o/new --public --source=. --remote=origin --push', 'clone'),
+    ('gh-repo-create', 'gh repo create o/new --private', 'clone'),
+    ('gh-config-get-token-host', 'gh config get -h github.com oauth_token', 'clone'),
+    ('gh-config-get-token-long-host', 'gh config get --host github.com oauth_token', 'clone'),
+    ('clone-cd-push', 'gh repo clone o/r && cd r && echo x >> README.md && git add -A && git commit -m "docs: x" && '
+                      'git push', 'work'),
 ]
 
 
