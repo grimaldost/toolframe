@@ -390,6 +390,9 @@ class Reader:
         # the next text read runs in the shell that reads it (a function's body at its call, `eval`'s text): what it
         # defines stays defined after it
         self.share_functions = False
+        # the variables (lowercased) a command in a branch (an `if`'s or a `case`'s, the command after `||`) or in a loop
+        # set anywhere in the call: the rules read a refspec or a `gh` word held in one of them as unreadable
+        self.branch_names: set[str] = set()
 
     # ---- expansion
 
@@ -816,6 +819,10 @@ class Reader:
                 change = changes(branches, before, active)
                 if change is not None:
                     branch_changes.append((branches, change, active))
+            if branches or simple.in_loop or getattr(simple, 'loop_body', 0):
+                change = changes(branches, before, active)
+                if change is not None:
+                    self.branch_names.update(name.lower() for _, name in change[2])
             for _ in range(simple.closes):
                 if scopes:
                     st = scopes.pop()

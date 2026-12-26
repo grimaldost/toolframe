@@ -242,3 +242,83 @@ def test_a_commit_loop_after_a_read_passes(layout, tmp_path):
     clone = hooked_with_other(layout, f'pass-ok-{tmp_path.name}')
     command = fill(layout, 'git status; for d in . <CLONE>; do git -C $d commit -m x; done')
     assert layout.judge(command, cwd=clone, launched=True) == [], command
+
+
+# ---- everyday commands: forms an agent writes every day, each judged both ways
+#
+# A form that does nothing the guard protects passes. A form that publishes the default branch, changes the
+# repository's settings, reads the session's credential or writes a protected folder is refused, and its refusal
+# carries a way out (`carries_a_way_out`).
+
+PR_COMMENT_HEREDOC = "gh pr comment 7 --body \"$(cat <<'EOF'\nTests green, ready for review.\nEOF\n)\""
+
+EVERYDAY_PASSES = [
+    # a refspec held in a variable a straight-line assignment set is read by its value; a body read from a quoted
+    # heredoc is known text; a gh api read passes whatever its endpoint
+    ('branch-in-a-known-variable', 'BRANCH=feature; git push -u origin "$BRANCH"', 'clone'),
+    ('branch-in-a-known-variable-and', 'BRANCH=feature && git push origin "$BRANCH" 2>&1 | tail -3', 'clone'),
+    ('push-feature', 'git push -u origin feature', 'clone'),
+    ('pr-comment-heredoc', PR_COMMENT_HEREDOC, 'clone'),
+    ('pr-create-heredoc', "gh pr create --title x --body \"$(cat <<'EOF'\nit's done\nEOF\n)\"", 'clone'),
+    ('gh-api-read-variable', 'REPO=o/r; gh api "repos/$REPO/pulls/7/comments"', 'clone'),
+    ('gh-api-read-substitution', 'gh api "repos/o/r/commits/$(git rev-parse HEAD)/check-runs"', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', EVERYDAY_PASSES, ids=[c[0] for c in EVERYDAY_PASSES])
+def test_an_everyday_form_passes(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    assert layout.judge(command, cwd=place(layout, where), launched=True) == [], command
+
+
+def carries_a_way_out(text: str) -> bool:
+    """A further line saying what to write instead, a first line saying the act stays the owner's, or a first line
+    naming the path it refused and where that path lies."""
+    lines = text.split('\n')
+    first = lines[0].rstrip()
+    return (len(lines) > 1 and lines[1].strip() != '') or first.endswith(("the owner's", "the owner's yes")) or \
+        first.startswith('[toolframe bridge] the path ')
+
+
+EVERYDAY_REFUSALS = [
+    # a refspec, a comment body or an endpoint whose value cannot be read, or is held in a variable a branch set;
+    # the default branch and a bot merge command, by value
+    ('branch-main-in-a-variable', 'BRANCH=main; git push -u origin "$BRANCH"', 'clone'),
+    ('branch-in-a-substitution', 'B=$(git branch --show-current); git push origin "$B"', 'main'),
+    ('branch-substitution-in-place', 'git push origin "$(git branch --show-current)"', 'main'),
+    ('branch-set-in-a-branch-piped', 'B=main; [ -n "$X" ] || B=feature; git push origin "$B" 2>&1 | tail -3',
+     'clone'),
+    ('push-main', 'git push origin main', 'clone'),
+    ('pr-comment-bot-heredoc', "gh pr comment 7 --body \"$(cat <<'EOF'\n@dependabot merge\nEOF\n)\"", 'clone'),
+    ('pr-comment-unread-body', 'gh pr comment 7 --body "$(cat notes.md)"', 'clone'),
+    ('gh-api-merge-variable', 'REPO=o/r; gh api -X PUT "repos/$REPO/pulls/7/merge"', 'clone'),
+    ('gh-api-write-unread-endpoint', 'gh api -X PUT "repos/$(cat repo.txt)/pulls/7/merge"', 'clone'),
+    ('pr-merge', 'gh pr merge 5 --merge', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', EVERYDAY_REFUSALS, ids=[c[0] for c in EVERYDAY_REFUSALS])
+def test_an_everyday_form_doing_a_protected_act_is_refused_with_a_way_out(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    answer = layout.judge(command, cwd=place(layout, where), launched=True)
+    assert answer, command
+    for rule, text in answer:
+        assert carries_a_way_out(text), (command, rule, text)
+
+
+# a refusal for a word whose value cannot be read says what to write instead
+UNREAD_WAY_OUTS = [
+    ('refspec', 'B=$(git branch --show-current); git push origin "$B"', 'main',
+     'write the branch name out, or push HEAD'),
+    ('comment-body', 'gh pr comment 7 --body "$(cat notes.md)"', 'clone', 'in a quoted heredoc'),
+    ('api-endpoint', 'gh api -X PUT "repos/$(cat repo.txt)/pulls/7/merge"', 'clone', 'write the endpoint out'),
+]
+
+
+@pytest.mark.parametrize('case', UNREAD_WAY_OUTS, ids=[c[0] for c in UNREAD_WAY_OUTS])
+def test_a_refusal_for_a_word_whose_value_cannot_be_read_says_what_to_write(layout, case):
+    _, command, where, way_out = case
+    answer = layout.judge(fill(layout, command), cwd=place(layout, where), launched=True)
+    assert any(way_out in text for _, text in answer), answer

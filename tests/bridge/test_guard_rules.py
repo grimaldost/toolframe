@@ -271,7 +271,6 @@ ROUTES = [
     ('cp-git-hook', 'cp x .git/hooks/pre-push', 'clone', False, 'owner-repo'),
     ('config-env-helper', 'V=manager git --config-env=credential.helper=V push https://example.invalid/o/r',
      'clone', False, 'owner-credential'),
-    ('push-current-branch-subst', 'git push origin "$(git branch --show-current)"', 'main', False, 'owner-merge'),
     ('gh-api-merge', 'gh api -XPUT repos/o/r/pulls/7/merge', 'clone', False, 'owner-merge'),
     ('npm-exec-claude', 'npm exec -y @anthropic-ai/claude-code -- -p hi', 'clone', False, 'model-clients'),
     ('claude-full-path', 'C:/Users/me/.local/bin/claude-2.1.316.exe -p', 'clone', False, 'model-clients'),

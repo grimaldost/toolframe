@@ -76,6 +76,13 @@ UNKNOWN_DIR = (TAG + ' the folder git runs in ({}) cannot be read, so its protec
                'checked: write the folder out, or run git there in a call of its own')
 NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
              'folder that exists, in a call of its own')
+UNREAD_REFSPEC = ('a word of the push holds a variable or a substitution whose value cannot be read, so the branch it '
+                  'sends cannot be told: write the branch name out, or push HEAD')
+UNREAD_BODY = ("the comment's body cannot be read: write it out, or in a quoted heredoc "
+               "(--body \"$(cat <<'EOF' ... EOF)\")")
+UNREAD_ENDPOINT = 'the endpoint of a gh api call that writes cannot be read: write the endpoint out'
+# the variables a word names: bash's `$NAME` and `${NAME}`, PowerShell's `$env:NAME`, cmd's `%NAME%`
+NAMES_IN = re.compile(r'\$(?:\{|env:)?([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%', re.IGNORECASE)
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
 BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
                   '--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort',
@@ -167,6 +174,8 @@ class Judge:
         # the publish being judged and its repository, which `push_files` reads the created branches against
         self.push_inv: Inv | None = None
         self.push_top: object = None
+        # the variables a branch or a loop of the reading being judged set (`Reader.branch_names`)
+        self.branch_names: set[str] = set()
 
     def refuse(self, rule: str, reason: str | None = None) -> None:
         self.found.setdefault(rule, reason or REASONS[rule])
@@ -185,6 +194,17 @@ class Judge:
         separate call; a refusal the rule made already for another reason keeps its own text."""
         self.found.setdefault('owner-repo', REASONS['owner-repo'] + '\n' + SEPARATE)
 
+    def known(self, arg: Arg) -> str | None:
+        """A word's value where a rule acts on what it names (a refspec, a `gh` word): a literal word's, and an expanded
+        word's when it reads whole, names no unset variable and no variable a branch or a loop of the call set (the
+        reading may hold the value of a branch that did not run); otherwise None, which the rule refuses."""
+        if arg.literal:
+            return arg.value
+        if not arg.value or arg.unread:
+            return None
+        names = {(m.group(1) or m.group(2)).lower() for m in NAMES_IN.finditer(arg.raw)}
+        return None if names & self.branch_names else arg.value
+
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
 
@@ -194,6 +214,7 @@ class Judge:
         if SET_ENV.search(text):
             self.refuse('owner-credential')
         for reader in readers:
+            self.branch_names = set(getattr(reader, 'branch_names', ()))
             if reader.problems:
                 # a problem that says what to do instead becomes the reason's second line
                 advice = next((problem for problem in reader.problems if advised(problem)), None)
@@ -261,8 +282,8 @@ class Judge:
             if any(v in ('get', 'store', 'erase') for v in values):
                 self.refuse('owner-credential')
         elif name == 'gh':
-            # an endpoint, a body or a flag held in a variable or a substitution counts as unreadable
-            self.gh(inv, [a.value if a.literal else None for a in args])
+            # an endpoint, a body or a flag held in a variable or a substitution is read by its value when it is known
+            self.gh(inv, [self.known(a) for a in args])
         elif name in ('curl', 'wget', 'invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr'):
             self.web(inv, name, values)
         if name == 'cmdkey' and any((v or '').lower() in ('/list', '-list', '//list') or (v or '').lower()
@@ -571,8 +592,8 @@ class Judge:
                 self.separate()
             if not self.push_folder(inv, g, folder):
                 return
-            # a refspec or a repository held in a variable or a substitution counts as unreadable
-            literal = [a.value if a.literal else None for a in inv.args][g.index + 1:]
+            # a refspec or a repository held in a variable or a substitution is read by its value when it is known
+            literal = [self.known(a) for a in inv.args][g.index + 1:]
             opts, operands = gitread.sub_options(sub, literal)
             self.push_readings(inv, sub, opts, operands, folder, configs)
         elif sub == 'subtree' and operands and operands[0] == 'push':
@@ -808,7 +829,7 @@ class Judge:
             if o.name == '--repo' and o.value is not None and not operands:
                 operands = [o.value]
         if operands and operands[0] is None:
-            self.refuse('owner-merge')
+            self.refuse_naming('owner-merge', UNREAD_REFSPEC)
             return
         repo_arg = operands[0] if operands else None
         refspecs = operands[1:]
@@ -849,7 +870,7 @@ class Judge:
         defaults = found[0] if remote else (set().union(*found) | {'main', 'master'} if remotes else
                                             {'main', 'master'})
         if any(r is None for r in refspecs):
-            self.refuse('owner-merge')
+            self.refuse_naming('owner-merge', UNREAD_REFSPEC)
         if not refspecs and not deleting:
             configured = repos.config(folder, configs).get(f'remote.{remote}.push') if remote else None
             if configured:
@@ -1012,19 +1033,22 @@ class Judge:
                                            '--json', '--sha', '--subject', '--match-head-commit', '-w'})
         if not positional:
             return
-        if any(p is None for p in positional[:2]):
+        top = positional[0]
+        sub = positional[1] if len(positional) > 1 else None
+        # a command or subcommand that cannot be read; `gh api` judges its endpoint itself
+        if top is None or (top != 'api' and len(positional) > 1 and sub is None):
             self.refuse('owner-merge')
             self.refuse('owner-repo')
             self.refuse('owner-credential')
             return
-        top = positional[0]
-        sub = positional[1] if len(positional) > 1 else None
         get = lambda *keys: [v for k, v in flags if k in keys]
         if top == 'pr' and sub == 'merge':
             self.refuse('owner-merge')
         if top in ('pr', 'issue') and sub == 'comment':
             for body in get('-b', '--body'):
-                if body is None or body.strip().lower().startswith(BOT_COMMANDS):
+                if body is None:
+                    self.refuse_naming('owner-repo', UNREAD_BODY)
+                elif body.strip().lower().startswith(BOT_COMMANDS):
                     self.refuse('owner-repo')
         if top == 'repo' and sub in ('edit', 'sync', 'delete', 'rename', 'archive'):
             self.refuse('owner-repo')
@@ -1054,8 +1078,8 @@ class Judge:
         if method == 'GET':
             return
         if endpoint is None:
-            self.refuse('owner-merge')
-            self.refuse('owner-repo')
+            self.refuse_naming('owner-merge', UNREAD_ENDPOINT)
+            self.refuse_naming('owner-repo', UNREAD_ENDPOINT)
             return
         body: dict[str, str | None] = {}
         from_file = bool(inputs)
