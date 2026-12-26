@@ -193,6 +193,29 @@ def test_a_change_during_the_canary_stops_the_canary_and_the_start(s, monkeypatc
     assert 'launcher: stopped:' in capsys.readouterr().err
 
 
+def test_a_failed_canary_refuses_the_start_and_opencode_never_starts(s, monkeypatch):
+    found = s.plan(s.test_policy())
+    stopped = []
+
+    def no_session(*a, **kw):
+        raise AssertionError('the session started')
+
+    real_watched = run.watched
+
+    def watched(plan):
+        watch = real_watched(plan)
+        real_stop = watch.stop
+        watch.stop = lambda: (stopped.append('watch'), real_stop())
+        return watch
+
+    monkeypatch.setattr(run, 'watched', watched)
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': False, 'reason': 'the canary saw the first call run'})
+    monkeypatch.setattr(run.subprocess, 'Popen', no_session)
+    with pytest.raises(Refused, match='the canary saw the first call run'):
+        run.start(found)
+    assert stopped == ['watch']
+
+
 def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
     # The stand-in opencode is a command file whose Python child writes its process id, sleeps 20 s and only then
     # writes its marker. The abort is set once the child has started; once the child has ended, the marker is absent.
