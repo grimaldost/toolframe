@@ -599,7 +599,8 @@ UserPromptSubmit or SessionStart entry, a JSON `additionalContext` on exit 0, el
 a PostToolUse entry, a JSON `additionalContext` or a block's reason, never plain stdout; for a Stop entry, a block's
 reason or exit 2's stderr asks to continue, and a JSON `additionalContext` is a context; a PostToolBatch entry hands
 on nothing. An ending carries `context` and `continue`; the log line keeps each by its length and SHA-256, never its
-text. Nothing a session event gives refuses anything, and a block or exit 2 on a prompt is not honoured.
+text; an ending's `reason` that repeats either is kept the same way. Nothing a session event gives refuses
+anything, and a block or exit 2 on a prompt is not honoured.
 
 - SessionStart, at the prompt hook of a root session, before the prompt's UserPromptSubmit entries: `startup` when
   `ctx.session.context` holds no message; `resume` when the session has history and the plugin process has not seen

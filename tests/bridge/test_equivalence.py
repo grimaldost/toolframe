@@ -8,11 +8,14 @@ unknown version, test control and malformed envelopes). Their answers, their log
 received must be equal apart from times, milliseconds and hooks digest values, and apart from the tools this phase's
 type table adds to the known set (`ADDED_TOOLS`), which the plan answer lists, and apart from what the session events
 added to every runner (`ADDED_KEYS`): the extension object's `route`, `prompt_origin`, `start_folder` and
-`session_start_detail`, an ending's `context` and `continue`, and a prompt log line's `prompt_origin`.
+`session_start_detail`, an ending's `context` and `continue`, and a prompt log line's `prompt_origin`. A log line's
+ending `reason` that this phase keeps by its length and SHA-256, since it repeats the text the ending hands on, is
+compared with the digest of the first phase's text (`hashed_reasons`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -79,6 +82,18 @@ def normalise(value, homes: list[str]):
     return value
 
 
+def hashed_reasons(first: list[dict], split: list[dict]) -> None:
+    """Where this phase's log line keeps an ending's `reason` by its length and SHA-256, put the first phase's text in
+    that form too, so the two still compare."""
+    for line_first, line_split in zip(first, split):
+        for ending_first, ending_split in zip(line_first.get('entries') or [], line_split.get('entries') or []):
+            text = ending_first.get('reason') if isinstance(ending_first, dict) else None
+            hashed = isinstance(ending_split, dict) and isinstance(ending_split.get('reason'), dict)
+            if isinstance(text, str) and hashed:
+                ending_first['reason'] = {'length': len(text),
+                                          'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+
+
 class Side:
     """One runner (a bridge folder copy) with its own data folder and options."""
 
@@ -133,7 +148,9 @@ def replay(tmp_path: Path, roots: list[Path], rows: list[dict], steps: list, **o
             data = make(side.work) if callable(make) else make
             answers[index].append((command, normalise(side.run(command, data, env), homes)))
     assert answers[0] == answers[1]
-    logs = [normalise(side.log(), homes) for side in sides]
+    raw = [side.log() for side in sides]
+    hashed_reasons(raw[0], raw[1])
+    logs = [normalise(log, homes) for log in raw]
     assert len(logs[0]) == len(steps)
     assert logs[0] == logs[1]
     received = [normalise(side.received(), homes) for side in sides]
