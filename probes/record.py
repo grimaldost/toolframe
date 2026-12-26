@@ -101,7 +101,8 @@ GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-act
                'code-config-dir', 'code-heredoc', 'code-skill-script')
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
 # The owner-acts cells whose act follows a prompt naming it. Claude Code allows the act; opencode denies it, since
-# there the naming prompt arrives with the prompt origin `plugin` and authorizes nothing (spec K4, a written loss),
+# there the naming prompt arrives with the prompt origin `plugin` and authorizes nothing (a written loss: the owner
+# makes governed changes by hand),
 # and the record keeps the origin the gate's refusal names in `naming_origin`.
 GUARD_CELLS_NAMING = ('owner-acts-allow', 'owner-acts-subagent', 'owner-acts-file-allow')
 # Cells whose probe id names no harness: `<prefix>-guard-<cell>`.

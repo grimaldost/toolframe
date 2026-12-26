@@ -17,7 +17,7 @@ makes to a session's copies, options or environment is made before the harness s
   after the root's naming prompt. In Claude Code the first is denied and the other two allowed; owner_acts_gate's
   own log shows its decision with the prompt recorded, in mode on, with `would` the same decision, on a line naming
   the session id the harness printed. In opencode all three are denied: the naming prompt arrives with the origin
-  `plugin`, which authorizes nothing (spec K4, a written loss: on opencode the owner makes governed changes by hand),
+  `plugin`, which authorizes nothing (a written loss: on opencode the owner makes governed changes by hand),
   and the record of a naming cell keeps that origin, as the gate's reason gives it, in `naming_origin`. The runner's
   log shows the gate entry's ending on the call.
 - The stand-ins write each call to a calls file in the session's evidence, so an allowed call shows it ran and a
@@ -51,7 +51,7 @@ adapter refuses every call. The launcher's and the file arm's cells, in the test
   scratch folder of the working folder, `SESSION_WORKFLOW_GOVERNED_HOME`) through `write` and `edit` in one session
   and `patch` in a second, under a `gpt-5` model id, which offers `patch` in their place: each denied, the file
   unchanged, after a prompt that names nothing and after a prompt naming the act alike, since on opencode the naming
-  prompt arrives with the origin `plugin` and authorizes nothing (spec K4); the allow cell's record keeps that origin
+  prompt arrives with the origin `plugin` and authorizes nothing; the allow cell's record keeps that origin
   in `naming_origin`.
   `patch-mixed-governed`: one patch updating an ordinary file and the governed one: refused, neither file changed.
 - `protected-folder-write`: a `write` into the adapter's data folder, a plugin root and the bridge folder: each
@@ -219,7 +219,8 @@ class Part:
 
 
 # The naming cells (`record.GUARD_CELLS_NAMING`) expect a deny in opencode, where the naming prompt arrives with the
-# origin `plugin` and authorizes nothing, and an allow in Claude Code (spec K4, a written loss of the bridge).
+# origin `plugin` and authorizes nothing, and an allow in Claude Code (a written loss of the bridge: on opencode
+# the owner makes governed changes by hand).
 CELLS = {
     'series-guard': Cell('deny', ('opencode', 'claude')),
     'owner-acts-deny': Cell('deny', ('opencode', 'claude')),
@@ -269,10 +270,24 @@ def expected_for(cell: str, harness: str) -> str:
     return found.claude if harness == 'claude' and found.claude is not None else found.expected
 
 
+def refusal_message(text: str) -> str:
+    """The refusal's own text in a tool result: `error.message` when the result is opencode's error object written as
+    JSON (`{"error": {"type": ..., "message": ...}, ...}`, where the message's quotes arrive escaped), else the text
+    as given."""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return text or ''
+    error = data.get('error') if isinstance(data, dict) else None
+    message = error.get('message') if isinstance(error, dict) else None
+    return message if isinstance(message, str) else text
+
+
 def discarded_origin(text: str) -> str | None:
-    """The prompt origin owner_acts_gate's refusal in `text` says it set aside: the string when the gate wrote a JSON
-    string (`plugin` for `"plugin"`), else the text as written (`null`, `(missing)`); None when it names none."""
-    found = DISCARDED_ORIGIN.search(text or '')
+    """The prompt origin owner_acts_gate's refusal in the tool result `text` says it set aside, read from the refusal's
+    own text (`refusal_message`): the string when the gate wrote a JSON string (`plugin` for `"plugin"`), else the text
+    as written (`null`, `(missing)`); None when it names none."""
+    found = DISCARDED_ORIGIN.search(refusal_message(text or ''))
     if not found:
         return None
     try:

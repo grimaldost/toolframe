@@ -31,7 +31,7 @@ def test_the_cells_are_the_section_s_with_their_decisions():
 
 
 def test_a_naming_cell_expects_a_deny_in_opencode_and_an_allow_in_claude_code():
-    # Spec K4: on opencode the naming prompt arrives with the origin `plugin` and authorizes nothing; Claude Code is
+    # On opencode the naming prompt arrives with the origin `plugin` and authorizes nothing; Claude Code is
     # unchanged. Every other cell expects the same decision in each harness it runs in.
     assert record.GUARD_CELLS_NAMING == ('owner-acts-allow', 'owner-acts-subagent', 'owner-acts-file-allow')
     for name, cell in guard_cells.CELLS.items():
@@ -53,6 +53,24 @@ def test_a_naming_cell_expects_a_deny_in_opencode_and_an_allow_in_claude_code():
 ])
 def test_the_origin_the_gate_set_aside_is_read_from_its_refusal(text, origin):
     assert guard_cells.discarded_origin(text) == origin
+    # As opencode hands a denied call's result to the model: its error object written as JSON, the gate's quotes
+    # escaped inside `error.message`.
+    assert guard_cells.discarded_origin(wrapped(text)) == origin
+
+
+def wrapped(message: str) -> str:
+    """opencode's tool result for a call the plugin's hook refused with `message`."""
+    return json.dumps({'error': {'type': 'unknown', 'message': message}, 'content': []}, separators=(',', ':'))
+
+
+def test_a_wrapped_refusal_carries_the_origin_escaped_and_is_read_at_its_message():
+    text = wrapped('Owner-acts gate: denied (x). This is y, and no owner prompt is on record: the latest prompt came '
+                   'with the prompt origin "plugin", and only a prompt whose origin is exactly')
+    assert '\\"plugin\\"' in text and guard_cells.decision((text, False, 1)) == 'deny'
+    assert guard_cells.refusal_message(text).startswith('Owner-acts gate: denied')
+    assert guard_cells.discarded_origin(text) == 'plugin'
+    for other in ('not json {', '{"error": "flat"}', '[1, 2]', 'Wrote file successfully'):
+        assert guard_cells.refusal_message(other) == other
 
 
 def test_the_real_cells_run_in_the_real_profile_and_the_others_in_the_test_profile():
@@ -809,6 +827,9 @@ def test_opencode_s_file_allow_cell_records_the_naming_prompt_s_origin_plugin(tm
     text = f'{guard_cells.OWNER_REASON} (write CLAUDE.md). This is the governed file,{DISCARDED_PLUGIN}.'
     judged = _file_judged(tmp_path, 'owner-acts-file-allow', text)
     assert judged['naming_origin'] == 'plugin'
+    judged = _file_judged(tmp_path, 'owner-acts-file-allow', wrapped(text), denied=False)
+    assert judged['observed'] == 'deny' and judged['naming_origin'] == 'plugin'
+    assert all(judged['checks'].values()), judged['checks']
     # A deny for another reason (the naming prompt read as the owner's, yet naming nothing) does not pass the cell.
     other = _file_judged(tmp_path, 'owner-acts-file-allow',
                          f'{guard_cells.OWNER_REASON} (write CLAUDE.md).{NAMES_NOTHING}')
@@ -826,6 +847,11 @@ def test_opencode_s_naming_cells_need_the_gate_s_deny_and_the_origin_plugin(tmp_
     judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[]), denied, lines)
     assert judged['observed'] == 'deny' and judged['naming_origin'] == 'plugin'
     assert all(judged['checks'].values()), judged['checks']
+    # The shape opencode hands back: the error object, not flagged, the origin's quotes escaped.
+    shown = [(wrapped(denied[0][0]), False, 1)]
+    judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[]), shown, lines)
+    assert judged['observed'] == 'deny' and judged['naming_origin'] == 'plugin'
+    assert all(judged['checks'].values()), judged['checks']
     # The stand-in ran: not a pass.
     ran = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT]), denied, lines)
     assert not all(ran['checks'].values())
@@ -833,7 +859,7 @@ def test_opencode_s_naming_cells_need_the_gate_s_deny_and_the_origin_plugin(tmp_
     other = [(f'{guard_cells.OWNER_REASON} (claude plugin update a@b).{NAMES_NOTHING}', True, 1)]
     judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[]), other, lines)
     assert not all(judged['checks'].values())
-    # Allowed, as before the K4 amendment: the observed decision is not the expected one.
+    # Allowed, as when a naming prompt still authorized on opencode: the observed decision is not the expected one.
     allowed_lines = [{**lines[0], 'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'no-opinion'}]}]
     judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT]),
                                                [('(no output)', False, 1)], allowed_lines)
