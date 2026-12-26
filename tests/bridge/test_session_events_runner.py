@@ -265,9 +265,13 @@ def test_a_prompt_s_origin_is_null_when_the_envelope_names_none_and_follows_the_
     assert got['prompt'] == 'typed'
     assert got['toolframe']['prompt_origin'] is None
     data = envelope(prompt_event('typed in the session'), bridge.work)
-    data['prompt_origin'] = 'harness'
+    data['prompt_origin'] = 'plugin'
     bridge.run('prompt', envelope_data=data)
-    assert payload_of(bridge, 'prompter')['toolframe']['prompt_origin'] == 'harness'
+    assert payload_of(bridge, 'prompter')['toolframe']['prompt_origin'] == 'plugin'
+    for owner in ('harness', 'command'):
+        data['prompt_origin'] = owner
+        bridge.run('prompt', envelope_data=data)
+        assert payload_of(bridge, 'prompter')['toolframe']['prompt_origin'] is None
     data = envelope(prompt_event('sent by the adapter'), bridge.work)
     data['prompt_origin'] = 'adapter'
     bridge.run('prompt', envelope_data=data)
@@ -276,11 +280,11 @@ def test_a_prompt_s_origin_is_null_when_the_envelope_names_none_and_follows_the_
 
 def test_a_command_s_prompt_is_its_command_line_not_the_expanded_template(bridge):
     data = envelope(prompt_event('The expanded template of the command.'), bridge.work)
-    data.update(prompt_origin='command', command_line='/demo:run alpha "beta gamma"')
+    data.update(prompt_origin='plugin', command_line='/demo:run alpha "beta gamma"')
     bridge.run('prompt', envelope_data=data)
     got = payload_of(bridge, 'prompter')
     assert got['prompt'] == '/demo:run alpha "beta gamma"'
-    assert got['toolframe']['prompt_origin'] == 'command'
+    assert got['toolframe']['prompt_origin'] == 'plugin'
 
 
 def marks_plugin(tmp_path, marks: bool):

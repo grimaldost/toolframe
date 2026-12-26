@@ -25,7 +25,8 @@ TYPES = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': 
 
 # Imports the plugin, hands its setup a stand-in context, runs the steps in order and prints what happened.
 DRIVER = r'''
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 const [plugin, input] = process.argv.slice(2);
 const spec = JSON.parse(readFileSync(input, "utf8"));
@@ -113,6 +114,13 @@ try {
       } catch (error) {
         out.results.push({ thrown: true, message: String(error?.message ?? error) });
       }
+      continue;
+    }
+    // `write_file`: a file written between steps, as a record an earlier run left (`{path, text}`).
+    if (step.write_file) {
+      mkdirSync(dirname(step.write_file.path), { recursive: true });
+      writeFileSync(step.write_file.path, step.write_file.text, "utf8");
+      out.results.push({ thrown: false });
       continue;
     }
     // `deliver_sent`: the last prompt the plugin sent reaches its prompt hook, as opencode delivers it.

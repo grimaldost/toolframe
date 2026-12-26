@@ -60,12 +60,11 @@ Every payload carries the extension object `toolframe`. Its fields and their sou
 - prompt_origin: for a prompt, `adapter` for a prompt the adapter sent of its own accord, and `plugin` for its
   expansion of a command and for a prompt opencode's prompt hook delivered that the adapter did not send (typed by
   the person, or injected by another plugin or a client of opencode's server, which the event does not tell apart),
-  as the plugin read it from its own list of the prompts it sent (the envelope's `prompt_origin`). `harness` (a
-  prompt shown to be typed at the harness's own input) and `command` (a command shown to be run by the person)
-  pass through when the envelope names them, but the opencode plugin names neither: opencode 2.2.5's prompt event
-  cannot show the first, and any client of its server API can run a command. Null
-  when the envelope names none or names another value, since a plugin may count `harness` and `command` as the
-  owner's words and the runner never supplies either; null for any other payload.
+  as the plugin read it from its own list of the prompts it sent (the envelope's `prompt_origin`). Null when the
+  envelope names none or names another value, `harness` and `command` included: a plugin may count those two as the
+  owner's words, and on opencode neither can be shown (opencode 2.2.5's prompt event cannot show that the person
+  typed a prompt, and any client of its server API can run a command), so the runner passes neither on, whoever
+  wrote the envelope; null for any other payload.
 - start_folder: for a session start, the folder the session started in, `location.directory` from the plugin's
   `ctx.session.get` of the session (the envelope's `start_folder`); null for any other payload.
 - session_start_detail: for a session start, `new` (a session with no history), `continued` (a session with history
@@ -100,7 +99,9 @@ EXTENSION_FIELDS = ('harness', 'harness_version', 'shell', 'agent', 'native_sess
 # The point that carries each event when the envelope names none.
 ROUTES = {'PreToolUse': 'execute.before', 'PostToolUse': 'execute.after', 'UserPromptSubmit': 'prompt',
           'SessionStart': 'prompt', 'Stop': 'experimental.idle', 'PostToolBatch': 'context'}
-ORIGINS = ('harness', 'command', 'adapter', 'plugin')
+# The origins the runner passes on. `harness` and `command`, which a plugin may count as the owner's words, are not
+# among them: an envelope that names either gives null, as any other value does.
+ORIGINS = ('adapter', 'plugin')
 SOURCES = ('startup', 'resume', 'compact', 'clear')
 # Versions on which a prompt given to `opencode run` was measured to arrive wrapped in one pair of double quotes.
 PROMPT_QUOTED = {'2.2.5': True}
@@ -327,7 +328,7 @@ def user_prompt_submit(envelope: dict, *, adapter: str | None) -> dict:
     prompt = event.get('prompt')
     text = prompt.get('text') if isinstance(prompt, dict) else prompt
     command_line = envelope.get('command_line')
-    if prompt_origin(envelope) in ('command', 'plugin') and isinstance(command_line, str):
+    if prompt_origin(envelope) == 'plugin' and isinstance(command_line, str):
         shown = command_line
     else:
         shown = strip_quotes(text, envelope.get('harness_version'))

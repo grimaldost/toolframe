@@ -4,9 +4,9 @@ every listed entry whose row carries `marks_session` ended 0 (an entry whose rec
 reads); any other entry's failure is logged and refuses nothing. A malformed envelope leaves the mark.
 
 The envelope may name the prompt's origin (`prompt_origin`: `adapter` or `plugin`, as the plugin read it from the
-prompts it sent; `harness` and `command` pass through too, though the opencode plugin names neither) and, for a
-command's expansion, the command line as it was run (`command_line`), which
-the payload's `prompt` carries in place of the expanded text. The log line keeps each context by its length and
+prompts it sent; `harness` and `command`, which a plugin may count as the owner's words, come through as null, as any
+other value does) and, for a command's expansion, the command line as it was run (`command_line`), which the
+payload's `prompt` carries in place of the expanded text when the origin is `plugin`. The log line keeps each context by its length and
 SHA-256.
 """
 

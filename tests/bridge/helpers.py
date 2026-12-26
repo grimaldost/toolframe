@@ -231,6 +231,25 @@ def prompt_event(text: str, *, session: str = 'ses_root', message: str = 'msg_p'
     return {'sessionID': session, 'messageID': message, 'prompt': {'text': text, 'files': []}, 'delivery': 'steer'}
 
 
+def seed_owner_record(data_folder, prompt: str, session: str = 'ses_root') -> Path:
+    """Write session-workflow's owner-acts record for `session` under the runner's data folder `data_folder`, as the
+    gate writes it for an owner prompt (`<CLAUDE_PLUGIN_DATA>/owner-acts-gate/prompts/<session>.json`, the plugin's
+    data folder being `<data_folder>/plugins/session-workflow`). It stands for a record an earlier build left: the
+    runner passes on no origin that records one."""
+    path = owner_record_path(data_folder, session)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(owner_record_text(prompt, session), encoding='utf-8')
+    return path
+
+
+def owner_record_path(data_folder, session: str = 'ses_root') -> Path:
+    return Path(data_folder) / 'plugins' / 'session-workflow' / 'owner-acts-gate' / 'prompts' / f'{session}.json'
+
+
+def owner_record_text(prompt: str, session: str = 'ses_root') -> str:
+    return json.dumps({'session_id': session, 'ts': '2026-12-26T00:00:00', 'prompt': prompt})
+
+
 def envelope(event: dict | None, agent_folder, *, version: str | None = VERSION, root: str | None = None,
              lookup: str = 'not-needed', config_shell=None, env_shell=None) -> dict:
     native = event.get('sessionID') if event else None
