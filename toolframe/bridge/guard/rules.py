@@ -66,8 +66,8 @@ EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule 
 # what the guard cannot follow in a git command, each with what the model can do instead
 BRACED = ('a word of the push holds a brace expansion ({...}), which the shell makes several words: write each refspec '
           'out as its own word')
-GIT_LEAD = ("a word before git's subcommand ({}) may be dropped or split by the shell, so the subcommand cannot be "
-            "told: write git's options out")
+GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
+            'told: quote it ("{0}"), or write the value out')
 NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
              'folder that exists, in a call of its own')
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
@@ -476,6 +476,8 @@ class Judge:
         if inv.env.get('GIT_DIR') is not None and inv.env.get('GIT_DIR') != '':
             gd = inv.env['GIT_DIR']
             folder = ntpath.dirname(ntpath.normpath(ntpath.join(inv.cwd or '', gd))) if inv.cwd else None
+        if g.dir_unknown:
+            folder = None  # a folder the reader cannot tell: a publish there is refused (`push_folder`)
         configs = tuple(g.configs)
         opts, operands = gitread.sub_options(sub, rest)
         names = {o.name for o in opts}

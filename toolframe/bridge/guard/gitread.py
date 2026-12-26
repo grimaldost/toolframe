@@ -268,13 +268,15 @@ class Global:
     configs: list[str] = field(default_factory=list)  # `key=value` of -c, and `key=ENV` of --config-env
     config_env: list[str] = field(default_factory=list)
     dir_value: str | None = None
+    dir_unknown: bool = False  # a `-C` value the reader cannot read: the folder git runs in is not known
     git_dir: bool = False
     sub: str | None = None
     index: int = 0  # the subcommand's index in the arguments
 
 
 def global_options(values: list[str | None]) -> Global | None:
-    """git's own options before the subcommand; None when one of them cannot be read."""
+    """git's own options before the subcommand; None when one of them cannot be read. A `-C` value that cannot be
+    read leaves the subcommand known (the word after it) and the folder unknown."""
     found = Global()
     k = 0
     while k < len(values):
@@ -302,7 +304,11 @@ def global_options(values: list[str | None]) -> Global | None:
         if name in GLOBAL_VALUE and value is None:
             value = values[k + 1] if k + 1 < len(values) else ''
             if value is None:
-                return None
+                if name != '-C':
+                    return None
+                found.dir_unknown = True
+                k += 2
+                continue
             k += 1
         if name == '-c':
             found.configs.append(value or '')

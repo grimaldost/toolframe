@@ -135,3 +135,52 @@ def test_a_refusal_for_text_the_reader_cannot_follow_says_what_to_do_instead(lay
     assert 'write each refspec' in answer['shell-reader'], answer
     answer = dict(layout.judge('timeout --frobnicate 5 git status', cwd=layout.clone, launched=True))
     assert 'drop the option' in answer['shell-reader'], answer
+
+
+# A `-C` value the reader cannot read (a loop's variable) leaves git's subcommand known and the folder unknown: an
+# unquoted one may split and is refused with advice to quote it; a publish, an alias or a command git runs there is
+# refused. What `rebase -x` runs, it runs in `-C`'s repository.
+DASH_C_ROUTES = [
+    ('unknown-folder-push', 'for d in $DIRS; do git -C "$d" push origin HEAD; done', 'clone', 'owner-merge'),
+    ('unknown-folder-alias', 'for d in $DIRS; do git -C "$d" ship; done', 'clone', 'shell-reader'),
+    ('unknown-folder-exec', 'for d in $DIRS; do git -C "$d" rebase -x "git push" HEAD~1; done', 'clone',
+     'owner-merge'),
+    ('known-folder-exec', 'git -C "<MAIN>" rebase -x "git push" HEAD~1', 'clone', 'owner-merge'),
+]
+
+
+@pytest.mark.parametrize('case', DASH_C_ROUTES, ids=[c[0] for c in DASH_C_ROUTES])
+def test_a_dash_c_folder_hole_is_refused_with_its_rule(layout, case):
+    _, command, where, rule = case
+    command = fill(layout, command)
+    answer = dict(layout.judge(command, cwd=place(layout, where), launched=True))
+    assert rule in answer, (command, answer)
+
+
+DASH_C_NEAR_MISSES = [
+    ('quoted-loop-word', 'for d in $DIRS; do git -C "$d" status; done', 'clone'),
+    ('quoted-glob-loop-word', 'for d in */; do git -C "$d" status; done', 'clone'),
+    ('known-folder-exec-log', 'git -C "<CLONE>" rebase -x "git log -1" HEAD~1', 'main'),
+]
+
+
+@pytest.mark.parametrize('case', DASH_C_NEAR_MISSES, ids=[c[0] for c in DASH_C_NEAR_MISSES])
+def test_a_near_miss_of_a_dash_c_folder_hole_passes(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    assert layout.judge(command, cwd=place(layout, where), launched=True) == [], command
+
+
+def test_a_command_git_runs_is_judged_in_the_repository_dash_c_names(layout):
+    # a publish a git runner runs is refused as a separate act in any folder (the runner may move the branch); the
+    # default-branch rule applies only where `-C` names the default branch's checkout
+    command = fill(layout, 'git -C "<CLONE>" rebase -x "git push" HEAD~1')
+    answer = dict(layout.judge(command, cwd=layout.main, launched=True))
+    assert 'owner-repo' in answer and 'owner-merge' not in answer, answer
+    command = fill(layout, 'git -C "<MAIN>" rebase -x "git push" HEAD~1')
+    assert 'owner-merge' in dict(layout.judge(command, cwd=layout.clone, launched=True))
+
+
+def test_an_unquoted_word_before_git_s_subcommand_is_refused_with_quoting_advice(layout):
+    answer = dict(layout.judge('for d in $DIRS; do git -C $d status; done', cwd=layout.clone, launched=True))
+    assert 'quote it ("$d")' in answer['shell-reader'].split('\n')[1], answer

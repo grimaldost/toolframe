@@ -1463,21 +1463,27 @@ class Reader:
         runner = gitread.RUNS_COMMAND[parsed.sub]
         mark = via + [gitread.ELSEWHERE if runner.elsewhere else f'git {parsed.sub}']
         first = len(self.invs)
+        # git runs the command in the repository `-C` names; in no known folder when `-C`'s value cannot be read
+        inner = st.copy()
+        if parsed.dir_unknown:
+            inner.move(None)
+        elif parsed.dir_value is not None:
+            inner.move(gitread.repo_folder(st.cwd, git_dir_value(parsed.dir_value, dialect, self.ctx)))
         sure, self.sure = self.sure, False  # git runs it only when its own work gets that far
         for index, cut in found:
             words = rest[index:] if cut < 0 else [rest[index]]
             if getattr(runner, 'program', None):
                 words = [lit(runner.program)] + words
             if len(words) > 1:
-                self.invoke(words, dialect, st.copy(), depth + 1, mark, wrapped, line, key, simple, [], [], None,
-                            st.copy(), stage=inv.stage, lead=inv.lead)
+                self.invoke(words, dialect, inner.copy(), depth + 1, mark, wrapped, line, key, simple, [], [], None,
+                            inner.copy(), stage=inv.stage, lead=inv.lead)
                 continue
             word = words[0]
             if word.value is None:
                 self.problems.append(f'the command git {parsed.sub} runs cannot be read')
                 continue
             text = word.value[max(cut, 0):]
-            self.read(text, dialect, st.copy(), depth + 1, mark, wrapped + [text])
+            self.read(text, dialect, inner.copy(), depth + 1, mark, wrapped + [text])
         self.sure = sure
         if runner.loop:
             for made in self.invs[first:]:
@@ -1488,6 +1494,10 @@ class Reader:
         from . import gitread
         parsed = gitread.global_options([a.value for a in args])
         if parsed is None or parsed.sub is None or parsed.sub in gitread.BUILTINS:
+            return
+        if parsed.dir_unknown:
+            self.problems.append(f'the folder git runs in cannot be read, so what the git alias {parsed.sub} runs '
+                                 'cannot be read')
             return
         folder = gitread.repo_folder(st.cwd, git_dir_value(parsed.dir_value, dialect, self.ctx))
         expansion = self.ctx.git_alias(folder, parsed.sub, parsed.configs)
