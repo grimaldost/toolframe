@@ -124,8 +124,9 @@ Every runner command gets one JSON object on stdin:
   root session (its own id), `ok` for a subagent's session (the root's id), `failed` when the walk failed (the
   session's own id, or null when the event's session id is not a string). A failed lookup is logged and tried again
   on the session's next call.
-- `prompt_origin`, in `prompt` only: `harness`, or `adapter` and `command` for a prompt the plugin sent itself, with
-  `command_line` beside a command's expansion (see "Session events");
+- `prompt_origin`, in `prompt` only: `adapter` and `command` for a prompt the plugin sent itself, with
+  `command_line` beside a command's expansion, and `plugin` for every other prompt; the plugin never names `harness`
+  (see "Session events");
 - in `session-start`: `source`, `session_start_detail`, `start_folder` and `route`; in `stop`: `stop_hook_active`,
   `last_assistant_message` and `route`; in `batch`: `route` and `calls`, each call's `execute.before` event, its
   `execute.after` event (null for a refused call) and its refusal text (null for a call that ran);
@@ -508,9 +509,12 @@ way to refuse after the call, and Claude Code does not block on a failed PostToo
 
 Every entry not on the list does not run; the plan writes it as a loss, which `status` shows.
 
-A root-session message the person did not type is left to `owner_acts_gate`'s own filter,
-`prompt_kind.is_owner_typed`, as in Claude Code. On opencode 2.2.5 the prompt hook was measured not to fire for a
-background-shell notice or a compaction; a child session's prompt does fire it, and the plugin does not send it.
+A root-session prompt the plugin did not send carries the origin `plugin`, never `harness`, because opencode's prompt
+event cannot show that the person typed it (see "Session events"). `owner_acts_gate` counts only `harness` and
+`command` as the owner's words, so on opencode a sentence typed at the input authorizes no owner act; only a
+command's expansion can reach `prompt_kind.is_owner_typed`. On opencode 2.2.5 the prompt hook was measured not to
+fire for a background-shell notice or a compaction; a child session's prompt does fire it, and the plugin does not
+send it.
 
 A subagent's call whose root lookup failed is judged under the subagent's own session id, so the series records and
 the prompt mark kept under the root session's id are not seen for that call. The prompt hook of such a session is not
@@ -634,11 +638,14 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
 - The prompt's origin: before each prompt the plugin sends (`sendPrompt`, which content delivery uses to run a
   command), it records the session, the exact text and the origin in a list kept per process. The session's next
   prompt hook takes the first entry of that session with the same text and drops the session's entries recorded
-  before it; with none, every entry of the session is dropped and the origin is `harness`. Each drop is logged. A
-  command's expansion is `command`, and the payload's `prompt` is the command line the person wrote. The runner
-  never supplies an origin: an envelope that names none, or a value other than these three, gives the payload's
-  `toolframe.prompt_origin` null, which a plugin that counts `harness` and `command` as the owner's words reads as
-  no one's. Every prompt the adapter sends today is a command's expansion; a feature that sends prompts with origin
+  before it; with none, every entry of the session is dropped and the origin is `plugin`. Each drop is logged. A
+  command's expansion is `command`, and the payload's `prompt` is the command line the person wrote. No prompt is
+  `harness`, the origin that would say the person typed it at opencode's input: opencode 2.2.5's prompt event holds
+  only `sessionID`, `messageID`, `prompt` (`text`, `files`) and `delivery` (recorded), and another plugin's
+  `ctx.session.prompt` chooses the text, the files and the delivery, so a typed prompt and one another plugin
+  injected reach the hook alike. The runner never supplies an origin: an envelope that names none, or a value other
+  than `harness`, `command`, `adapter` and `plugin`, gives the payload's `toolframe.prompt_origin` null. A plugin
+  that counts `harness` and `command` as the owner's words reads `plugin`, `adapter` and null as no one's. Every prompt the adapter sends today is a command's expansion; a feature that sends prompts with origin
   `adapter` must replace the owner's record, as a scheduled or loop prompt does on Claude Code.
 - The prompt mark: only a UserPromptSubmit row with `marks_session = true` (an entry whose recorded state a listed
   PreToolUse entry reads) leaves the session's mark when it fails; any other prompt entry's failure is logged and
@@ -662,6 +669,10 @@ text. Nothing a session event gives refuses anything, and a block or exit 2 on a
 
 Written losses of the session events:
 
+- No prompt is `harness` on opencode: the prompt event cannot tell a prompt the person typed from one another plugin
+  or a client of opencode's server sent, so every prompt the plugin did not send is `plugin`. A sentence the person
+  types that would authorize an owner act on Claude Code ("pode editar o CLAUDE.md") authorizes nothing here; only a
+  command's expansion (`command`) can carry the owner's words.
 - SessionStart's `clear` source is a written loss: opencode has no counterpart, so no SessionStart runs with it.
 - An empty SessionStart context after a non-empty one was measured: the plugin puts the empty value, opencode tells
   the model in an update message that the value under the key changed, and the earlier text stays in the system
@@ -686,7 +697,7 @@ differently, as the line says.
 - fetch-inside-execute: changed under C — under the launcher, Code Mode's `execute` is switched off, every MCP server is denied unless the owner's policy names it in `mcp_servers`, and of a named server only the tools its list names run; calls to a listed tool are not judged by the guard: they pass as unknown tools and are only logged. Without the launcher a request made inside a tool's execute step still goes past `execute.before`, and the test homes switch Code Mode off.
 - no-origin-field: carried — the event still does not say who wrote a prompt; as in harness-kit, a child session is told apart only through its `parentID`, by the lookup.
 - bare-start-without-plugin: not carried in this phase — opencode started from a configuration that does not list the plugin reaches no check; the home wiring that denies such a start comes with the launcher.
-- prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; only the filter that judges a root session's prompt moved, to `owner_acts_gate`'s own `prompt_kind.is_owner_typed`, as in Claude Code, rather than a note of the shell.
+- prompt-origin-unproved: carried — the event still gives no origin, and a child session is told apart only by the lookup; the adapter names no prompt `harness`, so a root session's prompt it did not send is `plugin`, which `owner_acts_gate` reads as no one's before its own `prompt_kind.is_owner_typed` sees the text; only a command's expansion reaches that filter, as every prompt does in Claude Code.
 - prompt-note-lost-keeps-earlier: changed under C — the runner marks the session before its prompt entries run, and the plugin marks it, on disk and in memory, when the runner fails, answers without a clean run or the root lookup fails; while the session is marked, every call of a watched type is refused, so the earlier prompt does not stay in force. This was measured under Node with a stand-in context; what opencode does with a throw from the prompt hook (when the mark cannot be written, or the id names no mark) is unmeasured.
 - facts-do-not-cross-runs: changed under C — the entries keep their records in the data folder the options name, per root session id, not per run, so a session continued with the same id finds them: a prompt recorded in an earlier run stays in force in a continued session, which runs toward allowing (read from the design, not measured).
 - account-stores-reachable: carried — the runner and the entries run as the owner's own account, as the session's shell commands do.
