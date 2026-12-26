@@ -352,14 +352,15 @@ own text:
   expansion among a push's words (`git push origin HEAD:{dev,main}`, which the shell makes two refspecs); a function
   body written as anything but `{ }` or `( )` (`f() for x in a; do ...; done`); a function definition the reader
   does not follow (below); function calls that read more than 100 bodies in one call (`f() { f; f; }; f`); a git
-  alias run under a `-C` folder that cannot be read; and a command whose folder or variable is not known because a `cd`
-  or an assignment before it sat in a branch, after `&&` or `||`, in a loop or after a `break`, `continue` or
-  `return` (`[ -d app ] && cd app; git push origin feature`). The refusal
+  alias run under a `-C` folder that cannot be read; a `break`, `continue` or `return` held in a variable, or run by
+  `eval` from one or through a wrapper (`b=break; $b`, `eval $b`); and a command whose folder or variable is not known
+  because a `cd` or an assignment before it sat in a branch, after `&&` or `||`, in a loop or after a `break`,
+  `continue` or `return` (`[ -d app ] && cd app; git push origin feature`). The refusal
   keeps the rule's text as its first line and says on a second line what could not be read and what to do instead:
   close the quote, or split the call and publish in a call of its own; drop the option; write the script's commands
   in the call; quote the word (`"$d"`) or write the value out; write each refspec out as its own word; write the body
   in braces; define the function plainly, once, under a name of its own, or run its commands directly; run the
-  commands without the functions; chain the command to the `cd` or the assignment with `&&`, or run it in a call of
+  commands without the functions; write the exit as a plain word; chain the command to the `cd` or the assignment with `&&`, or run it in a call of
   its own.
 
 In PowerShell and cmd text, a program the rules judge by its name (`git`, `gh`, `git-credential-*`, `curl`, `wget`,
@@ -433,7 +434,9 @@ case word, a `for` list, a parameter's default (`${X:-$(...)}`), and after a `$(
 pattern is part of the pattern, so `(#[0-9]+)` starts no comment. `time -p` is the reserved word's option. A test,
 `if`, `case`, function definition or `coproc` makes the command after it not sure to have run wherever it stands, as
 `!` does, so a switch inside one never stands for the branch a later push sends. A function is read where it is
-called, in the state of the call at that point, and its body changes nothing where it is defined; its positional
+called, in the state of the call at that point, and its body changes nothing where it is defined. It is looked up
+after quote removal, as bash does, so `'g'`, `\g`, `"g"`, `$'g'` and `n=g; "$n"` call it, while `command g` and
+`builtin g` do not; a program word that cannot be read is refused, as before. Its positional
 parameters (`$1`, `$@`) are not bound to the call's words, so a word built from them is unreadable. The reader
 follows a definition only when it runs plainly in the caller's shell (not in an `if` or `case` branch, a loop, an
 `&&`/`||` list, a pipe stage, the background, a `coproc`, a `( )` subshell or another function's body), is the call's
@@ -449,10 +452,16 @@ with its own copy of the functions. A `cd` or an assignment in one branch of an 
 glob or brace runs, while `{,}` gives no word), or after a `break` or `continue` until its loop ends, or a `return`
 until its function's body ends, leaves the folder or the variable unknown, since the other branch may have run
 instead, the left side may have failed, or the body may have run no times (`cd A || cd B; git push`,
-`[ -d app ] && cd app; git push`, `for x in a; do break; cd X; done; git push`). A command that then needs that
+`[ -d app ] && cd app; git push`, `for x in a; do break; cd X; done; git push`). An early exit is read after quote
+removal (`'break'`, `\break`), behind `command` or `builtin`, and in `eval`'s literal text, where it reaches the
+outermost loop. `break N` and `continue N` reach N loops, and the outermost when N cannot be read as a count
+(`break $N`); one in a `( )` subshell, a pipe stage or the background (`( break )`, `echo | break`, `break &`) leaves
+no loop of the caller's shell. A command that then needs that
 folder or variable is refused with `shell-reader`, saying so. Along one `&&` chain the change holds
 (`git fetch && cd "$D" && git push`). A loop over literal words is read once per word; the commands outside it are
 judged once, as the last pass reads them, so `for x in a b; do echo "$x"; done; git push origin feature` passes.
+Each pass's loop commands are judged after what ran before the loop, in that pass: a change before the loop
+(`git read-tree other; for d in . X; do git -C $d commit -m x; done`) counts for the commit of the first pass.
 A text run by a wrapper that starts another process (`bash -c`, `env -S`, `npx -c`, `trap`, `cmd /c`, `pwsh -c`)
 keeps its folder and variables to itself; only `eval` and `Invoke-Expression` share the call's. `bash -c` reads its
 options after `-c` too (`bash -c -e '...'`), quoted or not. `env -C` and `--chdir` move the folder the command runs
