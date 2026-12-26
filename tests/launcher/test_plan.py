@@ -256,6 +256,26 @@ def test_a_change_during_the_session_kills_opencode_and_stops_the_start(s, monke
     assert 'agents.md' in launch['stopped'].lower() and 'exit_code' not in launch
 
 
+@pytest.mark.parametrize('where', ['bridge', 'plugin-root', 'system-folder'])
+def test_the_start_watches_the_bridge_the_plugin_roots_and_opencode_s_system_folder(s, monkeypatch, where):
+    # The bridge folder is a scratch one here, so the test never writes in the repository's.
+    found = s.plan(s.test_policy())
+    bridge = s.tmp / 'bridge'
+    (bridge / 'opencode').mkdir(parents=True)
+    (bridge / 'runner.py').write_text('# the runner\n', encoding='utf-8')
+    monkeypatch.setattr(run, 'BRIDGE', bridge)
+    watch = run.watched(found)
+    assert watch.check() is None
+    target = {'bridge': bridge / 'opencode' / 'index.js', 'plugin-root': s.roots[1] / 'hooks' / 'hooks.json',
+              'system-folder': s.program_data / 'opencode' / 'opencode.json'}[where]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{}', encoding='utf-8')
+    change = watch.check()
+    # The first difference named: the new file, or the new folder that holds it.
+    assert change is not None and str(target.relative_to(s.tmp).parts[0]).lower() in change.lower(), change
+    assert target.parent.name.lower() in change.lower(), change
+
+
 def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
     # The stand-in opencode is a command file whose Python child writes its process id, sleeps 20 s and only then
     # writes its marker. The abort is set once the child has started; once the child has ended, the marker is absent.
