@@ -25,7 +25,7 @@ and the root session's id or the failed lookup. From it this module builds:
   one;
 - `UserPromptSubmit`: `prompt`, the text of the event's prompt, with the one pair of double quotes opencode adds
   around a prompt given on its command line removed on the versions where that was measured; for a prompt the
-  adapter sent as a command's expansion, the command line as the person wrote it (the envelope's `command_line`),
+  adapter sent as a command's expansion, the command line as it was run (the envelope's `command_line`),
   while the model still receives the expanded text;
 - `SessionStart`: `source` (`startup`, `resume` or `compact`, as the envelope gives it); `cwd` is the agent's folder.
   Claude Code's per-source fields are not supplied, and neither is a transcript path;
@@ -57,12 +57,13 @@ Every payload carries the extension object `toolframe`. Its fields and their sou
   none, the point that carries the payload's event (`execute.before` for PreToolUse, `execute.after` for
   PostToolUse, `prompt` for UserPromptSubmit and SessionStart, `experimental.idle` for Stop, `context` for
   PostToolBatch).
-- prompt_origin: for a prompt, `command` for the adapter's own expansion of a command the person ran, `adapter` for
-  any other prompt the adapter sent, and `plugin` for a prompt opencode's prompt hook delivered that the adapter did
-  not send (typed by the person, or injected by another plugin or a client of opencode's server, which the event
-  does not tell apart), as the plugin read it from its own list of the prompts it sent (the envelope's
-  `prompt_origin`). `harness`, a prompt shown to be typed at the harness's own input, passes through when the
-  envelope names it, but the opencode plugin never does, since opencode 2.2.5's prompt event cannot show it. Null
+- prompt_origin: for a prompt, `adapter` for a prompt the adapter sent of its own accord, and `plugin` for its
+  expansion of a command and for a prompt opencode's prompt hook delivered that the adapter did not send (typed by
+  the person, or injected by another plugin or a client of opencode's server, which the event does not tell apart),
+  as the plugin read it from its own list of the prompts it sent (the envelope's `prompt_origin`). `harness` (a
+  prompt shown to be typed at the harness's own input) and `command` (a command shown to be run by the person)
+  pass through when the envelope names them, but the opencode plugin names neither: opencode 2.2.5's prompt event
+  cannot show the first, and any client of its server API can run a command. Null
   when the envelope names none or names another value, since a plugin may count `harness` and `command` as the
   owner's words and the runner never supplies either; null for any other payload.
 - start_folder: for a session start, the folder the session started in, `location.directory` from the plugin's
@@ -326,7 +327,7 @@ def user_prompt_submit(envelope: dict, *, adapter: str | None) -> dict:
     prompt = event.get('prompt')
     text = prompt.get('text') if isinstance(prompt, dict) else prompt
     command_line = envelope.get('command_line')
-    if prompt_origin(envelope) == 'command' and isinstance(command_line, str):
+    if prompt_origin(envelope) in ('command', 'plugin') and isinstance(command_line, str):
         shown = command_line
     else:
         shown = strip_quotes(text, envelope.get('harness_version'))

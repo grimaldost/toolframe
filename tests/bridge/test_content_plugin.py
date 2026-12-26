@@ -170,10 +170,10 @@ def test_a_command_expands_its_arguments_by_claude_code_s_rules_and_goes_through
     assert first['sessionID'] == 'ses_1'
     assert first['text'] == (f'FIXTURE-COMMAND all=<<alpha "beta gamma" delta>> zero=<<alpha>> one=<<beta gamma>> '
                              f'two=<<delta>> indexed=<<beta gamma>> root=<<{slashed(FIXTURE)}>>\n')
-    assert first['extra'] == {'origin': 'command', 'commandLine': '/probe alpha "beta gamma" delta'}
+    assert first['extra'] == {'origin': 'plugin', 'commandLine': '/probe alpha "beta gamma" delta'}
     assert second['text'].startswith('FIXTURE-COMMAND all=<<solo>> zero=<<solo>> one=<<$1>> two=<<$2>> '
                                      'indexed=<<$ARGUMENTS[1]>>')
-    assert second['extra'] == {'origin': 'command', 'commandLine': '/content-fixture:probe solo'}
+    assert second['extra'] == {'origin': 'plugin', 'commandLine': '/content-fixture:probe solo'}
 
 
 def test_a_command_with_no_placeholder_gets_its_arguments_as_a_final_line(tmp_path):

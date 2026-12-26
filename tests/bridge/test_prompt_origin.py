@@ -2,11 +2,12 @@
 
 A plugin that reads the extension (session-workflow's owner-acts gate among them) counts a prompt as the owner's only
 when its `prompt_origin` is `harness` or `command`. So the runner never invents either: a missing or unknown origin
-comes through as missing (null), and only the plugin's own reading of its pending list names one. A prompt the
-plugin did not send is `plugin`, never `harness`: opencode's prompt event cannot tell a prompt typed at its input from
-one another plugin injected (`tests/bridge/test_session_events_plugin.py` holds that case). The adapter's own
-prompts go out through `sendPrompt`, and every one of them names the origin `command`; a feature that sent prompts with
-origin `adapter` would need the owner's record replaced, as a scheduled or loop prompt does on Claude Code.
+comes through as missing (null), and only the plugin's own reading of its pending list names one. On opencode the
+plugin names neither: a prompt it did not send is `plugin`, since opencode's prompt event cannot tell a prompt typed
+at its input from one another plugin injected (`tests/bridge/test_session_events_plugin.py` holds that case), and its
+expansion of a command is `plugin` too, since any client of opencode's server API can run a command. The adapter's
+own prompts go out through `sendPrompt`, and every one of them names the origin `plugin`; a feature that sent prompts
+with origin `adapter` would need the owner's record replaced, as a scheduled or loop prompt does on Claude Code.
 
 The joint cases run session-workflow's owner-acts gate as published, read from `TOOLFRAME_CRAFT_COLLECTION`, through
 the runner (the opencode side) and through its `hooks.json` command with a Claude Code payload (the Claude Code side).
@@ -60,15 +61,16 @@ def test_a_missing_origin_keeps_the_prompt_text_not_a_command_line():
     assert payload.user_prompt_submit(data, adapter=None)['prompt'] == 'the text'
 
 
-# ---- every prompt the adapter sends names the origin `command`
+# ---- every prompt the adapter sends names the origin `plugin`
 
 ADAPTER = REPO / 'toolframe' / 'bridge' / 'opencode'
 RULE = ('a feature that sends prompts with origin `adapter` must replace the owner\'s record, as a scheduled or loop '
-        'prompt does on Claude Code; until it does, every sendPrompt names the origin "command"')
+        'prompt does on Claude Code; until it does, every sendPrompt names the origin "plugin", never "command" or '
+        '"harness", which a plugin may count as the owner\'s words')
 CALL = re.compile(r'\bsendPrompt\s*\(')
 DEFINITION = re.compile(r'\bsendPrompt\s*=\s*async\s*\(')
 DIRECT = re.compile(r'\bsession\s*\.\s*(?:prompt|promptAsync)\s*\(')
-COMMAND_ORIGIN = re.compile(r'^\{\s*origin\s*:\s*"command"\s*(?:,\s*commandLine\s*)?\}$')
+PLUGIN_ORIGIN = re.compile(r'^\{\s*origin\s*:\s*"plugin"\s*(?:,\s*commandLine\s*)?\}$')
 
 
 def code_only(text: str, *, strings: bool = True) -> str:
@@ -134,7 +136,7 @@ def send_prompt_problems(text: str, name: str) -> list[str]:
         line = code.count('\n', 0, found.start()) + 1
         args = arguments(code, found.end() - 1)
         origin = args[2] if len(args) >= 3 else '(none, which sends the origin adapter)'
-        if not COMMAND_ORIGIN.match(origin):
+        if not PLUGIN_ORIGIN.match(origin):
             problems.append(f'{name}:{line} sends a prompt with origin {origin}')
     return problems
 
@@ -149,7 +151,8 @@ def adapter_files() -> list[Path]:
 
 
 @pytest.mark.parametrize('source, flagged', [
-    ('await bridge.sendPrompt(id, text, { origin: "command", commandLine });', False),
+    ('await bridge.sendPrompt(id, text, { origin: "plugin", commandLine });', False),
+    ('await bridge.sendPrompt(id, text, { origin: "command", commandLine });', True),
     ('await bridge.sendPrompt(id, text, { origin: "adapter" });', True),
     ('await bridge.sendPrompt(id, text);', True),
     ('await bridge.sendPrompt(id, text, extra);', True),
@@ -161,7 +164,7 @@ def test_the_origin_check_reads_each_call_s_third_argument(source, flagged):
     assert bool(send_prompt_problems(source, 'fixture.js')) is flagged
 
 
-def test_every_send_prompt_in_the_adapter_names_the_origin_command():
+def test_every_send_prompt_in_the_adapter_names_the_origin_plugin():
     problems = [p for path in adapter_files()
                 for p in send_prompt_problems(path.read_text(encoding='utf-8'), path.relative_to(REPO).as_posix())]
     assert problems == [], f'{RULE}. Found: {problems}'
@@ -235,11 +238,13 @@ def test_an_envelope_with_no_origin_cannot_authorize_a_governed_write(gate):
 
 COMMAND_LINE = f'/demo:run {AUTHORIZING}'
 EXPANDED = f'The expanded template. {AUTHORIZING}'
+COMMAND = 'session-workflow:anchor'
 
 
-def test_a_plugin_prompt_after_a_command_s_authorization_clears_it(gate):
-    # The runner's half: `plugin` reaches the gate as an origin it does not recognize, which clears the record a
-    # command left. `adapter` in its place would keep that record and allow the write.
+def test_a_later_plugin_prompt_clears_an_earlier_authorization(gate):
+    # The runner's half. The opencode plugin sends no `command` now; the record seeded here stands for one an earlier
+    # build left in the data folder. `plugin` reaches the gate as an origin it does not recognize, which clears that
+    # record; `adapter` in its place would keep it and allow the write.
     bridge, home = gate
     command = {**envelope(prompt_event(EXPANDED), bridge.work), 'prompt_origin': 'command',
                'command_line': COMMAND_LINE}
@@ -251,12 +256,12 @@ def test_a_plugin_prompt_after_a_command_s_authorization_clears_it(gate):
     assert any('Owner-acts gate: denied' in reason for reason in answer['reasons']), answer
 
 
-def test_a_sentence_another_plugin_injects_after_a_command_leaves_the_write_denied(tmp_path, monkeypatch):
-    """The plugin, the runner and the real gate together. The owner's command authorizes the write; then a prompt the
-    plugin did not send arrives carrying the same sentence, as another plugin's `ctx.session.prompt` delivers it.
-    The write is then denied: the plugin names that prompt `plugin`, and the gate clears the record. Before the fix
-    the plugin named it `harness`, which recorded the sentence and allowed the write; an `adapter` origin would keep
-    the command's record and allow it too."""
+def test_neither_a_command_nor_an_injected_sentence_authorizes_a_governed_write(tmp_path, monkeypatch):
+    """The plugin, its content delivery, the runner and the real gate together. The person runs a registered command
+    with the authorizing sentence as its arguments; its expansion reaches the prompt hook as `plugin`, with the command
+    line as the prompt, so the governed write is denied. Then another plugin injects the sentence, which is `plugin`
+    too, and the write is still denied. While the bridge sent `command` for an expansion, the command line was
+    recorded as the owner's words and the first write was allowed."""
     root = session_workflow_root()
     rows = rows_for(root, {'PreToolUse': ['shell', 'file.modify'], 'UserPromptSubmit': []},
                     only={'session-workflow/owner_acts_gate-pre', 'session-workflow/owner_acts_gate-prompt'})
@@ -267,18 +272,18 @@ def test_a_sentence_another_plugin_injects_after_a_command_leaves_the_write_deni
     home = Home(tmp_path / 'home', root, rows)
     write = governed_write(claude_home)
     out = home.run([
-        {'send_prompt': ['ses_root', EXPANDED, {'origin': 'command', 'commandLine': COMMAND_LINE}]},
-        prompt_step(EXPANDED, message='msg_1'),
+        {'run_command': {'name': COMMAND, 'sessionID': 'ses_root', 'text': AUTHORIZING}},
+        {'deliver_sent': {'message': 'msg_1'}},
         {'hook': 'execute.before', 'event': {**write, 'id': 'call_1'}},
         prompt_step(AUTHORIZING, message='msg_2'),
         {'hook': 'execute.before', 'event': {**write, 'messageID': 'msg_2', 'id': 'call_2'}},
-    ])
+    ], commands=True)
+    assert COMMAND in out['command_names'], out['command_names']
     results = out['results']
-    assert [r['thrown'] for r in results[:2]] == [False, False], results
-    assert results[2]['thrown'] is False, results[2]
-    assert results[3]['thrown'] is False, results[3]
-    assert results[4]['thrown'] is True, results[4]
-    assert 'Owner-acts gate: denied' in results[4]['message'], results[4]
+    assert [r['thrown'] for r in (results[0], results[1], results[3])] == [False, False, False], results
+    for denied in (results[2], results[4]):
+        assert denied['thrown'] is True, denied
+        assert 'Owner-acts gate: denied' in denied['message'], denied
 
 
 def test_the_same_sentence_with_the_harness_origin_authorizes_it(gate):
