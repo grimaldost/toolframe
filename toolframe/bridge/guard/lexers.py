@@ -81,7 +81,7 @@ class Simple:
     arith: str | None = None
     after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
     # bash: a part the reader drops decides whether it runs or what its success means (a `[[ ]]` test, a `!`, an
-    # `if`, a `case`, a function body before it): it is not sure to have run
+    # `if`, a `case`, a function body, a `coproc` just before it, at any position): it is not sure to have run
     dropped: bool = False
     background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
     bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
@@ -515,17 +515,18 @@ def parse_bash(text: str) -> Script:
     closed: tuple[int, int] | None = None  # the commands of the group or subshell that just closed
     loops: list[int] = []  # the loops open from their keyword to their `done`, outermost first
     loop_count = 0
-    # a part the reader drops that decides whether what follows runs (a test, an `if`, a `case`, a function body) was
-    # seen before the first command; a `!` negates the next command's success
+    # a part the reader drops that decides whether what follows runs (a test, an `if`, a `case`, a function body, a
+    # `coproc`) was just seen, at any position; a `!` negates the next command's success. Either marks the next
+    # command read as not sure to have run
     gated = False
     negated = False
 
     def finish(next_pipeline: bool) -> None:
-        nonlocal current, pipeline, stage, pending_scope, negated
+        nonlocal current, pipeline, stage, pending_scope, negated, gated
         if current.words or current.assigns or current.redirs or current.nonliteral or current.arith is not None:
             current.in_loop = loops[0] if loops else 0
-            current.dropped = negated or (gated and not script.commands)
-            negated = False
+            current.dropped = negated or gated
+            negated = gated = False
             current.opens += pending_scope
             pending_scope = 0
             script.commands.append(current)

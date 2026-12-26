@@ -1881,6 +1881,15 @@ BASH_UNSURE_SWITCHES = [
     ('negated-switch-then-push', '! git switch -c main/zz15 && git push origin HEAD'),
     ('negated-switch-mid-chain', 'true && ! git switch -c main/zz16 && git push origin HEAD'),
     ('switch-in-an-if', 'if [[ -n "$X" ]]; then git switch -c zz17; fi && git push origin HEAD'),
+    # a part the reader skips makes the command after it unsure at any position, not only at the start
+    ('function-keyword-after-a-first-command', 'true && function f { git switch -c zz18; } && git push origin HEAD'),
+    ('coproc-after-a-first-command', 'true && coproc git switch -c zz19 && git push origin HEAD'),
+    ('function-keyword-at-the-start', 'function f { git switch -c zz20; } && git push origin HEAD'),
+    ('function-parens-at-the-start', 'f() { git switch -c zz21; } && git push origin HEAD'),
+    ('function-parens-after-a-first-command', 'true && f() { git switch -c zz22; } && git push origin HEAD'),
+    ('case-after-a-first-command', 'true && case $X in b) git switch -c zz23;; esac && git push origin HEAD'),
+    ('if-after-a-first-command', 'true && if git switch -c zz24; then :; fi && git push origin HEAD'),
+    ('test-or-after-a-first-command', 'true && [[ -n "$X" ]] || git switch -c zz25 && git push origin HEAD'),
 ]
 
 
@@ -1895,6 +1904,7 @@ def test_a_switch_joined_by_and_to_its_publish_still_publishes_the_new_branch(la
     here = ahead_on_main(layout, f'sure-{tmp_path.name}')
     assert layout.judge('git switch -c x && git push -u origin HEAD', cwd=here) == []
     assert layout.judge('git checkout -b y && git push origin HEAD', cwd=here) == []
+    assert layout.judge('git switch -c zz && git push origin zz', cwd=here, launched=True) == []
 
 
 @pytest.mark.parametrize('form', ['switch', 'branch', 'checkout'])
