@@ -345,6 +345,10 @@ COUNTER_KEY = f'toolframe.events.counter-session-start.{hashlib.sha256(b"events/
 STARTED = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
 ENDED = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
 CONTEXT = {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}
+# The margin the compaction tests inject. It is also the deadline of the plan, of the type table's read and of every
+# runner call past its entries' timeouts, which an interpreter start counts against, so it stays generous; a test that
+# shows a wait gives up waits it out.
+MARGIN_S = 20
 
 
 def part(text: str) -> dict:
@@ -380,23 +384,23 @@ def test_a_compaction_run_finished_before_the_context_hook_adds_no_system_part(t
 
 
 def test_the_wait_counts_the_budget_from_the_run_s_start_not_from_the_hook_s(tmp_path):
-    # Budget 6 + 5 = 11 s, the margin injected at 5 s. The run starts 9 s after the hook and takes over 2.5 s: past
-    # 11 s from the hook, well within 11 s from its own start. The entry's 6 s timeout leaves its 2.5 s sleep room
-    # for a slow interpreter start.
-    home = counter_home(tmp_path, sleep=2.5, timeout=6, test_margin_s=5)
+    # Budget 10 + 20 = 30 s, the margin injected at 20 s (also the plan's deadline, so it is generous). The run starts
+    # 28 s after the hook and takes over 2.5 s: past 30 s from the hook, well within 30 s from its own start. The
+    # entry's 10 s timeout leaves its 2.5 s sleep room for a slow interpreter start.
+    home = counter_home(tmp_path, sleep=2.5, timeout=10, test_margin_s=MARGIN_S)
     out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
-                    {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 9000, 'wait_ms': 5}]}])
+                    {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 28000, 'wait_ms': 5}]}])
     assert out['results'][2][0]['event']['system'] == [part('RUN-2')]
     assert not [line for line in home.log() if line.get('command') == 'session-start-late']
 
 
 def test_the_compaction_wait_takes_the_injected_margin(tmp_path):
-    # Budget 1 + 6 = 7 s with the margin injected at 6 s (also the plan's own deadline, so it leaves the plan room).
-    # The run starts 14 s after the hook, so the hook gives up before it starts and logs the late start; with the
-    # 30 s margin it would have waited.
-    home = counter_home(tmp_path, timeout=1, test_margin_s=6)
+    # Budget 1 + 20 = 21 s with the margin injected at 20 s (also the plan's deadline, so it is generous). The run
+    # starts 26 s after the hook, so the hook gives up before it starts and logs the late start; with the 30 s margin
+    # it would have waited. Nothing here needs the entry to answer within its 1 s.
+    home = counter_home(tmp_path, timeout=1, test_margin_s=MARGIN_S)
     home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
-              {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 14000, 'wait_ms': 5}]}])
+              {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 26000, 'wait_ms': 5}]}])
     assert [line for line in home.log() if line.get('command') == 'session-start-late']
 
 
@@ -408,8 +412,9 @@ def test_a_prompt_right_after_the_compaction_s_end_in_a_new_process_runs_no_resu
 
 
 def test_a_failed_compaction_does_not_hold_the_next_context_hook(tmp_path):
-    # Budget 1 + 6 = 7 s: a wait the failure left open would hold the hook that long and log the late start.
-    home = counter_home(tmp_path, timeout=1, test_margin_s=6)
+    # Budget 10 + 20 = 30 s: a wait the failure left open would hold the hook that long and log the late start. The
+    # entry must answer for its put, so its timeout leaves room for a slow interpreter start.
+    home = counter_home(tmp_path, timeout=10, test_margin_s=MARGIN_S)
     failed = {'type': 'session.compaction.failed', 'data': {'sessionID': 'ses_root', 'error': 'no summary'}}
     out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, {'bus': failed, 'wait_ms': 5}, CONTEXT])
     assert [put['value'] for put in out['puts']] == ['RUN-1']
@@ -417,16 +422,17 @@ def test_a_failed_compaction_does_not_hold_the_next_context_hook(tmp_path):
 
 
 def test_a_compaction_that_never_ends_holds_only_the_next_context_hook(tmp_path):
-    # Budget 1 + 6 = 7 s. No end or failure event comes (the bus subscription may have ended): the first hook waits
-    # out the budget and logs the late start; the next one does not wait again.
-    home = counter_home(tmp_path, timeout=1, test_margin_s=6)
+    # Budget 1 + 20 = 21 s. No end or failure event comes (the bus subscription may have ended): the first hook waits
+    # out the budget and logs the late start; the next one does not wait again. Nothing here needs the entry to
+    # answer within its 1 s.
+    home = counter_home(tmp_path, timeout=1, test_margin_s=MARGIN_S)
     home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, CONTEXT, CONTEXT])
     assert len([line for line in home.log() if line.get('command') == 'session-start-late']) == 1
 
 
 def test_a_compaction_with_no_session_start_entry_holds_no_context_hook(tmp_path):
     home = make_home(tmp_path, {'UserPromptSubmit': [{'hooks': [marker_entry('prompter', 'PROMPT-MARK')]}]},
-                     test_margin_s=6)
+                     test_margin_s=MARGIN_S)
     home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, CONTEXT])
     assert len(home.recorded('prompter')) == 1  # the control: the plan loaded and the prompt's entry ran
     assert not [line for line in home.log() if line.get('command') == 'session-start-late']
