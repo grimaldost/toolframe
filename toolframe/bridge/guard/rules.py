@@ -30,12 +30,15 @@ from .shell import (
     PS_SHELLS,
     Arg,
     Inv,
+    advised,
     cd_operands,
+    git_dir_value,
     is_cmdlet,
     judged_pattern,
     msys_convert,
     program_name,
     slash_token,
+    word_shown,
 )
 
 TAG = '[toolframe bridge]'
@@ -58,8 +61,15 @@ WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's ow
 # files the guard did not read.
 SEPARATE = f'{TAG} publish in a separate call, so the guard reads the repository as it ended up'
 # A publish in the command `git submodule foreach` runs goes from repositories the guard does not read.
-EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule foreach runs its command in '
-                   'repositories the guard does not read')
+EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule foreach and git for-each-repo run '
+                   'their command in repositories the guard does not read')
+# what the guard cannot follow in a git command, each with what the model can do instead
+BRACED = ('a word of the push holds a brace expansion ({...}), which the shell makes several words: write each refspec '
+          'out as its own word')
+GIT_LEAD = ("a word before git's subcommand ({}) may be dropped or split by the shell, so the subcommand cannot be "
+            "told: write git's options out")
+NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
+             'folder that exists, in a call of its own')
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
 BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
                   '--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort',
@@ -179,7 +189,12 @@ class Judge:
             self.refuse('owner-credential')
         for reader in readers:
             if reader.problems:
-                self.refuse('shell-reader')
+                # a problem that says what to do instead becomes the reason's second line
+                advice = next((problem for problem in reader.problems if advised(problem)), None)
+                if advice is not None:
+                    self.refuse_naming('shell-reader', advice)
+                else:
+                    self.refuse('shell-reader')
             self.staging = False
             self.created = []
             self.switches = []
@@ -434,6 +449,10 @@ class Judge:
                 self.refuse('owner-credential')
         if g.git_dir:
             self.refuse('owner-credential')
+        lead = next((a for a in inv.args[:g.index + 1 if g.sub is not None else len(inv.args)] if a.fields_unknown),
+                    None)
+        if lead is not None:
+            self.refuse_naming('shell-reader', GIT_LEAD.format(word_shown(lead)))
         if g.sub is None:
             return
         sub = g.sub
@@ -452,7 +471,8 @@ class Judge:
                     self.refuse('owner-repo')
                 if '--no-gpg-sign'.startswith(stem) and len(stem) >= len('--no-gpg'):
                     self.refuse('owner-repo')
-        folder = gitread.repo_folder(inv.cwd, g.dir_value)
+        dir_value = git_dir_value(g.dir_value, inv.dialect, self.ctx)
+        folder = gitread.repo_folder(inv.cwd, dir_value)
         if inv.env.get('GIT_DIR') is not None and inv.env.get('GIT_DIR') != '':
             gd = inv.env['GIT_DIR']
             folder = ntpath.dirname(ntpath.normpath(ntpath.join(inv.cwd or '', gd))) if inv.cwd else None
@@ -515,6 +535,8 @@ class Judge:
             self.elsewhere(inv)
             if self.moved:
                 self.separate()
+            if not self.push_folder(inv, g, folder):
+                return
             # a refspec or a repository held in a variable or a substitution counts as unreadable
             literal = [a.value if a.literal else None for a in inv.args][g.index + 1:]
             opts, operands = gitread.sub_options(sub, literal)
@@ -523,12 +545,29 @@ class Judge:
             self.elsewhere(inv)
             if self.moved:
                 self.separate()
+            if not self.push_folder(inv, g, folder):
+                return
             sub_opts, sub_operands = gitread.sub_options('push', [v for v in operands[1:] if not (
                 v or '').startswith('--prefix')])
             self.push_readings(inv, 'push', sub_opts, sub_operands, folder, configs)
         if sub in ('rm', 'mv', 'checkout', 'restore', 'apply', 'am', 'checkout-index', 'read-tree',
                    'sparse-checkout', 'update-index'):
             self.hooks_pathspec(inv, sub, opts, operands, folder)
+
+    def push_folder(self, inv: Inv, g, folder: str | None) -> bool:
+        """Whether a publish can be judged in its folder and words: a folder the reader cannot tell, or one `-C`
+        names that does not exist (`git -C {} push` under `find -exec`), refuses it, as does a word the shell would
+        make several by brace expansion."""
+        if any(a.braced for a in inv.args[g.index + 1:]):
+            self.refuse_naming('shell-reader', BRACED)
+        if folder is None:
+            self.refuse('owner-merge')  # where the push lands cannot be read
+            return False
+        if g.dir_value is not None and not os.path.isdir(folder):
+            self.refuse('protected-folders', NO_FOLDER.format(g.dir_value))
+            self.refuse('owner-merge')
+            return False
+        return True
 
     def elsewhere(self, inv: Inv) -> None:
         """`owner-repo` for a publish inside `git submodule foreach`, which runs it in other repositories, telling the
@@ -813,6 +852,8 @@ class Judge:
                 src, dst = text.split(':', 1)
             else:
                 src, dst = text, None
+            if src != 'HEAD' and src.upper() == 'HEAD' and repos.rev(folder, f'refs/heads/{src}') is None:
+                src = 'HEAD'  # a case-insensitive filesystem opens `.git/HEAD` for `head`
             if src == '':
                 self.refuse('owner-repo')
                 d = branch_name(dst or '')
@@ -831,6 +872,8 @@ class Judge:
                     dst = current
                     if dst is None:
                         continue
+                elif (mapped := self.mapped_destination(folder, configs, remote, src)) is not None:
+                    dst = mapped
                 elif full_src.startswith('refs/heads/'):
                     dst = full_src[len('refs/heads/'):]
                 elif full_src.startswith('refs/remotes/'):
@@ -845,6 +888,35 @@ class Judge:
                 self.refuse('owner-merge')
             commit = (current or 'HEAD') if src in ('HEAD', '@') else src
             self.push_files(folder, commit, remote or 'origin', dst, defaults)
+
+    def mapped_destination(self, folder, configs, remote: str | None, src: str) -> str | None:
+        """The destination git gives a refspec with no `:` that names one local branch: the remote's
+        `remote.<name>.push` refspecs first, then, under `push.default` `upstream` (or `tracking`), the branch's
+        upstream; None when neither applies and the branch goes under its own name."""
+        repos = self.ctx.repos
+        full = full_ref(src)
+        local = full if full.startswith('refs/heads/') else 'refs/heads/' + src
+        found = repos.rev(folder, local)
+        if found is None or unread(found):
+            return None
+        if remote:
+            for spec in repos.config(folder, configs).get(f'remote.{remote}.push'.lower()) or []:
+                text = spec.lstrip('+')
+                if ':' not in text:
+                    continue
+                source, target = text.split(':', 1)
+                if '*' in source and '*' in target:
+                    head, tail = source.split('*', 1)
+                    if local.startswith(head) and local.endswith(tail) and len(local) >= len(head) + len(tail):
+                        return target.replace('*', local[len(head):len(local) - len(tail)], 1)
+                elif full_ref(source) == local or source == src:
+                    return target
+        mode = repos.get(folder, 'push.default', configs)
+        if not unread(mode) and (mode or '').lower() in ('upstream', 'tracking'):
+            merge = repos.get(folder, f'branch.{local[len("refs/heads/"):]}.merge', configs)
+            if merge and not unread(merge):
+                return merge
+        return None
 
     def push_files(self, folder, commit, remote, dst, defaults) -> None:
         readings = [commit]
@@ -1030,6 +1102,8 @@ class Judge:
         self.web_as(inv, name, values, name in ('invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr'))
 
     def web_as(self, inv: Inv, name: str, values: list, ps: bool) -> None:
+        if name == 'curl' and not ps:
+            values = curl_words(values)
         url = None
         method = None
         data: list[str | None] = []
@@ -2035,6 +2109,29 @@ def curl_files(values: list) -> list[tuple[Arg, str, bool]]:
             k += step
             continue
         k += 1
+    return out
+
+
+def curl_words(values: list) -> list:
+    """curl's words with each bundle of short options split as curl splits it (`-sX PUT` is `-s -X PUT`, `-sXPUT` is
+    `-s -X PUT`): a letter that takes a value (`CURL_VALUE_SHORT`) takes the bundle's rest, or the next word."""
+    out: list = []
+    takes_next = False
+    for v in values:
+        if takes_next or v is None or not v.startswith('-') or v.startswith('--') or len(v) <= 2:
+            out.append(v)
+            takes_next = not takes_next and v is not None and len(v) == 2 and v[0] == '-' and v[1] in CURL_VALUE_SHORT
+            continue
+        letters = v[1:]
+        for j, letter in enumerate(letters):
+            out.append('-' + letter)
+            if letter in CURL_VALUE_SHORT:
+                rest = letters[j + 1:]
+                if rest:
+                    out.append(rest)
+                else:
+                    takes_next = True
+                break
     return out
 
 

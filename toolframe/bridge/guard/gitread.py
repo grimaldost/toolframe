@@ -85,11 +85,14 @@ SUB_LONG = {
               '--continue', '--quit', '--strategy', '--strategy-option', '--log', '--no-log', '--stat', '--signoff',
               '--allow-unrelated-histories', '--autostash', '--into-name'],
     'stash': ['--message', '--keep-index', '--patch', '--staged', '--include-untracked', '--all', '--quiet'],
+    # git-subtree reads its options before or after its command (`git subtree --prefix docs push ...`)
+    'subtree': ['--prefix', '--branch', '--message', '--onto', '--annotate', '--squash', '--no-squash', '--rejoin',
+                '--ignore-joins', '--no-ignore-joins', '--quiet', '--debug', '--gpg-sign', '--no-gpg-sign'],
 }
 SUB_SHORT_VALUE = {
     'push': {'o'}, 'commit': {'m', 'F', 'c', 'C', 't', 'u'}, 'tag': {'m', 'F', 'u'}, 'config': {'f'},
     'clone': {'o', 'b', 'u', 'c', 'j'}, 'merge': {'m', 'F', 's', 'X'}, 'stash': {'m'}, 'apply': {'p', 'C'},
-    'am': {'p', 'C'},
+    'am': {'p', 'C'}, 'subtree': {'P', 'b', 'm'},
 }
 SUB_LONG_VALUE = {'--repo', '--receive-pack', '--exec', '--push-option', '--reuse-message', '--reedit-message',
                   '--fixup', '--squash', '--file', '--author', '--date', '--message', '--template', '--trailer',
@@ -98,7 +101,8 @@ SUB_LONG_VALUE = {'--repo', '--receive-pack', '--exec', '--push-option', '--reus
                   '--comment', '--reference', '--reference-if-able', '--server-option', '--origin', '--branch',
                   '--revision', '--upload-pack', '--depth', '--shallow-since', '--shallow-exclude',
                   '--separate-git-dir', '--ref-format', '--jobs', '--filter', '--bundle-uri', '--config',
-                  '--object-format', '--initial-branch', '--strategy', '--strategy-option', '--into-name'}
+                  '--object-format', '--initial-branch', '--strategy', '--strategy-option', '--into-name',
+                  '--prefix', '--onto', '--annotate'}
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,8 @@ class Runner:
     every_value: bool = False  # every option takes the next word as its value, and the first operand ends them
     no_value: frozenset = frozenset()  # under `every_value`, the options that take none
     loop: bool = False  # the command runs again and again (per commit, per submodule, per bisection step)
+    # the words after the options are the arguments of this program, which it runs (`git for-each-repo`: git)
+    program: str | None = None
     elsewhere: bool = False  # the command runs in other repositories, which the guard does not read
 
 
@@ -139,6 +145,8 @@ RUNS_COMMAND = {
         no_value=frozenset({'-f', '--force', '--remap-to-ancestor', '--prune-empty'}), loop=True),
     'grep': Runner(short='O', long={'--open-files-in-pager': '--op'}, attached=True,
                    short_values=frozenset('efABCm')),
+    'for-each-repo': Runner(every_value=True, no_value=frozenset({'--keep-going'}), program='git', loop=True,
+                            elsewhere=True),
 }
 ELSEWHERE = 'git submodule foreach'  # the mark a command run in other repositories carries among the wrappers it sits in
 
@@ -205,8 +213,13 @@ def run_commands(sub: str, values: list[str | None],
             if names_command(runner, raws[k]):
                 unread = True
             elif runner.every_value and not raws[k].lstrip('"\'').startswith('-'):
+                if runner.program:
+                    found.append((k, -1))
                 break  # an operand ends the options of a subcommand that reads options first
         elif v == '--' or runner.every_value and not v.startswith('-'):
+            start = k + 1 if v == '--' else k
+            if runner.program and start < len(values):
+                found.append((start, -1))  # the program's arguments: every word from here on
             break  # the options end: at `--`, or at the first operand of a subcommand that reads options first
         elif v.startswith('--'):
             name, eq, _ = v.partition('=')
