@@ -14,8 +14,9 @@
 //   `disable-model-invocation: true` becomes `autoinvoke: false` (left out of the model's list, still loaded by id).
 // - Commands: `<plugin>:<command>`, and the bare name too when no other loaded plugin has a command of that name; an
 //   `argument-hint` is folded into the description. Running one expands its arguments by Claude Code's rules
-//   (`expandArguments`) and sends the result through the plugin's `sendPrompt` with origin `command` and the
-//   command line as the person wrote it; that is the only way content reaches a hook entry.
+//   (`expandArguments`) and sends the result through the plugin's `sendPrompt` with origin `plugin` and the
+//   command line as it was run; that is the only way content reaches a hook entry. The origin is `plugin`, not
+//   `command`: any client of opencode's server API can run a command, so its arguments are no proof of the person.
 // - Agents: id the agent's name, mode `subagent`, its description, the body as `system`; a tool list becomes
 //   permissions (deny everything, then allow each tool `TOOL_MAP` maps); a model alias becomes a model through the
 //   option `agent_models` (`{"<alias>": "<provider>/<model>"}`); a temperature is set on the agent's requests from
@@ -312,7 +313,7 @@ const commandOf = (command, bridge) => ({
     const args = typeof input?.prompt?.text === "string" ? input.prompt.text.trim() : "";
     const expanded = expandArguments(command.template, args, command.argumentsDeclared);
     const commandLine = args ? `/${command.name} ${args}` : `/${command.name}`;
-    await bridge.sendPrompt(input?.sessionID, expanded, { origin: "command", commandLine });
+    await bridge.sendPrompt(input?.sessionID, expanded, { origin: "plugin", commandLine });
   },
 });
 

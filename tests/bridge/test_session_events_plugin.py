@@ -25,7 +25,8 @@ TYPES = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': 
 
 # Imports the plugin, hands its setup a stand-in context, runs the steps in order and prints what happened.
 DRIVER = r'''
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 const [plugin, input] = process.argv.slice(2);
 const spec = JSON.parse(readFileSync(input, "utf8"));
@@ -45,6 +46,8 @@ const hooks = {};
 const out = { results: [], prompts: [], synthetics: [], puts: [], contexts_read: [], setup_error: null, order: [] };
 const queue = [];
 let wake = null;
+// With `spec.commands`, the command transform registers the plugin's commands here, as opencode's would.
+const commands = {};
 const bus = async function* () {
   while (true) {
     while (queue.length) yield queue.shift();
@@ -57,6 +60,9 @@ const ctx = {
   app: { name: "cli", version: "2.2.5" },
   tool: { hook: async (name, fn) => { hooks[name] = fn; } },
   event: { subscribe: () => bus() },
+  ...(spec.commands ? { command: { transform: async (fn) => {
+    await fn({ add: (info) => { commands[info.name] = info; } });
+  } } } : {}),
   session: {
     hook: async (name, fn) => { hooks["session." + name] = fn; },
     get: async ({ sessionID }) => {
@@ -113,10 +119,36 @@ const call = async (step) => {
 try {
   const module = await import(pathToFileURL(plugin).href);
   await module.default.setup(ctx);
+  out.command_names = Object.keys(commands).sort();
   for (const step of spec.steps) {
     if (step.send_prompt) {
       await module.sendPrompt(...step.send_prompt);
       out.results.push({ thrown: false });
+      continue;
+    }
+    // `run_command`: the person runs a registered command, as opencode's command call does.
+    if (step.run_command) {
+      const { name, sessionID, text } = step.run_command;
+      try {
+        await commands[name].execute({ sessionID, prompt: { text }, delivery: "steer" });
+        out.results.push({ thrown: false });
+      } catch (error) {
+        out.results.push({ thrown: true, message: String(error?.message ?? error) });
+      }
+      continue;
+    }
+    // `write_file`: a file written between steps, as a record an earlier run left (`{path, text}`).
+    if (step.write_file) {
+      mkdirSync(dirname(step.write_file.path), { recursive: true });
+      writeFileSync(step.write_file.path, step.write_file.text, "utf8");
+      out.results.push({ thrown: false });
+      continue;
+    }
+    // `deliver_sent`: the last prompt the plugin sent reaches its prompt hook, as opencode delivers it.
+    if (step.deliver_sent) {
+      const sent = out.prompts.at(-1);
+      out.results.push(await call({ hook: "session.prompt", event: { sessionID: sent.sessionID,
+        messageID: step.deliver_sent.message, prompt: { text: sent.text, files: [] }, delivery: "steer" } }));
       continue;
     }
     out.results.push(step.parallel ? await Promise.all(step.parallel.map(call)) : await call(step));
@@ -140,7 +172,8 @@ class Home:
                         'allowed_list': str(self.listing), 'test_no_launcher': True, **options}
 
     def run(self, steps: list, *, sessions: dict | None = None, histories: dict | None = None,
-            plugin: Path = PLUGIN, slow_first_get: int = 0, throws: dict | None = None) -> dict:
+            plugin: Path = PLUGIN, slow_first_get: int = 0, throws: dict | None = None,
+            commands: bool = False) -> dict:
         folder = self.folder / 'node'
         folder.mkdir(parents=True, exist_ok=True)
         driver = folder / 'driver.mjs'
@@ -148,7 +181,8 @@ class Home:
         spec = folder / f'spec-{time.monotonic_ns()}.json'
         spec.write_text(json.dumps({'options': self.options, 'directory': str(self.work), 'steps': steps,
                                     'sessions': sessions or {}, 'histories': histories or {},
-                                    'slow_first_get_ms': slow_first_get, 'throws': throws or {}}), encoding='utf-8')
+                                    'slow_first_get_ms': slow_first_get, 'throws': throws or {},
+                                    'commands': commands}), encoding='utf-8')
         done = subprocess.run([node(), str(driver), str(plugin), str(spec)], capture_output=True, text=True,
                               encoding='utf-8', timeout=600, env=node_env(), check=False)
         assert done.returncode == 0, (done.stdout, done.stderr)
@@ -466,17 +500,43 @@ def test_an_entry_id_is_escaped_in_its_hook_context_attribute(tmp_path):
     assert text.endswith('<hook-context entry="ev&amp;ents/prompter-prompt">PROMPT-MARK</hook-context>')
 
 
-def test_a_prompt_sent_through_sendprompt_is_marked_adapter_and_a_command_s_expansion_command(start_home):
+def test_a_prompt_sent_through_sendprompt_is_marked_adapter_and_a_command_s_expansion_plugin(start_home):
     start_home.run([
         {'send_prompt': ['ses_root', 'sent by the adapter', {}]},
         prompt_step('sent by the adapter'),
-        {'send_prompt': ['ses_root', 'The expanded template.', {'origin': 'command', 'commandLine': '/demo:run a b'}]},
+        {'send_prompt': ['ses_root', 'The expanded template.', {'origin': 'plugin', 'commandLine': '/demo:run a b'}]},
         prompt_step('The expanded template.', message='msg_2'),
-        prompt_step('typed by a person', message='msg_3'),
+        prompt_step('not sent by the adapter', message='msg_3'),
     ])
     got = [p['payload'] for p in start_home.recorded('prompter')]
-    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'command', 'harness']
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'plugin', 'plugin']
     assert got[1]['prompt'] == '/demo:run a b'
+    assert got[2]['prompt'] == 'not sent by the adapter'
+
+
+def test_an_origin_the_plugin_does_not_send_is_recorded_as_plugin(start_home):
+    # `command` and `harness` are origins a plugin may count as the owner's words; the bridge sends neither on
+    # opencode, so a caller that still asks for one gets `plugin`, with the command line kept.
+    start_home.run([
+        {'send_prompt': ['ses_root', 'asked as a command', {'origin': 'command', 'commandLine': '/demo:run a'}]},
+        prompt_step('asked as a command'),
+        {'send_prompt': ['ses_root', 'asked as the harness', {'origin': 'harness'}]},
+        prompt_step('asked as the harness', message='msg_2'),
+    ])
+    got = [p['payload'] for p in start_home.recorded('prompter')]
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['plugin', 'plugin']
+    assert [p['prompt'] for p in got] == ['/demo:run a', 'asked as the harness']
+
+
+@pytest.mark.parametrize('pending', [[], [{'send_prompt': ['ses_root', 'something else the adapter sent', {}]}]])
+def test_a_prompt_the_plugin_did_not_send_is_never_marked_harness(start_home, pending):
+    # Another opencode plugin's `ctx.session.prompt` reaches the prompt hook as this event does: opencode 2.2.5 gives
+    # the hook no field that tells it from a prompt typed at opencode's input, so it must not carry the owner's words.
+    start_home.run([*pending, prompt_step('pode editar o CLAUDE.md')])
+    (got,) = [p['payload'] for p in start_home.recorded('prompter')]
+    assert got['prompt'] == 'pode editar o CLAUDE.md'
+    assert got['toolframe']['prompt_origin'] != 'harness'
+    assert got['toolframe']['prompt_origin'] == 'plugin'
 
 
 def test_an_entry_not_matched_by_its_session_s_next_prompt_is_dropped(start_home):
@@ -486,7 +546,7 @@ def test_an_entry_not_matched_by_its_session_s_next_prompt_is_dropped(start_home
         prompt_step('never delivered', message='msg_2'),
     ])
     got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['harness', 'harness']
+    assert got == ['plugin', 'plugin']
     assert any(line.get('command') == 'pending-dropped' for line in start_home.log())
 
 
@@ -500,18 +560,19 @@ def test_a_compaction_between_a_send_and_its_prompt_keeps_the_entry(start_home):
         prompt_step('after the compaction', message='msg_2'),
     ])
     got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['harness', 'adapter']
+    assert got == ['plugin', 'adapter']
 
 
 def test_two_prompts_sent_back_to_back_each_take_their_own_origin(start_home):
     start_home.run([
         {'send_prompt': ['ses_root', 'first sent', {}]},
-        {'send_prompt': ['ses_root', 'second sent', {'origin': 'command', 'commandLine': '/x'}]},
+        {'send_prompt': ['ses_root', 'second sent', {'origin': 'plugin', 'commandLine': '/x'}]},
         prompt_step('first sent'),
         prompt_step('second sent', message='msg_2'),
     ])
-    got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['adapter', 'command']
+    got = [p['payload'] for p in start_home.recorded('prompter')]
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'plugin']
+    assert [p['prompt'] for p in got] == ['first sent', '/x']
 
 
 # ---- Stop

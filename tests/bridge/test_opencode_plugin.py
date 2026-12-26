@@ -1068,9 +1068,9 @@ def test_the_prompt_envelope_carries_the_event_as_given(fake):
     event = helpers.prompt_event('"quoted"', session='ses_root')
     fake.run([prompt(event)])
     (envelope,) = fake.envelopes('prompt')
-    # A prompt the plugin did not send itself is the harness's.
+    # A prompt the plugin did not send itself is `plugin`: the event cannot show it was typed at opencode's input.
     assert envelope == {**expected_envelope(event, fake, root='ses_root', lookup='not-needed'),
-                        'prompt_origin': 'harness'}
+                        'prompt_origin': 'plugin'}
 
 
 def test_a_child_session_s_prompt_is_not_sent(home):
