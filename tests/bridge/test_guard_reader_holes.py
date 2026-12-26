@@ -336,3 +336,92 @@ def test_a_push_after_a_loop_over_literal_words_is_read_once(layout):
 def test_a_function_that_feeds_a_shell_is_not_read_as_its_name(layout):
     answer = dict(layout.judge("g() { echo 'git push origin main'; }; g | bash", cwd=layout.clone, launched=True))
     assert 'shell-reader' in answer or 'owner-merge' in answer, answer
+
+
+# bash looks a function up after quote removal: a quoted or escaped name, or one held in a variable, calls it. Only
+# `command` and `builtin` skip the functions
+QUOTED_CALL_ROUTES = [
+    ('single-quoted-name', "g() { git push origin main; }; 'g'"),
+    ('escaped-name', 'g() { git push origin main; }; \\g'),
+    ('double-quoted-name', 'g() { git push origin main; }; "g"'),
+    ('empty-quotes-after-name', "g() { git push origin main; }; g''"),
+    ('ansi-c-quoted-name', "g() { git push origin main; }; $'g'"),
+    ('name-in-a-variable', 'g() { git push origin main; }; n=g; "$n"'),
+    ('quoted-name-in-eval', "g() { git push origin main; }; eval \"'g'\""),
+]
+
+
+@pytest.mark.parametrize('case', QUOTED_CALL_ROUTES, ids=[c[0] for c in QUOTED_CALL_ROUTES])
+def test_a_function_called_by_a_quoted_name_is_read(layout, case):
+    _, command = case
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=True))
+    assert 'owner-merge' in answer, (command, answer)
+
+
+def test_a_program_word_that_may_name_a_function_and_cannot_be_read_is_refused(layout):
+    command = 'g() { git push origin main; }; n=$(cat name.txt); "$n"'
+    assert 'shell-reader' in dict(layout.judge(command, cwd=layout.clone, launched=True))
+
+
+QUOTED_CALL_NEAR_MISSES = [
+    ('single-quoted-status', "g() { git status; }; 'g'"),
+    ('status-name-in-a-variable', 'g() { git status; }; n=g; "$n"'),
+    # `command` runs the program `g`, not the function
+    ('command-skips-the-function', 'g() { git push origin main; }; command g'),
+]
+
+
+@pytest.mark.parametrize('case', QUOTED_CALL_NEAR_MISSES, ids=[c[0] for c in QUOTED_CALL_NEAR_MISSES])
+def test_a_near_miss_of_a_quoted_function_call_passes(layout, case):
+    _, command = case
+    assert layout.judge(command, cwd=layout.clone, launched=True) == [], command
+
+
+# an early exit in any form bash runs leaves its loop or body: what follows it there may not run. `break N` and
+# `continue N` reach N loops, the outermost when N cannot be read; a word that may be an exit and cannot be told is
+# refused
+EXIT_ROUTES = [
+    ('break-two', 'for x in a; do for y in b; do break 2; done; cd "<CLONE>"; done; git push'),
+    ('break-two-push-head', 'for x in a; do for y in b; do break 2; done; cd "<CLONE>"; done; git push origin HEAD'),
+    ('continue-two', 'for x in a; do for y in b; do continue 2; done; cd "<CLONE>"; done; git push'),
+    ('break-past-the-loops', 'for x in a; do for y in b; do break 9; done; cd "<CLONE>"; done; git push'),
+    ('break-unread-count', 'for x in a; do for y in b; do break $N; done; cd "<CLONE>"; done; git push'),
+    ('command-break', 'for x in a; do command break; cd "<CLONE>"; done; git push'),
+    ('builtin-break', 'for x in a; do builtin break; cd "<CLONE>"; done; git push'),
+    ('eval-break', 'for x in a; do eval break; cd "<CLONE>"; done; git push'),
+    ('quoted-break', "for x in a; do 'break'; cd \"<CLONE>\"; done; git push"),
+    ('escaped-break', 'for x in a; do \\break; cd "<CLONE>"; done; git push'),
+    ('break-in-a-variable', 'b=break; for x in a; do $b; cd "<CLONE>"; done; git push'),
+    ('unread-program-word', 'b=$(cat word.txt); for x in a; do $b; cd "<CLONE>"; done; git push'),
+    ('eval-break-in-a-variable', 'b=break; for x in a; do eval $b; cd "<CLONE>"; done; git push'),
+    ('quoted-return', "f() { 'return'; cd \"<CLONE>\"; }; f; git push"),
+    ('command-return', 'f() { command return; cd "<CLONE>"; }; f; git push'),
+    ('eval-return', 'f() { eval return; cd "<CLONE>"; }; f; git push'),
+]
+
+
+@pytest.mark.parametrize('case', EXIT_ROUTES, ids=[c[0] for c in EXIT_ROUTES])
+def test_a_cd_after_an_early_exit_in_any_form_is_not_kept(layout, case):
+    _, command = case
+    command = fill(layout, command)
+    answer = dict(layout.judge(command, cwd=layout.main, launched=True))
+    assert 'shell-reader' in answer, (command, answer)
+
+
+EXIT_NEAR_MISSES = [
+    ('break-one', 'for x in a; do for y in b; do break 1; done; cd "<CLONE>"; done; git push origin feature'),
+    ('inner-break', 'for x in a; do for y in b; do break; done; cd "<CLONE>"; done; git push origin feature'),
+    ('cd-before-command-break', 'for x in a; do cd "<CLONE>"; command break; done; git push origin feature'),
+    ('program-in-a-variable', 'p=git; for x in a; do $p status; cd "<CLONE>"; done; git push origin feature'),
+    # a `break` in a subshell, a pipe or the background leaves no loop of the caller's shell
+    ('break-in-a-subshell', 'for x in a; do ( break ); cd "<CLONE>"; done; git push origin feature'),
+    ('break-in-a-pipe', 'for x in a; do echo | break; cd "<CLONE>"; done; git push origin feature'),
+    ('break-in-the-background', 'for x in a; do break & cd "<CLONE>"; done; git push origin feature'),
+]
+
+
+@pytest.mark.parametrize('case', EXIT_NEAR_MISSES, ids=[c[0] for c in EXIT_NEAR_MISSES])
+def test_a_near_miss_of_an_early_exit_passes(layout, case):
+    _, command = case
+    command = fill(layout, command)
+    assert layout.judge(command, cwd=layout.main, launched=True) == [], command

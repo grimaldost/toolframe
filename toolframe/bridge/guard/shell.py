@@ -57,7 +57,8 @@ FUNCTION_CALLS = (f'the functions in the command call each other more than {MAX_
 
 def advised(problem: str) -> bool:
     """Whether a reader's problem says what the model can do instead, so the refusal carries it as its second line."""
-    return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_PLAIN, PIPED_SCRIPT, FUNCTION_CALLS) or \
+    return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_PLAIN, lexers.EXIT_UNSURE, PIPED_SCRIPT,
+                       FUNCTION_CALLS) or \
         problem.endswith(UNKNOWN_OPTION.split('{}')[-1])
 
 
@@ -224,7 +225,8 @@ class Inv:
     unknown_cwd: bool = False
     cwd_lost: bool = False  # the folder is not known because the reading left a branch that may have moved it
     lost_names: frozenset = frozenset()  # the variables not known because the reading left a branch that set them
-    # read again in an earlier pass over a loop of literal words, outside the loop: judged in the last pass only
+    # read again in an earlier pass over a loop of literal words, outside the loop: judged in the last pass only, but
+    # what it changes counts for the loop's commands after it in its own pass
     dup: bool = False
     # a word whose value is not known and that the shell may drop or split, standing before the program: in the
     # program position or among the words of a wrapper it runs inside
@@ -381,6 +383,10 @@ class Reader:
         self.function_reads = 0  # the function bodies read so far, against MAX_FUNCTION_READS
         self.defined: dict[str, int] = {}  # bash: each function name the call defines -> its body's identity
         self.pass_dup = False  # the next text is read in an earlier pass over a loop of literal words
+        # where the passes over a loop of literal words start and end among `invs`: (the index of the first invocation
+        # after the mark, 'open' before the first pass, 'next' before each later one, 'close' after the last). The rules
+        # judge each pass from the state before the first, so a pass's commands follow only what ran before them
+        self.pass_marks: list[tuple[int, str]] = []
         # the next text read runs in the shell that reads it (a function's body at its call, `eval`'s text): what it
         # defines stays defined after it
         self.share_functions = False
@@ -662,14 +668,18 @@ class Reader:
         # a `for` loop over literal words: the commands are read once per value its variable takes (each loop's
         # values in turn, every combination of them), the last pass in the call's own state
         saved = self.loop_choices
+        self.pass_marks.append((len(self.invs), 'open'))
         try:
             for n, choices in enumerate(passes):
+                if n:
+                    self.pass_marks.append((len(self.invs), 'next'))
                 self.loop_choices = {**saved, **choices}
                 self.share_functions = share and n == len(passes) - 1
                 self.pass_dup = n < len(passes) - 1
                 self.commands(script, dialect, st if n == len(passes) - 1 else st.copy(), depth, via, wrapped, stdin)
         finally:
             self.loop_choices = saved
+            self.pass_marks.append((len(self.invs), 'close'))
 
     def commands(self, script, dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
                  stdin: tuple | None) -> None:
@@ -958,7 +968,7 @@ class Reader:
     def invoke(self, argv: list[Arg], dialect: str, st: State, depth: int, via: list[str], wrapped: list[str],
                line: list, key, simple, redirs, assigns, stdin, outer: State, *, stage: int | None = None,
                xargs: Inv | None = None, xargs_unreadable: bool = False, package: str | None = None,
-               lead: str | None = None) -> None:
+               lead: str | None = None, functions: bool = True) -> None:
         if depth > MAX_DEPTH:
             self.problems.append('the command nests wrappers too deeply to be read')
             return
@@ -997,7 +1007,15 @@ class Reader:
                 self.problems.append(f'the program {program.raw} cannot be read')
             return
         args = argv[1:]
-        body = self.functions.get(program.value or '') if dialect == 'bash' and not program.quoted else None
+        if dialect == 'bash' and program.value in lexers.EXIT_WORDS and not getattr(simple, 'exits', False):
+            # a `break`, `continue` or `return` the parser did not see (its word held in a variable, `eval`'s text
+            # read from one, or behind a wrapper): where the loop or body it leaves ends cannot be read
+            if lexers.EXIT_UNSURE not in self.problems:
+                self.problems.append(lexers.EXIT_UNSURE)
+            return
+        # bash looks a function up after quote removal (`'g'`, `\g`, `"$n"` call it); only `command` and `builtin`
+        # skip it
+        body = self.functions.get(program.value or '') if dialect == 'bash' and functions else None
         if body is not None:
             # a function the call defined: its body is read here, in the state of the call at this point
             inv.wrapper = 'function'
@@ -1063,7 +1081,12 @@ class Reader:
             return
         if name == 'eval':
             inv.wrapper = 'eval'
-            self.body(inv, ' '.join(a.text() for a in args), 'bash', st, depth, nested_via, wrapped, args)
+            text = ' '.join(a.text() for a in args)
+            if dialect == 'bash' and not getattr(simple, 'exits', False) and lexers.text_exit(text) is not None and \
+                    lexers.EXIT_UNSURE not in self.problems:
+                # `eval` runs an early exit its words held only once expanded (`eval $b`)
+                self.problems.append(lexers.EXIT_UNSURE)
+            self.body(inv, text, 'bash', st, depth, nested_via, wrapped, args)
             return
         if name in ('iex', 'invoke-expression'):
             inv.wrapper = name
@@ -1206,7 +1229,7 @@ class Reader:
                         stage=inv.stage, xargs=inv, xargs_unreadable=unreadable, lead=handed(inv, args, rest))
             return
         self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
-                    stage=inv.stage, lead=handed(inv, args, rest))
+                    stage=inv.stage, lead=handed(inv, args, rest), functions=name not in ('command', 'builtin'))
 
     def env_wrapper(self, inv, args, dialect, st, depth, via, wrapped, line, key, simple, outer) -> None:
         inner = st.copy()

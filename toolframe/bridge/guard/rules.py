@@ -207,17 +207,34 @@ class Judge:
             moved = False
             # a loop's body is read once however often it runs: what any of its invocations does counts before each
             loops: dict = {}
-            # what an earlier pass over a loop of literal words read outside the loop is judged in the last pass only
-            invs = [inv for inv in reader.invs if not inv.dup]
-            for inv in invs:
-                if inv.loop is not None:
+            for inv in reader.invs:
+                if inv.loop is not None and not inv.dup:
                     stages, moves = loops.get(inv.loop, (False, False))
                     loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
-            for inv in invs:
-                if inv.loop is not None and loops[inv.loop][0]:
+            # each pass over a loop of literal words starts from the state before the loop's first pass, so its loop
+            # commands follow what ran before them. What a pass reads outside the loop (`Inv.dup`, every pass but the
+            # last) changes that state without being judged; the last pass judges it once
+            marks = list(getattr(reader, 'pass_marks', ()))
+            saved: list[tuple] = []
+            for index, inv in enumerate(reader.invs):
+                while marks and marks[0][0] <= index:
+                    _, kind = marks.pop(0)
+                    if kind == 'open':
+                        saved.append((moved, self.staging, list(self.created), list(self.switches)))
+                    elif kind == 'next' and saved:
+                        moved, self.staging, created, switches = saved[-1]
+                        self.created, self.switches = list(created), list(switches)
+                    elif kind == 'close' and saved:
+                        saved.pop()
+                if inv.loop is not None and loops.get(inv.loop, (False, False))[0]:
                     self.staging = True
-                self.moved = moved or (inv.loop is not None and loops[inv.loop][1])
-                self.invocation(inv, reader)
+                self.moved = moved or (inv.loop is not None and loops.get(inv.loop, (False, False))[1])
+                if inv.dup:
+                    found, self.found = self.found, {}
+                    self.invocation(inv, reader)
+                    self.found = found
+                else:
+                    self.invocation(inv, reader)
                 moved = moved or moves_repository(inv)
             self.moved = False
 

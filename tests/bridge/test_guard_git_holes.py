@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.bridge.test_guard_rules import Layout, git, layout, own_remote  # noqa: F401
+from tests.bridge.test_guard_rules import Layout, git, layout, own_remote, put  # noqa: F401
 
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths and Git Bash mounts')
 
@@ -198,3 +198,47 @@ def test_an_unreadable_dash_c_folder_is_refused_with_a_true_first_line(layout):
 def test_an_unquoted_word_before_git_s_subcommand_is_refused_with_quoting_advice(layout):
     answer = dict(layout.judge('for d in $DIRS; do git -C $d status; done', cwd=layout.clone, launched=True))
     assert 'quote it ("$d")' in answer['shell-reader'].split('\n')[1], answer
+
+
+# A loop over literal words is read once per word. A command outside the loop is judged once, but each pass's loop
+# commands are judged after what ran before the loop: a hooks-path change staged before a loop over folders is
+# committed in the first pass, which is a commit after another change in the call.
+def hooked_with_other(layout: Layout, name: str) -> Path:
+    """A clone on `feature` whose tracked `.githooks` is its hooks path, with a branch `other` that changes
+    `pre-push`."""
+    clone = layout.clone_of(name)
+    put(clone, '.githooks/pre-push', '#!/bin/sh\n')
+    git(clone, 'add', '.')
+    git(clone, 'commit', '-q', '-m', 'hooks')
+    git(clone, 'switch', '-q', '-c', 'other')
+    put(clone, '.githooks/pre-push', '#!/bin/sh\necho changed\n')
+    git(clone, 'commit', '-q', '-a', '-m', 'changed hook')
+    git(clone, 'switch', '-q', 'main')
+    git(clone, 'switch', '-q', '-c', 'feature')
+    git(clone, 'config', 'core.hooksPath', '.githooks')
+    return clone
+
+
+LOOP_PASS_ROUTES = [
+    ('reset-then-commit-loop', 'git reset other -- .githooks/pre-push; for d in . <CLONE>; do git -C $d commit -m x; '
+                               'done'),
+    ('reset-then-commit-loop-reversed', 'git reset other -- .githooks/pre-push; for d in <CLONE> .; do '
+                                        'git -C $d commit -m x; done'),
+    ('read-tree-then-commit-loop', 'git read-tree other; for d in . <CLONE>; do git -C $d commit -m x; done'),
+    ('read-tree-and-commit-loop', 'git read-tree other && for d in . <CLONE>; do git -C $d commit -m x; done'),
+    ('read-tree-then-subcommand-loop', 'git read-tree other; for s in commit log; do git $s -m x; done'),
+]
+
+
+@pytest.mark.parametrize('case', LOOP_PASS_ROUTES, ids=[c[0] for c in LOOP_PASS_ROUTES])
+def test_a_commit_in_an_earlier_loop_pass_is_judged_after_what_ran_before_the_loop(layout, tmp_path, case):
+    _, command = case
+    clone = hooked_with_other(layout, f'pass-{tmp_path.name}')
+    command = fill(layout, command)
+    assert 'owner-repo' in dict(layout.judge(command, cwd=clone, launched=True)), command
+
+
+def test_a_commit_loop_after_a_read_passes(layout, tmp_path):
+    clone = hooked_with_other(layout, f'pass-ok-{tmp_path.name}')
+    command = fill(layout, 'git status; for d in . <CLONE>; do git -C $d commit -m x; done')
+    assert layout.judge(command, cwd=clone, launched=True) == [], command

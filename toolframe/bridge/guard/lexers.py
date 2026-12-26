@@ -30,6 +30,9 @@ FUNCTION_PLAIN = ('a function is defined where the reader cannot tell whether or
                   'a loop, an `&&`/`||` list, a pipe, the background, a subshell or another function), or defined '
                   'twice, or named like a program the guard reads: define the function plainly, once, under a name of '
                   'its own, or run its commands directly')
+EXIT_WORDS = ('break', 'continue', 'return')
+EXIT_UNSURE = ('a `break`, `continue` or `return` is held in a variable, or run by `eval` from one or through a '
+               'wrapper, so where the loop or function it leaves ends cannot be read: write it as a plain word')
 GLOB_CHARS = re.compile(r'[*?\[{]')  # a glob, or a brace bash may expand to no word
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
@@ -114,6 +117,9 @@ class Simple:
     # `&&`/`||` list, a pipe stage, the background, a `coproc`, a subshell or another function's body), and is the
     # text's only definition of its name. The reader follows only such a definition
     plain: bool = True
+    # bash: the parser read it as a `break`, `continue` or `return` (in any form it follows: quoted, behind `command`
+    # or `builtin`, in `eval`'s literal text), whether or not it leaves a loop of the caller's shell
+    exits: bool = False
 
 
 @dataclass
@@ -619,6 +625,46 @@ def has_sub(word: Word) -> bool:
                for part in word.parts)
 
 
+def exit_of(words: list[Word]) -> tuple[str, int | None] | None:
+    """The early exit a bash command makes, read after quote removal and behind `command` and `builtin`: its word and
+    the loops a `break` or `continue` leaves (1 with no operand, None when the operand cannot be read as a count, so
+    the outermost); `eval` with literal words makes the exit its text runs, reaching the outermost loop. None when the
+    command is no early exit the parser can see."""
+    k = 0
+    while k < len(words) and words[k].literal() in ('command', 'builtin'):
+        k += 1
+        while k < len(words) and words[k].literal() in ('-p', '--'):
+            k += 1
+    if k >= len(words):
+        return None
+    head = words[k].literal()
+    if head in EXIT_WORDS:
+        if k + 1 >= len(words):
+            return head, 1
+        count = words[k + 1].literal()
+        return head, int(count) if count is not None and count.isdigit() else None
+    if head == 'eval':
+        texts = [w.literal() for w in words[k + 1:]]
+        if any(t is None for t in texts):
+            return None  # the reader reads the expanded text and refuses an exit in it (`EXIT_UNSURE`)
+        found = text_exit(' '.join(texts))  # type: ignore[arg-type]
+        return (found, None) if found is not None else None
+    return None
+
+
+def text_exit(text: str) -> str | None:
+    """The word of an early exit any command of a bash text makes (`return`, or `break` for a `break` or `continue`),
+    at any depth, or None."""
+    words = []
+    for command in parse_bash(text).commands:
+        found = exit_of(command.words)
+        if found is not None:
+            words.append(found[0])
+    if not words:
+        return None
+    return 'return' if 'return' in words else 'break'
+
+
 def parse_bash(text: str) -> Script:
     lexer = BashLexer(text)
     try:
@@ -680,12 +726,26 @@ def parse_bash(text: str) -> Script:
                     regions.remove(region)
             levels.pop()
 
-    def early_exit(word: str) -> None:
-        """A `break` or `continue` ends its loop's pass early, a `return` its function's body: what follows it there may
-        not run, so it is a branch until that loop or body ends (the whole text when there is none)."""
+    def early_exit(word: str, count: int | None) -> None:
+        """A `break` or `continue` ends its loop's pass early (`count` loops out, the outermost when None), a `return`
+        its function's body: what follows it there may not run, so it is a branch until that loop or body ends (the
+        whole text when there is none). In a subshell inside that loop or body it leaves nothing."""
         nonlocal region_count
         target = 'body' if word == 'return' else 'loop'
-        at = next((i for i in range(len(levels) - 1, 0, -1) if levels[i][3] == target), 0)
+        at = 0
+        seen = 0
+        for i in range(len(levels) - 1, 0, -1):
+            kind = levels[i][3]
+            if kind == 'apart':
+                if not seen:
+                    return
+                break
+            if kind == 'body' and target == 'loop':
+                break
+            if kind == target:
+                at, seen = i, seen + 1
+                if target == 'body' or (count is not None and seen >= count):
+                    break
         if not levels[at][2]:
             region_count += 1
             regions.insert(0, region_count)  # under the `if` and `case` regions an `elif` or a pattern replaces
@@ -706,9 +766,13 @@ def parse_bash(text: str) -> Script:
                 region_count += 1
                 current.cond += (region_count,)
             script.commands.append(current)
-            if current.words and not current.words[0].quoted and \
-                    current.words[0].raw in ('break', 'continue', 'return'):
-                early_exit(current.words[0].raw)
+            found = exit_of(current.words) if current.words else None
+            if found is not None:
+                current.exits = True
+                # in a pipe or the background it runs in a subshell of its own, and leaves no loop of the caller's
+                apart = current.stage > 0 or not next_pipeline or tokens[k - 1] == ('op', '&')
+                if not apart:
+                    early_exit(*found)
         if next_pipeline:
             pipeline += 1
             stage = 0
@@ -755,7 +819,7 @@ def parse_bash(text: str) -> Script:
         group_apart.append((subshell and not function_name) or current.stage > 0 or coproc_pending)
         coproc_pending = False
         group_functions.append((function_name, function_plain) if function_name else None)
-        open_level(kind='body' if function_name else 'group')
+        open_level(kind='body' if function_name else 'apart' if group_apart[-1] else 'group')
         function_name = None
 
     k = 0
