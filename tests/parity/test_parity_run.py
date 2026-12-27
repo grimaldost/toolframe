@@ -101,8 +101,12 @@ def test_every_listed_row_of_an_entry_still_differs_and_the_uv_rule_lists_none(r
 
 
 def without_time(record: dict) -> dict:
-    # A run's own id and duration differ from run to run; everything else is the replay's result.
-    return {key: value for key, value in record.items() if key not in ('elapsed_s', 'run_id')}
+    # A run's own id and duration differ from run to run, and so does `accepted_count_change`, which says that this
+    # run's counts were accepted beside an earlier record (the run that wrote the committed record had one; a fresh
+    # replay beside the same counts has nothing to accept): each describes the run, not its result. Everything else is
+    # the replay's result.
+    return {key: value for key, value in record.items()
+            if key not in ('elapsed_s', 'run_id', 'accepted_count_change')}
 
 
 def test_the_committed_records_are_the_ones_this_run_writes(replay):

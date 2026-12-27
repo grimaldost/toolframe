@@ -562,6 +562,45 @@ def test_a_loss_row_that_matches_no_call_fails_the_record():
         result['problems']
 
 
+def test_two_replays_whose_temporary_folders_differ_write_the_same_listed_rows(tmp_path):
+    from types import SimpleNamespace
+
+    from toolframe.bridge.parity import engine
+
+    base = tmp_path / 'Temp'
+    scrub = engine._Scrub([(tmp_path / 'run', '<run>'), (base, '<tmp>')])
+    heredoc = next(r for r in parity.LISTED_ROWS if r['entry'] == OWNER)
+    plugin = SimpleNamespace(name='session-workflow', version='0.33.0', digest='d')
+
+    def listed_rows(name: str) -> list[dict]:
+        path = str(base / name / 'claude-home' / 'CLAUDE.md')
+        refusal = f'Owner-acts gate: denied (edit {path}). {PLUGIN_ORIGIN}'
+        calls = [loss_call(heredoc['command'], PLUGIN_ORIGIN), loss_call(path, refusal)]
+        run = SimpleNamespace(corpora=[SimpleNamespace(name='owner_acts_gate', entries=(OWNER,))],
+                              elapsed={'owner_acts_gate': 1.0}, judged=set(), targets={OWNER: parity.ENTRIES[OWNER]},
+                              selected=[OWNER], plugins={plugin.name: plugin}, skips={}, calls={OWNER: calls},
+                              problems={}, enforcement={}, plan_version='2.2.5', run_id='r')
+        record = engine.judge_records(run, tmp_path, 'digest', 'sha', {}, '', scrub)[OWNER]
+        assert record['verdict'] == 'pass', record.get('problems')
+        return record['listed_rows']
+
+    first, second = listed_rows('tmpvbkjdzop'), listed_rows('tmp3lngml_6')
+    assert first == second
+    stable = str(Path('<tmp>') / '<scratch>' / 'claude-home' / 'CLAUDE.md')
+    assert first[1]['command'] == stable
+    assert f'denied (edit {stable})' in first[1]['reason'] and 'tmpvbkjdzop' not in first[1]['reason']
+    assert first[0] == {k: heredoc[k] for k in ('command', 'direction', 'reason')}
+
+
+def test_only_a_randomly_named_temporary_folder_under_the_placeholder_gets_the_stable_name():
+    from toolframe.bridge.parity.engine import stable_temp
+
+    assert stable_temp('<tmp>\\tmpau7p0xwo\\claude-home\\CLAUDE.md') == '<tmp>\\<scratch>\\claude-home\\CLAUDE.md'
+    assert stable_temp('<tmp>/tmpzn207ejn/claude-home') == '<tmp>/<scratch>/claude-home'
+    for kept in ('<tmp>\\tmpau7p0xwo1\\x', '<tmp>\\keepme01\\x', 'C:\\w\\tmpau7p0xwo\\x', '<tmp>\\tmpAU7P0XWO\\x'):
+        assert stable_temp(kept) == kept
+
+
 def test_the_exact_command_rows_still_list_beside_a_loss_row():
     heredoc = next(r for r in parity.LISTED_ROWS if r['entry'] == OWNER)
     # The exact row is tried first, even when the opencode reason also holds the plugin-origin sentence.

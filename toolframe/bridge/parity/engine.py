@@ -218,6 +218,16 @@ class _Scrub:
         return text
 
 
+# A folder `tempfile` names at random (`tmp` and eight characters) right under the temporary folder's placeholder.
+TEMP_NAME = re.compile(r'(<tmp>[\\/]+)tmp[a-z0-9_]{8}(?![a-z0-9_])')
+
+
+def stable_temp(text: str) -> str:
+    """`text` with each randomly named temporary folder under `<tmp>` written `<scratch>`, so that a listed row names
+    the same text on every replay."""
+    return TEMP_NAME.sub(r'\1<scratch>', text)
+
+
 # ---- the fixture roots
 
 
@@ -909,9 +919,9 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
                        classes=spec.classes, acceptance=acceptance, previous=previous,
                        accept_change=accept_change, loss_rows=list(LOSS_ROWS))
         # A loss row's command and the refusal in its reason may name the run's folders: the record keeps the
-        # placeholders, as its problems do.
-        result['listed_rows'] = [{key: scrub(value) if isinstance(value, str) else value for key, value in row.items()}
-                                 for row in result['listed_rows']]
+        # placeholders, as its problems do, and a temporary folder a test made gets one stable name.
+        result['listed_rows'] = [{key: stable_temp(scrub(value)) if isinstance(value, str) else value
+                                  for key, value in row.items()} for row in result['listed_rows']]
         problems = [p for name in names for p in run.problems.get(name, [])]
         problems += run.enforcement.get((plugin.name, spec.event), []) + result['problems']
         if after:
