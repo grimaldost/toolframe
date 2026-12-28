@@ -1,7 +1,7 @@
 """`toolframe status` on a home whose files a session could have changed: the rendered configuration and the start's
-`launch.json`, from which it says which of the repository's rules files went in and which were left out. Whatever they
-hold, it ends with the adapter's report, never in a traceback, and prints from them no line that reads as another of the
-launcher's own."""
+`launch.json`, from which it says which of the repository's rules files went in and which were left out, and the
+adapter's log and last plan, from which it reports. Whatever they hold, it ends with the adapter's report, never in a
+traceback, and prints from them no line that reads as another of the launcher's own."""
 
 from __future__ import annotations
 
@@ -89,3 +89,48 @@ def test_a_home_no_start_rendered_has_no_line_about_rules(home, monkeypatch, cap
     monkeypatch.setenv(programs.VARIABLE, '1')
     assert command.main(['status', '--home', str(home.dir), '--policy', str(home.dir / 'no-policy.toml')]) == 0
     assert 'rules' not in capsys.readouterr().out.split('toolframe bridge status', 1)[0]
+
+
+# ---- the adapter's own files
+
+
+GOOD = [{'time': 'first', 'command': 'pre', 'entries': [{'entry': 'kept/before', 'ending': 'allow'}]},
+        {'time': 'last', 'command': 'pre', 'entries': [{'entry': 'kept/after', 'ending': 'deny'}]}]
+
+
+def report(home, monkeypatch, capsys) -> str:
+    """The adapter's report, with the log's two good lines in it."""
+    monkeypatch.setenv(programs.VARIABLE, '1')
+    capsys.readouterr()
+    assert command.main(['status', '--home', str(home.dir), '--policy', str(home.dir / 'no-policy.toml')]) == 0
+    printed = capsys.readouterr().out
+    assert '  kept/before: allow (at first, pre)' in printed and '  kept/after: deny (at last, pre)' in printed, printed
+    return printed
+
+
+def write_log(home, *between: str) -> None:
+    lines = [json.dumps(GOOD[0]), *between, json.dumps(GOOD[1])]
+    (home.data / 'bridge-log.jsonl').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+@pytest.mark.parametrize('line', [
+    '{"entries": [', '[]', 'null', '5', DEEP, '{"entries": 5}', '{"entries": {"entry": "x"}}',
+    '{"entries": [5, null, {"ending": "allow"}, {"entry": null}, {"entry": {"a": 1}, "ending": "failure"}]}',
+    '{"source": "plugin", "command": "content", "losses": 5}',
+    '{"source": "plugin", "command": "content", "losses": [5, null, {"a": 1}]}'],
+    ids=['not-json', 'a-list', 'null', 'a-number', 'nested-deep', 'entries-a-number', 'entries-an-object',
+         'entries-of-other-values', 'losses-a-number', 'losses-of-other-values'])
+def test_an_odd_line_of_the_adapter_s_log_hides_none_of_the_others(home, monkeypatch, capsys, line):
+    write_log(home, line)
+    report(home, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize('plan', [
+    '[]', 'null', '5', '"text"', DEEP, '{"harness_version": ', '{"harness_version": 5}',
+    '{"harness_version": {"a": 1}, "harness_version_source": ["x"]}', '{"harness_version": [["x"]]}'],
+    ids=['a-list', 'null', 'a-number', 'a-text', 'nested-deep', 'cut', 'version-a-number',
+         'version-an-object', 'version-a-list'])
+def test_an_odd_last_plan_ends_no_report(home, monkeypatch, capsys, plan):
+    write_log(home)
+    (home.data / 'last-plan.json').write_text(plan, encoding='utf-8')
+    assert 'opencode version: ' in report(home, monkeypatch, capsys)

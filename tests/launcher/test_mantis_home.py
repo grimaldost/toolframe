@@ -17,10 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import plugin_root, run_command
+from tests.launcher.helpers import plugin_root, repo, run_command
 from tests.launcher.test_home_writes import junction
 from tests.launcher.test_plan import GIT_BASH, Scratch
 from tests.launcher.test_setup import Owner
+from toolframe.launcher import policy as policy_mod
 from toolframe.launcher import render, run
 
 pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
@@ -144,6 +145,23 @@ def test_a_value_that_leads_into_a_plugin_root_through_a_junction_refuses_the_st
     refused(s, monkeypatch, capsys, 'test', mcp_servers=SEARCH, **LISTED)
 
 
+@pytest.mark.parametrize('form', ['\\\\?\\{}', '\\\\.\\{}', '//?/{}', '\\\\localhost\\{}'],
+                         ids=['extended', 'device', 'extended-with-slashes', 'the-drive-as-a-share'])
+def test_a_path_that_does_not_start_with_a_drive_letter_refuses_the_start(s, monkeypatch, capsys, form):
+    # A right folder, so only the form is at fault: written in one of these, a watched folder is not told from another.
+    folder = str(s.tmp / 'mantis')
+    s.environ[VARIABLE] = form.format(folder.replace(':', '$') if 'localhost' in form else folder)
+    assert 'drive letter' in refused(s, monkeypatch, capsys, 'test', mcp_servers=SEARCH, **LISTED)
+
+
+@pytest.mark.parametrize('value', ['mantis', '.\\mantis', 'C:mantis', '\\mantis'],
+                         ids=['a-name', 'from-the-folder', 'on-a-drive', 'from-the-drive-s-top'])
+def test_a_relative_value_refuses_the_start(s, monkeypatch, capsys, value):
+    # mantis-research would read it from its own working folder, not from the launcher's.
+    s.environ[VARIABLE] = value
+    assert 'absolute path' in refused(s, monkeypatch, capsys, 'test', mcp_servers=SEARCH, **LISTED)
+
+
 # ---- opened
 
 
@@ -188,3 +206,32 @@ def test_the_policy_setup_writes_carries_the_line_commented_out(tmp_path):
     assert len(lines) == 1, text
     # Taken out of its comment where it stands, it is a field of the policy, not of a table above it.
     assert VARIABLE in tomllib.loads(text.replace(f'# {lines[0]}', lines[0]))['session_env']
+
+
+def test_the_folder_the_policy_s_comment_gives_as_an_example_is_a_right_one(tmp_path):
+    # The policy setup wrote, with what its comments ask for done: the plugin added, its tools allowed, the line taken
+    # out of its comment and the variable set to the example.
+    owner = Owner(tmp_path)
+    root = plugin_root(owner.setup().plugin_roots[0].parent, NAME)
+    declare(root, NAME)
+    file = owner.base / 'policy' / 'policy.toml'
+    text = file.read_text(encoding='utf-8')
+    (example,) = re.findall(r'^# ([A-Za-z]:/.*mantis.*)$', text, re.MULTILINE)
+    text = text[:text.index('\n[relay]\n')].replace('# session_env = ["MANTIS_HOME"]', 'session_env = ["MANTIS_HOME"]')
+    text = text.replace('plugin_roots = [', f'plugin_roots = ["{root.as_posix()}", ', 1)
+    file.write_text(f'{text}\n[mcp_servers]\n{NAME} = ["research"]\n\n[relay]\nupstream = "none"\n'
+                    'endpoint = "http://127.0.0.1:9"\nrun_usd = 1\nday_usd = 1\nmonth_usd = 1\n', encoding='utf-8')
+    policy_mod.record(file)
+    clone = repo(owner.base / 'daily' / 'clone', owner.environ)
+    found = run.plan(file, owner.base / 'home', clone, [], {**owner.environ, 'PROGRAMDATA': str(tmp_path / 'data'),
+                                                            VARIABLE: example})
+    found.release()
+    assert found.policy.real and found.env[VARIABLE] == example
+    brief = f'{example}/outputs/a/brief.md'
+    rules = found.config['permissions']
+    assert render.decide(rules, 'external_directory', brief) == 'allow'
+    assert [tool for tool in render.READ_TOOLS if render.decide(rules, tool, brief) == 'deny'] == []
+    watch = run.watched(found)
+    Path(brief).parent.mkdir(parents=True)
+    Path(brief).write_text('a brief', encoding='utf-8')
+    assert watch.check() is None

@@ -17,7 +17,7 @@ from tests.launcher.test_home_writes import junction
 from tests.launcher.test_plan import GIT_BASH
 from tests.launcher.test_repository_rules import instructions, norm, planned
 from tests.launcher.test_repository_rules_watch import STOPPED, Project, replace
-from toolframe.launcher import run
+from toolframe.launcher import rules, run
 
 pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
 
@@ -68,6 +68,26 @@ def test_a_file_still_elsewhere_at_the_second_look_stops_the_session(p, monkeypa
     assert found is not None, 'the look passed a file that is reached elsewhere'
     if answer == 'another-file':
         assert norm(path) in found.replace('\\', '/').casefold(), found
+
+
+def test_a_link_seen_there_is_not_asked_about_again(p, monkeypatch):
+    # No save makes a link, so one that is seen is certain. Asked again, it could be gone by then, and opencode may have
+    # read through it meanwhile.
+    path = p.named[0]
+    watch = run.watched(planned(p.s, p.workdir))
+    path.unlink()
+    junction(path, p.outside)
+    waits = []
+
+    def pause(seconds: float) -> None:
+        waits.append(seconds)
+        path.unlink(missing_ok=True)
+        path.write_text('a rule\n', encoding='utf-8')
+
+    monkeypatch.setattr(rules.time, 'sleep', pause)
+    found = watch.check()
+    assert found is not None and norm(path) in found.replace('\\', '/').casefold(), found
+    assert waits == []
 
 
 @pytest.mark.parametrize('which', [0, 1, 2])

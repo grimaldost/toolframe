@@ -13,6 +13,7 @@ Every file left out is one `launcher: loss: the rules file <path> ...` line, kep
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -149,6 +150,32 @@ def test_a_one_line_rules_file_goes_in(s, text):
     own = top / 'AGENTS.md'
     own.write_bytes(text.encode('utf-8'))
     assert instructions(planned(s, top)) == [norm(own)]
+
+
+def test_a_path_through_a_junction_of_the_project_is_never_followed(s, monkeypatch):
+    # Asking whether the file is there would reach wherever the junction leads, another machine included. The text is
+    # taken as what it says: a rules file of one line.
+    top = project(s)
+    behind = write(s.tmp / 'elsewhere' / 'behind.md')
+    junction(top / 'way', behind.parent)
+    own = top / 'AGENTS.md'
+    own.write_bytes(b'way/behind.md')
+    asked = []
+
+    def recorded(ask):
+        def answer(path, *args, **kwargs):
+            asked.append(str(path))
+            return ask(path, *args, **kwargs)
+        return answer
+
+    with monkeypatch.context() as patched:
+        for module, name in ((os, 'stat'), (os, 'lstat'), (os.path, 'isfile'), (os.path, 'exists'),
+                             (os.path, 'realpath')):
+            patched.setattr(module, name, recorded(getattr(module, name)))
+        found = planned(s, top)
+    assert instructions(found) == [norm(own)]
+    assert any(norm(path) == norm(own) for path in asked), 'nothing was recorded'
+    assert [path for path in asked if 'behind.md' in path] == []
 
 
 # ---- a file with more than one name
