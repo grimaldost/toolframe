@@ -39,7 +39,7 @@ import re
 import shutil
 from dataclasses import dataclass, field, replace
 
-from . import lexers
+from . import gitread, lexers
 from .lexers import Part, Word
 
 MAX_DEPTH = 8
@@ -59,6 +59,7 @@ FUNCTION_CALLS = (f'the functions in the command call each other more than {MAX_
 
 # the passes over loop bodies one call's reading reads, nested loops included; past it a loop is read once
 MAX_LOOP_READINGS = 64
+BRANCH = '@branch'  # the branch HEAD is on, as the last branch move left it: a variable no word can name
 PATTERN_PROGRAM = ('a command name holds a brace or a glob, which the shell expands to a name the reader does not '
                    'read: write the command name as a plain word')
 GLOB_WORD = re.compile(r'[*?]|\[[^\]]*\]')
@@ -818,13 +819,15 @@ class Reader:
         self.frames.append(['apart', [], False])
         self.unplain += 1
         try:
-            self.run(node, st.copy(), line, key, feed)
+            end = self.run(node, inner := st.copy(), line, key, feed)
         except Ended:
-            pass
+            end = None
         finally:
             self.frames.pop()
             self.functions = saved
             self.unplain -= 1
+        if BRANCH in inner.written:  # a branch moved apart stays moved: as it ended there, or not known
+            st.set_shell(BRANCH, end and end.shell.get(BRANCH), 'bash')
 
     def pipe(self, node, st: State) -> State:
         """A pipe: bash and cmd run each stage apart, bash under `lastpipe` the last one in the caller's shell;
@@ -904,7 +907,7 @@ class Reader:
             st = self.leaf(node.head, st, [], id(node.head), None)
         written = {} if self.dry else self.changes(node, st, var)
         entry = st.copy(share=True)
-        names = [name for name in written if name and name != var]
+        names = [name for name in written if name not in ('', var, BRANCH)]
         # the values a variable may hold in a pass, for paths (`alternatives`): the words, the body's and the entry's
         pool = set(words or ()) | {entry.lookup(n, 'bash')[1] for n in names} | {v for n in names for v in written[n]}
         entry.unknown(written)
@@ -1148,7 +1151,8 @@ class Reader:
                   wrapped=list(wrapped), paren=simple.paren, assigned=bool(simple.assigned), xargs=xargs,
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
                   cwd_lost=st.cwd is None and st.lost, lost_names=frozenset(st.lost_names), sure=self.sure)
-        inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1]}
+        inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1],
+                   BRANCH: st.shell.get(BRANCH, '')}  # None where the repository or the branch is not known
         inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
         kind, text, unread, partial = stdin if stdin else (None, None, (), None)
         inv.stdin = kind
@@ -1260,8 +1264,7 @@ class Reader:
         if name in ('iex', 'invoke-expression'):
             inv.wrapper = name
             parts = [a for a in args if not (a.value or '').lower().startswith('-command')]
-            self.body(inv, ' '.join(a.text() for a in parts), 'powershell', st, depth, nested_via, wrapped, parts,
-                      same)
+            self.body(inv, ' '.join(a.text() for a in parts), 'powershell', st, depth, nested_via, wrapped, parts, same)
             return
         if name in ('start-process', 'saps') or (name == 'start' and dialect == 'powershell'):
             self.start_process(inv, args, st, depth, nested_via, wrapped)
@@ -1757,6 +1760,8 @@ class Reader:
 
     def state_effects(self, inv: Inv, name: str, args: list[Arg], dialect: str, st: State) -> None:
         values = [a.value for a in args]
+        if name == 'git' and gitread.moves_branch(values):  # known after it only as this command, word for word
+            st.set_shell(BRANCH, None if None in values else f'{st.cwd}|{values}', 'bash')
         if name in CD_NAMES:
             operands = cd_operands(args, dialect)
             if name in ('pushd', 'push-location'):
@@ -2144,8 +2149,7 @@ def output_of(producer) -> tuple:
         if any(v is None for v in values):
             return ('literal', None, unread, ' '.join(a.text() for a in producer.args))
         return ('literal', literal_output(producer, values), unread, None)
-    if producer.name == 'tee' or producer.name == 'cat' and all(
-            v is not None and (v.startswith('-')) for v in values):
+    if producer.name == 'tee' or producer.name == 'cat' and all(v is not None and (v.startswith('-')) for v in values):
         if producer.stdin in LITERAL_FEEDS:
             return ('literal', producer.stdin_text, producer.stdin_unread, producer.stdin_partial)
         return ('pipe', None, producer.stdin_unread, producer.stdin_partial)

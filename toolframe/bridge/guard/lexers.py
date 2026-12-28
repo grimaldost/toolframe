@@ -848,8 +848,7 @@ class BashParser:
                 node.redirs.append(value)
             elif kind == 'arith':
                 node.arith = value
-            elif not node.words and (m := ASSIGNMENT.match(value.raw)) and value.parts and \
-                    not value.parts[0].quoted:
+            elif not node.words and (m := ASSIGNMENT.match(value.raw)) and value.parts and not value.parts[0].quoted:
                 node.assigns.append((m.group(1), m.group(2), strip_prefix(value, len(m.group(0)))))
             else:
                 node.words.append(value)
@@ -1064,7 +1063,6 @@ class PsLexer:
         self.double(parts)
 
 
-PS_CALL = {'&', '.'}
 # the statements and the pipeline stage whose script blocks PowerShell runs once per pass
 PS_LOOPS = {'foreach', 'for', 'while', 'do', 'foreach-object', '%'}
 PS_LABEL = re.compile(r':[A-Za-z_][A-Za-z0-9_]*')
@@ -1269,8 +1267,7 @@ def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
                 current.nonliteral.append(name)
                 lexer.i = save
                 continue
-        if current.words and len(word.parts) == 1 and word.parts[0].kind == 'expr' \
-                and word.raw.startswith('['):
+        if current.words and len(word.parts) == 1 and word.parts[0].kind == 'expr' and word.raw.startswith('['):
             # in argument mode `[Type]::Member` is a bare word, not an expression
             word = Word([Part('lit', word.raw)], word.raw)
         current.words.append(word)

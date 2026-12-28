@@ -376,6 +376,22 @@ def sub_options(sub: str, values: list[str | None]) -> tuple[list[Opt], list[str
     return opts, operands
 
 
+def moves_branch(values: list[str | None]) -> bool:
+    """Whether a git command may change the branch HEAD is on or the commit it names: `switch`, `rebase`, `bisect`,
+    `update-ref`, `checkout` and `reset` but in their path forms (after `--`, or `reset` with no operand), `branch -m`
+    and `symbolic-ref HEAD <ref>`. A word before the subcommand that cannot be read may name any of them."""
+    g = global_options(values)
+    if g is None or g.sub in ('switch', 'rebase', 'bisect', 'update-ref'):
+        return True
+    rest = values[g.index + 1:]
+    opts, operands = sub_options(g.sub or '', rest)
+    if g.sub in ('checkout', 'reset'):
+        return '--' not in rest and bool(operands)
+    if g.sub == 'branch':
+        return any(o.name in ('-m', '-M', '--move') for o in opts)
+    return g.sub == 'symbolic-ref' and len(operands) > 1
+
+
 def repo_folder(cwd: str | None, dir_value: str | None) -> str | None:
     if cwd is None:
         return None

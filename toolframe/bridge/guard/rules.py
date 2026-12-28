@@ -70,8 +70,9 @@ BRACED = ('a word of the push holds a brace expansion ({...}), which the shell m
 GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
             'told: quote it ("{0}"), or write the value out')
 LOST_FOLDER = ('the folder, the branch or a value this command uses is not known at this point of the call (a `cd` '
-               'or an assignment in a branch, a loop or a function, or after `&&` or `||`, may not have run): run it '
-               'in a call of its own, with the folder and the branch written out')
+               'or an assignment in a branch, a loop or a function, or after `&&` or `||`, may not have run): put the '
+               '`cd` first, or use `git -C "<folder>"`, or run it in a call of its own, with the folder and the '
+               'branch written out')
 UNKNOWN_DIR = (TAG + ' the folder git runs in ({}) cannot be read, so its protected roots, hooks and hooks path cannot be '
                'checked: write the folder out, or run git there in a call of its own')
 NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
@@ -445,8 +446,8 @@ class Judge:
             return
         if inv.cwd is None:
             # a command that reads no folder, or a `cd` to a folder written out from its root
-            quiet = not inv.redirs and (inv.name in ('echo', 'printf', 'true', 'exit', 'break', 'continue', 'return',
-                                                     None) and not any(
+            quiet = not inv.redirs and (inv.name in ('echo', 'printf', 'true', ':', 'exit', 'break', 'continue',
+                                                     'return', None) and not any(
                 a.value is None or re.search(r'[\\/]|^\.|^~', a.value or '') for a in inv.args) or inv.name in (
                 'cd', 'pushd') and inv.args and all(re.match(r'[\\/~]|\w:', a.value or '') for a in inv.args))
             if inv.name is None and not inv.redirs and not inv.assigns:
@@ -528,6 +529,8 @@ class Judge:
                 if o.name in ('-c', '--config'):
                     if o.value is None or not config_key_allowed(o.value.split('=', 1)[0]):
                         self.refuse('owner-credential')
+        if sub in ('commit', 'push', 'send-pack', 'http-push', 'subtree') and None in inv.env.values():
+            self.refuse_naming('shell-reader', LOST_FOLDER)  # the repository or the branch is not known
         if sub == 'config':
             self.git_config(opts, operands)
         elif sub == 'credential':
@@ -749,8 +752,7 @@ class Judge:
         rel = relative(hooks, top) if top else None
         if rel is None:
             return False
-        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$|^(?:rename|copy) to (.*)$', text,
-                             re.MULTILINE):
+        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$|^(?:rename|copy) to (.*)$', text, re.MULTILINE):
             if m.group(3) is not None:
                 # a rename's or a copy's destination carries no `a/` or `b/`: git strips one part less from it
                 line = m.group(3).rstrip('\r')
@@ -853,8 +855,7 @@ class Judge:
         if any(unread(d) for d in found):
             self.refuse('owner-merge')  # the remote's default branch cannot be read
             return
-        defaults = found[0] if remote else (set().union(*found) | {'main', 'master'} if remotes else
-                                            {'main', 'master'})
+        defaults = found[0] if remote else (set().union(*found) | {'main', 'master'} if remotes else {'main', 'master'})
         if any(r is None for r in refspecs):
             self.refuse_naming('owner-merge', UNREAD_REFSPEC)
         if not refspecs and not deleting:
@@ -1209,8 +1210,7 @@ class Judge:
                 if v in ('-d', '--data', '--data-binary', '--data-raw', '--data-urlencode', '--json', '-F',
                          '--form', '-T', '--upload-file'):
                     data.append(nxt)
-                    if nxt is not None and (nxt.startswith('@') and v != '--data-raw' or v in ('-T',
-                                                                                              '--upload-file')):
+                    if nxt is not None and (nxt.startswith('@') and v != '--data-raw' or v in ('-T', '--upload-file')):
                         from_file = True
                     if nxt is not None and v in ('-F', '--form') and '=@' in nxt:
                         from_file = True
@@ -1356,8 +1356,7 @@ class Judge:
             return
         # the exception under the plugin roots and the installation stands over the forbidden roots, the protected
         # paths and the allowed roots alike; a write there is never excepted
-        if role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(path) and qualifies(inv, role, path,
-                                                                                               ctx):
+        if role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(path) and qualifies(inv, role, path, ctx):
             return
         if ctx.under_forbidden(path) or ctx.under_protected(path):
             self.refuse('protected-folders', ctx.placed(path, arg.value))
@@ -2089,8 +2088,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
             if v.startswith('--') and '=' in v:
                 value = v.split('=', 1)[1]
                 if value:
-                    found.append((Arg(value, value, arg.var_led, arg.quoted), roles.get(k, 'option-value'),
-                                  False))
+                    found.append((Arg(value, value, arg.var_led, arg.quoted), roles.get(k, 'option-value'), False))
             elif not v.startswith('--') and name in SHORT_VALUE_LETTERS and len(v) > 2:
                 # a bundle's attached value starts after its first value-taking letter (`-rf<file>`)
                 letters = SHORT_VALUE_LETTERS[name]

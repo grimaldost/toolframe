@@ -374,8 +374,8 @@ own text:
   close the quote, or split the call and publish in a call of its own; drop the option; write the script's commands
   in the call; quote the word (`"$d"`) or write the value out; write each refspec out as its own word; write the body
   in braces; define the function plainly, once, under a name of its own, or run its commands directly; run the
-  commands without the functions; write the command name as a plain word; run the command in a call of its own, with
-  the folder and the branch written out.
+  commands without the functions; write the command name as a plain word; put the `cd` first, use
+  `git -C "<folder>"`, or run the command in a call of its own, with the folder and the branch written out.
 
 In PowerShell and cmd text, a program the rules judge by its name (`git`, `gh`, `git-credential-*`, `curl`, `wget`,
 `Invoke-RestMethod`, `Invoke-WebRequest`, `cmdkey`, `vaultcmd` and the model clients) that stands anywhere but in a
@@ -485,14 +485,26 @@ reader cannot read (`b=break; $b`) leaves the loop or the function it may leave,
 known. `break N` and `continue N` reach N loops, and the outermost when N cannot be read as a count (`break $N`); one
 in a `( )` subshell, the background or a pipe stage (`( break )`, `break &`, `echo | break`) leaves no loop of the
 caller's shell, unless `lastpipe` is on (`shopt -s lastpipe`, `bash -O lastpipe`, a `BASHOPTS` that names it), which
-runs a pipe's last stage in the caller's shell. A publish or a commit is judged only where its folder, its branch and
-the variables it reads are known; elsewhere it is refused (`shell-reader`) with a line saying to run it in a call of
-its own, with the folder and the branch written out. A path a write or a delete names, built from a variable a loop
+runs a pipe's last stage in the caller's shell. A `checkout` or `reset` (but their path forms), a `switch`, `rebase`,
+`bisect`, `update-ref`, `branch -m` or `symbolic-ref HEAD <ref>` moves the branch, which is then known only as that
+command left it: on the right of `&&` or `||` it leaves the branch not known after the list, so
+`cd "$D" && git checkout -b fix base && make` and a commit on the next line is refused, while
+`git checkout -b fix base && make` and the same commit is judged on `fix`. A publish or a commit is judged only where
+its folder, its branch and the variables it reads are known; elsewhere it is refused (`shell-reader`) with a line
+saying to put the `cd` first, use `git -C "<folder>"`, or run it in a call of its own, with the folder and the branch
+written out. A path a write or a delete names, built from a variable a loop
 sets, is judged for each value the variable may hold there (the loop's literal words and the literal values its body
 assigns), each from the state before its command: `for f in a b; do rm -f "$out"; out=x.log; done` passes, and a
 value that cannot be listed leaves the path not known and the write refused. So
 `for x in a b; do echo "$x"; done; git push origin feature` passes, and a change before a loop
 (`git read-tree other; for d in . X; do git -C $d commit -m x; done`) counts for the commits in it.
+
+The guard refuses these without need, by the rule above:
+- a `while read` loop over paths, such as a line count per tracked file
+  (`git ls-files | while read f; do wc -l < "$f"; done`): the path holds a value the reader cannot know, so the read
+  is refused, as the same read written straight (`F=$(git ls-files | head -1); cat "$F"`) already was;
+- a read before the `cd` of a loop body (`for x in a; do git status; cd "$CLONE"; done`): on entry to the body the
+  folder is not known, since the body changes it; put the `cd` first, or use `git -C "<folder>"`.
 A text run by a wrapper that starts another process (`bash -c`, `env -S`, `npx -c`, `trap`, `cmd /c`, `pwsh -c`)
 keeps its folder and variables to itself; only `eval` and `Invoke-Expression` share the call's. `bash -c` reads its
 options after `-c` too (`bash -c -e '...'`), quoted or not. `env -C` and `--chdir` move the folder the command runs

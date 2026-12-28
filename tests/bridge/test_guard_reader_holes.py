@@ -560,3 +560,132 @@ def test_a_branch_created_in_an_earlier_pass_is_not_pushed_unseen(layout, tmp_pa
     git(clone, 'branch', '-q', '-D', 'main')
     command = "for c in 'switch -c main' status; do git $c; done; git push origin HEAD"
     assert refused_with_a_way_out(layout.judge(command, cwd=clone, launched=True)), command
+
+
+# A read before a loop body's `cd` is refused by design: on entry to the body the folder is not known, since the body
+# changes it. The same body with the `cd` first passes (`program-in-a-variable` in EXIT_NEAR_MISSES).
+KNOWN_OVER_REFUSALS = [
+    ('program-in-a-variable-before-the-cd',
+     'p=git; for x in a; do $p status; cd "<CLONE>"; done; git push origin feature'),
+]
+
+
+@pytest.mark.parametrize('case', KNOWN_OVER_REFUSALS, ids=[c[0] for c in KNOWN_OVER_REFUSALS])
+def test_a_read_before_the_cd_of_a_loop_body_is_refused_with_a_way_out(layout, case):
+    _, command = case
+    command = fill(layout, command)
+    answer = layout.judge(command, cwd=layout.main, launched=True)
+    assert refused_with_a_way_out(answer), (command, answer)
+
+
+def test_the_refusal_of_a_folder_not_known_says_to_put_the_cd_first_or_use_git_dash_c(layout):
+    for command in KNOWN_OVER_REFUSALS[0][1], '[ -d "<CLONE>" ] && cd "<CLONE>"; git push origin feature':
+        command = fill(layout, command)
+        answer = dict(layout.judge(command, cwd=layout.main, launched=True))
+        advice = answer['shell-reader'].split('\n')[1]
+        assert 'the `cd` first' in advice and 'git -C' in advice, advice
+
+
+# ---- nested loops
+#
+# An inner loop that changes nothing makes nothing unknown, and a `for` over literal words at every level always runs
+# its body: a `cd` on the outer body's only path that goes on holds after the loops. An inner loop that may leave
+# another folder or branch leaves it unknown after the loops.
+
+NESTED_PASSES = [
+    ('two-levels', 'for x in a; do for y in b; do :; done; cd "<CLONE>"; done; git push origin feature', 'main'),
+    ('two-levels-from-the-clone', 'for x in a; do for y in b; do :; done; cd "<CLONE>"; done; git push origin feature',
+     'clone'),
+    ('three-levels', 'for x in a; do for y in b; do for z in c; do :; done; done; cd "<CLONE>"; done; '
+                     'git push origin feature', 'main'),
+    ('three-levels-cd-innermost', 'for x in a; do for y in b; do for z in c; do cd "<CLONE>"; done; done; done; '
+                                  'git push origin feature', 'main'),
+    ('two-levels-same-cd-each-pass', 'for x in a; do for y in b c; do cd "<CLONE>"; done; done; '
+                                     'git push origin feature', 'main'),
+    ('no-op-before-the-cd', 'for x in a; do :; cd "<CLONE>"; done; git push origin feature', 'main'),
+    ('two-levels-then-commit', 'for x in a; do for y in b; do :; done; cd "<CLONE>"; done; git commit -m x', 'main'),
+    ('two-levels-one-switch', 'for x in a; do for y in b; do :; done; git switch -c n1; done; git commit -m x',
+     'clone'),
+]
+
+
+@pytest.mark.parametrize('case', NESTED_PASSES, ids=[c[0] for c in NESTED_PASSES])
+def test_nested_loops_that_leave_the_folder_and_branch_known_pass(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    assert layout.judge(command, cwd=place(layout, where), launched=True) == [], command
+
+
+NESTED_ROUTES = [
+    ('inner-loop-changes-the-folder', 'for x in a; do for d in "<MAIN>" "<CLONE>"; do cd "$d"; done; done; '
+                                      'git push origin feature', 'clone'),
+    ('innermost-of-three-changes-the-folder', 'for x in a; do for y in b; do for d in "<MAIN>" "<CLONE>"; do '
+                                              'cd "$d"; done; done; done; git push origin feature', 'clone'),
+    ('inner-loop-left-early', 'for x in a; do for y in b; do cd "<MAIN>" && break; done; done; '
+                              'git push origin feature', 'clone'),
+    ('inner-while-changes-the-folder', 'for x in a; do for y in b; do while read d; do cd "$d"; done; done; done; '
+                                       'git push origin feature', 'clone'),
+    ('inner-loop-switches-then-push', 'for x in a; do for b in n1 n2; do git switch -c "$b"; done; done; '
+                                      'git push origin HEAD', 'clone'),
+    ('inner-loop-switches-then-commit', 'for x in a; do for b in n1 n2; do git switch -c "$b"; done; done; '
+                                        'git commit -m x', 'clone'),
+    ('innermost-of-three-switches', 'for x in a; do for y in b; do for b in n1 n2; do git switch -c "$b"; done; '
+                                    'done; done; git commit -m x', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', NESTED_ROUTES, ids=[c[0] for c in NESTED_ROUTES])
+def test_nested_loops_that_may_change_the_folder_or_branch_are_refused_with_a_way_out(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    answer = layout.judge(command, cwd=place(layout, where), launched=True)
+    assert refused_with_a_way_out(answer), (command, answer)
+
+
+# ---- a branch moved on the right of `&&` or `||`
+#
+# Only the leftmost command of a list surely runs: a `checkout`, `switch`, `reset` or other branch move on its right
+# leaves the branch unknown after the list, unless every path that goes on ends on the same branch.
+
+BRANCH_AFTER_A_LIST_ROUTES = [
+    ('checkout-new-branch-after-and', 'cd "<CLONE>" && git checkout -q -b red-base HEAD && echo ok\n'
+                                      'git commit -qam x', 'main'),
+    ('switch-after-and', 'echo go && git switch -c n1; git commit -m x', 'clone'),
+    ('switch-after-and-then-push', 'echo go && git switch -c n1; git push origin HEAD', 'clone'),
+    ('checkout-after-or', 'git diff --quiet || git checkout main-fix; git commit -m x', 'clone'),
+    ('reset-after-and', 'git status && git reset -q --soft HEAD~1; git commit -m x', 'clone'),
+    ('switch-or-another-switch', 'git switch main-fix || git switch -c n1; git commit -m x', 'clone'),
+    ('switch-after-and-in-a-subshell', '(echo go && git switch -c n1); git commit -m x', 'clone'),
+    ('checkout-of-a-value-not-read', 'git checkout "$(cat b.txt)"; git commit -m x', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', BRANCH_AFTER_A_LIST_ROUTES, ids=[c[0] for c in BRANCH_AFTER_A_LIST_ROUTES])
+def test_a_commit_or_push_after_a_branch_moved_on_the_right_of_a_list_is_refused_with_a_way_out(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    answer = layout.judge(command, cwd=place(layout, where), launched=True)
+    assert refused_with_a_way_out(answer), (command, answer)
+
+
+BRANCH_AFTER_A_LIST_PASSES = [
+    ('checkout-new-branch-leftmost', 'git checkout -q -b red-base HEAD && echo ok\ngit commit -qam x', 'clone'),
+    ('cd-or-exit-then-checkout-leftmost', 'cd "<CLONE>" || exit 1\ngit checkout -q -b red-base HEAD && echo ok\n'
+                                          'git commit -qam x', 'main'),
+    ('switch-or-exit', 'git switch -c n1 || exit 1; git commit -m x', 'clone'),
+    ('switch-and-commit-in-one-chain', 'cd "<CLONE>" && git switch -c n1 && git commit -m x', 'main'),
+    ('same-branch-on-every-path', 'if [ -n "$X" ]; then git switch -c n1; else git switch -c n1; fi; git commit -m x',
+     'clone'),
+    ('switch-in-a-subshell-leftmost', '(git switch -c n1 && echo ok); git commit -m x', 'clone'),
+    # adding, committing and restoring files move no branch
+    ('add-and-commit-then-push', 'git add -A && git commit -m x; git push origin feature', 'clone'),
+    ('restore-a-file-after-or', 'git diff --quiet || git checkout -- README.md; git commit -m x', 'clone'),
+    ('unstage-after-and', 'git status && git reset -q; git commit -m x', 'clone'),
+]
+
+
+@pytest.mark.parametrize('case', BRANCH_AFTER_A_LIST_PASSES, ids=[c[0] for c in BRANCH_AFTER_A_LIST_PASSES])
+def test_a_commit_after_a_branch_moved_leftmost_is_judged_on_that_branch(layout, case):
+    _, command, where = case
+    command = fill(layout, command)
+    assert layout.judge(command, cwd=place(layout, where), launched=True) == [], command
