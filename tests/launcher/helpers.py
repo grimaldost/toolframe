@@ -144,3 +144,50 @@ class LoopbackGitServer:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+def start(found, monkeypatch, session=None) -> int:
+    """`run.start` with the canary and the session's opencode replaced by stand-ins: the canary passes, and the
+    session calls `session(env)`, when given, then ends with exit code 0. What the start printed is on stderr."""
+    from toolframe.launcher import run
+
+    class Done:
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    def opencode(argv, **kwargs) -> Done:
+        assert argv[0] == str(found.policy.opencode_bin), argv
+        if session is not None:
+            session(kwargs['env'])
+        return Done()
+
+    monkeypatch.setattr(run.canary, 'run', lambda **kw: {'ok': True})
+    monkeypatch.setattr(run.subprocess, 'Popen', opencode)
+    return run.start(found)
+
+
+def losses(printed: str) -> list[str]:
+    """The lines of `printed` in which the launcher says what the session goes without."""
+    return [line for line in printed.splitlines() if line.startswith('launcher: loss:')]
+
+
+def run_command(s, monkeypatch, policy: Path, home: Path, workdir: Path) -> tuple[int, bool]:
+    """`toolframe run` from `workdir` in this process, with the scratch environment of `s` in place of this process's:
+    its exit code, and whether the start went past every check (it opens nothing)."""
+    from toolframe.launcher import __main__ as command
+    from toolframe.launcher import programs, run
+
+    opened = []
+
+    def opens(found) -> int:
+        found.release()
+        opened.append(found)
+        return 0
+
+    plan = run.plan
+    monkeypatch.setenv(programs.VARIABLE, '1')
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(run, 'plan',
+                        lambda file, folder, work, args, environ: plan(file, folder, work, args, s.environ))
+    monkeypatch.setattr(run, 'start', opens)
+    return command.main(['run', '--policy', str(policy), '--home', str(home)]), bool(opened)

@@ -581,8 +581,9 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
   them, so each tool is offered to the model directly. With the launcher's option `mcp_servers` (the server names of
   the policy's table of the same name), only the servers it names are registered, and each other server is a loss
   written in the log and listed by `status` under "MCP servers left out"; without the option (a test session without
-  the launcher) every server is registered. Which tools of a registered server may run is the launcher's rendered
-  policy and permissions, not the adapter's;
+  the launcher) every server is registered. With the launcher's option `mcp_startup_ms`, each server registered
+  carries it as its `timeout.startup`, in place of opencode's 30 s. Which tools of a registered server may run is the
+  launcher's rendered policy and permissions, not the adapter's;
 - each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
   agent and of subagents;
 - `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the

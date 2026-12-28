@@ -6,7 +6,9 @@ policy's ripgrep (its SHA-256 the recorded one, outside every root and the home)
 `real`, the layout of roots, forbidden roots, protected paths
 and owner secrets; the plugin roots (one parent, no link or other reparse point under them or under the bridge
 folder), then the removal of every `__pycache__` folder there; the MCP servers the policy's `mcp_servers` names,
-each declared by a plugin root; the home's folders; the home's lock (one start per home: a second start in a home
+each declared by a plugin root; each plugin's version against those the policy's list has entries for; when the
+policy allows mantis-research's search, a `MANTIS_HOME` outside the watched folders; the home's folders; the home's
+lock (one start per home: a second start in a home
 whose start has not ended is refused here, before it removes or rewrites a file there), held until the start ends;
 a ripgrep left in the home's own cache removed; the render;
 each Python plugin's environment synced (checked with uv found on PATH outside every root, under the session's uv
@@ -23,6 +25,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -36,6 +39,7 @@ from toolframe.launcher import (
     canary,
     gitcheck,
     homewrite,
+    plugincheck,
     programs,
     pyenv,
     render,
@@ -53,6 +57,19 @@ EXIT_STOPPED = 4
 GIT_BASH = Path(r'C:\Program Files\Git\bin\bash.exe')
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
 HOME_LOCK = 'launcher.lock'
+# The plugin and tool whose searches, paid for, write their runs under the folder `SEARCH_HOME` names, and without it at
+# the root of the plugin's own code.
+SEARCH_PLUGIN, SEARCH_TOOL, SEARCH_HOME = 'mantis-research', 'research', 'MANTIS_HOME'
+# opencode's own log, in the session's data folder, and the two messages 2.2.5 writes about an MCP server there.
+OPENCODE_LOG = Path('opencode') / 'log' / 'opencode.log'
+MCP_CONNECTED, MCP_FAILED = 'mcp connected', 'mcp connect failed'
+# What the launcher says of a server whose log does not end with it connected. opencode writes that a server
+# failed only once its limit expires, and writes it again for one that connected and could not reconnect.
+MCP_PENDING_SAID = 'had not connected when the session ended, so the session went without its tools'
+MCP_FAILED_SAID = 'did not connect, so the session went without its tools'
+MCP_LOST_SAID = 'connected and then could not reconnect, so the session went without its tools from then on'
+# A `key=value` field of a log line; a quoted value is taken whole, so text it quotes gives no field.
+LOG_FIELD = re.compile(r'(?<!\S)([\w.]+)=("(?:\\.|[^"\\])*"|\S*)')
 
 
 @dataclass
@@ -69,6 +86,8 @@ class Plan:
     repositories: list[dict] = field(default_factory=list)
     # (plugin, server) for every MCP server a plugin root declares and the policy's mcp_servers does not name.
     mcp_left_out: list[tuple[str, str]] = field(default_factory=list)
+    # The lines saying which plugins' hook entries will not run (`plugincheck.check`).
+    plugin_losses: list[str] = field(default_factory=list)
     # The working folder and the folders above it up to its work tree's top, where opencode starts programs.
     session_folders: list[Path] = field(default_factory=list)
     # The home's lock, held from the plan until the start ends.
@@ -243,24 +262,62 @@ def check_python_plugins(pol: Policy, environ: dict, session: dict) -> None:
         pyenv.check_synced(Path(root), pyenv.check_environment(environ, session), roots=pol.start_roots)
 
 
-def check_mcp_servers(pol: Policy) -> list[tuple[str, str]]:
-    """The MCP servers the plugin roots declare that the policy's `mcp_servers` leaves out, as (plugin, server);
-    refused when the policy names a server no plugin root declares. The roots are read as the adapter reads them."""
+def read_content(pol: Policy) -> list[dict]:
+    """The content of each plugin root, read as the adapter reads it; a root it cannot read is left out."""
     # Imported here, after the command line has turned bytecode writing off.
     from toolframe.bridge import content
 
-    declared: list[tuple[str, str]] = []
+    found = []
     for root in pol.plugin_roots:
         try:
-            plugin = content.read_plugin(Path(root))
+            found.append(content.read_plugin(Path(root)))
         except content.ContentError:
             continue
-        declared += [(plugin['name'], server['name']) for server in plugin['mcp_servers']]
+    return found
+
+
+def check_mcp_servers(pol: Policy, plugins: list[dict]) -> list[tuple[str, str]]:
+    """The MCP servers the plugin roots declare that the policy's `mcp_servers` leaves out, as (plugin, server);
+    refused when the policy names a server no plugin root declares. `plugins` is the roots' content."""
+    declared = [(plugin['name'], server['name']) for plugin in plugins for server in plugin['mcp_servers']]
     names = {server for _, server in declared}
     for name in pol.mcp_servers:
         if name not in names:
             raise Refused(f'the policy field mcp_servers names {name}, an MCP server no plugin root declares')
     return [(plugin, server) for plugin, server in declared if server not in pol.mcp_servers]
+
+
+def watched_folders(pol: Policy, config_dir: Path, facts: render.Facts) -> list[Path]:
+    """The folders whose every file the watch covers."""
+    return [config_dir, BRIDGE, *pol.plugin_roots, facts.program_data / 'opencode']
+
+
+def check_search_home(pol: Policy, plugins: list[dict], environ: dict, watched: list[Path]) -> None:
+    """Refused when the policy allows mantis-research's search and `MANTIS_HOME` would not take its runs out of the
+    watched folders: not in `session_env`, without an absolute path on a drive letter in the launcher's environment, or
+    naming a folder in one of `watched`, links followed. A folder that does not exist yet is a right one: the plugin
+    makes it."""
+    allowed = [tool for plugin in plugins if plugin['name'] == SEARCH_PLUGIN for server in plugin['mcp_servers']
+               for tool in pol.mcp_servers.get(server['name'], ())]
+    if not any(tool == '*' or tool.lower() == SEARCH_TOOL for tool in allowed):
+        return
+    why = (f'the policy allows the {SEARCH_TOOL} tool of {SEARCH_PLUGIN}, which writes its runs under {SEARCH_HOME} '
+           '(without it in its own plugin folder, where the first file ends the session, the search already paid)')
+    wanted = f'an absolute path of a folder outside the plugin roots and the other folders the watch covers'
+    if SEARCH_HOME not in {name.upper() for name in pol.session_env}:
+        line = json.dumps([*pol.session_env, SEARCH_HOME])
+        raise Refused(f'{why}, and session_env does not list it: put session_env = {line} above the first table of the '
+                      f'policy, and set {SEARCH_HOME} to {wanted}')
+    value = next((given for name, given in environ.items() if name.upper() == SEARCH_HOME), None)
+    if not value:
+        state = 'not set' if value is None else 'empty'
+        raise Refused(f"{why}, and it is {state} in the launcher's environment: set it to {wanted}")
+    if not Path(value).is_absolute() or not tree.DRIVE.match(value):
+        raise Refused(f"{why}, and its value '{value}' is not an absolute path that starts with a drive letter: set it "
+                      f'to {wanted}')
+    for folder in watched:
+        if any(tree.within(path, base) for path in (value, tree.real(value)) for base in (folder, tree.real(folder))):
+            raise Refused(f'{why}, and it is {value}, in {folder}, which the watch covers: set it to {wanted}')
 
 
 def lock_home(home: render.Home):
@@ -311,7 +368,12 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
             if tree.within(workdir, folder):
                 raise Refused(f'the working folder {workdir} is under the forbidden root {folder}')
     removed = check_plugin_roots(pol, environ)
-    mcp_left_out = check_mcp_servers(pol)
+    plugins = read_content(pol)
+    mcp_left_out = check_mcp_servers(pol, plugins)
+    plugin_losses = plugincheck.check(pol)
+    config_dir = render.Home(home_dir, 'x').config_dir
+    check_search_home(pol, plugins, environ,
+                      [*watched_folders(pol, config_dir, facts), *project_candidates(workdir)])
     home = render.Home(home_dir, new_run_id()).create()
     lock = lock_home(home)
     relay = None
@@ -350,7 +412,8 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         where = programs.session_folders(workdir, top)
         programs.check_planted(where)
         folders = [Path(workdir)] + ([top] if top is not None and not tree.within(top, workdir) else [])
-        config = render.opencode_config(pol, home, facts, url, options, folders)
+        config = render.opencode_config(pol, home, facts, url, options, folders,
+                                        render.read_only_agents(plugins))
         render.write_config(home.config, config, home=home.dir)
         render.write_service_settings(home)
         # Rendered fresh at every start, so the watch's baseline is the rendered state.
@@ -362,17 +425,66 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         raise
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
-                mcp_left_out=mcp_left_out, session_folders=where, lock=lock)
+                mcp_left_out=mcp_left_out, plugin_losses=plugin_losses, session_folders=where, lock=lock)
 
 
 def notices(found: Plan) -> list[str]:
-    """The lines a start prints before the canary: each MCP server left out, and opencode's search without ripgrep."""
+    """The lines a start prints before the canary: each MCP server left out, each plugin whose hook entries will not
+    run, and opencode's search without ripgrep. Their names come from files a plugin or the list carries, so each
+    line is shown with its control and format characters escaped (`policy.shown`)."""
     lines = [f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does not '
              'name it' for plugin, server in found.mcp_left_out]
+    lines += found.plugin_losses
     search = programs.ripgrep_notice(found.policy.ripgrep, found.env)
     if search:
         lines.append(search)
-    return lines
+    return [policy_mod.shown(line) for line in lines]
+
+
+def log_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def unconnected_servers(log: Path, since: int, allowed: dict) -> dict[str, str]:
+    """What to say of each server of `allowed` that opencode's log, past its first `since` bytes (an earlier
+    session's lines), does not end with connected: a failure, a lost connection, or no outcome yet. Nothing is said
+    with no log to read, or when that part of it holds no line of opencode's server: a run such as `--help` starts no
+    session."""
+    outcomes: dict[str, list[str]] = {server: [] for server in allowed}
+    served = False
+    try:
+        with open(log, 'rb') as handle:
+            # A log shorter than it was is a new one, read whole.
+            handle.seek(since if handle.seek(0, os.SEEK_END) >= since else 0)
+            for raw in handle:
+                fields: dict[str, str] = {}
+                for key, value in LOG_FIELD.findall(raw.decode('utf-8', errors='replace').rstrip('\r\n')):
+                    fields.setdefault(key, value.strip('"'))
+                served = served or fields.get('role') == 'server'
+                if fields.get('message') in (MCP_CONNECTED, MCP_FAILED) and fields.get('server') in outcomes:
+                    outcomes[fields['server']].append(fields['message'])
+    except OSError:
+        return {}
+    if not served:
+        return {}
+    said = {}
+    for server, seen in outcomes.items():
+        if not seen:
+            said[server] = MCP_PENDING_SAID
+        elif seen[-1] == MCP_FAILED:
+            said[server] = MCP_LOST_SAID if MCP_CONNECTED in seen else MCP_FAILED_SAID
+    return said
+
+
+def warn_unconnected(found: Plan, log: Path, since: int) -> None:
+    """One line for each allowed MCP server the session did not end connected to, printed when the session has
+    ended, since a line printed over the interface is lost."""
+    for server, said in unconnected_servers(log, since, found.policy.mcp_servers).items():
+        print(f'launcher: loss: the MCP server {server} {said} (opencode\'s log: {log})', file=sys.stderr,
+              flush=True)
 
 
 def canary_config(found: Plan) -> dict:
@@ -391,7 +503,7 @@ def canary_config(found: Plan) -> dict:
 
 
 def watched(found: Plan) -> Watch:
-    folders = [found.home.config_dir, BRIDGE, *found.policy.plugin_roots, found.facts.program_data / 'opencode']
+    folders = watched_folders(found.policy, found.home.config_dir, found.facts)
     return Watch(folders, [*project_candidates(found.workdir),
                            *programs.planted_candidates(found.session_folders or [found.workdir])])
 
@@ -414,11 +526,17 @@ def start(found: Plan) -> int:
         found.release()
 
 
+def say_stopped(watch: Watch) -> None:
+    """The line that says what stopped the session: it names a file the session may have made, so it is escaped."""
+    print(policy_mod.shown(f'launcher: stopped: {watch.change}'), file=sys.stderr, flush=True)
+
+
 def _start(found: Plan) -> int:
     evidence(found, run_id=found.home.run_id, profile=found.policy.profile, workdir=str(found.workdir),
              env_names=sorted(found.env), removed_pycache=[str(p) for p in found.removed],
              repositories=found.repositories, argv=found.argv,
              mcp_left_out=[{'plugin': plugin, 'server': server} for plugin, server in found.mcp_left_out],
+             plugin_losses=found.plugin_losses,
              ripgrep=str(found.policy.ripgrep) if found.policy.ripgrep else None)
     for line in notices(found):
         print(line, file=sys.stderr, flush=True)
@@ -437,7 +555,7 @@ def _start(found: Plan) -> int:
         if found.relay is not None:
             found.relay.stop()
         evidence(found, stopped=watch.change)
-        print(f'launcher: stopped: {watch.change}', file=sys.stderr, flush=True)
+        say_stopped(watch)
         return EXIT_STOPPED
     if not result['ok']:
         watch.stop()
@@ -446,6 +564,8 @@ def _start(found: Plan) -> int:
         raise Refused(result['reason'])
     if found.relay is not None:
         found.relay.start()
+    log = Path(found.env['XDG_DATA_HOME']) / OPENCODE_LOG
+    since = log_size(log)
     proc = subprocess.Popen(found.argv, cwd=str(found.workdir), env=found.env)
     try:
         while True:
@@ -458,11 +578,12 @@ def _start(found: Plan) -> int:
                 canary.kill_tree(proc)
                 proc.wait(timeout=60)
                 evidence(found, stopped=watch.change)
-                print(f'launcher: stopped: {watch.change}', file=sys.stderr, flush=True)
+                say_stopped(watch)
                 return EXIT_STOPPED
     finally:
         watch.stop()
         if found.relay is not None:
             found.relay.stop()
+        warn_unconnected(found, log, since)
     evidence(found, exit_code=code)
     return code

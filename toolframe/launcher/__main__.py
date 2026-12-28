@@ -9,6 +9,9 @@ a program in the current folder (`programs`).
 `run` and `status` default `--policy` and `--home` to what `setup` creates (`~/opencode-daily/policy/policy.toml` and
 `~/opencode-daily/home`), so from a clone under `~/opencode-daily/daily` a start is `toolframe run`.
 
+A refusal and a start's notices quote names from files the launcher did not write, so their control and format
+characters are shown escaped, and so are those of the report `status` prints.
+
 `status` first says what the policy's ripgrep is (the copy, or that a start would refuse it, by the start's own check
 against the policy's roots and the home), or, when the policy names none, the same one line a start prints:
 opencode's search will not work.
@@ -90,6 +93,19 @@ def search_status(path: Path, home: Path) -> str | None:
     return f'launcher: ripgrep: {ripgrep} (its SHA-256 is the one the policy records)'
 
 
+def shown_data(value: object) -> object:
+    """`value` with every text in it, however deep, as `policy.shown` writes it."""
+    from toolframe.launcher import policy
+
+    if isinstance(value, str):
+        return policy.shown(value)
+    if isinstance(value, dict):
+        return {shown_data(key): shown_data(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [shown_data(item) for item in value]
+    return value
+
+
 def status(args: argparse.Namespace) -> int:
     options = args.options or str(Path(args.home) / OPTIONS_FILE)
     # The home a start rendered: the one named, or the one holding the options file (`<home>/data/...`).
@@ -100,7 +116,14 @@ def status(args: argparse.Namespace) -> int:
     # Imported only now: bytecode writing is already off.
     from toolframe.bridge import runner
 
-    return runner.main(['status', '--options', options])
+    # The adapter's report writes the names a plugin or the list carries as they are. It is handed them escaped,
+    # before it lays out its lines: a line break inside a name cannot be told from its own afterwards.
+    render = runner.status.render
+    runner.status.render = lambda plan, log, **more: render(shown_data(plan), shown_data(log), **shown_data(more))
+    try:
+        return runner.main(['status', '--options', options])
+    finally:
+        runner.status.render = render
 
 
 def setup(args: argparse.Namespace) -> int:
@@ -156,7 +179,8 @@ def main(argv: list[str] | None = None, *, prog: str = 'python -m toolframe.laun
         found = run.plan(Path(args.policy), Path(args.home), Path(os.getcwd()), rest, dict(os.environ))
         return run.start(found)
     except policy.Refused as refusal:
-        text = ' '.join(str(refusal).split())
+        # Escaped before the spaces are folded, so a line break in a quoted name shows as one.
+        text = ' '.join(policy.shown(str(refusal)).split())
         print(f'launcher: refused: {text}', file=sys.stderr, flush=True)
         return run.EXIT_REFUSED
 

@@ -24,6 +24,8 @@
 // - MCP servers: set by name with `codemode: false`, a command server as `local` (its command and arguments, its
 //   environment plus the two plugin variables), a URL server as `remote`. With the launcher's option `mcp_servers`,
 //   only the servers it names are set, and each other server is a written loss; without it, every server is set.
+//   With the launcher's option `mcp_startup_ms`, each server set carries it as `timeout.startup`: opencode applies
+//   the `mcp.timeout` of its configuration only to the servers that configuration declares.
 // - Output styles: a style with `keep-coding-instructions: true` is pushed as a system part on every request, the
 //   main agent's and subagents'; any other style is a written loss.
 // - Shells: with exactly one plugin root, the two variables are set in `shell.create.before`; with several, neither,
@@ -206,6 +208,8 @@ const build = (plugins, bridge) => {
   const options = isObject(bridge.options) ? bridge.options : {};
   const allowedServers = !("mcp_servers" in options) ? null
     : Array.isArray(options.mcp_servers) ? options.mcp_servers : [];
+  const startupMs = Number.isInteger(options.mcp_startup_ms) && options.mcp_startup_ms > 0
+    ? options.mcp_startup_ms : null;
   for (const plugin of plugins) {
     const root = slashed(plugin.root);
     const data = slashed(plugin.data);
@@ -265,6 +269,7 @@ const build = (plugins, bridge) => {
         losses.push(`the MCP server ${server.name} of ${plugin.name} has neither a command nor a URL`);
         continue;
       }
+      if (startupMs) config.timeout = { startup: startupMs };
       serverOwner.set(server.name, plugin.name);
       found.mcp.push([server.name, config]);
     }

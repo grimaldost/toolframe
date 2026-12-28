@@ -8,6 +8,7 @@ junction or any other reparse point first and never descends into one.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 from collections.abc import Iterator
@@ -15,6 +16,9 @@ from pathlib import Path
 
 REPARSE = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
 PYCACHE = '__pycache__'
+# How a local path starts. A share (`\\server\share`) or a device form (`\\?\C:\...`) can name the same folder in a text
+# no comparison here sees as that folder.
+DRIVE = re.compile(r'[A-Za-z]:[\\/]')
 
 
 def norm(path: Path | str) -> str:
