@@ -12,7 +12,7 @@ what `instructions` names outside the guard's and its own read rules, so this mo
   (`strayed`) ask it, each time about the state at that moment, not about a difference from the start, and ask again
   an answer that a tool saving the file can cause (`_twice`);
 - `_path_refusal` and `_text_refusal`: a path the policy closes, one opencode could read as a pattern, a file that is
-  not a regular one, is over the ceiling, or is a link git wrote as text.
+  not a regular one, is over the ceiling, is a link git wrote as text, or holds a null byte.
 """
 
 from __future__ import annotations
@@ -159,6 +159,8 @@ def _text_refusal(path: Path, text: bytes, top: Path) -> str | None:
         return f'it is over {CEILING // 1024} KiB ({CEILING} bytes), the most one rules file may hold'
     if _text_target(path, text, top) is not None:
         return 'it is a link git wrote as text: all it holds is the path of another file of the project'
+    if b'\0' in text:
+        return 'it is not UTF-8 text'
     return None
 
 

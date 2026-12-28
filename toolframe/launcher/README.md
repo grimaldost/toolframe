@@ -230,7 +230,9 @@ What is left out, since opencode reads these files outside the guard's rules and
 - a file whose path holds `*`, `?`, `[`, `]`, `{`, `}`, or `!`, `@` or `+` before a parenthesis: opencode reads the
   whole path as a pattern when the file's folder is gone (read in its binary, not measured). A session started in a
   folder such as `app/[slug]` therefore goes without that folder's file; `~`, `$` and plain parentheses are fine;
-- a file whose path does not start with a drive letter (a network share).
+- a file whose path does not start with a drive letter (a network share);
+- a file with a null byte, such as the UTF-16 that Windows PowerShell 5.1's `>` writes; a file in another 8-bit
+  encoding goes in as it is.
 
 A file left out has no stand-in: the `CLAUDE.md` beside a refused `AGENTS.md` does not go in. A `CLAUDE.md` beside an
 `AGENTS.md` that went in stays out too, and the start says so when the two differ, unless the `CLAUDE.md` is a link or
