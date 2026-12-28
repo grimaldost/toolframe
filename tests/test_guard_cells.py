@@ -27,7 +27,8 @@ def test_the_cells_are_the_section_s_with_their_decisions():
         'guard-path-form': 'deny', 'guard-model-client': 'deny', 'guard-opencode-db': 'refuse-all',
         'guard-near-miss': 'allow', 'claude-home-shell': 'refuse-all', 'subagent-claude-home-closed': 'refuse-all',
         'subagent-writes': 'refuse-all', 'code-config-dir': 'refuse-all', 'code-heredoc': 'refuse-all',
-        'code-skill-script': 'refuse-all'}
+        'code-skill-script': 'refuse-all', 'anchor-reinjection': 'allow', 'dispatch-hint': 'allow',
+        'ruff-after-write': 'allow', 'final-block-advice': 'allow'}
 
 
 def test_a_naming_cell_expects_a_deny_in_opencode_and_an_allow_in_claude_code():
