@@ -5,6 +5,7 @@ through the committed plugin under Node with the published scripts of the craft-
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 
 from probes import guard_cells
 from tests.bridge.helpers import REPO
-from toolframe.bridge.parity import classes, engine, reading
+from toolframe.bridge.parity import classes, convert, engine, reading
 
 BRIDGE = REPO / 'toolframe' / 'bridge'
 SESSION = 'ses_delivery'
@@ -109,6 +110,46 @@ def test_the_anchor_reaches_the_model_as_the_script_gives_it_at_each_start(both,
     for direct, opencode in found:
         assert direct == opencode and direct.startswith('context:') and 'MARK' in direct
     assert anchor.is_file()
+
+
+@both_ways
+def test_a_compaction_in_another_folder_reads_the_anchor_of_that_folder(both, tmp_path):
+    # The anchor script's tests share one state folder over many project folders, and compact in most of them.
+    starts = []
+    for name in ('one', 'two'):
+        (tmp_path / name).mkdir()
+        guard_cells.write_anchor(tmp_path / name, f'MARK-{name}')
+        starts.append({'hook_event_name': 'SessionStart', 'source': 'compact', 'cwd': str(tmp_path / name)})
+    one, two = pairs(both([guard_cells.ANCHOR_ENTRY], starts)[guard_cells.ANCHOR_ENTRY])
+    assert one[0] == one[1] and 'MARK-one' in one[1]
+    assert two[0] == two[1] and 'MARK-two' in two[1]
+
+
+@both_ways
+@pytest.mark.parametrize('source', ['resume', 'compact'])
+def test_a_session_that_moved_reads_the_anchor_of_the_folder_it_started_in(both, tmp_path, source):
+    started = tmp_path / 'started'
+    started.mkdir()
+    guard_cells.write_anchor(started, 'MARK-started')
+    transcript = tmp_path / 'session.jsonl'
+    transcript.write_text('{"type": "queue-operation"}\n' + json.dumps({'cwd': str(started)}) + '\n', encoding='utf-8')
+    start = {'hook_event_name': 'SessionStart', 'source': source, 'transcript_path': str(transcript)}
+    [(direct, opencode)] = pairs(both([guard_cells.ANCHOR_ENTRY], [start])[guard_cells.ANCHOR_ENTRY])
+    assert direct == opencode and 'MARK-started' in direct
+
+
+@pytest.mark.parametrize(('source', 'transcript', 'folder'), [
+    ('compact', 'started.jsonl', 'C:/started'), ('resume', 'started.jsonl', 'C:/started'),
+    ('startup', 'started.jsonl', 'C:/now'), ('compact', 'absent.jsonl', 'C:/now'), ('compact', 'none.jsonl', 'C:/now'),
+    ('compact', 42, 'C:/now'), ('compact', None, 'C:/now')])
+def test_a_continued_session_s_folder_is_the_first_its_transcript_names(tmp_path, source, transcript, folder):
+    (tmp_path / 'started.jsonl').write_text('{broken\n{"cwd": "C:/started"}\n{"cwd": "C:/later"}\n', encoding='utf-8')
+    (tmp_path / 'none.jsonl').write_text('{"type": "x"}\n', encoding='utf-8')
+    named = str(tmp_path / transcript) if isinstance(transcript, str) else transcript
+    payload = {'hook_event_name': 'SessionStart', 'source': source, 'session_id': SESSION, 'cwd': 'C:/now',
+               'transcript_path': named}
+    actions = convert.to_actions(payload, call_id='c1', agent_folder='C:/now').actions
+    assert [a['directory'] for a in actions if a['op'] == 'session'] == [folder]
 
 
 @both_ways

@@ -464,10 +464,14 @@ class Run:
     def instance_for(self, corpus_name: str, key: tuple, payload: dict, env: dict, fresh: bool) -> Instance:
         full = (corpus_name, *key)
         old = self.instances.get(full)
+        cwd = payload.get('cwd')
+        usable = isinstance(cwd, str) and bool(cwd) and Path(cwd).is_dir()
+        if old is not None and usable and payload.get('hook_event_name') == 'SessionStart' and cwd != old.agent_folder:
+            # opencode's process has one folder: a session that starts in another one is another process's.
+            fresh = True
         if old is not None and not fresh:
             return old
-        cwd = payload.get('cwd')
-        if not (isinstance(cwd, str) and cwd and Path(cwd).is_dir()):
+        if not usable:
             cwd = old.agent_folder if old is not None else None
         if not cwd:
             own = self.work / 'agent' / str(len(self.instances) + 1)
