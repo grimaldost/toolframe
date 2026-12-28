@@ -84,7 +84,7 @@ def test_a_launched_session_never_runs_a_program_planted_in_its_repository(tmp_p
         pytest.skip('uv is not on an absolute PATH entry')
     s = Scratch(tmp_path)
     root = python_plugin(s.roots[0])
-    synced = subprocess.run([uv, 'sync', '--no-dev', '--project', str(root)],
+    synced = subprocess.run([uv, 'sync', '--project', str(root)],
                             env={**s.environ, 'UV_PYTHON_DOWNLOADS': 'never'}, capture_output=True, text=True,
                             timeout=300, stdin=subprocess.DEVNULL, check=False)
     assert synced.returncode == 0, synced.stderr

@@ -4,7 +4,9 @@ Unsynced, the first hook would create `.venv` inside the plugin root mid-session
 change and stops the session. So a start refuses such a plugin, naming it and the command that syncs it, and `setup`
 runs that command. A plugin is synced when it has a `uv.lock` (without one, uv's check passes and the first hook
 writes the lock into the plugin root), `<root>/.venv/pyvenv.cfg` exists, and `uv sync --frozen --check --offline`
-finds nothing to change. uv is found on PATH by absolute entries only, outside every root (`programs`), and the check
+finds nothing to change. The environment holds uv's default groups, `dev` included, as the plugin's own
+`uv run --project <root>` leaves it: an MCP server started that way syncs those groups first, so an environment synced
+without them gains files at the session's first start. uv is found on PATH by absolute entries only, outside every root (`programs`), and the check
 runs under the session's uv variables, not the launcher's (a `UV_PROJECT_ENVIRONMENT` there would check another
 environment).
 """
@@ -31,9 +33,10 @@ def _posix(path: Path) -> str:
 
 
 def sync_command(root: Path, uv: str = 'uv') -> list[str]:
-    """The command that syncs the plugin's environment, as `setup` runs it."""
+    """The command that syncs the plugin's environment, as `setup` runs it: `uv sync [--frozen] --project <root>`,
+    with the default groups, as `uv run --project <root>` syncs them."""
     frozen = ['--frozen'] if (Path(root) / 'uv.lock').is_file() else []
-    return [uv, 'sync', *frozen, '--no-dev', '--project', _posix(Path(root))]
+    return [uv, 'sync', *frozen, '--project', _posix(Path(root))]
 
 
 def shown_command(root: Path) -> str:

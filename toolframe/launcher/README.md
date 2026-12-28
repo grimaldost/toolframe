@@ -127,8 +127,10 @@ adapter's README and in the section "What the launcher does not hold" below.
 8. Refuses a plugin root that is a Python project (it holds a `pyproject.toml`) unless its environment is synced
    (`.venv/pyvenv.cfg` present, a `uv.lock`, and `uv sync --frozen --check --offline` finding nothing to change, run
    under the session's uv variables, not the launcher's), naming the plugin and the command that syncs it,
-   `uv sync --frozen --no-dev --project "<root>"`; otherwise its first hook would create `.venv` or `uv.lock`
-   mid-session and the watch would stop the session. Then checks every repository the session reaches (the start folder's and, in `real`, every one under the roots;
+   `uv sync --frozen --project "<root>"`; otherwise its first hook would create `.venv` or `uv.lock`
+   mid-session and the watch would stop the session. The environment keeps uv's default groups, `dev` included, as
+   the plugin's own `uv run --project "<root>"` leaves it: an MCP server started that way (convoy, mantis-research)
+   syncs those groups first, so an environment synced without them would gain files at the first start. Then checks every repository the session reaches (the start folder's and, in `real`, every one under the roots;
    submodule configurations included; in `test`, the start folder's work tree only, since everything else under the
    test roots is scratch a test session holds no credential for) under the rendered git configuration: no local key that runs a program or reaches a
    credential (`credential.*`, `include*`, `url.*`, `http.*extraheader`, `core.sshCommand`, `core.fsmonitor`,
