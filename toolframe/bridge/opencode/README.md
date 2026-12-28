@@ -289,7 +289,12 @@ own text:
   installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
   of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
   forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
-  source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
+  source included) that cannot be read is refused. In a list bash or `env` assigns to a name ending in `PATH`,
+  the entries a reference to `PATH` or to the name itself brings from the session are not judged. Every other entry
+  is, when the whole value can be read and the assignment exports the name or the name is exported already. For a name
+  other than `PATH`, an entry outside the allowed roots is refused when the call writes all of its text, there or in a
+  variable (`X=C:/Tools; export PYTHONPATH=$X`), and not when a session variable brings any of it. The value of
+  `PSModulePath` is judged as one path instead. The file tools' arm refuses a path under a protected path or
   outside the allowed roots. Through the runner, a file call's path with no drive letter is first joined to the agent
   folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the
   agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root
@@ -636,8 +641,8 @@ anything, and a block or exit 2 on a prompt is not honoured.
   SessionStart entry planned no hook waits. A start at a prompt is tried again at the session's next prompt when
   the session could not be read or the runner call failed (the runner did not start, ran past its deadline, exited
   with a failure or gave no JSON object, or a file the plan was built from changed after setup). A start the runner
-  answered is not tried again, even when the runner failed inside its command: that answer has no entries and
-  `clean` false, and the runner's `session-start` log line carries the refusal `failure` and the error. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
+  answered is not tried again, even when the runner failed inside its command or on the envelope before it: that
+  answer has no entries and `clean` false, and the runner's `session-start` log line carries the refusal `failure` and the error. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
   context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
   is read as Claude Code reads one, by the function the parity replay uses (a list of exact names split on `|` or
   `,`, else a regular expression that may match anywhere in the source), and an empty matcher or `*` takes every

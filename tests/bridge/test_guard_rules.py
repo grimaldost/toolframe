@@ -241,6 +241,350 @@ def test_a_near_miss_passes(layout, case):
     assert layout.judge(layout.fill(command), cwd=where(layout, place), launched=launched) == []
 
 
+def windows_path(layout: Layout) -> str:
+    """An inherited Windows PATH, separated by `;`, that holds folders under a forbidden root and a plugin root
+    after its first entry."""
+    return ';'.join(['C:\\Windows\\system32', str(layout.forbidden / 'bin'), str(layout.plugin / 'bin'),
+                     'C:\\Windows'])
+
+
+@pytest.mark.parametrize('command', ['export PATH="/usr/bin:$PATH"', 'export PATH="$HOME/bin:$PATH"',
+                                     'export PATH="$HOME/.local/bin:$PATH"'])
+def test_a_path_prefix_passes_when_the_inherited_path_holds_a_protected_folder(layout, command):
+    # the inherited entries `$PATH` stands for are not the model's to answer for, whatever separator they use
+    environ = dict(layout.environ, PATH=windows_path(layout))
+    assert guard.shell_refusals(layout.options(), command, str(layout.clone), 'unknown', environ=environ) == []
+
+
+@pytest.mark.parametrize('command', ['export PATH="$PATH:/usr/bin"', 'export PATH="$PATH:$HOME/bin"',
+                                     'export PATH="${PATH}:/usr/bin"', 'export PATH="$PATH"',
+                                     'export PATH="$PATH:C:/Tools"', 'declare -x PATH="$PATH:/usr/bin"',
+                                     'PATH="$PATH:/usr/bin" git status', 'env PATH="/usr/bin:$PATH" git status',
+                                     'env PATH="$PATH:/usr/bin" git status'])
+def test_a_path_suffix_passes_when_the_inherited_path_holds_a_protected_folder(layout, command):
+    # `$PATH` written first stands for the inherited entries as much as `$PATH` written last does
+    environ = dict(layout.environ, PATH=windows_path(layout))
+    assert guard.shell_refusals(layout.options(), command, str(layout.clone), 'unknown', environ=environ) == []
+
+
+def refusals_beside(layout: Layout, command: str, inherited: str, launched: bool = False,
+                    **session: str) -> list[tuple[str, str]]:
+    """The answer to a call in a session whose environment holds `inherited` as its PATH, and `session`."""
+    environ = dict(layout.environ, PATH=inherited,
+                   PSModulePath='C:\\Program Files\\WindowsPowerShell\\Modules;'
+                                'C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules',
+                   **{name: layout.fill(value) for name, value in session.items()})
+    options, shell = (layout.launched(), GIT_BASH) if launched else (layout.options(), 'unknown')
+    return guard.shell_refusals(options, layout.fill(command), str(layout.clone), shell, environ=environ)
+
+
+def names_written(layout: Layout, answer: list[tuple[str, str]], command: str) -> bool:
+    """Whether a `protected-folders` refusal names the protected folder the command writes (`<P>` or `<F>`), not
+    an inherited entry."""
+    written = layout.fill('<F>' if '<F>' in command else '<P>')
+    return any(rule == 'protected-folders' and f'the path {written} lies' in text for rule, text in answer)
+
+
+@pytest.mark.parametrize('command', ['export PATH="<P>:$PATH"', 'export PATH="$PATH:<F>"',
+                                     'export PATH="$PATH:<P>:$PATH"'])
+def test_a_protected_folder_written_into_path_is_refused_beside_a_windows_path(layout, command):
+    answer = refusals_beside(layout, command, windows_path(layout))
+    assert names_written(layout, answer, command), answer
+
+
+# inherited PATHs that hold no protected folder, so that a refusal can only come from what the model wrote
+HARMLESS = ['C:\\Windows\\system32', 'C:\\Windows', 'C:\\Windows\\System32\\Wbem', 'C:\\Program Files\\Git\\cmd',
+            'C:\\Windows\\System32\\OpenSSH']
+INHERITED = {**{f'win{n}': ';'.join(HARMLESS[:n]) for n in (2, 3, 4, 5)}, 'posix3': '/usr/local/bin:/usr/bin:/bin'}
+
+BETWEEN = ['export PATH="$PATH:<P>:$PATH"', 'export PATH="$PATH:<F>:$PATH"', 'export PATH="$PATH:<P>:${PATH}"',
+           'export PATH="${PATH}:<P>:$PATH"', 'export PATH="$PATH:<P>:/usr/bin:$PATH"',
+           'export PATH="$PATH:<P>:$PATH:/usr/bin"', 'export PATH="$PATH":<P>:\'$PATH\'',
+           'export PATH="$PATH":<P>:\'${PATH}\'', 'export PATH=\'$PATH\':"$PATH":<P>:\'$PATH\'',
+           'declare -x PATH="$PATH":<P>:\'$PATH\'', 'declare -x PATH="$PATH:<P>:$PATH"',
+           'PATH="$PATH":<P>:\'$PATH\'', 'PATH="$PATH:<P>:$PATH"', 'PATH="$PATH:<P>:$PATH" git status',
+           'env PATH="$PATH":<P>:\'$PATH\' git status', 'env PATH="$PATH:<F>:$PATH" git status']
+
+
+@pytest.mark.parametrize('inherited', sorted(INHERITED))
+@pytest.mark.parametrize('command', BETWEEN)
+def test_a_protected_folder_written_between_two_path_references_is_refused(layout, command, inherited):
+    # the pieces each `$PATH` stands for are its own: none of them covers a piece the model wrote between them
+    answer = refusals_beside(layout, command, INHERITED[inherited])
+    assert names_written(layout, answer, command), answer
+
+
+@pytest.mark.parametrize('inherited', ['win2', 'win3', 'posix3'])
+@pytest.mark.parametrize('command', ['X=a:b:c; export PATH="$X:<P>:$PATH"', 'X=a:b:c:d; export PATH="$X:<P>:$PATH"',
+                                     'export PATH="$PSModulePath:<P>:$PATH"',
+                                     'export PATH="$PSModulePath:$PSModulePath:<P>:$PATH"'])
+def test_a_protected_folder_written_after_another_list_variable_is_refused(layout, command, inherited):
+    # the pieces another variable expands to are not credited to `$PATH`, whatever their number
+    answer = refusals_beside(layout, command, INHERITED[inherited])
+    assert names_written(layout, answer, command), answer
+
+
+# bash splits an unquoted expansion at its blanks in an ordinary argument, but not in an assignment argument of a
+# declaration builtin: `export PATH=$PATH:/x` keeps every inherited entry whole, `C:\Program Files\...` included
+# (measured on Git Bash 5.2.37). It does so only when the command name and the `NAME=` are plain text as written.
+def spaced(place: str, *others: str) -> str:
+    """An inherited Windows PATH with one entry that holds a space, its first, a middle or its last one, and `others`
+    among the rest."""
+    entries = ['C:\\Windows\\system32', *others, 'C:\\Windows']
+    entries.insert({'first': 0, 'middle': 1 + len(others) // 2, 'last': len(entries)}[place],
+                   'C:\\Program Files\\Git\\cmd')
+    return ';'.join(entries)
+
+
+SPACED = {**{place: spaced(place) for place in ('first', 'middle', 'last')},
+          'posix': '/usr/bin:/c/Program Files/Git/cmd:/bin'}
+DECLARERS = ['export', 'declare', 'declare -x', 'typeset', 'typeset -x', 'readonly']
+
+
+@pytest.mark.parametrize('inherited', sorted(SPACED))
+@pytest.mark.parametrize('value', ['$PATH:<P>', '$PATH:<F>', '${PATH}:<P>:/usr/bin', '$PATH:<P>:$PATH'])
+@pytest.mark.parametrize('declarer', DECLARERS)
+def test_a_protected_folder_declared_after_an_unquoted_path_holding_a_space_is_refused(layout, declarer, value,
+                                                                                       inherited):
+    command = f'{declarer} PATH={value}'
+    answer = refusals_beside(layout, command, SPACED[inherited])
+    assert names_written(layout, answer, command), answer
+
+
+@pytest.mark.parametrize('inherited', ['first', 'last'])
+@pytest.mark.parametrize('command', ['M=1 export PATH=$PATH:<P>', 'export M=1 PATH=$PATH:<P>',
+                                     'export PATH=$PATH:<P> M=1', 'export -- PATH=$PATH:<P>',
+                                     'export PATH=$PATH:"<P>"', 'X=<P>; export PATH=$PATH:$X',
+                                     'export PYTHONPATH=$PATH:<P>', '(export PATH=$PATH:<P>; git status)',
+                                     'true && declare -x PATH=$PATH:<F>', 'bash -c \'export PATH=$PATH:<P>\''])
+def test_an_unquoted_declaration_is_judged_whole_wherever_it_stands(layout, command, inherited):
+    answer = refusals_beside(layout, command, SPACED[inherited])
+    assert names_written(layout, answer, command), answer
+
+
+# `local` works only in a function, which only the bash reading can read, so these are judged as a launched
+# session's calls
+LOCALS = ['f() { local PATH=<V>; git status; }; f', 'f() { local -x PATH=<V>; git status; }; f',
+          'f() { declare PATH=<V>; git status; }; f']
+
+
+@pytest.mark.parametrize('inherited', sorted(SPACED))
+@pytest.mark.parametrize('command', [*LOCALS, 'export PATH=<V>'])
+def test_a_launched_session_judges_an_unquoted_declaration_whole(layout, command, inherited):
+    command = command.replace('<V>', '$PATH:<P>')
+    answer = refusals_beside(layout, command, SPACED[inherited], launched=True)
+    assert names_written(layout, answer, command), answer
+
+
+@pytest.mark.parametrize('command', ['X="<S>/bin"; export PATH=$X:$PATH', 'X="<S>/bin"; declare -x PATH=$PATH:$X',
+                                     'X="<S>/bin"; readonly PATH=$X'])
+def test_a_protected_folder_whose_own_name_holds_a_space_is_refused_when_declared_unquoted(layout, command):
+    # cut at the space, the folder would read as `side`, which is an allowed root
+    secret = layout.tmp / 'side secret'
+    environ = dict(layout.environ, PATH=INHERITED['win3'])
+    answer = guard.shell_refusals(layout.options(forbidden_roots=[str(secret)]),
+                                  command.replace('<S>', secret.as_posix()), str(layout.clone), 'unknown',
+                                  environ=environ)
+    assert any(rule == 'protected-folders' and f'the path {secret.as_posix()}/bin lies' in text
+               for rule, text in answer), answer
+
+
+@pytest.mark.parametrize('command', [*(f'{declarer} PATH=<P>:$PATH' for declarer in DECLARERS),
+                                     'export PATH=<F>:$PATH:/usr/bin', 'export PATH="$PATH:<P>"',
+                                     'declare -x PATH="$PATH":<F>', 'PATH=$PATH:<P>', 'PATH=$PATH:<P> git status'])
+@pytest.mark.parametrize('inherited', sorted(SPACED))
+def test_a_protected_folder_written_first_quoted_or_in_a_plain_assignment_is_refused(layout, command, inherited):
+    # nothing is cut before the folder: it stands before the blank, in quotes, or where bash never splits
+    answer = refusals_beside(layout, command, SPACED[inherited])
+    assert names_written(layout, answer, command), answer
+
+
+@pytest.mark.parametrize('inherited', ['win2', 'win3', 'posix3'])
+@pytest.mark.parametrize('declarer', DECLARERS)
+def test_a_protected_folder_declared_after_an_unquoted_path_without_spaces_is_refused(layout, declarer, inherited):
+    command = f'{declarer} PATH=$PATH:<P>'
+    answer = refusals_beside(layout, command, INHERITED[inherited])
+    assert names_written(layout, answer, command), answer
+
+
+ORDINARY = ['$PATH:/usr/bin', '$PATH:$HOME/bin', '/usr/bin:$PATH', '$HOME/bin:$PATH', '$PATH:/usr/bin:$PATH', '$PATH']
+
+
+def spaced_protected(layout: Layout, place: str) -> str:
+    """`spaced(place)` with folders under a forbidden root and a plugin root in it, one of them holding a space."""
+    return spaced(place, str(layout.forbidden / 'bin'), str(layout.plugin / 'my tools'))
+
+
+@pytest.mark.parametrize('place', ['first', 'middle', 'last'])
+@pytest.mark.parametrize('value', ORDINARY)
+@pytest.mark.parametrize('declarer', DECLARERS)
+def test_an_ordinary_folder_declared_beside_an_unquoted_path_passes(layout, declarer, value, place):
+    # the entries `$PATH` brings are not the model's to answer for, with a space in them or without
+    assert refusals_beside(layout, f'{declarer} PATH={value}', spaced_protected(layout, place)) == []
+
+
+@pytest.mark.parametrize('place', ['first', 'middle', 'last'])
+@pytest.mark.parametrize('value', ORDINARY)
+@pytest.mark.parametrize('command', [*LOCALS, 'export PATH=<V>'])
+def test_a_launched_session_passes_an_ordinary_folder_declared_beside_an_unquoted_path(layout, command, value, place):
+    command = command.replace('<V>', value)
+    assert refusals_beside(layout, command, spaced_protected(layout, place), launched=True) == []
+
+
+# What bash does split: a declaration whose command name or `NAME=` is quoted, escaped or expanded, one run through
+# `builtin` or (outside POSIX mode) `command`, a word that is an assignment only once it is expanded, and any argument
+# of `env`. The `PATH=...` that follows the blank is then an assignment of its own.
+@pytest.mark.parametrize('command', ['"export" A=$Z', '\\export A=$Z', '"declare" -x A=$Z', 'E=export; $E A=$Z',
+                                     'builtin export A=$Z', 'command export A=$Z', 'export "A"=$Z', 'export A\\=$Z',
+                                     'K=A; export $K=$Z', 'Y="A=$Z"; export $Y', 'Y="A=$Z"; declare -x $Y',
+                                     'env A=$Z git status'])
+def test_a_protected_folder_a_split_word_assigns_is_refused(layout, command):
+    setup = 'X=<P>; Z="b PATH=$X"'
+    assert refusals_beside(layout, setup, INHERITED['win3']) == []
+    command = f'{setup}; {command}'
+    answer = refusals_beside(layout, command, INHERITED['win3'])
+    assert names_written(layout, answer, command), answer
+
+
+@pytest.mark.parametrize('inherited', ['first', 'last'])
+@pytest.mark.parametrize('command', ['X=<P>; Y="PATH=/usr/bin $X"; export $Y', 'X=<P>; Y="PATH=$PATH:$X"; export $Y',
+                                     'X=<P>; Y="PATH=/usr/bin $X"; declare -x $Y'])
+def test_a_word_that_expands_to_an_assignment_is_judged_as_the_words_it_splits_into(layout, command, inherited):
+    # `PATH` takes the text before the blank; what follows is no assignment, so it adds no folder
+    assert refusals_beside(layout, command, SPACED[inherited]) == []
+
+
+# In POSIX mode bash keeps the value whole after `command` as well, and the shell's mode is not known to the guard, so
+# such a declaration is judged in both ways: whole here, as split words above.
+THROUGH_COMMAND = ['command export', 'command declare -x', 'command typeset -x', 'command command export']
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('inherited', sorted(SPACED))
+@pytest.mark.parametrize('declarer', THROUGH_COMMAND)
+def test_a_protected_folder_declared_through_command_is_refused_as_posix_mode_reads_it(layout, declarer, inherited,
+                                                                                       launched):
+    command = f'{declarer} PATH=$PATH:<P>'
+    answer = refusals_beside(layout, command, SPACED[inherited], launched=launched)
+    assert names_written(layout, answer, command), answer
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('place', ['first', 'middle', 'last'])
+@pytest.mark.parametrize('value', ['$PATH:/usr/bin', '$HOME/bin:$PATH'])
+@pytest.mark.parametrize('declarer', THROUGH_COMMAND)
+def test_an_ordinary_folder_declared_through_command_passes(layout, declarer, value, place, launched):
+    command = f'{declarer} PATH={value}'
+    assert refusals_beside(layout, command, spaced_protected(layout, place), launched=launched) == []
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('declarer', THROUGH_COMMAND)
+def test_a_value_only_posix_mode_keeps_whole_is_judged_where_it_is_used(layout, declarer, launched):
+    # split, `M` is `<SIDE>/a` alone and the folder is lost; whole, `$M` brings it into `PATH` in a later command. The
+    # value of `M` is under an allowed root read as one path, so the refusal comes from `PATH`
+    setup = f'Q="<SIDE>/a b:<P>"; {declarer} M=$Q'
+    assert refusals_beside(layout, setup, INHERITED['win3'], launched=launched) == []
+    command = f'{setup}; export PATH=$PATH:$M'
+    answer = refusals_beside(layout, command, INHERITED['win3'], launched=launched)
+    assert names_written(layout, answer, command), answer
+
+
+# A list the session holds in another variable is the call's choice to put into `PATH`, so its entries are judged; only
+# what `$PATH`, or the assigned name itself, already held is not.
+JOINED = [f'{prefix}PATH={value}{suffix}'
+          for prefix, suffix in (('export ', ''), ('', ' git status'), ('env ', ' git status'))
+          for value in ('"$PATH:$LIST"', '"$LIST:$PATH"', '$PATH:$LIST', '$LIST:$PATH')]
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('held', ['<P>;C:/Tools', '<P>/bin;C:/Tools', 'C:/Tools;<P>', '/x:<P>'])
+@pytest.mark.parametrize('command', [*JOINED, 'export PATH="$LIST"', 'X=$LIST; export PATH="$PATH:$X"',
+                                     'export PYTHONPATH="$PYTHONPATH:$LIST"'])
+def test_a_protected_folder_another_session_list_brings_is_refused(layout, command, held, launched):
+    answer = refusals_beside(layout, command, INHERITED['win3'], launched=launched, LIST=held)
+    brought = layout.fill('<P>/bin' if '<P>/bin' in held else '<P>')
+    assert any(rule == 'protected-folders' and f'the path {brought} lies' in text for rule, text in answer), answer
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('held', ['C:/Tools;C:/Program Files/Tools', '/usr/local/bin:/opt/bin', '<SIDE>/bin;C:/Tools'])
+@pytest.mark.parametrize('command', JOINED)
+def test_an_ordinary_session_list_passes_beside_a_path_holding_a_protected_folder(layout, command, held, launched):
+    assert refusals_beside(layout, command, spaced_protected(layout, 'first'), launched=launched, LIST=held) == []
+
+
+@pytest.mark.parametrize('command', ['export PATH="$PSModulePath:$PATH"', 'export PATH="$PATH:$PSModulePath"',
+                                     'export PATH=$PSModulePath:$PATH'])
+def test_an_ordinary_module_path_passes_beside_a_path_holding_a_protected_folder(layout, command):
+    # `refusals_beside` gives the session a `PSModulePath` of two ordinary folders, one with a space in its name
+    assert refusals_beside(layout, command, spaced_protected(layout, 'first')) == []
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('held', ['<P>;<SIDE>', '<SIDE>;<P>', '/x:<P>', '<P>'])
+@pytest.mark.parametrize('command', ['export PYTHONPATH="$PYTHONPATH:<SIDE>/lib"',
+                                     'export PYTHONPATH=<SIDE>/lib:$PYTHONPATH',
+                                     'PYTHONPATH="$PYTHONPATH:<SIDE>/lib" git status',
+                                     'env PYTHONPATH="<SIDE>/lib:$PYTHONPATH" git status'])
+def test_what_the_assigned_list_already_held_is_not_judged(layout, command, held, launched):
+    assert refusals_beside(layout, command, INHERITED['win3'], launched=launched, PYTHONPATH=held) == []
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('command', ['export PYTHONPATH="$PATH:<SIDE>/lib"', 'export PYTHONPATH="<SIDE>/lib:$PATH"'])
+def test_what_path_already_held_is_not_judged_in_another_list(layout, command, launched):
+    assert refusals_beside(layout, command, windows_path(layout), launched=launched) == []
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('inherited', ['win3', 'posix3'])
+@pytest.mark.parametrize('command', ['export PATH="$PATH:${NOPE:-<P>}"', 'export PATH="${PATH:+$PATH:<P>}"',
+                                     'export PATH="$PATH;<P>"', 'export PATH="$PATH:$ONE"'])
+def test_a_protected_folder_that_only_looks_inherited_is_refused(layout, command, inherited, launched):
+    # a default, an alternative, an entry after a `;`, and a session variable that names one folder and no list
+    answer = refusals_beside(layout, command, INHERITED[inherited], launched=launched, ONE='<P>')
+    assert names_written(layout, answer, command), answer
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('inherited', ['win3', 'posix3'])
+def test_a_protected_folder_reached_through_a_session_folder_is_refused(layout, inherited, launched):
+    answer = refusals_beside(layout, 'export PATH="$PATH:$HOME/../plugins/sw"', INHERITED[inherited],
+                             launched=launched)
+    assert any(rule == 'protected-folders' and f'the path {layout.home}/../plugins/sw lies' in text
+               for rule, text in answer), answer
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('held', ['<P>;C:/Tools', 'C:/Tools:<P>', '<P>'])
+@pytest.mark.parametrize('command', ['export PATH="$PATH:$PYTHONPATH"', 'export PATH="$PYTHONPATH:$PATH"',
+                                     'env PATH="$PATH:$PYTHONPATH" git status'])
+def test_a_protected_folder_another_path_name_brings_into_path_is_refused(layout, command, held, launched):
+    # a name ending in `PATH` is no more inherited than any other, unless it is the one assigned
+    answer = refusals_beside(layout, command, INHERITED['win3'], launched=launched, PYTHONPATH=held)
+    assert names_written(layout, answer, command), answer
+
+
+# (command, inherited PATH, the entry the glued text makes), with `<ROOT>` the folder above the protected `plugins/sw`:
+# the inherited text alone names no protected folder, and an entry is inherited only when one reference brings all of it
+GLUED = [('export PATH="$PATH/sw"', 'C:\\Windows;<ROOT>/plugins', '<ROOT>/plugins/sw'),
+         ('export PATH="<ROOT>/plugins$PATH"', '/sw;C:\\Windows', '<ROOT>/plugins/sw'),
+         ('export PATH="$PATH/../plugins/sw"', 'C:\\Windows;<ROOT>/side', '<ROOT>/side/../plugins/sw'),
+         ('export PATH="$PATH$PATH"', '/sw;C:\\Windows;<ROOT>/plugins', '<ROOT>/plugins/sw'),
+         ('X=$PATH; export PATH="$X${PATH}"', '/sw;C:\\Windows;<ROOT>/plugins', '<ROOT>/plugins/sw'),
+         ('env PATH="$PATH$PATH" git status', '/sw;C:\\Windows;<ROOT>/plugins', '<ROOT>/plugins/sw')]
+
+
+@pytest.mark.parametrize('launched', [False, True], ids=['unknown', 'launched'])
+@pytest.mark.parametrize('command, inherited, entry', GLUED, ids=[case[0] for case in GLUED])
+def test_a_protected_folder_made_by_gluing_inherited_text_is_refused(layout, command, inherited, entry, launched):
+    command, inherited, entry = (text.replace('<ROOT>', layout.tmp.as_posix()) for text in (command, inherited, entry))
+    assert refusals_beside(layout, 'export PATH="$PATH"', inherited, launched=launched) == []
+    answer = refusals_beside(layout, command, inherited, launched=launched)
+    assert any(rule == 'protected-folders' and f'the path {entry} lies' in text for rule, text in answer), answer
+
+
 # ---- refused routes: (id, command, place, launched, the rule or the rules each log line must name)
 
 ROUTES = [

@@ -24,8 +24,9 @@ reads nothing.
   event and report the endings, since opencode cannot block there (`events/post.py`, `events/prompt.py`).
 - `session-start`, `stop` and `batch` run the entries of SessionStart, Stop and PostToolBatch and report their
   endings (`events/session_start.py`, `events/stop.py`, `events/batch.py`).
-- A command that fails inside its handler answers its failed answer and writes a log line with the refusal
-  `failure` and the `error`.
+- A command that fails, inside its handler or on its envelope before the handler runs (empty stdin, not JSON, not an
+  object), answers its failed answer and writes a log line with the refusal `failure` and the `error`, unless the
+  options file could not be read (no data folder is known) or the log could not be written.
 - An envelope whose event is not an object, whose event names no tool (`pre`, `post`), or whose prompt text is not a
   string (`prompt`) breaks the plugin's contract: the call is refused with `[toolframe bridge] the envelope ...` and
   the refusal `failure`, and `prompt` leaves the session's mark.
