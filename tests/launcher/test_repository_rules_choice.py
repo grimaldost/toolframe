@@ -5,6 +5,8 @@
 - Under `core.symlinks=false` git writes a symbolic link as a file whose whole text is the link's target, with no line
   end. Such a file (one relative path to a file of the project, and nothing after it) is a link, not rules, and is left
   out. An editor ends a line it writes, so the same path followed by a line end is a one-line rules file and goes in.
+- A file that holds a null byte is not UTF-8 text (UTF-16, as Windows PowerShell 5.1 writes with `>`) and is left out.
+  Any other bytes go in: cp1252 letters, none at all, a UTF-8 mark at the start.
 - A file with more than one name goes in, and the start says it has more than one.
 
 Every file left out is one `launcher: loss: the rules file <path> ...` line, kept in the start's `launch.json`.
@@ -12,6 +14,7 @@ Every file left out is one `launcher: loss: the rules file <path> ...` line, kep
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import subprocess
@@ -203,3 +206,40 @@ def test_a_file_with_one_name_is_not_said_to_have_more(s, monkeypatch, capsys):
     top = project(s)
     write(top / 'AGENTS.md')
     assert MORE_NAMES not in printed_by(planned(s, top), monkeypatch, capsys)
+
+
+# ---- a file that is not UTF-8 text
+
+
+RULES = 'Use tabs.\r\nRun the tests.\r\n'
+
+
+@pytest.mark.parametrize('data', [
+    codecs.BOM_UTF16_LE + RULES.encode('utf-16-le'),
+    codecs.BOM_UTF16_BE + RULES.encode('utf-16-be'),
+    RULES.encode('utf-16-le'),
+    b'Use tabs.\n' * 200 + b'\x00' + b'Run the tests.\n',
+], ids=['utf-16-le-with-a-mark', 'utf-16-be-with-a-mark', 'utf-16-le-without-a-mark',
+        'a-null-after-the-first-kilobyte'])
+def test_a_file_with_a_null_byte_is_left_out_and_has_no_stand_in(s, monkeypatch, capsys, data):
+    top = project(s)
+    own = top / 'AGENTS.md'
+    own.write_bytes(data)
+    write(top / 'CLAUDE.md', 'the rules\n')
+    found = planned(s, top)
+    assert instructions(found) == []
+    printed = printed_by(found, monkeypatch, capsys)
+    assert left_out(printed, own).startswith(' is left out: '), printed
+    assert 'it is not UTF-8 text' in printed, printed
+
+
+@pytest.mark.parametrize('data', ['Responda em português.\n'.encode('cp1252'), b'',
+                                  codecs.BOM_UTF8 + 'Responda em português.\n'.encode()],
+                         ids=['cp1252', 'empty', 'utf-8-with-a-mark'])
+def test_a_file_without_a_null_byte_goes_in_whatever_its_encoding(s, monkeypatch, capsys, data):
+    top = project(s)
+    own = top / 'AGENTS.md'
+    own.write_bytes(data)
+    found = planned(s, top)
+    assert instructions(found) == [norm(own)]
+    assert LEFT_OUT not in printed_by(found, monkeypatch, capsys)
