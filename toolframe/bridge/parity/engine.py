@@ -550,7 +550,9 @@ class Run:
         except RunError as error:
             failure, instance, result = str(error), None, None
         tool_kind = self.typed.get(convert.opencode_tool(payload.get('tool_name')))
-        listed = [e for e in self.judged if self.targets[e].event == event_name]
+        # The entries that may hand on a text: an unlabelled message of the event is the only such entry's own.
+        listed = [e for e in self.judged if self.targets[e].event == event_name
+                  and 'output' in self.targets[e].classes]
         for entry, (code, stdout, stderr) in directs.items():
             if entry not in self.calls:
                 continue
