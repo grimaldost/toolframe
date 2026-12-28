@@ -3,9 +3,13 @@ names, and the start refused when a Python plugin's environment is not synced.""
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import os
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -13,7 +17,7 @@ import pytest
 from tests.launcher.helpers import repo
 from tests.launcher.test_plan import GIT_BASH, Scratch
 from toolframe.launcher import policy as policy_mod
-from toolframe.launcher import pyenv
+from toolframe.launcher import pyenv, setup, watch
 from toolframe.launcher.policy import Refused
 
 pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
@@ -145,6 +149,58 @@ def test_a_python_plugin_whose_environment_lags_its_lock_refuses_the_start(s):
     (root / 'pyproject.toml').write_text(text, encoding='utf-8')
     with pytest.raises(Refused, match='not synced'):
         s.plan(s.test_policy())
+
+
+def hand_built_wheel(folder: Path, name: str) -> Path:
+    """A wheel of one empty module, zipped by hand, so uv installs it with no build backend and no network."""
+    files = {f'{name}/__init__.py': b'',
+             f'{name}-0.1.0.dist-info/METADATA': f'Metadata-Version: 2.1\nName: {name}\nVersion: 0.1.0\n'.encode(),
+             f'{name}-0.1.0.dist-info/WHEEL': b'Wheel-Version: 1.0\nGenerator: hand\nRoot-Is-Purelib: true\n'
+                                              b'Tag: py3-none-any\n'}
+    record = ''.join(f'{path},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()},'
+                     f'{len(data)}\n' for path, data in files.items())
+    folder.mkdir(parents=True, exist_ok=True)
+    wheel = folder / f'{name}-0.1.0-py3-none-any.whl'
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        for path, data in files.items():
+            archive.writestr(path, data)
+        archive.writestr(f'{name}-0.1.0.dist-info/RECORD', record + f'{name}-0.1.0.dist-info/RECORD,,\n')
+    return wheel
+
+
+def plugin_with_a_dev_group(root: Path, wheel: Path) -> Path:
+    """A Python plugin with a `dev` dependency group, whose MCP server is a script run by `uv run --project`."""
+    (root / 'pyproject.toml').write_text(
+        '[project]\nname = "%s"\nversion = "0.1.0"\nrequires-python = ">=3.12"\ndependencies = []\n\n'
+        '[dependency-groups]\ndev = ["devonly"]\n\n[tool.uv]\npackage = false\n\n'
+        '[tool.uv.sources]\ndevonly = { path = "%s" }\n' % (root.name, wheel.as_posix()), encoding='utf-8')
+    (root / 'server.py').write_text('print("server up")\n', encoding='utf-8')
+    return root
+
+
+def stamps(root: Path) -> dict[str, tuple[int, int]]:
+    return {p.relative_to(root).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in sorted(root.rglob('*')) if p.is_file()}
+
+
+def test_a_plugin_server_started_by_uv_run_leaves_the_prepared_environment_as_it_was(s):
+    # convoy and mantis-research start their MCP server with `uv run --project <root>`, which syncs the default
+    # groups first: an environment prepared without the `dev` group gained it at the session's first start, and
+    # the watch stopped the session.
+    needs_uv()
+    root = plugin_with_a_dev_group(s.roots[0], hand_built_wheel(s.tmp / 'wheels', 'devonly'))
+    env = {**s.environ, 'UV_PYTHON_DOWNLOADS': 'never', 'UV_OFFLINE': '1'}
+    assert setup.sync([root], env, io.StringIO()) == [root]
+    pyenv.check_synced(root, env)
+    before, stamped = watch.snapshot([root], []), stamps(root)
+    started = subprocess.run([shutil.which('uv', path=env['PATH']), 'run', '--project', root.as_posix(), 'python',
+                              (root / 'server.py').as_posix()], env=env, cwd=s.work, capture_output=True,
+                             text=True, timeout=300, stdin=subprocess.DEVNULL, check=False)
+    assert started.returncode == 0, started.stderr
+    assert started.stdout.strip() == 'server up'
+    assert watch.difference(before, watch.snapshot([root], [])) is None, started.stderr
+    assert stamps(root) == stamped, started.stderr
+    pyenv.check_synced(root, env)
 
 
 def test_a_plugin_without_a_pyproject_needs_no_environment(s):

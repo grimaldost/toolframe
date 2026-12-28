@@ -45,7 +45,7 @@ def real_uv() -> Path:
 def synced(root: Path, environ: dict) -> Path:
     """A Python plugin at `root`, synced by uv (which writes its uv.lock)."""
     python_plugin(root)
-    done = subprocess.run([str(real_uv()), 'sync', '--no-dev', '--project', str(root)],
+    done = subprocess.run([str(real_uv()), 'sync', '--project', str(root)],
                           env={**environ, 'UV_PYTHON_DOWNLOADS': 'never'}, capture_output=True, text=True,
                           timeout=300, stdin=subprocess.DEVNULL, check=False)
     assert done.returncode == 0, done.stderr
