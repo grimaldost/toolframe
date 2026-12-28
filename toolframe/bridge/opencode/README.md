@@ -275,36 +275,38 @@ own text:
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
   `-h`.
-- `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a
-  `protected_paths` path (plugin roots are covered when `protected_paths` names them, as the `real` profile does),
-  in the adapter's own folders (its data folder, the bridge folder and the toolframe installation), or, when
-  `allowed_roots` is set, outside every allowed root. Each cause has its own text, naming the path as written and
-  the folder: `[toolframe bridge] the path <path> lies under a forbidden root (<root>)`; `... lies under a
-  protected path (<path>)`; `[toolframe bridge] the adapter's own folders are not writable by the model: the path
-  <path> lies in <folder>`; and `... lies outside the allowed folders (the roots and the session's temporary folder,
-  $TMPDIR): <the allowed roots>`, for a read as for a write (a path under Git Bash's `/tmp` says instead that Git
-  Bash maps `/tmp` to the owner's temporary folder, outside the roots, and to use `$TMPDIR`). The file arm uses the
-  same texts. A path that cannot be read, and the code arm's refusals, keep the rule's first text, `[toolframe
-  bridge] the adapter's own folders are not writable by the model`. Under the plugin roots and the
-  installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
-  of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
-  forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
-  source included) that cannot be read is refused. In a list bash or `env` assigns to a name ending in `PATH`,
-  the entries a reference to `PATH` or to the name itself brings from the session are not judged. Every other entry
-  is, when the whole value can be read and the assignment exports the name or the name is exported already. For a name
-  other than `PATH`, an entry outside the allowed roots is refused when the call writes all of its text, there or in a
-  variable (`X=C:/Tools; export PYTHONPATH=$X`), and not when a session variable brings any of it. The value of
-  `PSModulePath` is judged as one path instead. The file tools' arm refuses a path under a protected path or
-  outside the allowed roots. Through the runner, a file call's path with no drive letter is first joined to the agent
-  folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the
-  agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root
-  whatever the drive names, and is refused as a relative path when the agent folder is unknown. A provider form
-  (`FileSystem::C:\x`) is refused even once joined. The arm itself refuses the drive forms as written, but through the
-  runner none reaches it unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters
-  such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
-  `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
-  `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
-  (`-sK<file>`, `-so<file>`).
+- `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths`
+  path (plugin roots are covered when `protected_paths` names them, as the `real` profile does), in the adapter's own
+  folders (its data folder, the bridge folder and the toolframe installation), or, when `allowed_roots` is set,
+  outside every allowed root. Each cause has its own text, naming the path as written and the folder: `[toolframe
+  bridge] the path <path> lies under a forbidden root (<root>)`; `... lies under a protected path (<path>)`;
+  `[toolframe bridge] the adapter's own folders are not writable by the model: the path <path> lies in <folder>`; and
+  `... lies outside the allowed folders (the roots and the session's temporary folder, $TMPDIR): <the allowed roots>`,
+  for a read as for a write (a path under Git Bash's `/tmp` says instead that Git Bash maps `/tmp` to the owner's
+  temporary folder, outside the roots, and to use `$TMPDIR`). The file arm uses the same texts. A path that cannot be
+  read, and the code arm's refusals, keep the rule's first text, `[toolframe bridge] the adapter's own folders are not
+  writable by the model`. Under the plugin roots and the installation a path passes only as a skill script an
+  interpreter runs (`skills/<skill>/scripts/`) or as the operand of a reading program (`cat`, `Get-Content`, `rg` and
+  the like) whose output only filters read, even where a forbidden root holds it; a write there never passes. An
+  operand or option value of a writing command (a copier's source included) that cannot be read is refused. In a list
+  bash or `env` assigns to a name ending in `PATH`, the entries a reference to `PATH` or to the name itself brings
+  from the session are not judged. Every other entry is, when the whole value can be read and the assignment exports
+  the name or the name is exported already. An appended value (`PATH+=...`, with `export` or without it), a value
+  holding a command substitution the guard cannot read (`$(cat x)`) and one holding a cut such as `${NAME%%...}` are
+  not judged, even where the folder is written out; `env` with such a substitution is refused. For a name other than
+  `PATH`, an entry outside the allowed roots is refused when the call writes all of its text, there or in a variable
+  (`X=C:/Tools; export PYTHONPATH=$X`), and not when a session variable brings any of it. The value of `PSModulePath`
+  is judged as one path instead. The file tools' arm refuses a path under a protected path or outside the allowed
+  roots. Through the runner, a file call's path with no drive letter is first joined to the agent folder, so a
+  PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the agent folder it
+  then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root whatever the drive
+  names, and is refused as a relative path when the agent folder is unknown. A provider form (`FileSystem::C:\x`) is
+  refused even once joined. The arm itself refuses the drive forms as written, but through the runner none reaches it
+  unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters such as
+  `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and `-w`,
+  `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and `headers=@file`
+  in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value (`-sK<file>`,
+  `-so<file>`).
 
   The shell arm also reads the text an interpreter runs as code. Interpreters are known by family, by a name
   pattern at any path: python (`python3.14t`, `pythonw`, `pypy3.10`, `py`), `ipython`, node with `tsx` and
