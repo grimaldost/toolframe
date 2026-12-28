@@ -526,11 +526,12 @@ def changed(policy: Policy) -> bool:
 
 
 def shown(line: str) -> str:
-    """`line` with every control and format character (Unicode categories Cc and Cf) escaped, so what the terminal
-    shows is what the file holds: no escape sequence moves the cursor and no direction mark reorders the text."""
+    """`line` with every control and format character and every line or paragraph separator (Unicode categories Cc,
+    Cf, Zl and Zp) escaped, so what the terminal shows is what the file holds: no escape sequence moves the cursor, no
+    direction mark reorders the text and no separator breaks a line TOML reads as one."""
     out = []
     for char in line:
-        if unicodedata.category(char) in ('Cc', 'Cf'):
+        if unicodedata.category(char) in ('Cc', 'Cf', 'Zl', 'Zp'):
             code = ord(char)
             out.append(f'\\x{code:02x}' if code < 0x100 else f'\\u{code:04x}' if code < 0x10000 else f'\\U{code:08x}')
         else:
@@ -538,12 +539,22 @@ def shown(line: str) -> str:
     return ''.join(out)
 
 
+def toml_lines(data: bytes) -> list[str]:
+    """The lines of the policy text `data` as TOML reads them: broken at a newline (LF or CRLF) only, never at another
+    separator `str.splitlines` breaks at (U+0085, U+2028, U+2029 and others), which TOML takes inside a comment."""
+    lines = [line.removesuffix('\r') for line in data.decode('utf-8', errors='replace').split('\n')]
+    if lines and lines[-1] == '':
+        lines.pop()
+    return lines
+
+
 def change(path: Path, data: bytes) -> str:
     """What changed since the policy was recorded, as a unified diff of the recorded copy and `data`. The copy is used
     only when its hash is the recorded one; otherwise (no record, no copy, or a copy that does not match) the whole
-    file is shown as added, saying why. Control and format characters are escaped on both sides."""
+    file is shown as added, saying why. Lines are TOML's (`toml_lines`); control and format characters and line
+    separators are escaped on both sides. A change no line shows (line endings alone) is said in words."""
     path = Path(os.path.abspath(path))
-    new = [shown(line) for line in data.decode('utf-8', errors='replace').splitlines()]
+    new = [shown(line) for line in toml_lines(data)]
     recorded = recorded_hash(path)
     old: list[str] = []
     try:
@@ -558,9 +569,12 @@ def change(path: Path, data: bytes) -> str:
         before = (f'{path.name} (the kept copy does not match the recorded hash, so it is not shown: the whole file '
                   'is shown)')
     else:
-        old = [shown(line) for line in copy.decode('utf-8', errors='replace').splitlines()]
+        old = [shown(line) for line in toml_lines(copy)]
         before = f'{path.name} (as recorded)'
-    lines = difflib.unified_diff(old, new, fromfile=before, tofile=f'{path.name} (now)', lineterm='')
+    lines = list(difflib.unified_diff(old, new, fromfile=before, tofile=f'{path.name} (now)', lineterm=''))
+    if not lines:
+        lines = [f'--- {before}', f'+++ {path.name} (now)',
+                 'the two differ only in line endings or in bytes the diff does not show']
     return '\n'.join(lines) + '\n'
 
 

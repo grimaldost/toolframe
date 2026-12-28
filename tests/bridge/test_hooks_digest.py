@@ -287,7 +287,7 @@ def craft() -> Path:
 # record of the digest's files lists them), so the check does not rest on the tests' own reading of the rule.
 NAMED = {
     'engineering-discipline': ['hooks/harness_adapters.py', 'hooks/hook_log.py', 'hooks/hooks.json',
-                               'hooks/ruff_format.py', 'hooks/uv_enforce.py'],
+                               'hooks/ruff_format.py', 'hooks/tool_call.py', 'hooks/uv_enforce.py'],
     'session-workflow': ['hooks/final_block_gate.py', 'hooks/governance_notice.py', 'hooks/governed_home.py',
                          'hooks/hooks.json', 'hooks/owner_acts_gate.py', 'hooks/owner_acts_gate_0_31_0.py',
                          'hooks/prompt_kind.py', 'hooks/series_guard.py', 'hooks/tool_call.py',

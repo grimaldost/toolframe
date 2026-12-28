@@ -10,12 +10,27 @@
 // count of Stop continuations starts again (`events/idle.js`).
 //
 // The prompt's origin: before each prompt the plugin sends through `ctx.session.prompt` (`sendPrompt` in
-// `index.js`), it records the session id, the exact text and the origin (`adapter`, or `command` with the command
-// line for a command's expansion) in this process's pending list (`recordPending`). The prompt hook takes the first
-// entry of its session whose text is the event's text and drops that session's entries recorded before it, each
-// logged as a `pending-dropped` line; with no such entry, every entry of the session recorded so far is dropped
-// the same way, and the prompt's origin is `harness`. The runner's envelope carries `prompt_origin` and, for a
-// command, `command_line`.
+// `index.js`), it records the session id, the exact text and the origin (`adapter`, or `plugin` with the command
+// line for a command's expansion) in this process's pending list (`recordPending`); an origin asked for that is
+// neither is recorded as `plugin`, and none asked for as `adapter`. The prompt hook takes the first entry of its
+// session whose text is the event's text and drops that session's entries recorded before it, each logged as a
+// `pending-dropped` line; with no such entry, every entry of the session recorded so far is dropped the same way,
+// and the prompt's origin is `plugin`. The runner's envelope carries `prompt_origin` and, for a command's
+// expansion, `command_line`.
+//
+// No prompt is `harness` or `command`, the two origins a plugin may count as the owner's words. A command's
+// expansion is `plugin` too: opencode runs a command through its server API's command call, so any client of that
+// API can run a command this plugin registered, with arguments it chooses, and whether another plugin or the
+// model's shell reaches that API is unmeasured.
+//
+// No prompt is `harness`: that origin would say the person typed the prompt at opencode's input, and opencode
+// 2.2.5's prompt event cannot show it. The event holds `sessionID`, `messageID`, `prompt` (`text`, `files`) and
+// `delivery` (recorded in `probes/payloads/opencode-2.2.5-facts/prompt-event-typed.json`; a child session's
+// prompt, which opencode writes, carries the same `delivery`). Another plugin's `ctx.session.prompt` chooses the
+// text, the files and the delivery (`probes/content/package/index.js` passes all three), and the ids name only the
+// session and the message, so a prompt typed by the person and one injected by another plugin reach this hook
+// alike. Every prompt this plugin did not send is `plugin`, which a plugin that counts `harness` and `command` as
+// the owner's words reads as no one's.
 //
 // The prompt route: each context the runner's answer hands on is appended to the event's prompt text, after the
 // runner ran the entries, as `<hook-context entry="<entry id>">` text `</hook-context>`, one block per entry, each
@@ -26,15 +41,16 @@ import { TAG, isObject, text } from "../lib/runner_call.js";
 import { resetStops } from "./idle.js";
 import { note, runSessionStart } from "./session.js";
 
-const ORIGINS = ["adapter", "command"];
+const ORIGINS = ["adapter", "plugin"];
 
 // The prompts this process sent and has not seen arrive: {sessionID, text, origin, commandLine}.
 const pending = [];
 
 // Record a prompt the plugin is about to send, before it calls `ctx.session.prompt`.
 export const recordPending = (sessionID, promptText, extra = {}) => {
-  const origin = ORIGINS.includes(extra?.origin) ? extra.origin : "adapter";
-  const commandLine = origin === "command" && typeof extra?.commandLine === "string" ? extra.commandLine : null;
+  const asked = extra?.origin;
+  const origin = asked === undefined ? "adapter" : ORIGINS.includes(asked) ? asked : "plugin";
+  const commandLine = origin === "plugin" && typeof extra?.commandLine === "string" ? extra.commandLine : null;
   pending.push({ sessionID, text: promptText, origin, commandLine });
 };
 
@@ -49,7 +65,7 @@ const originOf = (bridge, event) => {
   for (const entry of dropped) {
     note(bridge, "pending-dropped", event, null, { origin: entry.origin, text_length: String(entry.text).length });
   }
-  return match ? { origin: match.origin, commandLine: match.commandLine } : { origin: "harness", commandLine: null };
+  return match ? { origin: match.origin, commandLine: match.commandLine } : { origin: "plugin", commandLine: null };
 };
 
 // An entry id as an attribute value: `&`, `<`, `>` and `"` written as entities.

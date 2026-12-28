@@ -65,9 +65,11 @@ def test_a_plugin_whose_execute_after_does_not_start_post_fails_the_replay(craft
     post = result['records']['session-workflow--series_guard-post.json']
     pre = result['records']['session-workflow--series_guard-pre.json']
     assert post['verdict'] == 'fail' and pre['verdict'] == 'fail'
-    # A plugin that did not load replays no call, so it has no per-call problem for the check below to find.
-    assert pre['counts']['calls'] > 0, ('no call was replayed: the broken plugin did not load', pre['problems'][:5])
-    # A plugin that did not log a call, or whose `execute.before` misbehaves, would show here.
+    # The records hold calls to replay. This count alone does not show the plugin loaded: a setup that fails still
+    # counts every call, each as missing.
+    assert pre['counts']['calls'] > 0, ('no call was replayed', pre['problems'][:5])
+    # A plugin that did not load, did not log a call, or whose `execute.before` misbehaves, shows here: each call it
+    # missed is a `no log line` problem.
     unloaded = [problem for problem in pre['problems']
                 if any(sign in problem for sign in ('no log line', 'did not throw', 'threw'))]
     assert not unloaded, unloaded[:5]

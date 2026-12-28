@@ -3,6 +3,7 @@ confirmation typed at a terminal; without a terminal it refuses, and no flag ski
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import subprocess
@@ -152,6 +153,33 @@ def test_control_and_format_characters_are_escaped_in_the_diff(s):
     assert '\\x1b[2K' in out and '\\u202e' in out and '\\x9b2K' in out
 
 
+@pytest.mark.parametrize('separator', ['\u2028', '\u2029', '\x85'])
+def test_a_line_separator_toml_reads_inside_a_comment_shows_in_the_diff(tmp_path, separator):
+    # TOML breaks a line only at a newline: a separator put in place of the newline before a field makes that field
+    # part of the comment, so the policy loads without it. The diff shows the change, and shows it escaped.
+    path = tmp_path / 'policy.toml'
+    path.write_bytes(b'profile = "real"\n# the folders no session reads\nforbidden_roots = ["C:/documents"]\n')
+    policy_mod.record(path)
+    data = path.read_bytes().replace(b'reads\n', f'reads{separator}'.encode('utf-8'))
+    path.write_bytes(data)
+    import tomllib
+
+    assert 'forbidden_roots' not in tomllib.loads(data.decode('utf-8'))
+    diff = policy_mod.change(path, data)
+    assert '-forbidden_roots = ["C:/documents"]' in diff, diff
+    escaped = f'\\u{ord(separator):04x}' if ord(separator) > 0xff else f'\\x{ord(separator):02x}'
+    assert escaped in diff and separator not in diff, diff
+
+
+def test_a_change_of_line_endings_alone_is_said_in_the_diff(tmp_path):
+    path = tmp_path / 'policy.toml'
+    path.write_bytes(b'profile = "real"\r\nhosts = ["a.invalid"]\r\n')
+    policy_mod.record(path)
+    path.write_bytes(b'profile = "real"\nhosts = ["a.invalid"]\n')
+    diff = policy_mod.change(path, path.read_bytes())
+    assert 'line endings' in diff, diff
+
+
 def test_the_console_s_pending_input_is_flushed_before_the_question(monkeypatch):
     events = []
 
@@ -178,8 +206,20 @@ def record_policy(path: Path, stdin, monkeypatch, capsys) -> tuple[int, str]:
     from toolframe.launcher.__main__ import main
 
     monkeypatch.setattr(sys, 'stdin', stdin)
+    # `main` sets this variable in os.environ; set here first, so it is undone after the test.
+    monkeypatch.setenv('NoDefaultCurrentDirectoryInExePath', '1')
     code = main(['record-policy', '--policy', str(path)])
     return code, capsys.readouterr().err
+
+
+def test_a_record_policy_run_in_the_test_process_leaves_the_environment_as_it_was(s, monkeypatch, capsys):
+    # The command line sets this variable in its own environment; run inside the test process, it must not stay set
+    # for the tests that run after this one.
+    name = 'NoDefaultCurrentDirectoryInExePath'
+    monkeypatch.delenv(name, raising=False)
+    with monkeypatch.context() as inner:
+        record_policy(s.test_policy(), io.StringIO(''), inner, capsys)
+    assert name not in os.environ
 
 
 def test_record_policy_of_a_real_policy_without_a_terminal_refuses_and_records_nothing(s, monkeypatch, capsys):
@@ -253,6 +293,38 @@ def test_record_policy_decides_the_profile_from_the_bytes_it_records(s, monkeypa
     assert not policy_mod.hash_record(path).exists()
     assert not policy_mod.recorded_copy(path).exists()
     assert real_bytes != path.read_bytes()
+
+
+def test_the_start_records_the_bytes_it_showed_not_a_text_written_while_the_person_types(s):
+    path = changed_policy(s)
+    shown_bytes = path.read_bytes()
+
+    def confirm_while_rewritten(diff):
+        assert '+run_usd = 7.0' in diff
+        path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 7.0', 'run_usd = 9.0'), encoding='utf-8')
+
+    s.plan(path, confirm=confirm_while_rewritten)
+    assert policy_mod.hash_record(path).read_text(encoding='ascii').strip() == hashlib.sha256(shown_bytes).hexdigest()
+    assert policy_mod.recorded_copy(path).read_bytes() == shown_bytes
+
+
+def test_record_policy_records_the_bytes_it_showed_not_a_text_written_while_the_person_types(s, monkeypatch,
+                                                                                            capsys):
+    path = s.real_policy()
+    path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 1.0', 'run_usd = 9.0'), encoding='utf-8')
+    shown_bytes = path.read_bytes()
+
+    class Rewritten(Terminal):
+        def readline(self, *args):
+            path.write_text(path.read_text(encoding='utf-8').replace('run_usd = 9.0', 'run_usd = 5.0'),
+                            encoding='utf-8')
+            return super().readline(*args)
+
+    code, err = record_policy(path, Rewritten('record\n'), monkeypatch, capsys)
+    assert code == 0, err
+    assert '+run_usd = 9.0' in err
+    assert policy_mod.hash_record(path).read_text(encoding='ascii').strip() == hashlib.sha256(shown_bytes).hexdigest()
+    assert policy_mod.recorded_copy(path).read_bytes() == shown_bytes
 
 
 def test_record_policy_has_no_option_that_skips_the_confirmation():

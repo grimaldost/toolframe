@@ -1,11 +1,11 @@
 {
-  "craft_collection_sha": "2bae108e0111fe3ea98b9c9f905fd8059d430ef8",
+  "craft_collection_sha": "d90de93a7c29aa12cee8527a28230e8ed3aac2e8",
   "plugin": "session-workflow",
-  "plugin_version": "0.32.1",
-  "hooks_digest": "04abb795e2ca2ce52ee81d929358cfac3e3d3278ae6bd0cb0e3985097514138b",
+  "plugin_version": "0.33.0",
+  "hooks_digest": "1852846cea34e4649d4c5fc584c233054942ee2087dd0cefea47ff4bcaf6527e",
   "opencode_version": "2.2.5",
   "table_row": "2.2.5",
-  "adapter_digest": "3f80629c91b520cfa56aa8fd58bed47d1923920979666da450668586d9b7cf88",
+  "adapter_digest": "c7a077e44c8b70133c8c9e9ecf3018a09c67bed9857f9784c2e7aeb6dbd22de0",
   "counts": {
     "calls": 36,
     "equal": 36,
@@ -20,10 +20,10 @@
     "skip_unreadable_path": 0
   },
   "listed_rows": [],
-  "elapsed_s": 101.3,
+  "elapsed_s": 164.0,
   "parity_classes": [
     "state"
   ],
-  "run_id": "20261225T064517Z-bbee05c0",
+  "run_id": "20261227T183856Z-4d7bc7de",
   "verdict": "pass"
 }

@@ -28,6 +28,14 @@ def clean_env(**extra) -> dict:
     return env
 
 
+def status_env(tmp: Path, **extra) -> dict:
+    """`clean_env` for a `status` run: its profile folder a scratch one, so the default `--policy`
+    (`~/opencode-daily/policy/policy.toml`) is never the owner's real policy."""
+    profile = tmp / 'status-profile'
+    profile.mkdir(parents=True, exist_ok=True)
+    return clean_env(USERPROFILE=str(profile), HOME=str(profile), **extra)
+
+
 # ---- item: the build system and the console command
 
 
@@ -72,7 +80,8 @@ def test_status_runs_from_the_home_and_writes_no_bytecode_in_the_bridge_folder(t
     home = tmp_path / 'home'
     options_file(home)
     done = subprocess.run([sys.executable, '-m', module, 'status', '--home', str(home)], cwd=str(tmp_path),
-                          env=clean_env(PYTHONPATH=str(install)), capture_output=True, text=True, timeout=120)
+                          env=status_env(tmp_path, PYTHONPATH=str(install)), capture_output=True, text=True,
+                          timeout=120)
     assert done.returncode == 0, done.stderr
     assert 'toolframe bridge status' in done.stdout
     assert list((install / 'toolframe' / 'bridge').rglob('__pycache__')) == []
@@ -97,8 +106,8 @@ def test_status_names_each_entry_that_is_not_on_the_list_on_a_line_of_its_own(tm
     options.write_text(json.dumps({'data_folder': str(data), 'plugin_roots': [str(root)],
                                    'allowed_list': str(allowed)}), encoding='utf-8')
     done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.cli', 'status', '--options', str(options)],
-                          cwd=str(tmp_path), env=clean_env(PYTHONPATH=str(INSTALLATION)), capture_output=True,
-                          text=True, timeout=120, check=False)
+                          cwd=str(tmp_path), env=status_env(tmp_path, PYTHONPATH=str(INSTALLATION)),
+                          capture_output=True, text=True, timeout=120, check=False)
     assert done.returncode == 0, done.stderr
     lines = done.stdout.splitlines()
     start = lines.index('losses (entries that do not run):')
@@ -114,10 +123,26 @@ def test_status_names_each_entry_that_is_not_on_the_list_on_a_line_of_its_own(tm
 def test_status_reads_an_options_file_named_directly(tmp_path):
     options = options_file(tmp_path)
     done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.cli', 'status', '--options', str(options)],
-                          cwd=str(tmp_path), env=clean_env(PYTHONPATH=str(INSTALLATION)), capture_output=True,
-                          text=True, timeout=120)
+                          cwd=str(tmp_path), env=status_env(tmp_path, PYTHONPATH=str(INSTALLATION)),
+                          capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
     assert 'toolframe bridge status' in done.stdout
+
+
+def test_a_status_run_reads_the_policy_under_its_scratch_profile_never_the_owner_s(tmp_path):
+    # A policy that is not TOML under the scratch profile's default place: `status` names the policy it read.
+    env = status_env(tmp_path, PYTHONPATH=str(INSTALLATION))
+    # Checked before anything is written there: the profile folder is a scratch one.
+    for name in ('USERPROFILE', 'HOME'):
+        assert Path(env.get(name, '')).is_relative_to(tmp_path), (name, env.get(name))
+    planted = Path(env['USERPROFILE']) / 'opencode-daily' / 'policy' / 'policy.toml'
+    planted.parent.mkdir(parents=True)
+    planted.write_text('not toml = = =\n', encoding='utf-8')
+    done = subprocess.run([sys.executable, '-B', '-m', 'toolframe.cli', 'status', '--options',
+                           str(options_file(tmp_path))], cwd=str(tmp_path), env=env, capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert f'launcher: the policy {planted} cannot be read' in done.stdout, done.stdout
 
 
 # ---- item: every command from PowerShell and from Git Bash, the package installed with uv tool install

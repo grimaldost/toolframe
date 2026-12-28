@@ -80,12 +80,13 @@ def test_with_the_refused_marker_absent_the_refusal_says_the_canary_rule_was_not
 
 
 def test_a_timed_out_canary_names_the_plugin_s_reason_and_the_evidence_folder(tmp_path):
-    # The limit is injected at 2 s; the stand-in writes its setup failure, then sleeps 60 s.
+    # The limit is injected at 10 s, room for the stand-in to start and write its setup failure on a loaded machine;
+    # then it sleeps 60 s.
     result, folder = run_canary(tmp_path, {'log': [setup_failed("the runner's plan did not answer within 30000 ms")],
-                                           'sleep': 60}, timeout_s=2)
+                                           'sleep': 60}, timeout_s=10)
     reason = result['reason']
     assert result['ok'] is False and 'stopped' not in result
-    assert reason.startswith('the canary timed out after 2 s'), reason
+    assert reason.startswith('the canary timed out after 10 s'), reason
     assert 'the canary failed (' not in reason
     assert "the runner's plan did not answer within 30000 ms" in reason, reason
     assert str(folder) in reason, reason
@@ -110,3 +111,17 @@ def test_the_last_setup_failure_is_the_one_named(tmp_path):
     result, _ = run_canary(tmp_path, {'log': [setup_failed('first reason'), {'source': 'runner', 'command': 'plan'},
                                               setup_failed('second reason')]})
     assert 'second reason' in result['reason'] and 'first reason' not in result['reason'], result['reason']
+
+
+def test_a_first_call_that_ran_fails_the_canary_even_with_the_other_markers(tmp_path):
+    # The deny marker is written only when the canary's first call ran: the guard did not block it.
+    result, folder = run_canary(tmp_path, {'markers': ['refused', 'deny', 'allow']})
+    assert result['ok'] is False
+    assert result['reason'].startswith('the canary failed (deny_absent not met)'), result['reason']
+    assert str(folder) in result['reason']
+
+
+def test_the_canary_passes_with_the_refused_and_allow_markers_and_no_deny_marker(tmp_path):
+    result, _ = run_canary(tmp_path, {'markers': ['refused', 'allow']})
+    assert result['ok'] is True, result
+    assert result['markers'] == {'refused_present': True, 'deny_absent': True, 'allow_present': True}

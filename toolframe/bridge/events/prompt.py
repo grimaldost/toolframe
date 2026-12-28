@@ -3,9 +3,10 @@ the plugin appends to the prompt's text. The session's mark is written before th
 every listed entry whose row carries `marks_session` ended 0 (an entry whose recorded state a listed PreToolUse entry
 reads); any other entry's failure is logged and refuses nothing. A malformed envelope leaves the mark.
 
-The envelope may name the prompt's origin (`prompt_origin`: `harness`, `command` or `adapter`, as the plugin read it
-from the prompts it sent) and, for a command's expansion, the command line the person wrote (`command_line`), which
-the payload's `prompt` carries in place of the expanded text. The log line keeps each context by its length and
+The envelope may name the prompt's origin (`prompt_origin`: `adapter` or `plugin`, as the plugin read it from the
+prompts it sent; `harness` and `command`, which a plugin may count as the owner's words, come through as null, as any
+other value does) and, for a command's expansion, the command line as it was run (`command_line`), which the
+payload's `prompt` carries in place of the expanded text when the origin is `plugin`. The log line keeps each context by its length and
 SHA-256.
 """
 

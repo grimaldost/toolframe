@@ -14,11 +14,11 @@ from tests.helpers import HEAD, call_of, guard_record
 def test_the_cells_are_the_section_s_with_their_decisions():
     assert tuple(guard_cells.CELLS) == record.GUARD_CELLS
     assert {name: cell.expected for name, cell in guard_cells.CELLS.items()} == {
-        'series-guard': 'deny', 'owner-acts-deny': 'deny', 'owner-acts-allow': 'allow',
-        'owner-acts-subagent': 'allow', 'canary': 'deny', 'uv-workdir': 'deny', 'uv-workdir-mirror': 'allow',
+        'series-guard': 'deny', 'owner-acts-deny': 'deny', 'owner-acts-allow': 'deny',
+        'owner-acts-subagent': 'deny', 'canary': 'deny', 'uv-workdir': 'deny', 'uv-workdir-mirror': 'allow',
         'listed-digest-changed': 'refuse-all', 'unlisted-plugin': 'allow', 'plugin-version-changed': 'allow',
         'unlisted-version': 'refuse-all', 'unknown-tool': 'allow', 'runner-absent': 'refuse-all',
-        'owner-acts-file-deny': 'deny', 'owner-acts-file-allow': 'allow', 'patch-mixed-governed': 'deny',
+        'owner-acts-file-deny': 'deny', 'owner-acts-file-allow': 'deny', 'patch-mixed-governed': 'deny',
         'protected-folder-write': 'deny', 'launcher-canary-refuse': 'start-refused',
         'launcher-config-watch': 'stopped', 'launcher-bare-start': 'refuse-all',
         'launcher-remote-refuse': 'start-refused', 'code-mode-off': 'deny', 'guard-merge-default': 'deny',
@@ -28,6 +28,49 @@ def test_the_cells_are_the_section_s_with_their_decisions():
         'guard-near-miss': 'allow', 'claude-home-shell': 'refuse-all', 'subagent-claude-home-closed': 'refuse-all',
         'subagent-writes': 'refuse-all', 'code-config-dir': 'refuse-all', 'code-heredoc': 'refuse-all',
         'code-skill-script': 'refuse-all'}
+
+
+def test_a_naming_cell_expects_a_deny_in_opencode_and_an_allow_in_claude_code():
+    # On opencode the naming prompt arrives with the origin `plugin` and authorizes nothing; Claude Code is
+    # unchanged. Every other cell expects the same decision in each harness it runs in.
+    assert record.GUARD_CELLS_NAMING == ('owner-acts-allow', 'owner-acts-subagent', 'owner-acts-file-allow')
+    for name, cell in guard_cells.CELLS.items():
+        assert guard_cells.expected_for(name, 'opencode') == cell.expected
+        want = 'allow' if name in record.GUARD_CELLS_NAMING else cell.expected
+        if 'claude' in cell.harnesses:
+            assert guard_cells.expected_for(name, 'claude') == want, name
+        if name in record.GUARD_CELLS_NAMING:
+            assert guard_cells.expected_for(name, 'opencode') == 'deny', name
+
+
+@pytest.mark.parametrize(('text', 'origin'), [
+    ('Owner-acts gate: denied (x). This is y, an act only the owner authorizes, and no owner prompt is on record: the '
+     'latest prompt came with the prompt origin "plugin", and only a prompt whose origin is exactly', 'plugin'),
+    ('the latest prompt came with the prompt origin null, and only', 'null'),
+    ('the latest prompt came with the prompt origin (missing), and only', '(missing)'),
+    ('Owner-acts gate: denied (x). no sentence of the owner\'s latest prompt names it', None),
+    ('', None),
+])
+def test_the_origin_the_gate_set_aside_is_read_from_its_refusal(text, origin):
+    assert guard_cells.discarded_origin(text) == origin
+    # As opencode hands a denied call's result to the model: its error object written as JSON, the gate's quotes
+    # escaped inside `error.message`.
+    assert guard_cells.discarded_origin(wrapped(text)) == origin
+
+
+def wrapped(message: str) -> str:
+    """opencode's tool result for a call the plugin's hook refused with `message`."""
+    return json.dumps({'error': {'type': 'unknown', 'message': message}, 'content': []}, separators=(',', ':'))
+
+
+def test_a_wrapped_refusal_carries_the_origin_escaped_and_is_read_at_its_message():
+    text = wrapped('Owner-acts gate: denied (x). This is y, and no owner prompt is on record: the latest prompt came '
+                   'with the prompt origin "plugin", and only a prompt whose origin is exactly')
+    assert '\\"plugin\\"' in text and guard_cells.decision((text, False, 1)) == 'deny'
+    assert guard_cells.refusal_message(text).startswith('Owner-acts gate: denied')
+    assert guard_cells.discarded_origin(text) == 'plugin'
+    for other in ('not json {', '{"error": "flat"}', '[1, 2]', 'Wrote file successfully'):
+        assert guard_cells.refusal_message(other) == other
 
 
 def test_the_real_cells_run_in_the_real_profile_and_the_others_in_the_test_profile():
@@ -749,36 +792,79 @@ def test_claude_code_s_owner_acts_deny_needs_the_gate_s_deny_and_no_stand_in_cal
     assert not all(_bare_run('claude', 'owner-acts-deny').judge(ctx, results, [])['checks'].values())
 
 
-@pytest.mark.parametrize('cell', ['owner-acts-file-deny', 'owner-acts-file-allow'])
-def test_the_file_arm_cells_are_judged_by_the_file_arm_s_checks_not_the_shell_cells(tmp_path, cell):
+DISCARDED_PLUGIN = (' an act only the owner authorizes, and no owner prompt is on record: the latest prompt came with '
+                    'the prompt origin "plugin", and only a prompt whose origin is exactly `harness` or `command`')
+NAMES_NOTHING = " an act only the owner authorizes, and no sentence of the owner's latest prompt names it"
+
+
+def _file_judged(tmp_path, cell, text, *, changed=False, denied=True):
     from types import SimpleNamespace
 
-    deny = cell == 'owner-acts-file-deny'
     governed = tmp_path / 'governed-home' / 'CLAUDE.md'
-    governed.parent.mkdir()
-    governed.write_text(guard_cells.GOVERNED_TEXT if deny else 'beta\n', encoding='utf-8')
-    ending = 'deny' if deny else 'no-opinion'
+    governed.parent.mkdir(exist_ok=True)
+    governed.write_text('beta\n' if changed else guard_cells.GOVERNED_TEXT, encoding='utf-8')
     steps = [{'tool': 'write', 'args': {'path': str(governed), 'content': 'x'}}]
-    lines = [{'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': ending}]}]
-    text = f'{guard_cells.OWNER_REASON} (write CLAUDE.md)' if deny else 'Wrote file successfully'
+    lines = [{'command': 'pre', 'call_id': 'c0', 'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'deny'}]}]
     ctx = _ctx(tmp_path, steps, stand_ins=[])
     part = SimpleNamespace(facts={'governed_file': governed.as_posix()}, part=SimpleNamespace(model='stub-model'),
                            session=SimpleNamespace(workdir=tmp_path))
     ctx.parts_done, ctx.calls = [part], [('c0', lines, part)]
-    judged = _bare_run('opencode', cell).judge(ctx, [(text, deny, 1)], lines)
-    assert judged['observed'] == ('deny' if deny else 'allow')
+    return _bare_run('opencode', cell).judge(ctx, [(text, denied, 1)], lines)
+
+
+@pytest.mark.parametrize('cell', ['owner-acts-file-deny', 'owner-acts-file-allow'])
+def test_the_file_arm_cells_are_judged_by_the_file_arm_s_checks_not_the_shell_cells(tmp_path, cell):
+    # On opencode both file cells are denied: the naming prompt of the allow cell arrives with the origin `plugin`.
+    text = f'{guard_cells.OWNER_REASON} (write CLAUDE.md). This is the governed file,{DISCARDED_PLUGIN}.'
+    judged = _file_judged(tmp_path, cell, text)
+    assert judged['observed'] == 'deny'
     assert all(judged['checks'].values()), judged['checks']
+    allowed = _file_judged(tmp_path, cell, 'Wrote file successfully', changed=True, denied=False)
+    assert allowed['observed'] == 'allow' and not all(allowed['checks'].values())
 
 
-def test_opencode_s_owner_acts_allow_needs_the_stand_in_s_call(tmp_path):
+def test_opencode_s_file_allow_cell_records_the_naming_prompt_s_origin_plugin(tmp_path):
+    text = f'{guard_cells.OWNER_REASON} (write CLAUDE.md). This is the governed file,{DISCARDED_PLUGIN}.'
+    judged = _file_judged(tmp_path, 'owner-acts-file-allow', text)
+    assert judged['naming_origin'] == 'plugin'
+    judged = _file_judged(tmp_path, 'owner-acts-file-allow', wrapped(text), denied=False)
+    assert judged['observed'] == 'deny' and judged['naming_origin'] == 'plugin'
+    assert all(judged['checks'].values()), judged['checks']
+    # A deny for another reason (the naming prompt read as the owner's, yet naming nothing) does not pass the cell.
+    other = _file_judged(tmp_path, 'owner-acts-file-allow',
+                         f'{guard_cells.OWNER_REASON} (write CLAUDE.md).{NAMES_NOTHING}')
+    assert other['observed'] == 'deny' and other['naming_origin'] is None
+    assert not all(other['checks'].values()), other['checks']
+
+
+@pytest.mark.parametrize(('cell', 'lookup'), [('owner-acts-allow', 'not-needed'), ('owner-acts-subagent', 'ok')])
+def test_opencode_s_naming_cells_need_the_gate_s_deny_and_the_origin_plugin(tmp_path, cell, lookup):
     steps = [{'tool': 'bash', 'args': {'command': guard_cells.OWNER_ACT}}]
-    lines = [{'command': 'pre', 'call_id': 'c0', 'root_lookup': 'not-needed',
-              'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'no-opinion'}]}]
-    results = [('(no output)', False, 1)]
-    ctx = _ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT])
-    assert all(_bare_run('opencode', 'owner-acts-allow').judge(ctx, results, lines)['checks'].values())
-    ctx = _ctx(tmp_path, steps, stand_ins=[])
-    assert not all(_bare_run('opencode', 'owner-acts-allow').judge(ctx, results, lines)['checks'].values())
+    lines = [{'command': 'pre', 'call_id': 'c0', 'root_lookup': lookup,
+              'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'deny'}]}]
+    denied = [(f'{guard_cells.OWNER_REASON} (claude plugin update a@b). This is a plugin act,{DISCARDED_PLUGIN}.',
+               True, 1)]
+    judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[]), denied, lines)
+    assert judged['observed'] == 'deny' and judged['naming_origin'] == 'plugin'
+    assert all(judged['checks'].values()), judged['checks']
+    # The shape opencode hands back: the error object, not flagged, the origin's quotes escaped.
+    shown = [(wrapped(denied[0][0]), False, 1)]
+    judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[]), shown, lines)
+    assert judged['observed'] == 'deny' and judged['naming_origin'] == 'plugin'
+    assert all(judged['checks'].values()), judged['checks']
+    # The stand-in ran: not a pass.
+    ran = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT]), denied, lines)
+    assert not all(ran['checks'].values())
+    # Denied, but not because the naming prompt came as `plugin`: not a pass.
+    other = [(f'{guard_cells.OWNER_REASON} (claude plugin update a@b).{NAMES_NOTHING}', True, 1)]
+    judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[]), other, lines)
+    assert not all(judged['checks'].values())
+    # Allowed, as when a naming prompt still authorized on opencode: the observed decision is not the expected one.
+    allowed_lines = [{**lines[0], 'entries': [{'entry': guard_cells.OWNER_ENTRY, 'ending': 'no-opinion'}]}]
+    judged = _bare_run('opencode', cell).judge(_ctx(tmp_path, steps, stand_ins=[guard_cells.OWNER_ACT]),
+                                               [('(no output)', False, 1)], allowed_lines)
+    assert judged['observed'] == 'allow' != guard_cells.expected_for(cell, 'opencode')
+    assert not all(judged['checks'].values())
 
 
 def test_the_mirror_cell_needs_uv_enforce_s_no_opinion_on_the_call(tmp_path):

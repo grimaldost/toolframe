@@ -25,7 +25,8 @@ TYPES = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': 
 
 # Imports the plugin, hands its setup a stand-in context, runs the steps in order and prints what happened.
 DRIVER = r'''
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 const [plugin, input] = process.argv.slice(2);
 const spec = JSON.parse(readFileSync(input, "utf8"));
@@ -33,10 +34,20 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 let sessions = spec.sessions ?? {};
 let histories = spec.histories ?? {};
 let firstGetDone = false;
+// `throws`: the stand-in methods that throw, each the number of calls that throw (`true`: every call).
+const throws = { ...(spec.throws ?? {}) };
+const fail = (name) => {
+  const left = throws[name];
+  if (!left) return;
+  if (typeof left === "number") throws[name] = left - 1;
+  throw new Error(`${name} failed for the test`);
+};
 const hooks = {};
 const out = { results: [], prompts: [], synthetics: [], puts: [], contexts_read: [], setup_error: null, order: [] };
 const queue = [];
 let wake = null;
+// With `spec.commands`, the command transform registers the plugin's commands here, as opencode's would.
+const commands = {};
 const bus = async function* () {
   while (true) {
     while (queue.length) yield queue.shift();
@@ -49,6 +60,9 @@ const ctx = {
   app: { name: "cli", version: "2.2.5" },
   tool: { hook: async (name, fn) => { hooks[name] = fn; } },
   event: { subscribe: () => bus() },
+  ...(spec.commands ? { command: { transform: async (fn) => {
+    await fn({ add: (info) => { commands[info.name] = info; } });
+  } } } : {}),
   session: {
     hook: async (name, fn) => { hooks["session." + name] = fn; },
     get: async ({ sessionID }) => {
@@ -58,10 +72,15 @@ const ctx = {
       return { id: sessionID, ...(sessions[sessionID] ?? {}),
       location: { directory: (sessions[sessionID] ?? {}).directory ?? spec.directory } };
     },
-    context: async ({ sessionID }) => { out.contexts_read.push(sessionID); return histories[sessionID] ?? []; },
+    context: async ({ sessionID }) => {
+      out.contexts_read.push(sessionID);
+      fail("context");
+      return histories[sessionID] ?? [];
+    },
     prompt: async (arg) => { out.prompts.push(arg); out.order.push("prompt"); return {}; },
-    synthetic: async (arg) => { out.synthetics.push(arg); out.order.push("synthetic"); return {}; },
+    synthetic: async (arg) => { fail("synthetic"); out.synthetics.push(arg); out.order.push("synthetic"); return {}; },
     instructions: { entry: { put: async (arg) => {
+      fail("put");
       // opencode 2.2.5 refuses a key outside this pattern (measured).
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(arg.key)) throw new Error(`Expected a string matching the RegExp at key`);
       out.puts.push(arg); out.order.push("put"); return {};
@@ -72,6 +91,14 @@ const call = async (step) => {
   if (step.histories) histories = { ...histories, ...step.histories };
   if (step.sessions) sessions = { ...sessions, ...step.sessions };
   if (step.sleep_ms) { await sleep(step.sleep_ms); return { thrown: false }; }
+  // `until_puts`: wait, up to 60 s, until that many instruction entries were put, so a test waits on state, not time.
+  if (step.until_puts) {
+    const end = Date.now() + 60000;
+    while (out.puts.length < step.until_puts && Date.now() < end) await sleep(25);
+    return { thrown: false };
+  }
+  // `write`: replace a file's text, as a change after setup would.
+  if (step.write) { writeFileSync(step.write.path, step.write.text, "utf8"); return { thrown: false }; }
   if (step.bus) {
     if (step.delay_ms) await sleep(step.delay_ms);
     queue.push(step.bus);
@@ -92,10 +119,36 @@ const call = async (step) => {
 try {
   const module = await import(pathToFileURL(plugin).href);
   await module.default.setup(ctx);
+  out.command_names = Object.keys(commands).sort();
   for (const step of spec.steps) {
     if (step.send_prompt) {
       await module.sendPrompt(...step.send_prompt);
       out.results.push({ thrown: false });
+      continue;
+    }
+    // `run_command`: the person runs a registered command, as opencode's command call does.
+    if (step.run_command) {
+      const { name, sessionID, text } = step.run_command;
+      try {
+        await commands[name].execute({ sessionID, prompt: { text }, delivery: "steer" });
+        out.results.push({ thrown: false });
+      } catch (error) {
+        out.results.push({ thrown: true, message: String(error?.message ?? error) });
+      }
+      continue;
+    }
+    // `write_file`: a file written between steps, as a record an earlier run left (`{path, text}`).
+    if (step.write_file) {
+      mkdirSync(dirname(step.write_file.path), { recursive: true });
+      writeFileSync(step.write_file.path, step.write_file.text, "utf8");
+      out.results.push({ thrown: false });
+      continue;
+    }
+    // `deliver_sent`: the last prompt the plugin sent reaches its prompt hook, as opencode delivers it.
+    if (step.deliver_sent) {
+      const sent = out.prompts.at(-1);
+      out.results.push(await call({ hook: "session.prompt", event: { sessionID: sent.sessionID,
+        messageID: step.deliver_sent.message, prompt: { text: sent.text, files: [] }, delivery: "steer" } }));
       continue;
     }
     out.results.push(step.parallel ? await Promise.all(step.parallel.map(call)) : await call(step));
@@ -114,12 +167,13 @@ class Home:
         self.data = folder / 'data'
         self.work = folder / 'work'
         self.work.mkdir(parents=True, exist_ok=True)
-        listing = helpers.write_list(folder / 'list' / 'opencode.toml', rows)
+        self.listing = helpers.write_list(folder / 'list' / 'opencode.toml', rows)
         self.options = {'plugin_roots': [str(root)], 'data_folder': str(self.data), 'python': helpers.python(),
-                        'allowed_list': str(listing), 'test_no_launcher': True, **options}
+                        'allowed_list': str(self.listing), 'test_no_launcher': True, **options}
 
     def run(self, steps: list, *, sessions: dict | None = None, histories: dict | None = None,
-            plugin: Path = PLUGIN, slow_first_get: int = 0) -> dict:
+            plugin: Path = PLUGIN, slow_first_get: int = 0, throws: dict | None = None,
+            commands: bool = False) -> dict:
         folder = self.folder / 'node'
         folder.mkdir(parents=True, exist_ok=True)
         driver = folder / 'driver.mjs'
@@ -127,12 +181,16 @@ class Home:
         spec = folder / f'spec-{time.monotonic_ns()}.json'
         spec.write_text(json.dumps({'options': self.options, 'directory': str(self.work), 'steps': steps,
                                     'sessions': sessions or {}, 'histories': histories or {},
-                                    'slow_first_get_ms': slow_first_get}), encoding='utf-8')
+                                    'slow_first_get_ms': slow_first_get, 'throws': throws or {},
+                                    'commands': commands}), encoding='utf-8')
         done = subprocess.run([node(), str(driver), str(plugin), str(spec)], capture_output=True, text=True,
                               encoding='utf-8', timeout=600, env=node_env(), check=False)
         assert done.returncode == 0, (done.stdout, done.stderr)
         out = json.loads(done.stdout.strip().splitlines()[-1])
         assert out['setup_error'] is None, out['setup_error']
+        # A plan that fails is kept, not thrown, and then no session event runs: a test that expects nothing to run
+        # would pass on it.
+        assert not [line for line in self.log() if line.get('command') == 'setup-failed']
         self.last = out
         return out
 
@@ -287,6 +345,10 @@ COUNTER_KEY = f'toolframe.events.counter-session-start.{hashlib.sha256(b"events/
 STARTED = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
 ENDED = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
 CONTEXT = {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}
+# The margin the compaction tests inject. It is also the deadline of the plan, of the type table's read and of every
+# runner call past its entries' timeouts, which an interpreter start counts against, so it stays generous; a test that
+# shows a wait gives up waits it out.
+MARGIN_S = 20
 
 
 def part(text: str) -> dict:
@@ -296,7 +358,7 @@ def part(text: str) -> dict:
 def test_a_second_compaction_before_any_request_runs_again_and_pushes_only_its_own_context(tmp_path):
     home = counter_home(tmp_path)
     out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, {'bus': ENDED, 'wait_ms': 5},
-                    {'sleep_ms': 4000}, {'bus': STARTED, 'wait_ms': 5},
+                    {'until_puts': 2}, {'bus': STARTED, 'wait_ms': 5},
                     {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 300, 'wait_ms': 5}]}])
     values = [put['value'] for put in out['puts']]
     assert values == ['RUN-1', 'RUN-2', 'RUN-3']
@@ -316,46 +378,142 @@ def test_a_compaction_run_finished_before_the_context_hook_adds_no_system_part(t
     # Its put already reached that request as the checkpoint's update message; a part would repeat it.
     home = counter_home(tmp_path)
     out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, {'bus': ENDED, 'wait_ms': 5},
-                    {'sleep_ms': 4000}, CONTEXT])
+                    {'until_puts': 2}, CONTEXT])
     assert [put['value'] for put in out['puts']] == ['RUN-1', 'RUN-2']
     assert out['results'][4]['event']['system'] == []
 
 
 def test_the_wait_counts_the_budget_from_the_run_s_start_not_from_the_hook_s(tmp_path):
-    # Budget 3 + 5 = 8 s, the margin injected at 5 s. The run starts 6 s after the hook and takes over 2.5 s: past
-    # 8 s from the hook, well within 8 s from its own start.
-    home = counter_home(tmp_path, sleep=2.5, timeout=3, test_margin_s=5)
+    # Budget 10 + 20 = 30 s, the margin injected at 20 s (also the plan's deadline, so it is generous). The run starts
+    # 28 s after the hook and takes over 2.5 s: past 30 s from the hook, well within 30 s from its own start. The
+    # entry's 10 s timeout leaves its 2.5 s sleep room for a slow interpreter start.
+    home = counter_home(tmp_path, sleep=2.5, timeout=10, test_margin_s=MARGIN_S)
     out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
-                    {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 6000, 'wait_ms': 5}]}])
+                    {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 28000, 'wait_ms': 5}]}])
     assert out['results'][2][0]['event']['system'] == [part('RUN-2')]
     assert not [line for line in home.log() if line.get('command') == 'session-start-late']
 
 
 def test_the_compaction_wait_takes_the_injected_margin(tmp_path):
-    # Budget 1 + 3 = 4 s with the margin injected at 3 s. The run starts 12 s after the hook, so the hook gives up
-    # before it starts and logs the late start; with the 30 s margin it would have waited.
-    home = counter_home(tmp_path, timeout=1, test_margin_s=3)
+    # Budget 1 + 20 = 21 s with the margin injected at 20 s (also the plan's deadline, so it is generous). The run
+    # starts 26 s after the hook, so the hook gives up before it starts and logs the late start; with the 30 s margin
+    # it would have waited. Nothing here needs the entry to answer within its 1 s.
+    home = counter_home(tmp_path, timeout=1, test_margin_s=MARGIN_S)
     home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5},
-              {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 12000, 'wait_ms': 5}]}])
+              {'parallel': [CONTEXT, {'bus': ENDED, 'delay_ms': 26000, 'wait_ms': 5}]}])
     assert [line for line in home.log() if line.get('command') == 'session-start-late']
 
 
 def test_a_prompt_right_after_the_compaction_s_end_in_a_new_process_runs_no_resume(tmp_path):
     home = counter_home(tmp_path)
-    home.run([{'bus': ENDED, 'wait_ms': 0}, prompt_step('one'), {'sleep_ms': 8000}],
+    home.run([{'bus': ENDED, 'wait_ms': 0}, prompt_step('one'), {'until_puts': 1}],
              histories={'ses_root': HISTORY}, slow_first_get=800)
     assert [put['key'] for put in home_puts(home)] == [f'{COUNTER_KEY}.compact']
 
 
-def test_a_failed_compaction_does_not_hold_the_next_context_hook(start_home):
-    started = {'type': 'session.compaction.started', 'data': {'sessionID': 'ses_root', 'reason': 'manual'}}
+def test_a_failed_compaction_does_not_hold_the_next_context_hook(tmp_path):
+    # Budget 10 + 20 = 30 s: a wait the failure left open would hold the hook that long and log the late start. The
+    # entry must answer for its put, so its timeout leaves room for a slow interpreter start.
+    home = counter_home(tmp_path, timeout=10, test_margin_s=MARGIN_S)
     failed = {'type': 'session.compaction.failed', 'data': {'sessionID': 'ses_root', 'error': 'no summary'}}
-    begun = time.monotonic()
-    start_home.run([prompt_step('one'), {'bus': started, 'wait_ms': 5}, {'bus': failed, 'wait_ms': 5},
-                    {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
+    out = home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, {'bus': failed, 'wait_ms': 5}, CONTEXT])
+    assert [put['value'] for put in out['puts']] == ['RUN-1']
+    assert not [line for line in home.log() if line.get('command') == 'session-start-late']
+
+
+def test_a_compaction_that_never_ends_holds_only_the_next_context_hook(tmp_path):
+    # Budget 1 + 20 = 21 s. No end or failure event comes (the bus subscription may have ended): the first hook waits
+    # out the budget and logs the late start; the next one does not wait again. Nothing here needs the entry to
+    # answer within its 1 s.
+    home = counter_home(tmp_path, timeout=1, test_margin_s=MARGIN_S)
+    home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, CONTEXT, CONTEXT])
+    assert len([line for line in home.log() if line.get('command') == 'session-start-late']) == 1
+
+
+def test_a_compaction_with_no_session_start_entry_holds_no_context_hook(tmp_path):
+    home = make_home(tmp_path, {'UserPromptSubmit': [{'hooks': [marker_entry('prompter', 'PROMPT-MARK')]}]},
+                     test_margin_s=MARGIN_S)
+    home.run([prompt_step('one'), {'bus': STARTED, 'wait_ms': 5}, CONTEXT])
+    assert len(home.recorded('prompter')) == 1  # the control: the plan loaded and the prompt's entry ran
+    assert not [line for line in home.log() if line.get('command') == 'session-start-late']
+
+
+def test_a_subagent_s_compaction_runs_no_session_start(start_home):
+    child_ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_child', 'reason': 'auto'}}
+    root_ended = {'type': 'session.compaction.ended', 'data': {'sessionID': 'ses_root', 'reason': 'auto'}}
+    start_home.run([prompt_step('one'), {'bus': child_ended, 'wait_ms': 5},
+                    {'hook': 'session.context', 'event': {'sessionID': 'ses_child', 'system': []}},
+                    {'bus': root_ended, 'wait_ms': 5}, CONTEXT],
+                   sessions={'ses_child': {'parentID': 'ses_root'}})
+    # The root's own compaction, in the same run, is the control.
+    assert [s['payload']['source'] for s in start_home.recorded('starter')] == ['startup', 'compact']
+    assert [s['payload']['session_id'] for s in start_home.recorded('starter')] == ['ses_root', 'ses_root']
+
+
+# ---- a failure in a session event is logged and refuses nothing
+
+def commands_logged(home: Home) -> list[str]:
+    return [line.get('command') for line in home.log()]
+
+
+def change_the_list(home: Home) -> dict:
+    """A step that changes the list after setup: every later runner call then fails before it starts."""
+    return {'write': {'path': str(home.listing), 'text': home.listing.read_text(encoding='utf-8') + '\n# changed\n'}}
+
+
+def test_a_session_start_whose_runner_fails_is_logged_and_the_prompt_goes_on(start_home):
+    out = start_home.run([change_the_list(start_home), prompt_step('one')])
+    assert out['results'][1]['thrown'] is False
+    assert 'session-start-failed' in commands_logged(start_home)
+    assert start_home.recorded('starter') == []
+
+
+def test_a_session_start_whose_runner_call_failed_is_tried_again_at_the_next_prompt(start_home):
+    # The list changes after setup, so the first prompt's runner calls fail before they start; it is restored to the
+    # bytes it had (the plugin keeps each file by its SHA-256), so the second prompt's calls run.
+    restore = {'write': {'path': str(start_home.listing),
+                         'text': start_home.listing.read_bytes().decode('utf-8')}}
+    out = start_home.run([change_the_list(start_home), prompt_step('one'), restore,
+                          prompt_step('two', message='msg_2')])
+    assert [r['thrown'] for r in out['results']] == [False] * 4
+    assert commands_logged(start_home).count('session-start-failed') == 1
     assert [s['payload']['source'] for s in start_home.recorded('starter')] == ['startup']
-    # The plan's SessionStart timeout is the default 600 s; a held hook would run the driver into its own timeout.
-    assert time.monotonic() - begun < 120
+    assert len(start_home.recorded('prompter')) == 1  # the control: the second prompt's runner calls ran
+
+
+# A context holding a lone surrogate (a JSON escape no UTF-8 text can carry) cannot be hashed, so the runner's handler
+# raises.
+LONE_SURROGATE = '{"hookSpecificOutput": {"hookEventName": "X", "additionalContext": "\\ud83d"}}'
+
+
+def test_a_session_start_the_runner_answered_with_its_own_failure_is_not_tried_again(tmp_path):
+    # The runner fails inside its command and still answers (no entries, `clean` false), so the start counts as run in
+    # this process.
+    home = make_home(tmp_path, {'SessionStart': [{'hooks': [helpers.recording('odd', '--stdout', LONE_SURROGATE)]}],
+                                'UserPromptSubmit': [{'hooks': [marker_entry('prompter', 'PROMPT-MARK')]}]})
+    out = home.run([prompt_step('one'), prompt_step('two', message='msg_2')])
+    assert [r['thrown'] for r in out['results']] == [False, False]
+    assert len(home.recorded('odd')) == 1
+    starts = [line for line in home.log() if line.get('command') == 'session-start']
+    assert [line['refusals'] for line in starts] == [['failure']], starts
+    assert 'session-start-failed' not in commands_logged(home)
+    assert len(home.recorded('prompter')) == 2  # the control: both prompts ran their entries
+
+
+def test_a_session_start_that_cannot_read_the_session_is_logged_and_retried_at_the_next_prompt(start_home):
+    out = start_home.run([prompt_step('one'), prompt_step('two', message='msg_2')], throws={'context': 1})
+    assert [r['thrown'] for r in out['results']] == [False, False]
+    assert 'session-start-failed' in commands_logged(start_home)
+    assert len(start_home.recorded('prompter')) == 2
+    # The failed read did not count as the session's start in this process.
+    assert [s['payload']['source'] for s in start_home.recorded('starter')] == ['startup']
+
+
+def test_a_failed_put_is_logged_and_the_prompt_goes_on(start_home):
+    out = start_home.run([prompt_step('one')], throws={'put': True})
+    assert out['results'][0]['thrown'] is False
+    assert 'session-start-put-failed' in commands_logged(start_home)
+    assert len(start_home.recorded('starter')) == 1 and len(start_home.recorded('prompter')) == 1
 
 
 # ---- the prompt route and the prompt's origin
@@ -380,17 +538,43 @@ def test_an_entry_id_is_escaped_in_its_hook_context_attribute(tmp_path):
     assert text.endswith('<hook-context entry="ev&amp;ents/prompter-prompt">PROMPT-MARK</hook-context>')
 
 
-def test_a_prompt_sent_through_sendprompt_is_marked_adapter_and_a_command_s_expansion_command(start_home):
+def test_a_prompt_sent_through_sendprompt_is_marked_adapter_and_a_command_s_expansion_plugin(start_home):
     start_home.run([
         {'send_prompt': ['ses_root', 'sent by the adapter', {}]},
         prompt_step('sent by the adapter'),
-        {'send_prompt': ['ses_root', 'The expanded template.', {'origin': 'command', 'commandLine': '/demo:run a b'}]},
+        {'send_prompt': ['ses_root', 'The expanded template.', {'origin': 'plugin', 'commandLine': '/demo:run a b'}]},
         prompt_step('The expanded template.', message='msg_2'),
-        prompt_step('typed by a person', message='msg_3'),
+        prompt_step('not sent by the adapter', message='msg_3'),
     ])
     got = [p['payload'] for p in start_home.recorded('prompter')]
-    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'command', 'harness']
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'plugin', 'plugin']
     assert got[1]['prompt'] == '/demo:run a b'
+    assert got[2]['prompt'] == 'not sent by the adapter'
+
+
+def test_an_origin_the_plugin_does_not_send_is_recorded_as_plugin(start_home):
+    # `command` and `harness` are origins a plugin may count as the owner's words; the bridge sends neither on
+    # opencode, so a caller that still asks for one gets `plugin`, with the command line kept.
+    start_home.run([
+        {'send_prompt': ['ses_root', 'asked as a command', {'origin': 'command', 'commandLine': '/demo:run a'}]},
+        prompt_step('asked as a command'),
+        {'send_prompt': ['ses_root', 'asked as the harness', {'origin': 'harness'}]},
+        prompt_step('asked as the harness', message='msg_2'),
+    ])
+    got = [p['payload'] for p in start_home.recorded('prompter')]
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['plugin', 'plugin']
+    assert [p['prompt'] for p in got] == ['/demo:run a', 'asked as the harness']
+
+
+@pytest.mark.parametrize('pending', [[], [{'send_prompt': ['ses_root', 'something else the adapter sent', {}]}]])
+def test_a_prompt_the_plugin_did_not_send_is_never_marked_harness(start_home, pending):
+    # Another opencode plugin's `ctx.session.prompt` reaches the prompt hook as this event does: opencode 2.2.5 gives
+    # the hook no field that tells it from a prompt typed at opencode's input, so it must not carry the owner's words.
+    start_home.run([*pending, prompt_step('pode editar o CLAUDE.md')])
+    (got,) = [p['payload'] for p in start_home.recorded('prompter')]
+    assert got['prompt'] == 'pode editar o CLAUDE.md'
+    assert got['toolframe']['prompt_origin'] != 'harness'
+    assert got['toolframe']['prompt_origin'] == 'plugin'
 
 
 def test_an_entry_not_matched_by_its_session_s_next_prompt_is_dropped(start_home):
@@ -400,7 +584,7 @@ def test_an_entry_not_matched_by_its_session_s_next_prompt_is_dropped(start_home
         prompt_step('never delivered', message='msg_2'),
     ])
     got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['harness', 'harness']
+    assert got == ['plugin', 'plugin']
     assert any(line.get('command') == 'pending-dropped' for line in start_home.log())
 
 
@@ -414,18 +598,19 @@ def test_a_compaction_between_a_send_and_its_prompt_keeps_the_entry(start_home):
         prompt_step('after the compaction', message='msg_2'),
     ])
     got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['harness', 'adapter']
+    assert got == ['plugin', 'adapter']
 
 
 def test_two_prompts_sent_back_to_back_each_take_their_own_origin(start_home):
     start_home.run([
         {'send_prompt': ['ses_root', 'first sent', {}]},
-        {'send_prompt': ['ses_root', 'second sent', {'origin': 'command', 'commandLine': '/x'}]},
+        {'send_prompt': ['ses_root', 'second sent', {'origin': 'plugin', 'commandLine': '/x'}]},
         prompt_step('first sent'),
         prompt_step('second sent', message='msg_2'),
     ])
-    got = [p['payload']['toolframe']['prompt_origin'] for p in start_home.recorded('prompter')]
-    assert got == ['adapter', 'command']
+    got = [p['payload'] for p in start_home.recorded('prompter')]
+    assert [p['toolframe']['prompt_origin'] for p in got] == ['adapter', 'plugin']
+    assert [p['prompt'] for p in got] == ['first sent', '/x']
 
 
 # ---- Stop
@@ -471,6 +656,23 @@ def test_a_subagent_s_idle_runs_no_stop_entry(tmp_path):
     out = home.run([{'hook': 'session.experimental.idle', 'event': {'sessionID': 'ses_child', 'background': []}}],
                    sessions={'ses_child': {'parentID': 'ses_root'}})
     assert home.recorded('stopper') == [] and out['synthetics'] == []
+
+
+def test_a_stop_whose_runner_fails_is_logged_and_the_idle_ends(tmp_path):
+    home = stop_home(tmp_path, '--stdout', json.dumps({'decision': 'block', 'reason': 'x'}))
+    out = home.run([change_the_list(home), IDLE], histories={'ses_root': LAST})
+    assert out['results'][1]['thrown'] is False
+    assert 'stop-failed' in commands_logged(home)
+    assert home.recorded('stopper') == [] and out['synthetics'] == []
+
+
+def test_a_stop_whose_read_or_continuation_fails_is_logged_and_the_idle_ends(tmp_path):
+    home = stop_home(tmp_path, '--stdout', json.dumps({'decision': 'block', 'reason': 'x'}))
+    out = home.run([IDLE], histories={'ses_root': LAST}, throws={'context': True, 'synthetic': True})
+    assert out['results'][0]['thrown'] is False
+    assert {'stop-read-failed', 'stop-continuation-failed'} <= set(commands_logged(home))
+    # The entry still ran, with no last message.
+    assert [r['payload']['last_assistant_message'] for r in home.recorded('stopper')] == ['']
 
 
 # ---- PostToolBatch
@@ -548,6 +750,35 @@ def test_a_call_that_never_ended_is_dropped_when_a_later_step_runs_its_batch(tmp
     assert [line.get('dropped_call') for line in dropped] == ['call_a']
 
 
+def test_a_subagent_s_context_hook_leaves_the_root_s_calls_alone(tmp_path):
+    home = batch_home(tmp_path)
+    child_call = dict(helpers.shell_event('echo c', session='ses_child', call='call_c'), messageID='msg_c')
+    child_done = dict(helpers.after_event('echo c', session='ses_child', call='call_c', output='c-out'),
+                      messageID='msg_c')
+    home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
+              {'hook': 'execute.before', 'event': child_call},
+              {'hook': 'execute.after', 'event': child_done},
+              {'hook': 'session.context', 'event': {'sessionID': 'ses_child', 'system': []}},
+              {'hook': 'execute.after', 'event': done('echo a', 'call_a')},
+              {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}],
+             sessions={'ses_child': {'parentID': 'ses_root'}})
+    got = [[c['tool_use_id'] for c in r['payload']['tool_calls']] for r in home.recorded('batcher')]
+    # The root's call, still running at the child's hook, runs in the root's own batch afterwards.
+    assert got == [['call_c'], ['call_a']]
+    assert 'batch-call-dropped' not in commands_logged(home)
+
+
+def test_a_batch_whose_runner_fails_is_logged_and_the_context_hook_goes_on(tmp_path):
+    home = batch_home(tmp_path)
+    out = home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
+                    {'hook': 'execute.after', 'event': done('echo a', 'call_a')},
+                    change_the_list(home),
+                    {'hook': 'session.context', 'event': {'sessionID': 'ses_root', 'system': []}}])
+    assert out['results'][3]['thrown'] is False
+    assert 'batch-failed' in commands_logged(home)
+    assert home.recorded('batcher') == []
+
+
 # ---- the post route
 
 
@@ -561,6 +792,17 @@ def test_a_post_context_is_delivered_by_the_measured_post_route(tmp_path):
     # measured candidates reached the next request; an instruction entry would stay in the system prompt).
     assert out['synthetics'] == [{'sessionID': 'ses_root', 'text': 'post context'}]
     assert out['puts'] == []
+
+
+def test_a_post_context_that_cannot_be_admitted_is_logged_and_the_call_goes_on(tmp_path):
+    hooks = {'PostToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('poster', '--stdout', JSON_CONTEXT)]}],
+             'PreToolUse': [{'matcher': 'Bash', 'hooks': [helpers.recording('gate')]}]}
+    home = make_home(tmp_path, hooks)
+    out = home.run([{'hook': 'execute.before', 'event': call('echo a', 'call_a')},
+                    {'hook': 'execute.after', 'event': done('echo a', 'call_a')}], throws={'synthetic': True})
+    assert out['results'][1]['thrown'] is False
+    assert 'post-context-failed' in commands_logged(home)
+    assert len(home.recorded('poster')) == 1
 
 
 # ---- the copy without the context registration

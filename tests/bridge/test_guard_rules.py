@@ -1872,6 +1872,25 @@ def test_a_switch_that_may_not_have_run_here_leaves_the_current_branch_judged(la
     assert 'owner-merge' in dict(layout.judge(command, cwd=here)), command
 
 
+# bash forms the reader drops (a test, a `!`, a `case`, an `if`): the switch after one is not the call's
+# unconditional start, so the publish is judged on the current branch too; read in a launched (bash) session, where
+# no other dialect's reading refuses them
+BASH_UNSURE_SWITCHES = [
+    ('test-or-switch-then-push', '[[ -n "$X" ]] || git switch -c zz13 && git push origin HEAD'),
+    ('switch-in-a-case', 'case $X in b) git switch -c zz14;; esac && git push origin HEAD'),
+    ('negated-switch-then-push', '! git switch -c main/zz15 && git push origin HEAD'),
+    ('negated-switch-mid-chain', 'true && ! git switch -c main/zz16 && git push origin HEAD'),
+    ('switch-in-an-if', 'if [[ -n "$X" ]]; then git switch -c zz17; fi && git push origin HEAD'),
+]
+
+
+@pytest.mark.parametrize('case', BASH_UNSURE_SWITCHES, ids=[c[0] for c in BASH_UNSURE_SWITCHES])
+def test_a_switch_behind_a_part_the_bash_reader_drops_leaves_the_current_branch_judged(layout, tmp_path, case):
+    here = ahead_on_main(layout, f'dropped-{tmp_path.name}')
+    assert 'owner-merge' in dict(layout.judge('git push origin HEAD', cwd=here, launched=True))  # the control
+    assert 'owner-merge' in dict(layout.judge(case[1], cwd=here, launched=True)), case[1]
+
+
 def test_a_switch_joined_by_and_to_its_publish_still_publishes_the_new_branch(layout, tmp_path):
     here = ahead_on_main(layout, f'sure-{tmp_path.name}')
     assert layout.judge('git switch -c x && git push -u origin HEAD', cwd=here) == []

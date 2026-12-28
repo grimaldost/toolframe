@@ -80,6 +80,9 @@ class Simple:
     closes: int = 0  # the subshells `)` closed just after it
     arith: str | None = None
     after: str = ''  # the list operator before it: '&&' when it runs only if the command before succeeded
+    # bash: a part the reader drops decides whether it runs or what its success means (a `[[ ]]` test, a `!`, an
+    # `if`, a `case`, a function body before it): it is not sure to have run
+    dropped: bool = False
     background: bool = False  # ended by `&`: bash and PowerShell run it apart, in a subshell or a job
     bg_list: int = 0  # the backgrounded list it belongs to: its commands share one state, apart from the rest
     inner_bg: int = 0  # the list ended by an inner `&` it belongs to, inside a backgrounded group
@@ -512,11 +515,17 @@ def parse_bash(text: str) -> Script:
     closed: tuple[int, int] | None = None  # the commands of the group or subshell that just closed
     loops: list[int] = []  # the loops open from their keyword to their `done`, outermost first
     loop_count = 0
+    # a part the reader drops that decides whether what follows runs (a test, an `if`, a `case`, a function body) was
+    # seen before the first command; a `!` negates the next command's success
+    gated = False
+    negated = False
 
     def finish(next_pipeline: bool) -> None:
-        nonlocal current, pipeline, stage, pending_scope
+        nonlocal current, pipeline, stage, pending_scope, negated
         if current.words or current.assigns or current.redirs or current.nonliteral or current.arith is not None:
             current.in_loop = loops[0] if loops else 0
+            current.dropped = negated or (gated and not script.commands)
+            negated = False
             current.opens += pending_scope
             pending_scope = 0
             script.commands.append(current)
@@ -543,6 +552,7 @@ def parse_bash(text: str) -> Script:
             if value == '(':
                 if current.words and k < len(tokens) and tokens[k] == ('op', ')'):
                     # a function definition `name() { ... }`
+                    gated = True
                     current = Simple(pipeline=pipeline, stage=stage)
                     k += 1
                     continue
@@ -593,6 +603,10 @@ def parse_bash(text: str) -> Script:
         if not current.words:
             raw = word.raw
             if raw in RESERVED_PREFIX and not word.quoted:
+                if raw == '!':
+                    negated = True
+                elif raw not in ('{', 'time'):
+                    gated = True
                 if raw in ('while', 'until'):
                     loop_count += 1
                     loops.append(loop_count)
@@ -625,6 +639,7 @@ def parse_bash(text: str) -> Script:
                 skip_to_separator = True
                 continue
             if raw == 'case' and not word.quoted:
+                gated = True
                 in_case += 1
                 current.words.append(word)
                 skip_to_separator = False
@@ -640,10 +655,12 @@ def parse_bash(text: str) -> Script:
                 in_case = max(0, in_case - 1)
                 continue
             if raw == 'function' and not word.quoted:
+                gated = True
                 if k < len(tokens) and tokens[k][0] == 'word':
                     k += 1
                 continue
             if raw == '[[' and not word.quoted:
+                gated = True
                 while k < len(tokens) and not (tokens[k][0] == 'word' and tokens[k][1].raw == ']]'):
                     k += 1
                 k += 1

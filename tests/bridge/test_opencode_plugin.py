@@ -1068,9 +1068,9 @@ def test_the_prompt_envelope_carries_the_event_as_given(fake):
     event = helpers.prompt_event('"quoted"', session='ses_root')
     fake.run([prompt(event)])
     (envelope,) = fake.envelopes('prompt')
-    # A prompt the plugin did not send itself is the harness's.
+    # A prompt the plugin did not send itself is `plugin`: the event cannot show it was typed at opencode's input.
     assert envelope == {**expected_envelope(event, fake, root='ses_root', lookup='not-needed'),
-                        'prompt_origin': 'harness'}
+                        'prompt_origin': 'plugin'}
 
 
 def test_a_child_session_s_prompt_is_not_sent(home):
@@ -1513,12 +1513,18 @@ def test_the_readme_marks_the_prompt_origin_loss_carried():
 @pytest.mark.parametrize(('loss', 'phrases'), [
     ('prompt-note-lost-keeps-earlier', ['stand-in context', 'unmeasured', 'throw from the prompt hook']),
     ('owner-typed-shell-unjudged', ['private server', 'unmeasured']),
-    ('facts-do-not-cross-runs', ['earlier run', 'stays in force', 'continued session']),
+    ('facts-do-not-cross-runs', ['earlier run', 'continued session', 'as `plugin` and clears it', 'only until']),
 ])
 def test_the_readme_s_contract_lines_say_what_was_measured_and_in_which_direction(loss, phrases):
     _, why = contract_lines()[loss]
     for phrase in phrases:
         assert phrase in why, (loss, phrase)
+
+
+def test_the_readme_does_not_say_an_earlier_run_s_prompt_stays_in_force():
+    # A continued session's next prompt reaches the owner-acts gate as `plugin`, which clears its record.
+    _, why = contract_lines()['facts-do-not-cross-runs']
+    assert 'stays in force' not in why, why
 
 
 @pytest.mark.parametrize('phrase', [

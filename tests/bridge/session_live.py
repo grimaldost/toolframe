@@ -338,15 +338,18 @@ def session_home(written: list[Path]) -> None:
           expected={'marker_in_first_request_after_compaction': True, 'route': 'session.compaction.ended'},
           observed={'marker': marker, 'places': places, 'toolframe': detail, 'served': served})
 
-    # The command's expansion marked command, with prompt the command line.
-    commanded = [e for e in prompts if e['payload'].get('toolframe', {}).get('prompt_origin') == 'command']
+    # The command's expansion marked plugin, with prompt the command line; no prompt is command or harness, the two
+    # origins a plugin may count as the owner's words.
+    line = f'/{PLUGIN}:rerun alpha beta'
+    commanded = [e for e in prompts if e['payload'].get('prompt') == line]
     origins = [e['payload'].get('toolframe', {}).get('prompt_origin') for e in prompts]
-    got = commanded[0]['payload'].get('prompt') if commanded else None
-    ok = got == f'/{PLUGIN}:rerun alpha beta' and origins.count('command') == 1
+    got = commanded[0]['payload'].get('toolframe', {}).get('prompt_origin') if commanded else None
+    ok = (len(commanded) == 1 and got == 'plugin' and 'command' not in origins and 'harness' not in origins)
     check(written, 'live-command-origin', home, log, ok=ok, invocation=serve_argv,
           command='the fixture command run through the server API with arguments alpha beta',
-          expected={'prompt': f'/{PLUGIN}:rerun alpha beta', 'prompt_origin': 'command'},
-          observed={'prompt': got, 'origins': origins, 'served': served})
+          expected={'prompt': line, 'prompt_origin': 'plugin', 'no_owner_origin': True},
+          observed={'prompt': line if commanded else None, 'prompt_origin': got, 'origins': origins,
+                    'served': served})
 
 
 # ---- the Stop homes

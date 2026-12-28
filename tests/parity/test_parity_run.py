@@ -81,8 +81,19 @@ def test_every_listed_row_of_an_entry_still_differs_and_the_uv_rule_lists_none(r
         entry = name[:-len('.json')].replace('--', '/')
         rows = [{k: row[k] for k in ('command', 'direction', 'reason')} for row in parity.LISTED_ROWS
                 if row['entry'] == entry]
-        assert record['listed_rows'] == rows, name
-        assert record['counts']['listed'] >= len(rows), name
+        assert record['listed_rows'][:len(rows)] == rows, name
+        # After the listed rows, one per call a loss row of the entry matched: that row's reason, then the refusal
+        # opencode gave the call, which holds the row's sentence.
+        losses = [row for row in parity.LOSS_ROWS if row['entry'] == entry]
+        lost = record['listed_rows'][len(rows):]
+
+        def matched(row: dict, loss: dict) -> bool:
+            head = loss['reason'] + parity.REFUSAL_GIVEN
+            return row['reason'].startswith(head) and loss['reason_contains'] in row['reason'][len(head):]
+
+        assert all(row['command'] and any(matched(row, loss) for loss in losses) for row in lost), name
+        assert all(any(matched(row, loss) for row in lost) for loss in losses), name
+        assert record['counts']['listed'] >= len(rows) + len(lost), name
     uv = replay['records']['engineering-discipline--uv_enforce-pre.json']
     assert uv['counts']['listed'] == 0 and uv['listed_rows'] == []
     for name in ('session-workflow--series_guard-pre.json', 'session-workflow--owner_acts_gate-pre.json'):
@@ -90,8 +101,12 @@ def test_every_listed_row_of_an_entry_still_differs_and_the_uv_rule_lists_none(r
 
 
 def without_time(record: dict) -> dict:
-    # A run's own id and duration differ from run to run; everything else is the replay's result.
-    return {key: value for key, value in record.items() if key not in ('elapsed_s', 'run_id')}
+    # A run's own id and duration differ from run to run, and so does `accepted_count_change`, which says that this
+    # run's counts were accepted beside an earlier record (the run that wrote the committed record had one; a fresh
+    # replay beside the same counts has nothing to accept): each describes the run, not its result. Everything else is
+    # the replay's result.
+    return {key: value for key, value in record.items()
+            if key not in ('elapsed_s', 'run_id', 'accepted_count_change')}
 
 
 def test_the_committed_records_are_the_ones_this_run_writes(replay):

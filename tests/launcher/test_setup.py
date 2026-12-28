@@ -393,6 +393,31 @@ def test_setup_with_an_existing_policy_prints_the_ripgrep_lines_to_add(owner):
     assert path.read_bytes() == b'profile = "real"\n'
 
 
+def test_setup_again_after_ripgrep_is_installed_prints_the_lines_to_add(owner, tmp_path):
+    # The first setup found no ripgrep and wrote its policy without the field (the policy still names ripgrep in a
+    # comment); once ripgrep is there, setup run again prints the lines to add.
+    owner.setup(ripgrep_cache=tmp_path / 'no-cache' / 'rg.exe')
+    assert 'ripgrep' not in owner.policy()
+    before = (owner.base / 'policy' / 'policy.toml').read_bytes()
+    out = io.StringIO()
+    setup.run(owner.base, environ=owner.environ, pins=owner.pins, python=owner.python, opencode_bin=owner.opencode,
+              out=out, source=str(owner.source), ripgrep_cache=owner.ripgrep_cache)
+    copy = owner.base / 'tools' / 'ripgrep' / 'rg.exe'
+    text = out.getvalue()
+    assert f'ripgrep = "{setup.posix(copy)}"' in text, text
+    assert f'ripgrep_sha256 = "{hashlib.sha256(RG_BYTES).hexdigest()}"' in text, text
+    assert (owner.base / 'policy' / 'policy.toml').read_bytes() == before
+
+
+def test_setup_again_with_the_ripgrep_field_set_prints_no_lines(owner):
+    owner.setup()
+    assert 'ripgrep' in owner.policy()
+    out = io.StringIO()
+    setup.run(owner.base, environ=owner.environ, pins=owner.pins, python=owner.python, opencode_bin=owner.opencode,
+              out=out, source=str(owner.source), ripgrep_cache=owner.ripgrep_cache)
+    assert 'add these lines' not in out.getvalue()
+
+
 # ---- only a pinned cache copy, or a real ripgrep executable from PATH
 
 

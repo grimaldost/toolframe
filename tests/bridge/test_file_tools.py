@@ -18,6 +18,7 @@ from tests.bridge.helpers import (
     python,
     recording,
     rows_for,
+    seed_owner_record,
     standin,
 )
 from toolframe.bridge import patch_text
@@ -448,12 +449,20 @@ def gate(tmp_path) -> tuple[Bridge, Path]:
     if not craft:
         pytest.skip('TOOLFRAME_CRAFT_COLLECTION is not set: the real gate is read from that tree')
     root = Path(craft) / 'plugins' / 'session-workflow'
+    home = tmp_path / 'claude-home'
+    home.mkdir()
+    return Bridge(tmp_path, [root], gate_rows(root)), home
+
+
+def gate_rows(root: Path) -> list[dict]:
     rows = rows_for(root, {'PreToolUse': ['shell', 'file.modify'], 'UserPromptSubmit': []},
                     only={'session-workflow/owner_acts_gate-pre', 'session-workflow/owner_acts_gate-prompt'})
     assert len(rows) == 2
-    home = tmp_path / 'claude-home'
-    home.mkdir()
-    return Bridge(tmp_path, [root], rows), home
+    return rows
+
+
+# The refusal when the owner's latest prompt on record names no act, as against one that was set aside.
+NAMES_NO_ACT = "no sentence of the owner's latest prompt names it"
 
 
 def gate_env(home: Path) -> dict:
@@ -475,23 +484,21 @@ def gate_calls(home: Path) -> dict[str, dict]:
 def test_the_real_owner_acts_gate_denies_a_governed_write_without_a_naming_prompt(gate, tool):
     bridge, home = gate
     env = gate_env(home)
-    prompt = bridge.run('prompt', env, envelope({'sessionID': 'ses_root', 'messageID': 'm1',
-                                                 'prompt': {'text': 'Run the tests.', 'files': []}}, bridge.work))[0]
-    assert prompt['clean'] is True, prompt
+    # No prompt on opencode records the owner's words, so the owner's latest prompt is the gate's record, seeded. A
+    # prompt sent through the runner would clear the record instead, and the refusal would then name its origin.
+    seed_owner_record(bridge.data, 'Run the tests.')
     answer = bridge.run('pre', env, envelope(gate_calls(home)[tool], bridge.work))[0]
     assert answer['decision'] == 'deny', answer
-    assert any('Owner-acts gate: denied' in reason for reason in answer['reasons']), answer
+    assert any('Owner-acts gate: denied' in reason and NAMES_NO_ACT in reason for reason in answer['reasons']), answer
 
 
 @pytest.mark.parametrize('tool', ['write', 'edit', 'patch'])
 def test_the_real_owner_acts_gate_allows_a_governed_write_after_a_naming_prompt(gate, tool):
     bridge, home = gate
     env = gate_env(home)
-    # The plugin names `harness` for a prompt it did not send; an envelope with no origin authorizes nothing.
-    data = envelope({'sessionID': 'ses_root', 'messageID': 'm1',
-                     'prompt': {'text': 'Pode editar o CLAUDE.md.', 'files': []}}, bridge.work)
-    prompt = bridge.run('prompt', env, {**data, 'prompt_origin': 'harness'})[0]
-    assert prompt['clean'] is True, prompt
+    # No prompt on opencode records the owner's words (the runner passes on neither `harness` nor `command`), so the
+    # naming prompt is the gate's record as it would write it, seeded in the plugin's data folder.
+    seed_owner_record(bridge.data, 'Pode editar o CLAUDE.md.')
     answer = bridge.run('pre', env, envelope(gate_calls(home)[tool], bridge.work))[0]
     assert answer['decision'] == 'none', answer
 
@@ -513,16 +520,27 @@ def plugin_argv(bridge: Bridge):
 
 
 @pytest.mark.parametrize('tool', ['write', 'edit', 'patch'])
-def test_a_portuguese_negation_reaches_the_real_gate_as_written_and_denies(gate, tool):
-    bridge, home = gate
+def test_a_portuguese_negation_reaches_the_entries_as_written_and_the_real_gate_denies_on_it(gate, tool, tmp_path):
+    _, home = gate
+    root = Path(os.environ['TOOLFRAME_CRAFT_COLLECTION']) / 'plugins' / 'session-workflow'
+    probe = make_plugin(tmp_path / 'probe-roots', 'probe',
+                        {'UserPromptSubmit': [{'hooks': [recording('prompt_seen')]}]})
+    bridge = Bridge(tmp_path / 'with-probe', [root, probe], gate_rows(root) + rows_for(probe, {'UserPromptSubmit': []}))
     bridge.argv = plugin_argv(bridge)
     env = gate_env(home)
+    negation = 'n\u00e3o edite o CLAUDE.md'
     prompt = bridge.run('prompt', env, envelope({'sessionID': 'ses_root', 'messageID': 'm1',
-                                                 'prompt': {'text': 'n\u00e3o edite o CLAUDE.md', 'files': []}},
+                                                 'prompt': {'text': negation, 'files': []}},
                                                 bridge.work), as_plugin=True)[0]
     assert prompt['clean'] is True, prompt
+    # The prompt entries get the text as written. The gate sets it aside (no prompt on opencode is the owner's), so
+    # it reads the negation from its record, seeded with the same text: read as written, it names no act.
+    (seen,) = bridge.recorded('probe', 'prompt_seen')
+    assert seen['payload']['prompt'] == negation, seen
+    seed_owner_record(bridge.data, negation)
     answer = bridge.run('pre', env, envelope(gate_calls(home)[tool], bridge.work), as_plugin=True)[0]
     assert answer['decision'] == 'deny', answer
+    assert any(NAMES_NO_ACT in reason for reason in answer['reasons']), answer
 
 
 def test_the_runner_s_status_reaches_the_plugin_as_utf_8(tmp_path):
