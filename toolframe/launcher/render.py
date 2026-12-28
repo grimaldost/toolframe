@@ -454,11 +454,14 @@ def read_only_agents(plugins: list[dict]) -> list[str]:
 
 
 def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options: dict,
-                    session_folders: list[Path] = (), read_only: list[str] = ()) -> dict:
+                    session_folders: list[Path] = (), read_only: list[str] = (),
+                    instructions: list[str] = ()) -> dict:
     """The session's `opencode.json`. `read_only` names the agents offered no write tool: opencode adds an agent's
     own `permissions` entry after `permissions`, whose allow of the session's temporary folder would otherwise give
     such an agent `edit` and `write` back. The entry gives the mode the adapter gives, since opencode creates an
-    agent its configuration names when no plugin registered it, as a primary one unless the entry says otherwise."""
+    agent its configuration names when no plugin registered it, as a primary one unless the entry says otherwise.
+    `instructions` are the repository's rules files (`rules.find`), which opencode reads by absolute path with its
+    project layer off (measured on 2.2.5)."""
     name, entry = provider(policy, url)
     rules = permissions(policy, home, facts, session_folders)
     return {
@@ -473,6 +476,7 @@ def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options:
         'agents': {agent: {'mode': 'subagent', 'permissions': [statement(WRITE_ACTION, '*', 'deny')]}
                    for agent in read_only},
         'experimental': {'image_generate': False},
+        **({'instructions': list(instructions)} if instructions else {}),
     }
 
 

@@ -14,7 +14,8 @@ a ripgrep left in the home's own cache removed; the render;
 each Python plugin's environment synced (checked with uv found on PATH outside every root, under the session's uv
 variables); the repository checks under the rendered git configuration,
 with git found the same way; no file named like a program the session starts by name (`programs.BARE_NAMES`) in the
-working folder or a folder above it up to its work tree's top; the relay; the environment's secret names, then the launch token; the canary; opencode.
+working folder or a folder above it up to its work tree's top; the repository's rules files (`rules.find`), named in
+the rendered configuration; the relay; the environment's secret names, then the launch token; the canary; opencode.
 
 `plan` does everything up to the canary and returns what the start needs, so tests can read the environment and
 the configuration a session would get without starting opencode.
@@ -43,6 +44,7 @@ from toolframe.launcher import (
     programs,
     pyenv,
     render,
+    rules,
     token,
     tree,
 )
@@ -90,6 +92,8 @@ class Plan:
     plugin_losses: list[str] = field(default_factory=list)
     # The working folder and the folders above it up to its work tree's top, where opencode starts programs.
     session_folders: list[Path] = field(default_factory=list)
+    # The repository's rules files the configuration names, and those left out.
+    rules: rules.Rules = field(default_factory=rules.Rules)
     # The home's lock, held from the plan until the start ends.
     lock: object = field(default=None, repr=False)
 
@@ -412,8 +416,9 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         where = programs.session_folders(workdir, top)
         programs.check_planted(where)
         folders = [Path(workdir)] + ([top] if top is not None and not tree.within(top, workdir) else [])
+        repository_rules = rules.find(pol, home, facts, folders, render.permissions(pol, home, facts, folders))
         config = render.opencode_config(pol, home, facts, url, options, folders,
-                                        render.read_only_agents(plugins))
+                                        render.read_only_agents(plugins), repository_rules.instructions)
         render.write_config(home.config, config, home=home.dir)
         render.write_service_settings(home)
         # Rendered fresh at every start, so the watch's baseline is the rendered state.
@@ -425,15 +430,17 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
         raise
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
-                mcp_left_out=mcp_left_out, plugin_losses=plugin_losses, session_folders=where, lock=lock)
+                mcp_left_out=mcp_left_out, plugin_losses=plugin_losses, session_folders=where, rules=repository_rules,
+                lock=lock)
 
 
 def notices(found: Plan) -> list[str]:
-    """The lines a start prints before the canary: each MCP server left out, each plugin whose hook entries will not
-    run, and opencode's search without ripgrep. Their names come from files a plugin or the list carries, so each
-    line is shown with its control and format characters escaped (`policy.shown`)."""
-    lines = [f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does not '
-             'name it' for plugin, server in found.mcp_left_out]
+    """The lines a start prints before the canary: the repository's rules files, each MCP server left out, each plugin
+    whose hook entries will not run, and opencode's search without ripgrep. Their names come from files a repository, a
+    plugin or the list carries, so each line is shown with its control and format characters escaped (`policy.shown`)."""
+    lines = rules.lines(found.rules.instructions, found.rules.notes, found.rules.left_out)
+    lines += [f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does not '
+              'name it' for plugin, server in found.mcp_left_out]
     lines += found.plugin_losses
     search = programs.ripgrep_notice(found.policy.ripgrep, found.env)
     if search:
@@ -488,8 +495,10 @@ def warn_unconnected(found: Plan, log: Path, since: int) -> None:
 
 
 def canary_config(found: Plan) -> dict:
-    """The canary's copy of the session's configuration: its own data folder, its folders in `allowed_roots`."""
+    """The canary's copy of the session's configuration: its own data folder, its folders in `allowed_roots`, and no
+    rules file, whose text opencode would keep in the canary's folder."""
     config = json.loads(json.dumps(found.config))
+    config.pop('instructions', None)
     options = config['plugins'][0]['options']
     data = found.home.canary / 'data'
     token.write(data, found.env[token.ENV], home=found.home.dir)
@@ -505,7 +514,8 @@ def canary_config(found: Plan) -> dict:
 def watched(found: Plan) -> Watch:
     folders = watched_folders(found.policy, found.home.config_dir, found.facts)
     return Watch(folders, [*project_candidates(found.workdir),
-                           *programs.planted_candidates(found.session_folders or [found.workdir])])
+                           *programs.planted_candidates(found.session_folders or [found.workdir])],
+                 strayed=functools.partial(rules.strayed, found.rules))
 
 
 def evidence(found: Plan, **fields) -> None:
@@ -518,6 +528,16 @@ def evidence(found: Plan, **fields) -> None:
     homewrite.write(found.home.dir, path, json.dumps(current, indent=2, default=str) + '\n')
 
 
+def _stopped(found: Plan, watch: Watch, change: str | None) -> int:
+    """End a start the watch stopped before the session's opencode ran."""
+    watch.stop()
+    if found.relay is not None:
+        found.relay.stop()
+    evidence(found, stopped=change)
+    say_stopped(change)
+    return EXIT_STOPPED
+
+
 def start(found: Plan) -> int:
     """The canary, then opencode under the watch; the home is given back when the start ends, however it ends."""
     try:
@@ -526,9 +546,9 @@ def start(found: Plan) -> int:
         found.release()
 
 
-def say_stopped(watch: Watch) -> None:
+def say_stopped(change: str | None) -> None:
     """The line that says what stopped the session: it names a file the session may have made, so it is escaped."""
-    print(policy_mod.shown(f'launcher: stopped: {watch.change}'), file=sys.stderr, flush=True)
+    print(policy_mod.shown(f'launcher: stopped: {change}'), file=sys.stderr, flush=True)
 
 
 def _start(found: Plan) -> int:
@@ -537,7 +557,9 @@ def _start(found: Plan) -> int:
              repositories=found.repositories, argv=found.argv,
              mcp_left_out=[{'plugin': plugin, 'server': server} for plugin, server in found.mcp_left_out],
              plugin_losses=found.plugin_losses,
-             ripgrep=str(found.policy.ripgrep) if found.policy.ripgrep else None)
+             ripgrep=str(found.policy.ripgrep) if found.policy.ripgrep else None,
+             rules=found.rules.instructions, rules_notes=list(found.rules.notes),
+             rules_left_out=list(found.rules.left_out))
     for line in notices(found):
         print(line, file=sys.stderr, flush=True)
     # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
@@ -551,17 +573,16 @@ def _start(found: Plan) -> int:
                         abort=watch.changed)
     evidence(found, canary=result)
     if watch.changed.is_set():
-        watch.stop()
-        if found.relay is not None:
-            found.relay.stop()
-        evidence(found, stopped=watch.change)
-        say_stopped(watch)
-        return EXIT_STOPPED
+        return _stopped(found, watch, watch.change)
     if not result['ok']:
         watch.stop()
         if found.relay is not None:
             found.relay.stop()
         raise Refused(result['reason'])
+    # opencode reads the rules files as it starts, which may be before the watch's next look.
+    change = watch.strayed()
+    if change:
+        return _stopped(found, watch, change)
     if found.relay is not None:
         found.relay.start()
     log = Path(found.env['XDG_DATA_HOME']) / OPENCODE_LOG
@@ -578,7 +599,7 @@ def _start(found: Plan) -> int:
                 canary.kill_tree(proc)
                 proc.wait(timeout=60)
                 evidence(found, stopped=watch.change)
-                say_stopped(watch)
+                say_stopped(watch.change)
                 return EXIT_STOPPED
     finally:
         watch.stop()

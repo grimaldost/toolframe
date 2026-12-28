@@ -14,7 +14,8 @@ characters are shown escaped, and so are those of the report `status` prints.
 
 `status` first says what the policy's ripgrep is (the copy, or that a start would refuse it, by the start's own check
 against the policy's roots and the home), or, when the policy names none, the same one line a start prints:
-opencode's search will not work.
+opencode's search will not work. Then it says which of the repository's rules files the last start in the home named
+and left out, in the lines that start printed (`rules`).
 
 `record-policy` records the policy only after the same typed confirmation a start asks for a changed policy: the
 change is shown (the whole file when no trusted copy of the recorded policy is kept) and the person types the word at
@@ -93,16 +94,22 @@ def search_status(path: Path, home: Path) -> str | None:
     return f'launcher: ripgrep: {ripgrep} (its SHA-256 is the one the policy records)'
 
 
-def shown_data(value: object) -> object:
-    """`value` with every text in it, however deep, as `policy.shown` writes it."""
+# No value the adapter's report reads lies deeper; a session can write one that does in the log.
+SHOWN_DEPTH = 20
+
+
+def shown_data(value: object, depth: int = SHOWN_DEPTH) -> object:
+    """`value` with every text in it as `policy.shown` writes it; what lies deeper than `depth` is left out."""
     from toolframe.launcher import policy
 
     if isinstance(value, str):
         return policy.shown(value)
+    if isinstance(value, (dict, list)) and depth == 0:
+        return None
     if isinstance(value, dict):
-        return {shown_data(key): shown_data(item) for key, item in value.items()}
+        return {shown_data(key): shown_data(item, depth - 1) for key, item in value.items()}
     if isinstance(value, list):
-        return [shown_data(item) for item in value]
+        return [shown_data(item, depth - 1) for item in value]
     return value
 
 
@@ -111,19 +118,23 @@ def status(args: argparse.Namespace) -> int:
     # The home a start rendered: the one named, or the one holding the options file (`<home>/data/...`).
     home = Path(args.home) if args.options is None else Path(os.path.abspath(args.options)).parent.parent
     line = search_status(Path(os.path.abspath(args.policy)), home)
-    if line:
-        print(line, flush=True)
     # Imported only now: bytecode writing is already off.
+    from toolframe.launcher import render, rules
+
+    for text in [*([line] if line else []), *rules.rendered_lines(render.Home(home, ''))]:
+        # A path may hold a character the terminal's code page lacks.
+        coding = sys.stdout.encoding or 'utf-8'
+        print(text.encode(coding, 'backslashreplace').decode(coding), flush=True)
     from toolframe.bridge import runner
 
     # The adapter's report writes the names a plugin or the list carries as they are. It is handed them escaped,
     # before it lays out its lines: a line break inside a name cannot be told from its own afterwards.
-    render = runner.status.render
-    runner.status.render = lambda plan, log, **more: render(shown_data(plan), shown_data(log), **shown_data(more))
+    report = runner.status.render
+    runner.status.render = lambda plan, log, **more: report(shown_data(plan), shown_data(log), **shown_data(more))
     try:
         return runner.main(['status', '--options', options])
     finally:
-        runner.status.render = render
+        runner.status.render = report
 
 
 def setup(args: argparse.Namespace) -> int:

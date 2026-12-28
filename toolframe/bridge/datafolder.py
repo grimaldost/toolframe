@@ -90,10 +90,20 @@ def append_log(data: Path, line: dict) -> None:
 
 
 def read_log(data: Path) -> list[dict]:
+    """The log's lines that hold a JSON object; a session can write the file, so any other line is passed over."""
     try:
-        return [json.loads(line) for line in (data / LOG).read_text(encoding='utf-8').splitlines() if line.strip()]
+        lines = (data / LOG).read_text(encoding='utf-8').splitlines()
     except (OSError, ValueError):
         return []
+    found = []
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            found.append(value)
+    return found
 
 
 def write_last_plan(data: Path, answer: dict) -> None:
