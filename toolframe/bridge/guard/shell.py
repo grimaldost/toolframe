@@ -244,6 +244,12 @@ def after_prefix(arg: Arg, count: int) -> tuple:
     return cut(arg.origins, count, len(joined_text(arg.origins)))
 
 
+def braced_words(text: str) -> list[str]:
+    """The words an unquoted text with braces becomes, or the text where they are too many."""
+    made = lexers.braces(Word([Part('lit', text)], text))
+    return [''.join(part.text for part in word.parts) for word in made] if made else [text]
+
+
 def arg_words(arg: Arg) -> list[Arg]:
     """The words bash makes of an argument it splits at blanks, each with its origins."""
     text = joined_text(arg.origins)
