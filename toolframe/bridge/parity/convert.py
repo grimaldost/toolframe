@@ -27,7 +27,9 @@ The conversion (`to_actions`), one list of actions per call, run in order agains
   prompt given on its command line.
 - SessionStart: `startup` and `resume` start a new plugin process (`fresh`) whose session context is empty for
   `startup` and holds an earlier assistant message for `resume`, then the session's `prompt` hook; `compact` is the bus
-  event `session.compaction.ended` followed by the session's `context` hook, which awaits the compaction's run.
+  event `session.compaction.ended` followed by the session's `context` hook, which awaits the compaction's run. The
+  session's own folder is the one a continued session's transcript says it started in, else the call's (`start_folder`):
+  Claude Code names it through the transcript, opencode through the session's record.
 - Stop: `experimental.idle`, with the session's context holding the last assistant message.
 - PostToolBatch: one `execute.after` per element of `tool_calls`, sharing one `messageID`, in their order, then the
   session's `context` hook.
@@ -43,6 +45,7 @@ import json
 import ntpath
 import posixpath
 from dataclasses import dataclass, field
+from pathlib import Path
 
 SHELL_TOOLS = ('Bash', 'PowerShell')
 FILE_TOOLS = {'Write': 'write', 'Edit': 'edit', 'MultiEdit': 'patch'}
@@ -95,6 +98,27 @@ def classify(data: bytes, typed: object = ()) -> str:
     if event == 'PostToolUse' and isinstance(response, dict) and 'backgroundTaskId' in response:
         return 'skip_background'
     return 'replay'
+
+
+def start_folder(payload: dict, cwd: str) -> str:
+    """The folder the session of a SessionStart call started in: for a continued session, the first `cwd` its
+    transcript's records name; `cwd` when it has no transcript that can be read or none names one."""
+    path = payload.get('transcript_path')
+    if payload.get('source') == 'startup' or not isinstance(path, str) or not path:
+        return cwd
+    try:
+        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return cwd
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        found = record.get('cwd') if isinstance(record, dict) else None
+        if isinstance(found, str) and found:
+            return found
+    return cwd
 
 
 # ---- tool inputs and results
@@ -242,12 +266,15 @@ def to_actions(payload: dict, *, call_id: str, agent_folder: str) -> Converted:
         return Converted([{'op': 'hook', 'hook': hook, 'event': event}])
     if event_name == 'SessionStart':
         source = payload.get('source')
+        started_in = start_folder(payload, cwd)
         if source == 'compact':
             bus = {'id': f'evt_{call_id}', 'type': 'session.compaction.ended',
                    'data': {'sessionID': session, 'reason': 'manual', 'model': MODEL, 'text': 'a summary'}}
-            return Converted([{'op': 'bus', 'event': bus}, {'op': 'context', 'sessionID': session}])
+            named = [{'op': 'session', 'sessionID': session, 'directory': started_in}] if 'transcript_path' in payload \
+                else []
+            return Converted([*named, {'op': 'bus', 'event': bus}, {'op': 'context', 'sessionID': session}])
         messages = [] if source == 'startup' else [EARLIER]
-        return Converted([{'op': 'session', 'sessionID': session, 'messages': messages, 'directory': cwd},
+        return Converted([{'op': 'session', 'sessionID': session, 'messages': messages, 'directory': started_in},
                           {'op': 'hook', 'hook': 'session.prompt',
                            'event': prompt_event(session, SESSION_START_PROMPT, call_id)}], fresh=True)
     if event_name == 'Stop':

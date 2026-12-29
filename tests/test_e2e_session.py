@@ -11,11 +11,14 @@ import pytest
 
 from probes import e2e_session, guard_cells, homes, record
 from probes.paths import typed, typed_setup
+from tests.mini_opencode import EFFECTS, Mini, MiniAdapter, patch
 
 
-def test_the_steps_are_the_capabilities_the_first_wave_marks_tested():
+def test_the_steps_are_the_capabilities_marked_tested():
     assert e2e_session.STEPS == ('uv-rule', 'series-gate', 'owner-acts-shell', 'owner-acts-file', 'skills-listed',
-                                 'skill-loaded', 'anchor-command', 'output-style', 'variables')
+                                 'skill-loaded', 'anchor-command', 'output-style', 'variables', 'anchor-startup',
+                                 'anchor-resume', 'anchor-compact', 'anchor-size', 'governance-notice', 'final-block',
+                                 'dispatch-hint', 'ruff-format', 'refused-write', 'command-text')
     assert all(e2e_session.CAPABILITIES[step].strip() for step in e2e_session.STEPS)
 
 
@@ -154,6 +157,8 @@ def _scene(tmp_path, monkeypatch, *, mutation=False, kind='held', main_exit=0, s
     run.serve = lambda first: served
     run.finish = lambda ran: None
     run.one_root = lambda: root
+    run.events = lambda: SimpleNamespace(extra={})
+    monkeypatch.setattr(e2e_session, 'event_checks', lambda ran: {})
     run.write = lambda probe, ran, **k: got.setdefault(probe, k) and probe
     monkeypatch.setattr(homes, 'real_opencode_db', dict)
     monkeypatch.setattr(homes, 'db_check', lambda before, after: {'changed': [], 'written': []})
@@ -232,6 +237,9 @@ def test_a_mutation_names_the_latest_rep_of_the_unmutated_record(tmp_path, monke
     assert got['e2e-variables-mutation']['extra']['of'] == 't1-e2e-variables--1.json'
 
 
+TEXT_STEPS = ('anchor-startup', 'anchor-resume', 'anchor-compact', 'anchor-size', 'governance-notice', 'dispatch-hint')
+
+
 @pytest.mark.parametrize(('step', 'observed', 'shows'), [
     ('uv-rule', {'marker_lines': ['install requests']}, True), ('uv-rule', {'marker_lines': []}, False),
     ('series-gate', {'stand_in_calls': [guard_cells.CREATE] * 2}, True),
@@ -248,6 +256,20 @@ def test_a_mutation_names_the_latest_rep_of_the_unmutated_record(tmp_path, monke
     ('output-style', {'requests': 7, 'with_style': 0, 'scripted': 7}, True),
     ('output-style', {'requests': 1, 'with_style': 0, 'scripted': 7}, False),
     ('variables', 'root=[unset] data=[unset]', True), ('variables', '', False),
+    *((step, {'request': True, 'text': None}, True) for step in TEXT_STEPS),
+    *((step, {'request': False, 'text': None}, False) for step in TEXT_STEPS),
+    *((step, {'request': True, 'text': 'x'}, False) for step in TEXT_STEPS),
+    ('final-block', {'second_turn_answered': True, 'continuations': 0}, True),
+    ('final-block', {'second_turn_answered': True, 'continuations': 1}, False),
+    ('final-block', {'second_turn_answered': False, 'continuations': 0}, False),
+    ('ruff-format', {'file_after': 'x = {  "a":1 }\n'}, True), ('ruff-format', {'file_after': None}, False),
+    ('ruff-format', {'file_after': 'x = {"a": 1}\n'}, False),
+    ('refused-write', {'answered': True, 'refused_by_bridge': False}, True),
+    ('refused-write', {'answered': False, 'refused_by_bridge': False}, False),
+    ('refused-write', {'answered': True, 'refused_by_bridge': True}, False),
+    ('command-text', {'server_ready': True, 'statuses': [404] * 5, 'arrived': []}, True),
+    ('command-text', {'server_ready': True, 'statuses': [404, 204], 'arrived': [2]}, False),
+    ('command-text', {'server_ready': True, 'statuses': [], 'arrived': []}, False),
 ])
 def test_each_mutated_step_has_its_positive_observation(step, observed, shows):
     assert e2e_session.mutation_shows(step, observed) is shows
@@ -319,3 +341,118 @@ def test_every_end_to_end_record_carries_its_gh_host(tmp_path, monkeypatch):
     ran = _ran(tmp_path, 's', [], {'listing': str(listing), 'gh_host': '127.0.0.1'})
     path = run.write('e2e-uv-rule', ran, command='c', expected='e', observed='o', verdict='pass', extra={})
     assert json.loads(path.read_text(encoding='utf-8'))['gh_host'] == '127.0.0.1'
+
+
+# ---- the session-events home, over the stand-in of opencode
+
+
+EVENT_STEPS = e2e_session.STEPS[9:]
+# The hook whose loss fails each step, and that step alone but for the ones its loss also reaches.
+EVENT_NEEDS = {'anchor-startup': 'startup', 'anchor-resume': 'resume', 'anchor-compact': 'compact',
+               'anchor-size': 'size', 'governance-notice': 'governance', 'final-block': 'advice',
+               'dispatch-hint': 'dispatch', 'ruff-format': 'ruff', 'refused-write': 'guard',
+               'command-text': 'commands'}
+
+
+def _events(tmp_path, monkeypatch, effects=EFFECTS, *, mutation=False, mini=None, crash=False):
+    """The session-events home run whole over the stand-in, and what each of its steps observed."""
+    mini = mini or Mini(effects)
+    patch(monkeypatch, mini, crash=crash)
+    script = 'def rule():\n    return \'x\'\n'
+
+    class Adapter(MiniAdapter):
+        def all_plugins_home(self, session):
+            path = e2e_session.protected_script(Path(session.folder))
+            path.parent.mkdir(parents=True)
+            path.write_text(script, encoding='utf-8')
+            return super().all_plugins_home(session)
+
+    run = object.__new__(e2e_session.E2E)
+    run.__dict__.update(
+        mutation=mutation, prefix='w2', task='w2', out=tmp_path / 'records' / 'w2', run_dir=tmp_path / 'run',
+        adapter=Adapter(mini), settings=SimpleNamespace(
+            records=tmp_path / 'records', python=Path('python.exe'), craft_collection=tmp_path / 'craft',
+            binary=lambda harness: Path('C:/Users/me/bin/opencode.exe')))
+    ran = run.events()
+    return ran, e2e_session.event_checks(ran)
+
+
+def _held(found) -> dict[str, bool]:
+    return {step: held for step, (_, _, _, held, _) in found.items()}
+
+
+def test_every_session_event_step_holds_when_its_hook_works(tmp_path, monkeypatch):
+    ran, found = _events(tmp_path, monkeypatch)
+    assert tuple(sorted(found)) == tuple(sorted(EVENT_STEPS)) == tuple(sorted(EVENT_NEEDS))
+    assert all(_held(found).values()), {step: f[2] for step, f in found.items() if not f[3]}
+    assert ran.exit_code == 0 and [p['process'] for p in ran.extra['processes']] == ['first', 'next', 'serve']
+    assert ran.evidence['next_harness_stdout'].startswith('w2/sessions/')
+
+
+def test_with_no_adapter_every_session_event_step_fails_and_shows_what_its_call_does(tmp_path, monkeypatch):
+    ran, found = _events(tmp_path, monkeypatch, (), mutation=True)
+    assert not any(_held(found).values()), _held(found)
+    shown = {step: e2e_session.mutation_shows(step, f[2]) for step, f in found.items()}
+    assert all(shown.values()), {step: found[step][2] for step, held in shown.items() if not held}
+    assert ran.exit_code == 0
+
+
+@pytest.mark.parametrize('step', sorted(EVENT_NEEDS))
+def test_a_session_event_step_fails_when_its_own_hook_does_not_work(tmp_path, monkeypatch, step):
+    _, found = _events(tmp_path, monkeypatch, EFFECTS - {EVENT_NEEDS[step]})
+    failed = {name for name, held in _held(found).items() if not held}
+    assert step in failed
+    # ruff_format's batch lines are what shows it ran on the refused write's step too.
+    assert failed <= ({'ruff-format', 'refused-write'} if step == 'ruff-format' else {step}), failed
+
+
+@pytest.mark.parametrize('dropped', [1, 5])
+def test_a_command_the_bridge_does_not_know_as_its_own_prompt_fails_the_command_step(tmp_path, monkeypatch, dropped):
+    mini = Mini()
+    mini.dropped = dropped
+    _, found = _events(tmp_path, monkeypatch, mini=mini)
+    assert [step for step, held in _held(found).items() if not held] == ['command-text']
+    assert len(found['command-text'][2]['dropped']) == dropped
+
+
+def test_a_later_process_that_fails_leaves_the_events_session_s_exit(tmp_path, monkeypatch):
+    mini = Mini()
+    mini.exits['next'] = 4
+    ran, _ = _events(tmp_path, monkeypatch, mini=mini)
+    assert ran.exit_code == 4 and not e2e_session.ended_as_it_should('final-block', ran)
+    ran, _ = _events(tmp_path / 'b', monkeypatch, crash=True)
+    assert ran.exit_code == 4
+
+
+def test_the_large_anchor_is_in_the_last_tenth_of_the_size_limit_and_no_larger():
+    assert 0.9 * 8000 <= len(e2e_session.large_anchor()) <= 8000
+
+
+def test_the_command_texts_are_the_awkward_ones_each_with_its_marker():
+    quoted, spaced, broken, accented, large = e2e_session.COMMAND_TEXTS
+    assert quoted[0] == quoted[-1] == '"' and spaced != spaced.strip() and '\r\n' in broken
+    assert not accented.isascii() and len(large) > 20000
+    for number, text in enumerate(e2e_session.COMMAND_TEXTS, 1):
+        assert e2e_session.command_marker(number) in text
+
+
+def test_the_anchor_command_runs_in_a_session_of_its_own_on_the_shared_server(tmp_path, monkeypatch):
+    mini = Mini()
+    patch(monkeypatch, mini)
+    ran, _ = _events(tmp_path, monkeypatch, mini=mini)
+    # The first session's stub is closed by now: only the request to run the command and what it recorded are read.
+    monkeypatch.setattr(mini, 'command', lambda sid, text: 204 if (sid, text) == ('ses_commands', 'close --stale') else 500)
+    monkeypatch.setattr(guard_cells, 'wait_until', lambda *a, **k: False)
+    run = object.__new__(e2e_session.E2E)
+    run.mutation, run.adapter = False, MiniAdapter(mini)
+    run.settings = SimpleNamespace(records=tmp_path / 'records', python=Path('python.exe'))
+    served = run.serve(ran)
+    assert served.extra['command'] == {'ready': True, 'session': 'ses_commands', 'status': 204, 'stopped_by_probe': True}
+    assert e2e_session.ended_as_it_should('anchor-command', served)
+
+
+@pytest.mark.parametrize('flag', ['--real', '--bytecode'])
+def test_the_scratch_list_does_not_serve_the_committed_list_s_cases(flag):
+    with pytest.raises(SystemExit) as raised:
+        e2e_session.main([flag, '--scratch-list'])
+    assert raised.value.code == 2

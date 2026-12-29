@@ -79,6 +79,8 @@ def test_the_expected_set_names_every_cell_case_row_and_rep():
     assert found['t1-e2e-variables-mutation'].kind == 'mutation'
     assert 't1-e2e-skill-script-real-mutation' not in found
     assert found['t1-bytecode-patch'].exact == (1,)
+    mutated = {probe for probe, want in found.items() if want.kind == 'mutation' and '-guard-' in probe}
+    assert mutated == {f't1-guard-opencode-{cell}-mutation' for cell in record.GUARD_CELLS_FLOOR}
 
 
 def test_a_complete_folder_passes(tmp_path):
@@ -116,6 +118,13 @@ def test_a_rep_past_the_set_or_a_probe_the_set_does_not_name_is_extra(tmp_path):
     assert out['extra'] == ['t1-guard-opencode-no-such-cell--1.json', 't1-refusal-opencode-typed-bash-main-case1--4.json']
     assert out['not_judged'] == ['t1-latency-opencode-all-plugins-typed--1.json']
     assert out['problems'] == []
+
+
+def test_a_floor_cell_with_no_mutation_record_is_missing_it(tmp_path):
+    folder = tmp_path / 't1'
+    complete(folder)
+    (folder / 't1-guard-opencode-dispatch-hint-mutation--1.json').unlink()
+    assert judge(folder)['missing'] == ['t1-guard-opencode-dispatch-hint-mutation rep 1']
 
 
 def test_a_guard_cell_with_a_gap_in_its_reps_is_missing_that_rep(tmp_path):

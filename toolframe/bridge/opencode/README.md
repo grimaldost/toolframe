@@ -724,10 +724,13 @@ Written losses of the session events:
   command, authorizes a governed write on opencode; the owner makes those changes by hand ("What the owner changes by
   hand on opencode"). Whether another plugin or the model's shell reaches opencode's server API is unmeasured; only
   a measured "no" would let a command's expansion count as the owner's again.
-- The other hooks that read the owner's turn would lose it too, when their entries run; the committed list carries
-  neither today. session-workflow's pending-asks ledger (`final_block_gate`) starts a new turn only on a prompt it
-  reads as the owner's, so on opencode it would never reset and asks from earlier turns would stay owed; its feedback
-  nudge rides only an owner's prompt, so it would never speak.
+- session-workflow's pending-asks ledger (`final_block_gate`) starts a new turn only on a prompt it reads as the
+  owner's, so on opencode it never resets: asks from earlier turns stay owed, and with the gate on its advice may name
+  one the person already answered. In Claude Code a typed prompt clears them.
+- session-workflow's `feedback_nudge` does not run on opencode: neither its SessionStart entry (the notice that a
+  skill loaded from an older plugin version is stale) nor its UserPromptSubmit entry (the reminder of feedback owed)
+  has a row on the list. Both read Claude Code's plugin cache and the skill loads in the session's transcript, which
+  opencode does not keep, and the reminder rides only a prompt read as the owner's, which no prompt on opencode is.
 - Every prompt the adapter did not send of its own accord clears an earlier authorization. Under session-workflow
   0.33.0, `plugin` is an origin the owner-acts gate does not recognize, and such a prompt clears the session's
   authorization record, so a record an earlier build left in the data folder does not outlive the session's next

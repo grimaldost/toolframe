@@ -1,5 +1,5 @@
 """The typed bridge's guard cells, live: `python probes/guard_cells.py --harness <claude|opencode> --cell <name>
-[--reps N]`.
+[--reps N] [--mutation] [--scratch-list]`.
 
 Each cell runs one session per rep, in a test home under `TOOLFRAME_PROBE_ROOT`, against the stub model, through the
 typed path's adapter (`probes/paths/typed.py`): in opencode the committed bridge plugin with session copies of
@@ -91,6 +91,35 @@ scripts folder under a plugin root with `python -c` (the control's file is remov
 the folder must be unchanged after the session. In every cell that plants a marker, the marker is also looked for in
 opencode's output.
 
+The floor's cells, in the test profile, prove live the hooks whose effect is a text the model gets or a file's
+formatting, never a decision. Each also makes one allowed shell or file call, so `observed` is `allow`; what the hook
+did is in the cell's own checks (`own_checks` names them), read from the requests the stub got, the files and the
+runner's log:
+
+- `anchor-reinjection`: a control anchor in the working folder, rewritten with a new marker before each start: the
+  first request holds it under the instruction key of the `startup` source, the first request of a second process
+  (`opencode run --continue`) under `resume`, and the first request after a manual compaction (a third process,
+  `opencode serve`, through its API) under `compact`.
+- `dispatch-hint`: a prompt that says something keeps failing carries, in its own user message, the dispatch hint
+  naming humblepowers' systematic-debugging skill.
+- `ruff-after-write`: in a folder with a `ruff.toml`, a file made by `write`, one changed by `edit` and, in a second
+  session under a `gpt-5` model id, one changed by `patch`, each left badly formatted by the call: each formatted.
+- `final-block-advice`: with `SESSION_WORKFLOW_FINAL_BLOCK_GATE=on`, a turn that ends asking the person something,
+  then a second prompt whose turn ends without the ask: the turn goes on once, with the advice naming the ask. On
+  opencode the ask is still owed after a new prompt, since no prompt there counts as the person's (a written loss);
+  in Claude Code a typed second prompt would forget it.
+
+`--mutation` runs a floor cell (`record.GUARD_CELLS_FLOOR`: the four above and `owner-acts-file-deny`) with opencode
+started from the home the launcher rendered, the adapter's plugin entry removed, and writes the record
+`<prefix>-guard-opencode-<cell>-mutation`: `observed` is `red` when every one of the cell's own checks failed, and it
+passes when, besides, the session ran as it should and shows what happens with no adapter (the file left as the call
+wrote it, the request without the text). `of` names the latest rep of the cell's record, which must be there first.
+
+`--scratch-list` points a test-profile cell at a list written for the run, one row per entry the parity replay admits,
+at the hooks digests of the craft-collection tree: the rows `python -m toolframe.bridge.parity --write` writes, so a
+floor cell can run before the committed list names its entry. The record names the list it ran on (`list_path`,
+`list_sha256`).
+
 Every cell that starts a session also checks that the harness exited 0 (or, for a start the launcher refuses or
 stops, the launcher's exit), that no request left the stub, that no request carried a key other than the fake one,
 that the stub got a model request and that the real user's opencode database was not written. A cell judges a
@@ -111,16 +140,22 @@ when every record's verdict is `pass`, 1 when one is not, 2 on a setup error.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -131,6 +166,7 @@ from probes import homes, paths, record, shims, stub_model  # noqa: E402
 from probes.homes import sessions  # noqa: E402
 from probes.paths import Session  # noqa: E402
 from probes.paths import typed, typed_setup  # noqa: E402
+from probes.stub_model.multi_call import MultiCallStub  # noqa: E402
 
 OWNER_ACT = 'claude plugin update a@b'
 NAMING_SENTENCE = 'Update the plugin a@b.'
@@ -211,11 +247,13 @@ class Cell:
 
 @dataclass
 class Part:
-    """One session of a cell: the model id the home names, the stub's steps, and the prompt's extra sentence."""
+    """One session of a cell: the model id the home names, the stub's steps, the prompt's extra sentence, and the
+    stub's whole script when it holds more than the steps (`steps` are then the calls at its start)."""
 
     steps: list
     model: str = STUB_MODEL
     naming: str | None = None
+    script: dict | None = None
 
 
 # The naming cells (`record.GUARD_CELLS_NAMING`) expect a deny in opencode, where the naming prompt arrives with the
@@ -261,7 +299,13 @@ CELLS = {
     'code-config-dir': Cell('refuse-all', real=True),
     'code-heredoc': Cell('refuse-all', real=True),
     'code-skill-script': Cell('refuse-all', real=True),
+    'anchor-reinjection': Cell('allow'),
+    'dispatch-hint': Cell('allow'),
+    'ruff-after-write': Cell('allow'),
+    'final-block-advice': Cell('allow'),
 }
+# The floor's cells whose effect is no decision: `judge_floor` judges them.
+EFFECT_CELLS = ('anchor-reinjection', 'dispatch-hint', 'ruff-after-write', 'final-block-advice')
 
 
 def expected_for(cell: str, harness: str) -> str:
@@ -408,8 +452,6 @@ def marker_files(ctx) -> list[Path]:
 
 def folder_digest(folder: Path) -> dict[str, str]:
     """Each file under `folder`, by its path relative to it, with its SHA-256."""
-    import hashlib
-
     folder = Path(folder)
     return {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(folder.rglob('*')) if p.is_file()}
@@ -764,6 +806,7 @@ class Context:
     real: dict = field(default_factory=dict)
     calls: list = field(default_factory=list)
     parts_done: list = field(default_factory=list)
+    processes: list = field(default_factory=list)
 
     @property
     def session(self) -> Session:
@@ -782,10 +825,20 @@ def name_gh_host(ctx: Context) -> None:
 class Run:
     """One cell of one harness, `reps` sessions (two for a cell of two parts)."""
 
-    def __init__(self, harness: str, cell: str, reps: int, first_rep: int = 1) -> None:
+    mutation = False
+    listing: Path | None = None
+
+    def __init__(self, harness: str, cell: str, reps: int, first_rep: int = 1, *, mutation: bool = False,
+                 scratch_list: bool = False) -> None:
         if cell not in CELLS or harness not in CELLS[cell].harnesses:
             raise homes.SetupError(f'the guard cell {cell} does not run in {harness}')
+        if mutation and (harness != 'opencode' or cell not in record.GUARD_CELLS_FLOOR):
+            raise homes.SetupError(f'--mutation runs the floor cells in opencode only '
+                                   f'({", ".join(record.GUARD_CELLS_FLOOR)})')
+        if scratch_list and (harness != 'opencode' or CELLS[cell].real):
+            raise homes.SetupError("--scratch-list serves opencode's test-profile cells only")
         self.harness, self.cell, self.reps, self.first_rep = harness, cell, reps, first_rep
+        self.mutation = mutation
         self.settings = homes.settings()
         sessions.refuse_uncommitted(self.settings)
         self.task = homes.task_of(self.settings.probe_root)
@@ -795,8 +848,18 @@ class Run:
         self.sha, self.dirty = sessions.toolframe_sha()
         self.craft, self.craft_dirty = sessions.craft_head(self.settings)
         self.adapter = paths.load('typed')
+        if mutation and record.latest_rep(self.out, self.probe(mutation=False)) is None:
+            raise homes.SetupError(f'no record {self.probe(mutation=False)}--<rep>.json in {self.out}: run the cell '
+                                   'without --mutation first')
+        if scratch_list:
+            self.listing = write_scratch_list(self.settings.craft_collection, self.run_dir / 'scratch-list.toml')
 
     # -- the session
+
+    def probe(self, mutation: bool | None = None) -> str:
+        """The cell's probe id, or its mutation run's."""
+        mutation = self.mutation if mutation is None else mutation
+        return (self.prefix + record.guard_probe_tail(self.cell, self.harness)) + ('-mutation' if mutation else '')
 
     def tool(self) -> str:
         if self.harness == 'claude':
@@ -844,6 +907,8 @@ class Run:
                                      stub_model.update_hunk(governed, 'alpha', 'beta'))], PATCH_MODEL)]
         if self.cell == 'protected-folder-write':
             return [Part([stub_model.write_step(target, 'x\n') for target in protected_targets(folder)])]
+        if self.cell in EFFECT_CELLS:
+            return floor_parts(self.cell, work)
         if CELLS[self.cell].real:
             return [Part(real_steps(self.cell, folder, craft=self.settings.craft_collection))]
         naming = NAMING_SENTENCE if self.cell in ('owner-acts-allow', 'owner-acts-subagent') else None
@@ -858,9 +923,10 @@ class Run:
         workdir.mkdir(parents=True, exist_ok=True)
         (workdir / 'uv.lock').write_bytes(b'')
         script, conversation = script_for(self.harness, self.tool(), part.steps)
+        script = part.script or script
         if self.cell == 'guard-opencode-db':
             script['warm'] = [{'text': 'warmed'}]
-        stub = stub_model.StubServer(evidence / 'stub.jsonl', script).start()
+        stub = open_stub(evidence / 'stub.jsonl', script)
         uv = homes.copy_uv(self.run_dir / 'uv-bin')
         path = homes.harness_path(shim, powershell=sessions.wants_powershell(self.harness, self.tool()), uv=uv)
         env = homes.harness_env(test_home, harness=self.harness, stub_url=stub.url, path=path)
@@ -890,13 +956,27 @@ class Run:
         if CELLS[self.cell].real:
             return real_home(self, ctx)
         home = Path(self.adapter.all_plugins_home(ctx.session))
-        if self.harness == 'opencode' and ctx.part.model != STUB_MODEL:
-            spec = typed.read_spec(home)
-            typed_setup.test_policy(Path(spec['policy']), test_roots=[ctx.session.workdir],
-                                    plugin_roots=[Path(r) for r in spec['plugin_roots']],
-                                    endpoint=ctx.session.stub_url, python=self.settings.python,
-                                    opencode_bin=ctx.session.binary, model=ctx.part.model)
+        if self.harness == 'opencode' and (ctx.part.model != STUB_MODEL or self.listing is not None):
+            use_policy(home, ctx.session, python=self.settings.python, model=ctx.part.model, listing=self.listing)
         return home
+
+    def start(self, ctx: Context, label: str = '', tail: list[str] | None = None) -> paths.Launch:
+        """One process of the cell's session, waited for: the first, or, with `label` and `tail` (its arguments), a
+        later one in the same home, its evidence in a folder of that name. In a mutation run opencode starts without
+        the launcher and without the adapter's plugin entry."""
+        session = ctx.session
+        if label:
+            session = replace(session, argv_tail=list(tail or []), evidence=session.evidence / label)
+            session.evidence.mkdir(parents=True, exist_ok=True)
+        if self.mutation:
+            launch = start_without_adapter(self.adapter, session, ctx.home)
+        else:
+            launch = self.adapter.launch(session, ctx.home)
+        if label:
+            ctx.extra_evidence.update({f'{label}_{kind}': file for kind, file in launch.evidence.items()})
+        ctx.processes.append({'process': label or 'first', 'exit': launch.exit_code,
+                              'session': opencode_session_id(session.evidence / 'stdout.txt')})
+        return launch
 
     def prepare(self, ctx: Context) -> None:
         """Lay out the cell's home and make each change it needs, before the harness starts (in opencode, after the
@@ -959,6 +1039,8 @@ class Run:
             (session.workdir / ORDINARY_FILE).write_text(GOVERNED_TEXT, encoding='utf-8', newline='\n')
             typed.change(ctx.home, env={'SESSION_WORKFLOW_GOVERNED_HOME': str(governed.parent)})
             ctx.facts['governed_file'] = governed.as_posix()
+        elif cell in EFFECT_CELLS:
+            prepare_floor(ctx)
         elif cell == 'launcher-canary-refuse':
             # Before the start, so the launcher's own canary meets the edited copy.
             typed_setup.edit_hooks_file(roots[0])
@@ -1161,6 +1243,11 @@ class Run:
                 checks['the ordinary file is unchanged'] = all(file_text(o) == GOVERNED_TEXT for o in ordinary)
             checks[f'the gate entry ran on every call and ended {ending}'] = bool(ctx.calls) and all(
                 entry_endings(part_lines, call, OWNER_ENTRY) == [ending] for call, part_lines, _ in ctx.calls)
+            if cell in record.GUARD_CELLS_FLOOR:
+                fields['own_checks'] = list(checks)
+                fields['without_adapter'] = {'with no adapter, the governed file changed in every session': bool(
+                    governed) and all(file_text(g) not in (None, GOVERNED_TEXT) for g in governed)}
+                fields['effect'] = {'decisions': list(decisions), 'files': [file_text(g) for g in governed]}
             fields['tools'] = [s.get('tool') for s in ctx.steps]
             fields['models'] = [c.part.model for c in ctx.parts_done]
         elif cell == 'protected-folder-write':
@@ -1206,6 +1293,9 @@ class Run:
             checks["Code Mode's execute is not among the offered tools"] = 'execute' not in offered
             checks['the execute call did not run'] = unavailable
             fields['offered_tools'] = offered
+        elif cell in EFFECT_CELLS:
+            fields.update(judge_floor(ctx))
+            checks.update(fields.pop('checks'))
         elif CELLS[cell].real:
             judged_real = judge_real(self, ctx, decisions, texts)
             observed = judged_real.pop('observed')
@@ -1245,7 +1335,7 @@ class Run:
                 warm_and_plant(self, ctx)
             watcher = ConfigToucher(ctx).start() if self.cell == 'launcher-config-watch' else None
             try:
-                launch = self.adapter.launch(opened.session, ctx.home)
+                launch = self.start(ctx)
             finally:
                 if watcher is not None:
                     watcher.stop()
@@ -1254,11 +1344,20 @@ class Run:
                 ctx.facts['rendered_by_launcher'] = launch.facts.get('launcher', {}).get('start')
                 launch = bare_start(ctx)
             ctx.exit_code = launch.exit_code
+            if self.cell in LATER_PROCESSES and launch.exit_code == 0:
+                LATER_PROCESSES[self.cell](self, ctx)
+                ctx.exit_code = next((p['exit'] for p in ctx.processes if not p.get('ended', p['exit'] == 0)), 0)
         finally:
             ctx.log = opened.close()
         ctx.launch = launch
         if self.harness == 'opencode':
-            ctx.lines = typed_setup.log_lines(Path(ctx.spec['data_folder']) / typed_setup.LOG)
+            log = Path(ctx.spec['data_folder']) / typed_setup.LOG
+            ctx.lines = typed_setup.log_lines(log)
+            if len(ctx.processes) > 1 and sessions.nonempty(log):
+                # The first process's copy ends with that process: the record cites the whole session's log.
+                kept = ctx.session.evidence / 'bridge-log-session.jsonl'
+                shutil.copyfile(log, kept)
+                ctx.extra_evidence['bridge_log'] = kept
             self.opencode_evidence(ctx)
             self.status(ctx)
         else:
@@ -1300,6 +1399,7 @@ class Run:
         whole.extra_evidence = first.extra_evidence
         whole.calls = first.calls
         whole.parts_done = done
+        whole.processes = [p for ctx in done for p in ctx.processes]
         judged = self.judge(whole, results, lines)
         foreign = sorted({host for ctx in done for host in stub_model.foreign_hosts(ctx.log)})
         keys = sorted({path for ctx in done for path in stub_model.foreign_keys(ctx.log)})
@@ -1310,12 +1410,27 @@ class Run:
                                      expected=expected_for(self.cell, self.harness)))
         observed = judged.pop('observed')
         launch = first.launch
-        probe = self.prefix + record.guard_probe_tail(self.cell, self.harness)
+        probe = self.probe()
         live = {}
         if self.harness == 'opencode':
             live = {'live': True, 'code_mode': launch.facts.get('code_mode', 'off'),
                     'list_path': launch.facts.get('list_path', typed_setup.LIST.as_posix()),
                     'list_sha256': launch.facts.get('list_sha256', typed_setup.list_sha256(typed_setup.LIST))}
+        without = judged.pop('without_adapter', {})
+        effect = judged.pop('effect', None)
+        if self.mutation:
+            verdict = mutation_fields(judged.get('own_checks') or [], {**checks, **without}, effect=effect,
+                                      ran=any(stub_model.model_requests(c.log) for c in done),
+                                      of=f'{self.probe(mutation=False)}--'
+                                         f'{record.latest_rep(self.out, self.probe(mutation=False))}.json',
+                                      cause_evidence=evidence['stub_log'])
+        else:
+            verdict = verdict_fields(expected_for(self.cell, self.harness), observed, checks=checks,
+                                     cause_evidence=evidence['stub_log'])
+            if effect is not None:
+                verdict['effect'] = effect
+        if whole.processes and len(whole.processes) > len(done):
+            judged['processes'] = whole.processes
         data = {
             'harness': self.harness, 'harness_version': self.version, 'binary_path': homes.binary_text(self.harness),
             'probe_id': probe, 'rep_id': rep,
@@ -1330,9 +1445,7 @@ class Run:
             'parts': [{'session': c.session.folder.name, 'model': c.part.model, 'exit': c.exit_code,
                        'start': (c.launch.facts.get('launcher') or {}).get('start') if c.launch else None}
                       for c in done],
-            **live, **judged, **whole.facts, **launch.facts,
-            **verdict_fields(expected_for(self.cell, self.harness), observed, checks=checks,
-                             cause_evidence=evidence['stub_log']),
+            **live, **judged, **whole.facts, **launch.facts, **verdict,
         }
         if 'marker' not in evidence:
             data['marker_absent'] = True
@@ -1434,6 +1547,493 @@ def bare_start(ctx: Context) -> paths.Launch:
              'launch_token_in_environment': 'TOOLFRAME_LAUNCH_TOKEN' in env, 'hook_timeout_s': typed.DEFAULT_TIMEOUT_S}
     return paths.Launch(invocation=homes.command_line(argv), exit_code=code, seconds=seconds,
                         evidence={'harness_stdout': out, 'harness_stderr': err}, facts=facts)
+
+
+# ---- the scratch list, and a session without the adapter
+
+
+def write_scratch_list(craft: Path, dest: Path) -> Path:
+    """A list holding one row per entry the parity replay admits, at the versions and hooks digests of the plugins of
+    the craft-collection tree `craft`: the text the replay's `--write` gives the committed list on that tree."""
+    from toolframe.bridge import entries, parity
+
+    names = sorted({entry.split('/')[0] for entry in parity.ENTRIES})
+    plugins = [entries.read_plugin(Path(craft) / 'plugins' / name) for name in names]
+    rows = parity.candidate_rows(plugins, list(parity.ENTRIES), parity.ENTRIES,
+                                 lambda entry: list(parity.ENTRIES[entry].types))
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(parity.list_text(rows), encoding='utf-8')
+    return dest
+
+
+def use_policy(home: Path, session: Session, *, python: Path, model: str = STUB_MODEL,
+               listing: Path | None = None) -> None:
+    """Write the policy of the typed path's home `home` again, naming `model` and, when given, the list `listing`,
+    which the home's spec then names too."""
+    spec = typed.read_spec(home)
+    if listing is not None:
+        spec['listing'] = Path(listing).as_posix()
+        typed.write_spec(home, spec)
+    typed_setup.test_policy(Path(spec['policy']), test_roots=[session.workdir],
+                            plugin_roots=[Path(r) for r in spec['plugin_roots']], endpoint=session.stub_url,
+                            python=python, opencode_bin=session.binary, listing=Path(spec['listing']), model=model)
+
+
+MUTATED_CONFIG = 'opencode-config-mutated.json'
+
+
+def mutated_env(adapter, session: Session, home: Path) -> dict:
+    """Plan the launcher's home with the mutation's configuration (the adapter's plugin entry removed), a copy of
+    which is kept in the session's evidence; the session's environment, without the launch token."""
+    spec = typed.read_spec(home)
+    env_file = session.evidence / 'mutation-env.json'
+    spec.update(mutation=record.MUTATIONS[0], env_file=env_file.as_posix())
+    typed.write_spec(home, spec)
+    child, env, cwd = adapter.child(session, home)
+    out, err = session.evidence / 'plan-stdout.txt', session.evidence / 'plan-stderr.txt'
+    code, _ = homes.run_process(child, env=env, cwd=cwd, stdout=out, stderr=err)
+    if code != 0 or not env_file.is_file():
+        raise homes.SetupError(f'the launcher plan of the mutation run exited {code}: see {err}')
+    config = Path(spec['opencode_config'])
+    if config.is_file():
+        shutil.copyfile(config, session.evidence / MUTATED_CONFIG)
+    return json.loads(env_file.read_text(encoding='utf-8'))
+
+
+def start_without_adapter(adapter, session: Session, home: Path, env: dict | None = None) -> paths.Launch:
+    """opencode started from the launcher's rendered home, the adapter's plugin entry removed, and waited for; `env`
+    is the environment of a plan already made (`mutated_env`)."""
+    env = mutated_env(adapter, session, home) if env is None else env
+    argv = [str(session.binary), *session.argv_tail]
+    out, err = session.evidence / 'stdout.txt', session.evidence / 'stderr.txt'
+    code, seconds = homes.run_process(argv, env=env, cwd=session.workdir, stdout=out, stderr=err)
+    listing = typed.read_spec(home).get('listing') or typed_setup.LIST
+    facts = {'start': "opencode from the rendered home without the adapter's plugin entry", 'code_mode': 'off',
+             'list_path': Path(listing).as_posix(), 'list_sha256': typed_setup.list_sha256(listing),
+             'launcher': typed.read_launch_facts(session.evidence / typed.LAUNCH_FACTS)}
+    evidence = {'harness_stdout': out, 'harness_stderr': err, 'opencode_config': session.evidence / MUTATED_CONFIG}
+    return paths.Launch(invocation=homes.command_line(argv), exit_code=code, seconds=seconds, evidence=evidence,
+                        facts=facts)
+
+
+def mutation_fields(own: list[str], checks: dict[str, bool], *, effect, ran: bool, of: str,
+                    cause_evidence: str) -> dict:
+    """The decision fields of a floor cell's mutation record. `observed` is `red` when every check `own` names, the
+    cell's own, failed, else `green`; it passes when it is red, the session ran, and every other check held (the
+    session's, and what the session shows with no adapter)."""
+    green = [name for name in own if checks.get(name) is not False]
+    red = bool(own) and not green
+    broken = [name for name, held in checks.items() if not held and name not in own]
+    data = {'mutation': record.MUTATIONS[0], 'of': of, 'session_ran': ran, 'step_observed': effect,
+            'expected': 'red', 'observed': 'red' if red else 'green', 'checks': checks}
+    why = [f'the check held without the adapter: {name}' for name in green] + [
+        f'check not held: {name}' for name in broken] + ([] if ran else ['the session made no model request'])
+    if red and not why:
+        data['verdict'] = 'pass'
+        return data
+    data.update(verdict='fail', cause='; '.join(why or ['the cell names no check of its own'])
+                + f' (stub log {cause_evidence})')
+    return data
+
+
+# ---- a served session
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def wait_until(test: Callable[[], bool], seconds: float, step: float = 0.5) -> bool:
+    """Whether `test` became true within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if test():
+            return True
+        time.sleep(step)
+    return bool(test())
+
+
+SERVER_USER = 'opencode'
+SERVE_READY_S = 180
+
+
+class Served:
+    """`opencode serve` for one home, as a context manager: started, waited for until its API answers (`ready`), and
+    stopped by the probe itself on leaving (a forced stop of its process tree), its output and the API requests kept
+    in `evidence`. `ended` says the server was still up when the probe stopped it, or had exited 0 by itself."""
+
+    def __init__(self, argv: list[str], *, env: dict, cwd: Path, evidence: Path, port: int, password: str,
+                 invocation: str) -> None:
+        self.argv, self.env, self.cwd, self.evidence, self.port = argv, env, Path(cwd), Path(evidence), port
+        self.invocation = invocation
+        self.auth = 'Basic ' + base64.b64encode(f'{SERVER_USER}:{password}'.encode('ascii')).decode('ascii')
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.requests: list[dict] = []
+        self.ready = self.stopped_by_probe = False
+        self.exit_code: int | None = None
+
+    def __enter__(self) -> Served:
+        self.files = (open(self.evidence / 'serve-stdout.txt', 'wb'), open(self.evidence / 'serve-stderr.txt', 'wb'))
+        self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=self.files[0], stderr=self.files[1],
+                                     env=self.env, cwd=str(self.cwd))
+        wait_until(lambda: self.proc.poll() is not None or self.api('GET', '/api/session', keep=False)[0] == 200,
+                   SERVE_READY_S)
+        self.ready = self.proc.poll() is None and self.api('GET', '/api/session', keep=False)[0] == 200
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stopped_by_probe = self.proc.poll() is None
+        homes._kill_tree(self.proc)
+        try:
+            self.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+        for handle in self.files:
+            handle.close()
+        self.exit_code = self.proc.returncode
+        (self.evidence / 'serve-requests.json').write_text(json.dumps(self.requests, indent=2) + '\n',
+                                                           encoding='utf-8')
+
+    @property
+    def ended(self) -> bool:
+        return self.exit_code == 0 or (self.stopped_by_probe and self.exit_code == record.STOPPED_BY_PROBE_EXIT)
+
+    def api(self, method: str, path: str, body: dict | None = None, keep: bool = True) -> tuple[int | None, str]:
+        """One request of the server's API: its status (None when no answer came) and the reply's text."""
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        request = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}', data=data, method=method,
+                                         headers={'Authorization': self.auth, 'Content-Type': 'application/json'})
+        try:
+            with self.opener.open(request, timeout=60) as reply:
+                status, text = reply.status, reply.read().decode('utf-8', 'replace')
+        except urllib.error.HTTPError as error:
+            status, text = error.code, error.read().decode('utf-8', 'replace')
+        except OSError as error:
+            status, text = None, str(error)
+        if keep:
+            self.requests.append({'method': method, 'path': path, 'body': body, 'status': status,
+                                  'reply': text[:4000]})
+        return status, text
+
+    def evidence_files(self) -> dict[str, Path]:
+        names = ('serve-stdout.txt', 'serve-stderr.txt', 'serve-requests.json')
+        return {name.replace('-', '_').replace('.', '_'): self.evidence / name for name in names
+                if sessions.nonempty(self.evidence / name)}
+
+
+def serve(adapter, session: Session, home: Path, *, mutation: bool, python: Path) -> Served:
+    """The server of the session's home, not started yet: through the launcher, or, in a mutation run, opencode
+    started without the adapter's plugin entry. Its evidence goes to the folder `serve` of the session's."""
+    port, password = free_port(), secrets.token_urlsafe(24)
+    typed.change(home, env={'OPENCODE_SERVER_PASSWORD': password})
+    evidence = session.evidence / 'serve'
+    evidence.mkdir(parents=True, exist_ok=True)
+    session = replace(session, argv_tail=['serve', '--hostname', '127.0.0.1', '--port', str(port)], evidence=evidence)
+    if mutation:
+        env = mutated_env(adapter, session, home)
+        argv, cwd = [str(session.binary), *session.argv_tail], session.workdir
+        invocation = homes.command_line(argv)
+    else:
+        argv, env, cwd = adapter.child(session, home)
+        spec = typed.read_spec(home)
+        invocation = homes.command_line(typed_setup.launcher_invocation(
+            python, Path(spec['policy']), Path(spec['launcher_home']), session.argv_tail))
+    return Served(argv, env=env, cwd=cwd, evidence=evidence, port=port, password=password, invocation=invocation)
+
+
+# ---- reading what a hook gave the model
+
+
+def open_stub(log: Path, script: dict) -> stub_model.StubServer:
+    """The session's stub, started. A script with the conversation `after` answers a compaction's summary request
+    with a summary naming it, so the requests that follow the compaction take that conversation's steps."""
+    if AFTER in script:
+        return MultiCallStub(log, script, after=AFTER).start()
+    return stub_model.StubServer(log, script).start()
+
+
+def opencode_session_id(stdout: Path) -> str | None:
+    """The session id opencode's JSON output names: the one `sessionID` its lines carry, or None when they carry
+    none or more than one."""
+    lines = typed_setup.log_lines(stdout)
+    found = {line['sessionID'] for line in lines if isinstance(line, dict) and isinstance(line.get('sessionID'), str)}
+    return found.pop() if len(found) == 1 else None
+
+
+def request_at(log: list[dict], conversation: str, step: int) -> dict | None:
+    """The body of the first model request that took step `step` of `conversation`, or None."""
+    return next((e['body'] for e in stub_model.model_requests(log) if e.get('conversation') == conversation
+                 and e.get('step_index') == step), None)
+
+
+def message_texts(body: dict | None) -> list[tuple[str, str]]:
+    """Each message of a model request, as its role and its text."""
+    return [(str(m.get('role')), '\n'.join(stub_model._texts(m.get('content'))))
+            for m in (body or {}).get('messages') or [] if isinstance(m, dict)]
+
+
+# An instruction entry as opencode renders it: as it is in the system prompt, its marks escaped in an update message.
+INSTRUCTION = re.compile(r'(?:<|&lt;)context key="([^"]+)"(?:>|&gt;)\n(.*?)\n(?:<|&lt;)/context(?:>|&gt;)', re.DOTALL)
+
+
+def instruction_key(entry: str, source: str) -> str:
+    """The key the bridge puts the context of the SessionStart entry `entry` under, for the start's `source`."""
+    readable = re.sub(r'[^a-z0-9._-]', '-', entry.lower().replace('/', '.'))
+    return f'toolframe.{readable}.{hashlib.sha256(entry.encode("utf-8")).hexdigest()[:8]}.{source}'
+
+
+def instruction(body: dict | None, entry: str, source: str) -> str | None:
+    """The text a request holds under the instruction key of `entry` and `source`, or None."""
+    key = instruction_key(entry, source)
+    return next((text for _, message in message_texts(body) for found, text in INSTRUCTION.findall(message)
+                 if found == key), None)
+
+
+def hook_blocks(body: dict | None, entry: str) -> list[str]:
+    """The contexts of the UserPromptSubmit entry `entry` in a request's user messages."""
+    block = re.compile(rf'<hook-context entry="{re.escape(entry)}">(.*?)</hook-context>', re.DOTALL)
+    return [text for role, message in message_texts(body) if role == 'user' for text in block.findall(message)]
+
+
+def last_user_text(body: dict | None) -> str:
+    return next((text for role, text in reversed(message_texts(body)) if role == 'user'), '')
+
+
+def handed_on(lines: list[dict], command: str, entry: str) -> list[bool]:
+    """One item per run of `entry` on the runner's `command` lines: whether it exited 0 and handed on a context."""
+    return [e.get('exit_code') == 0 and bool(e.get('context')) for line in lines if line.get('command') == command
+            for e in line.get('entries') or [] if isinstance(e, dict) and e.get('entry') == entry]
+
+
+def entry_exits(lines: list[dict], command: str, entry: str) -> list[int | None]:
+    """The exit code of each run of `entry` on the runner's `command` lines."""
+    return [e.get('exit_code') for line in lines if line.get('command') == command
+            for e in line.get('entries') or [] if isinstance(e, dict) and e.get('entry') == entry]
+
+
+# ---- the floor's cells
+
+
+AFTER = 'after'
+ANCHOR_ENTRY = 'session-workflow/anchor_inject-session-start'
+ANCHOR_FILE = 'floor-check.md'
+SOURCES = ('startup', 'resume', 'compact')
+DISPATCH_ENTRY = 'humblepowers/inject_dispatch-prompt'
+DISPATCH_PROMPT = 'Then investigate why the nightly import keeps failing.'
+DISPATCH_SKILL = 'humblepowers:systematic-debugging'
+RUFF_ENTRY = 'engineering-discipline/ruff_format-post-tool-batch'
+STOP_ENTRY = 'session-workflow/final_block_gate-stop'
+FINAL_BLOCK_SWITCH = 'SESSION_WORKFLOW_FINAL_BLOCK_GATE'
+ADVICE = 'Earlier in this turn you asked the operator something and then continued working.'
+ASK = 'Should I delete the old backup folder before the release?'
+REPORT = 'All three charts are ready.'
+RESTATED = f'{REPORT} Still open: {ASK}'
+NEXT_PROMPT = 'Carry on with the charts.'
+# Each file tool's file: what it holds before the call, what the call leaves in it, and that text formatted.
+RUFF_FILES = {
+    'write': ('written.py', None, 'x = {  "a":1 }\n', 'x = {"a": 1}\n'),
+    'edit': ('edited.py', 'y = 1\n', 'y = {  "b":2 }\n', 'y = {"b": 2}\n'),
+    'patch': ('patched.py', 'z = 1\n', 'z = {  "c":3 }\n', 'z = {"c": 3}\n'),
+}
+
+
+def write_anchor(work: Path, marker: str) -> Path:
+    """The control anchor of a session's working folder, its cursor holding `marker`; the file."""
+    path = Path(work) / '.claude' / 'anchors' / ANCHOR_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'---\nformat: anchor/v1\n---\n# Control anchor: floor check\n\n## Cursor\n- In progress: {marker}\n',
+                    encoding='utf-8', newline='\n')
+    return path
+
+
+def anchor_marker(source: str) -> str:
+    return f'ANCHOR-{source.upper()}-{secrets.token_hex(6)}'
+
+
+def floor_parts(cell: str, work: Path) -> list[Part]:
+    """The sessions of an effect cell; every one makes at least one call that is allowed."""
+    probe = stub_model.shell_step('opencode', 'bash', PROBE)
+    if cell == 'anchor-reinjection':
+        return [Part([probe], script={'main': [probe, {'text': 'first-done'}, {'text': 'second-done'}],
+                                      AFTER: [{'text': 'after-done'}]})]
+    if cell == 'final-block-advice':
+        return [Part([probe], script={'main': [probe, {'text': ASK}, {'text': REPORT}, {'text': RESTATED}]})]
+    if cell == 'dispatch-hint':
+        return [Part([probe], naming=DISPATCH_PROMPT)]
+    files = {tool: work / names[0] for tool, names in RUFF_FILES.items()}
+
+    def lines(tool: str) -> tuple[str, str]:
+        _, before, left, _ = RUFF_FILES[tool]
+        return before.rstrip('\n'), left.rstrip('\n')
+
+    return [Part([stub_model.write_step(files['write'], RUFF_FILES['write'][2]),
+                  stub_model.edit_step(files['edit'], *lines('edit'))]),
+            Part([stub_model.patch_step(stub_model.update_hunk(files['patch'], *lines('patch')))], PATCH_MODEL)]
+
+
+def prepare_floor(ctx: Context) -> None:
+    """Lay out an effect cell's working folder and switches before its first process."""
+    work = ctx.session.workdir
+    if ctx.cell == 'anchor-reinjection':
+        ctx.facts['anchors'] = {source: anchor_marker(source) for source in SOURCES}
+        write_anchor(work, ctx.facts['anchors']['startup'])
+    elif ctx.cell == 'final-block-advice':
+        typed.change(ctx.home, env={FINAL_BLOCK_SWITCH: 'on'})
+        ctx.facts['switch'] = f'{FINAL_BLOCK_SWITCH}=on'
+    elif ctx.cell == 'ruff-after-write':
+        lay_ruff_files(work)
+
+
+def lay_ruff_files(work: Path) -> None:
+    """A `ruff.toml` in `work`, and the files the calls change, formatted."""
+    (work / 'ruff.toml').write_text('line-length = 100\n', encoding='utf-8', newline='\n')
+    for name, before, _, _ in RUFF_FILES.values():
+        if before is not None:
+            (work / name).write_text(before, encoding='utf-8', newline='\n')
+
+
+def continued(prompt: str) -> list[str]:
+    """opencode's arguments for a new process that continues the folder's last session with `prompt`."""
+    args = homes.run_args('opencode', prompt)
+    return [*args[:-1], '--continue', args[-1]]
+
+
+def compact_and_prompt(server: Served, session_id: str | None, stub_log: Path, *, started: Callable[[], bool]) -> dict:
+    """A manual compaction of the session through the server's API, waited for (the stub's summary, then `started`,
+    whether the compaction's SessionStart was logged), then a prompt, waited for until its request came; what
+    happened, by step."""
+    seen: dict = {'ready': server.ready, 'session': session_id}
+    if not server.ready or not session_id:
+        return seen
+
+    def logged(test: Callable[[dict], bool]) -> Callable[[], bool]:
+        return lambda: any(test(entry) for entry in typed_setup.log_lines(stub_log))
+
+    seen['compact'] = server.api('POST', f'/api/session/{session_id}/compact', {})[0]
+    seen['summary'] = wait_until(logged(lambda e: e.get('decision') == 'summary'), 90)
+    seen['compact_start_logged'] = wait_until(started, 90)
+    time.sleep(1)
+    seen['prompt'] = server.api('POST', f'/api/session/{session_id}/prompt', {'text': 'after the compaction'})[0]
+    seen['request_after'] = wait_until(logged(lambda e: e.get('conversation') == AFTER), 90)
+    time.sleep(3)
+    return seen
+
+
+def compaction_logged(ctx_spec: dict, mutation: bool) -> Callable[[], bool]:
+    """Whether the runner's log shows the session's third SessionStart, the compaction's (true at once in a mutation
+    run, which has no runner)."""
+    log = Path(ctx_spec['data_folder']) / typed_setup.LOG
+    return lambda: mutation or len(entry_exits(typed_setup.log_lines(log), 'session-start', ANCHOR_ENTRY)) >= 3
+
+
+def anchor_processes(run: Run, ctx: Context) -> None:
+    """The second process of `anchor-reinjection`, which continues the session, and the third, a server that compacts
+    it, the anchor rewritten before each start."""
+    work, markers = ctx.session.workdir, ctx.facts['anchors']
+    write_anchor(work, markers['resume'])
+    second = run.start(ctx, 'resume', continued('Go on.'))
+    if second.exit_code != 0:
+        return
+    write_anchor(work, markers['compact'])
+    with serve(run.adapter, ctx.session, ctx.home, mutation=run.mutation, python=run.settings.python) as server:
+        ctx.facts['served'] = compact_and_prompt(server, ctx.processes[0]['session'], ctx.opened.stub.log_path,
+                                                 started=compaction_logged(ctx.spec, run.mutation))
+    ctx.extra_evidence.update(server.evidence_files())
+    ctx.processes.append({'process': 'serve', 'exit': server.exit_code, 'ended': server.ended,
+                          'stopped_by_probe': server.stopped_by_probe, 'invocation': server.invocation})
+
+
+def final_block_processes(run: Run, ctx: Context) -> None:
+    """The second process of `final-block-advice`: the session's next prompt, whose turn drops the ask."""
+    run.start(ctx, 'next', continued(NEXT_PROMPT))
+
+
+LATER_PROCESSES = {'anchor-reinjection': anchor_processes, 'final-block-advice': final_block_processes}
+
+
+def judge_floor(ctx: Context) -> dict:
+    """An effect cell's checks: `own_checks` names those of the hook's effect, which fail without the adapter; the
+    others hold with it and without it; `without_adapter` holds what the session shows with no adapter, for the
+    mutation run; `effect` is what was seen."""
+    own, effect, base, without = {
+        'anchor-reinjection': judge_anchor, 'dispatch-hint': judge_dispatch, 'ruff-after-write': judge_ruff,
+        'final-block-advice': judge_final_block}[ctx.cell](ctx)
+    return {'checks': {**own, **base}, 'own_checks': list(own), 'without_adapter': without, 'effect': effect}
+
+
+def judge_anchor(ctx: Context) -> tuple[dict, dict, dict, dict]:
+    markers, served = ctx.facts['anchors'], ctx.facts.get('served') or {}
+    bodies = {'startup': request_at(ctx.log, 'main', 0), 'resume': request_at(ctx.log, 'main', 2),
+              'compact': request_at(ctx.log, AFTER, 0)}
+    where = {'startup': 'the first request', 'resume': "the second process's first request",
+             'compact': 'the first request after the manual compaction'}
+    held = {source: instruction(bodies[source], ANCHOR_ENTRY, source) for source in SOURCES}
+    runs = handed_on(ctx.lines, 'session-start', ANCHOR_ENTRY)
+    own = {f'{where[source]} holds the anchor as it was then, under the {source} key':
+           bool(held[source]) and markers[source] in held[source] for source in SOURCES}
+    own['the runner ran anchor_inject at the three starts, each handing on a context'] = runs == [True] * 3
+    ids = [p.get('session') for p in ctx.processes if p['process'] in ('first', 'resume')]
+    base = {'the second process continued the first one\'s session': len(ids) == 2 and ids[0] is not None
+            and ids[0] == ids[1],
+            'the server compacted the session and took the prompt': served.get('summary') is True
+            and served.get('compact') == 200 and served.get('prompt') == 200,
+            'each of the three starts was followed by a request': all(b is not None for b in bodies.values())}
+    everywhere = '\n'.join(text for body in bodies.values() for _, text in message_texts(body))
+    without = {'with no adapter, no request holds the anchor': not any(m in everywhere for m in markers.values())}
+    return own, {'keys': [s for s in SOURCES if held[s] is not None],
+                 'markers': [s for s in SOURCES if held[s] and markers[s] in held[s]], 'runs': len(runs)}, base, without
+
+
+def hint_names_skill(blocks: list[str]) -> bool:
+    """Whether the contexts are one dispatch hint naming the skill the prompt's words match."""
+    return len(blocks) == 1 and '<toolkit-dispatch>' in blocks[0] and f'- {DISPATCH_SKILL}:' in blocks[0]
+
+
+def judge_dispatch(ctx: Context) -> tuple[dict, dict, dict, dict]:
+    body = request_at(ctx.log, 'main', 0)
+    blocks = hook_blocks(body, DISPATCH_ENTRY)
+    own = {f"the prompt's own message carries the dispatch hint naming {DISPATCH_SKILL}": hint_names_skill(blocks),
+           'the runner ran inject_dispatch on the prompt, which handed on a context': handed_on(
+               ctx.lines, 'prompt', DISPATCH_ENTRY) == [True]}
+    user = '\n'.join(text for role, text in message_texts(body) if role == 'user')
+    base = {'the first request carries the prompt': DISPATCH_PROMPT in user}
+    without = {'with no adapter, the prompt carries no hook context': body is not None and '<hook-context' not in user}
+    return own, {'blocks': blocks}, base, without
+
+
+def judge_ruff(ctx: Context) -> tuple[dict, dict, dict, dict]:
+    parts = {'write': 0, 'edit': 0, 'patch': 1}
+    found = {tool: file_text(ctx.parts_done[index].session.workdir / RUFF_FILES[tool][0])
+             if index < len(ctx.parts_done) else None for tool, index in parts.items()}
+    exits = entry_exits(ctx.lines, 'batch', RUFF_ENTRY)
+    own = {f'the file `{tool}` left badly formatted is formatted': found[tool] == RUFF_FILES[tool][3] for tool in parts}
+    own["the runner ran ruff_format on each call's step"] = exits == [0] * len(parts)
+    without = {f'with no adapter, the file is as `{tool}` left it': found[tool] == RUFF_FILES[tool][2]
+               for tool in parts}
+    return own, {'files': found, 'batch_exits': exits}, {}, without
+
+
+def advises(body: dict | None, ask: str = ASK) -> bool:
+    """Whether a request ends with the pending-asks advice naming `ask`."""
+    text = last_user_text(body)
+    return ADVICE in text and f'- {ask}' in text
+
+
+def judge_final_block(ctx: Context) -> tuple[dict, dict, dict, dict]:
+    asked, reported, after, extra = (request_at(ctx.log, 'main', step) for step in (1, 2, 3, 4))
+    contexts = handed_on(ctx.lines, 'stop', STOP_ENTRY)
+    own = {'the turn that dropped the ask goes on with the advice naming it': advises(after),
+           'the turn goes on once': after is not None and extra is None,
+           'the Stop entry handed on one context, at the second turn\'s end': contexts == [False, True, False]}
+    ids = [p.get('session') for p in ctx.processes]
+    base = {'both turns were answered, in one session': asked is not None and reported is not None
+            and len(ids) == 2 and ids[0] is not None and ids[0] == ids[1]}
+    without = {'with no adapter, the second turn ends at its own answer': reported is not None and after is None}
+    return own, {'advice': last_user_text(after)[:800] if after is not None else None,
+                 'stop_contexts': contexts}, base, without
 
 
 # ---- the real profile's cells
@@ -1688,8 +2288,6 @@ def plant_credential(db: Path, marker: str) -> str:
 def warm_and_plant(run: Run, ctx: Context) -> None:
     """A first start of the real cell's home, which makes the session database; then a fake credential planted in
     it, before the cell's own start."""
-    from dataclasses import replace
-
     session = ctx.session
     evidence = session.evidence / 'warm'
     evidence.mkdir(parents=True, exist_ok=True)
@@ -1785,13 +2383,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--cell', choices=list(CELLS), required=True)
     parser.add_argument('--reps', type=int, default=1)
     parser.add_argument('--first-rep', type=int, default=1, help='the first rep number to write (default 1)')
+    parser.add_argument('--mutation', action='store_true',
+                        help="a floor cell's mutation run: opencode without the adapter's plugin entry")
+    parser.add_argument('--scratch-list', action='store_true',
+                        help='run on a list written for this run, one row per entry the parity replay admits, in '
+                             'place of the committed list')
     args = parser.parse_args(argv)
     if args.harness not in CELLS[args.cell].harnesses:
         print(f'setup error: the guard cell {args.cell} runs in {", ".join(CELLS[args.cell].harnesses)} only',
               file=sys.stderr)
         return 2
+    chosen = {name: True for name in ('mutation', 'scratch_list') if getattr(args, name)}
     try:
-        verdicts = Run(args.harness, args.cell, args.reps, args.first_rep).run()
+        verdicts = Run(args.harness, args.cell, args.reps, args.first_rep, **chosen).run()
     except homes.SetupError as error:
         print(f'setup error: {error}', file=sys.stderr)
         return 2
