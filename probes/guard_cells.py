@@ -1563,7 +1563,7 @@ def write_scratch_list(craft: Path, dest: Path) -> Path:
                                  lambda entry: list(parity.ENTRIES[entry].types))
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(parity.list_text(rows), encoding='utf-8')
+    dest.write_text(parity.list_text(rows), encoding='utf-8', newline='\n')
     return dest
 
 

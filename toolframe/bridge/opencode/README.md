@@ -303,14 +303,23 @@ own text:
   writer in a later pipe stage takes a word it names by position as its target (`... | Tee-Object pytest.log`,
   `Out-File log.txt`), judged as any target; with no target named, its targets come from the stage before it, which must
   list paths. In a list
-  bash or `env` assigns to a name ending in `PATH`, the entries a reference to `PATH` or to the name itself brings
-  from the session are not judged. Every other entry is, when the whole value can be read and the assignment exports
-  the name or the name is exported already. An appended value (`PATH+=...`, with `export` or without it), a value
-  holding a command substitution the guard cannot read (`$(cat x)`) and one holding a cut such as `${NAME%%...}` are
-  not judged, even where the folder is written out; `env` with such a substitution is refused. For a name other than
-  `PATH`, an entry outside the allowed roots is refused when the call writes all of its text, there or in a variable
-  (`X=C:/Tools; export PYTHONPATH=$X`), and not when a session variable brings any of it. The value of `PSModulePath`
-  is judged as one path instead. The file tools' arm refuses a path under a protected path or outside the allowed
+  bash, `env`, PowerShell's `$env:` or cmd's `set` assigns to a name ending in `PATH`, the entries a reference to
+  `PATH` or to the name itself brings from the session are not judged, nor is the session's own list written out.
+  Every other entry is, when the assignment exports the name or the name is exported already, by this call or a later
+  part of it. The value is read as the shell reads it: appended (`PATH+=...`, `$env:PATH += ...`), with a tilde, braces
+  or an array's first element, and through a variable that a branch or a default may set. An entry holding a part the
+  guard cannot read (`$(cat x)`, a cut such as `${NAME%%...}`) is not judged; the entries written beside it are. For a
+  name other than `PATH`, an entry outside the allowed roots is refused when the call writes all of its text, there or
+  in a variable (`X=C:/Tools; export PYTHONPATH=$X`), and not when a session variable brings any of it. Losses: a
+  folder that only a command's output names (`PATH=$(echo <folder>):$PATH`), a text joined to a value that differs
+  between branches, and a value built from more than 512 pieces. A command that names a `.env` or `.env.*` file to
+  read it is refused in any folder, as `read` is, whatever roots are set, with the text `[toolframe bridge] <path> is a
+  `.env` file, which holds secrets: ...`: an operand, a redirect, `source`, a path in an option (`--env-file=.env`,
+  curl's `@.env`) or in a git revision (`HEAD:.env`), a pattern the shell expands to the name, `find -name .env` that
+  hands it on (`-exec`, `xargs`), and a string in the code an interpreter runs. A template (`.env.example`) is refused
+  too, since the name matches. Listing, testing, staging, writing or removing the file passes. Not seen: a program that
+  goes through a folder (`grep -r`, `rg --hidden`, `tar`), one that opens `.env` by itself, and a name put together
+  while a program runs. The file tools' arm refuses a path under a protected path or outside the allowed
   roots. Through the runner, a file call's path with no drive letter is first joined to the agent folder, so a
   PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the agent folder it
   then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root whatever the drive
@@ -381,7 +390,8 @@ own text:
   deeply, PowerShell groups `( )` nested more than 64 deep, a command longer than the reader reads (200,000
   characters), and, in a session the launcher started, a call whose shell dialect is still unknown. Also an alias or
   a function defined in PowerShell or cmd that forwards to a program the rules judge by name (`Set-Alias g git`,
-  `function g { git @args }`, `doskey g=git $*`): the calls made through it would name another program.
+  `function g { git @args }`, `doskey g=git $*`): the calls made through it would name another program. For the same
+  reason a bash call that turns aliases on (`shopt -s expand_aliases`, `bash -O expand_aliases`) is refused.
   In bash, where the reader meets text it cannot follow, it refuses rather than read past it: a quote, a `$(`, a
   `${`, a backtick or a `[[` that is not closed (bash itself would stop there); an option of `xargs`, `timeout`,
   `time`, `nice`, `nohup`, `stdbuf` or `setsid` that is not in the reader's table of that wrapper, since it may take
@@ -590,8 +600,7 @@ judges it.
 Written losses of the rule that reads a judged program wherever it stands in PowerShell and cmd text: text that only
 names a refused command is refused as that command (`cmd /c "echo git push --force origin main"`, a string or a
 commit message written in PowerShell that holds one); a judged program reached by a path, or spelled with cmd's `^` or
-PowerShell's backtick, where no program position stands is not read; and in bash an alias defined on an earlier line
-under `shopt -s expand_aliases` is not resolved, so the calls made through it are not judged as the program it names.
+PowerShell's backtick, where no program position stands is not read.
 Three more, each a rare spelling the rule does not reach:
 
 - A PowerShell method's script block (`.ForEach({ })`, `.Where({ })`), a calculated property's block and code built
@@ -742,6 +751,10 @@ Losses of content delivery:
 - An agent's `effort`, a model alias with no entry in `agent_models`, and frontmatter keys outside opencode's agent
   fields are not delivered; a tool with no opencode counterpart is left out of its permissions; opencode still offers
   its `skill` tool under the deny. Each is logged.
+- An agent's `omitClaudeMd` is one of those keys. In Claude Code it keeps the project's instructions from the agent;
+  opencode has no such field and gives every agent the instruction files its configuration names, so a reviewer that
+  asks to read a design without the project's rules receives them (seen with a repository's `AGENTS.md` that the
+  launcher names).
 - An output style with `keep-coding-instructions` false or absent would replace opencode's own instructions, which
   the adapter does not do: it is not delivered, and the log says so.
 - opencode names an MCP tool `<server>_<tool>`, not Claude Code's name for it, so a hook matcher that names an MCP
