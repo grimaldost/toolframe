@@ -13,11 +13,14 @@ Standard library only; loaded by the runner as part of the `guard` package.
 
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 
 NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 ASSIGNMENT = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?=)')
+ARRAY_ITEM = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\[([^\]]*)\](\+?=)')  # bash: `NAME[index]=value`
+MAX_BRACE_WORDS = 64
 MAX_TEXT = 200_000
 TRUNCATED = 'the command is longer than the reader reads, so the rest of it cannot be read'
 UNREADABLE = 'the command cannot be read'
@@ -611,8 +614,10 @@ class Node:
 
 
 def has_sub(word: Word) -> bool:
-    """Whether a word holds a command substitution, in its own parts or in a parameter expansion's default."""
-    return any(part.kind == 'sub' or part.kind == 'var' and part.arg is not None and has_sub(part.arg)
+    """Whether a word holds a command substitution, in its own parts or in a parameter expansion's default, or a
+    default the expansion assigns (`${X:=y}`)."""
+    return any(part.kind == 'sub' or part.kind == 'var' and part.arg is not None and
+               (part.op in ('=', ':=') or has_sub(part.arg))
                for part in word.parts)
 
 
@@ -848,15 +853,38 @@ class BashParser:
                 node.redirs.append(value)
             elif kind == 'arith':
                 node.arith = value
-            elif not node.words and (m := ASSIGNMENT.match(value.raw)) and value.parts and not value.parts[0].quoted:
-                node.assigns.append((m.group(1), m.group(2), strip_prefix(value, len(m.group(0)))))
+                continue
             else:
-                node.words.append(value)
+                value = self.first_element(value)
+                bare = not node.words and value.parts and not value.parts[0].quoted
+                item = ARRAY_ITEM.match(value.raw) if bare else None
+                if bare and (m := ASSIGNMENT.match(value.raw)):
+                    node.assigns.append((m.group(1), m.group(2), strip_prefix(value, len(m.group(0)))))
+                elif item and item.group(2) == '0':  # `$NAME` reads the element 0
+                    node.assigns.append((item.group(1), item.group(3), strip_prefix(value, len(item.group(0)))))
+                elif item:
+                    node.nonliteral.append(item.group(1))
+                    node.extra = [*node.extra, value]
+                else:
+                    node.words.append(value)
         if len(node.words) == 1 and not node.assigns and self.tokens[self.k:self.k + 2] == [('op', '('), ('op', ')')]:
             self.k += 2  # `name() { ... }`
             self.leaves.remove(node)
             return self.definition(node.words[0].literal())
         return node
+
+
+    def first_element(self, word: Word) -> Word:
+        """For `NAME=(a b)`, the word with the first element's text, which is what `$NAME` reads. The list itself is
+        still read after it, as the subshell it looks like."""
+        after = self.tokens[self.k:self.k + 2]
+        m = ASSIGNMENT.fullmatch(word.raw)
+        if not m or m.group(2) != '=' or len(after) < 2 or after[0] != ('op', '(') or after[1][0] != 'word':
+            return word
+        first = after[1][1]
+        key = re.match(r'\[[^\]]*\]\+?=', first.raw)
+        first = strip_prefix(first, len(key.group(0))) if key else first
+        return Word(word.parts + first.parts, word.raw + first.raw)
 
 
 def parse_bash(text: str) -> Script:
@@ -888,6 +916,68 @@ def strip_prefix(word: Word, count: int) -> Word:
             continue
         parts.append(part)
     return Word(parts, word.raw[count:])
+
+
+def tildes(value: Word) -> Word:
+    """An assignment's value with the tildes bash expands there marked: one that starts it or follows a `:`, and runs
+    to a `/`, a `:` or its end."""
+    parts: list[Part] = []
+    for k, part in enumerate(value.parts):
+        if part.kind != 'lit' or part.quoted:
+            parts.append(part)
+            continue
+        text, at = part.text, 0
+        for m in re.finditer(r'~[^/:~]*', text):
+            opens = text[m.start() - 1] == ':' if m.start() else k == 0
+            if not opens or m.end() == len(text) and k < len(value.parts) - 1:
+                continue
+            if m.start() > at:
+                parts.append(Part('lit', text[at:m.start()]))
+            parts.append(Part('tilde', m.group(0)[1:]))
+            at = m.end()
+        if at < len(text):
+            parts.append(Part('lit', text[at:]))
+    return Word(parts, value.raw)
+
+
+def braces(word: Word) -> list[Word] | None:
+    """The words bash makes of a word by its unquoted `{a,b}`; None when they are more than MAX_BRACE_WORDS."""
+    atoms: list = []
+    for part in word.parts:
+        atoms += list(part.text) if part.kind == 'lit' and not part.quoted else [part]
+    if '{' not in atoms:
+        return [word]
+    made = spread(atoms) if atoms.count('{') <= MAX_BRACE_WORDS else None
+    if made is None:
+        return None
+    out = []
+    for each in made:
+        parts: list[Part] = []
+        for literal, run in itertools.groupby(each, key=lambda atom: isinstance(atom, str)):
+            parts += [Part('lit', ''.join(run))] if literal else run
+        out.append(Word(parts, word.raw))
+    return out
+
+
+def spread(atoms: list) -> list[list] | None:
+    for at, atom in enumerate(atoms):
+        if atom != '{':
+            continue
+        depth, cuts = 0, [at]
+        for end in range(at, len(atoms)):
+            depth += (atoms[end] == '{') - (atoms[end] == '}')
+            if depth == 0 or depth == 1 and atoms[end] == ',':
+                cuts.append(end)
+            if depth == 0:
+                break
+        if depth or len(cuts) < 3:
+            continue  # not closed, or no `,` of its own: bash leaves it as written
+        tails = spread(atoms[cuts[-1] + 1:])
+        heads = [spread(atoms[i + 1:j]) for i, j in itertools.pairwise(cuts)]
+        if tails is None or None in heads or sum(map(len, heads)) * len(tails) > MAX_BRACE_WORDS:
+            return None
+        return [atoms[:at] + head + tail for some in heads for head in some for tail in tails]
+    return [atoms]
 
 
 # ---------------------------------------------------------------- PowerShell
@@ -1071,6 +1161,13 @@ PS_TIGHT_LOOP = re.compile(r'(?:foreach|for)(?=\()', re.IGNORECASE)
 # how deeply the reader reads `( )` groups standing for a command inside one another; deeper is refused
 PS_MAX_NESTING = 64
 # `$name` or `${name}` (a scope such as `env:` included) right before an assignment operator.
+def blanks(text: str, at: int) -> int:
+    """The offset of the first character from `at` on that is no blank."""
+    while at < len(text) and text[at] in ' \t':
+        at += 1
+    return at
+
+
 PS_ASSIGN = re.compile(r'\$(?:\{([^}]+)\}|((?:[A-Za-z]+:)?[A-Za-z_][A-Za-z0-9_]*))(?=\s*[-+*/%]?=(?!=))')
 
 
@@ -1252,13 +1349,18 @@ def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
                 rest.i = lexer.i
                 save = lexer.i
                 value = rest.word() if lexer.i < n else Word([Part('lit', '')], '')
-                after = rest.i
-                while after < n and t[after] in ' \t':
-                    after += 1
-                simple_value = (after >= n or t[after] in '\n;|}') and am.group(1) == '=' and value.raw
+                after = blanks(t, rest.i)
+                environment = name.lower().startswith('env:')  # holds text, so `+` joins it
+                while environment and t[after:after + 1] == '+' and value.raw:
+                    rest.i = blanks(t, after + 1)
+                    more = rest.word()
+                    value = Word(value.parts + (more.parts or [Part('expr')]), t[lexer.i:rest.i])
+                    after = blanks(t, rest.i)
+                simple_value = (after >= n or t[after] in '\n;|}') and value.raw and (
+                    am.group(1) == '=' or am.group(1) == '+=' and environment)
                 if simple_value and all(p.kind in ('lit', 'var') or (p.kind == 'sub' and p.op != 'paren')
                                         for p in value.parts) and not value.raw.startswith(('[', '(')):
-                    current.assigns.append((name, '=', value))
+                    current.assigns.append((name, am.group(1), value))
                     lexer.i = after
                     # a variable or a substitution's value may still be read; anything else is not literal
                     finish(True)
@@ -1281,7 +1383,7 @@ def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
 CMD_STOP = set(' \t\n&|()<>;')
 
 
-def cmd_word(text: str, i: int) -> tuple[Word, int]:
+def cmd_word(text: str, i: int, stop=CMD_STOP) -> tuple[Word, int]:
     n = len(text)
     start = i
     parts: list[Part] = []
@@ -1295,7 +1397,7 @@ def cmd_word(text: str, i: int) -> tuple[Word, int]:
 
     while i < n:
         c = text[i]
-        if c in CMD_STOP and not quoted:
+        if c in stop and not quoted:
             break
         if c == '^' and not quoted and i + 1 < n:
             buf.append(text[i + 1])
@@ -1407,7 +1509,9 @@ def parse_cmd(text: str) -> Script:
             current.redirs.append(Redir(op, fd, target))
             continue
         word_start = i
-        word, i = cmd_word(text, i)
+        setting = [w.raw.lower() for w in current.words] == ['set']
+        # `set NAME=value`: a `;` belongs to the value (measured)
+        word, i = cmd_word(text, i, CMD_STOP - {';'}) if setting else cmd_word(text, i)
         if not word.raw:
             i += 1
             continue

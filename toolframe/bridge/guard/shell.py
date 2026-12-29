@@ -69,7 +69,7 @@ STDIN_FILES = ('/dev/stdin', '/dev/fd/0', '/proc/self/fd/0')
 def advised(problem: str) -> bool:
     """Whether a reader's problem says what the model can do instead, so the refusal carries it as its second line."""
     return problem in (lexers.UNCLOSED, lexers.FUNCTION_BODY, lexers.FUNCTION_PLAIN, PATTERN_PROGRAM, PIPED_SCRIPT,
-                       FUNCTION_CALLS) or \
+                       FUNCTION_CALLS, ALIASES, MANY_BRACES) or \
         problem.endswith(UNKNOWN_OPTION.split('{}')[-1])
 
 
@@ -168,7 +168,8 @@ class Arg:
     fields_unknown: bool = False
     piped: bool = False  # a process substitution: its value names a pipe, whose text is not known
     # where the value's text came from, in order: (text, the session variable whose inherited value brought it, or
-    # None for what the call writes and for what cannot be traced); it says nothing unless it joins to the value
+    # None for what the call writes and for what cannot be traced). A part that cannot be read stands as `HOLE`, so a
+    # value of None still says what is written around it (`traced`)
     origins: tuple = field(default=(), compare=False, repr=False)
     braced: bool = False  # bash: an unquoted brace expansion (`{a,b}`, `{1..3}`), which the shell makes several words
 
@@ -182,6 +183,31 @@ PS_AUTOMATIC = {'null', 'true', 'false', '_', '$', '^', '?', 'args', 'input', 'm
 
 def lit(value: str) -> Arg:
     return Arg(value, value)
+
+
+HOLE = '\0'  # in an `origins`: text that cannot be read; no command holds the character
+UNREAD = ((HOLE, None),)
+MAX_ORIGINS = 512
+
+
+def joined_text(origins: tuple) -> str:
+    return ''.join(text for text, _ in origins)
+
+
+def traced(value: str | None, origins: tuple) -> tuple:
+    """The origins, or where they do not join to the value, the value as text the call writes."""
+    if value is None:
+        return origins if HOLE in joined_text(origins) else UNREAD
+    if joined_text(origins) == value:
+        return origins
+    return ((value, None),) if value else ()
+
+
+def either(*choices: tuple) -> tuple:
+    """The origins of a value that is one of several: none is known to be it, and each stands as entries of a list."""
+    found = tuple(dict.fromkeys(choice for choice in choices if choice))
+    out = UNREAD + tuple(run for choice in found for run in ((':', None), *choice, (':', None))) + UNREAD
+    return out if len(out) <= MAX_ORIGINS else UNREAD
 
 
 def cut(origins: tuple, start: int, end: int) -> tuple:
@@ -215,8 +241,21 @@ def after_prefix(arg: Arg, count: int) -> tuple:
     session's environment brought any of those, since the name is then not one the call writes."""
     if any(name is not None for _, name in cut(arg.origins, 0, count)):
         return ()
-    return cut(arg.origins, count, len(arg.value or ''))
+    return cut(arg.origins, count, len(joined_text(arg.origins)))
 
+
+def arg_words(arg: Arg) -> list[Arg]:
+    """The words bash makes of an argument it splits at blanks, each with its origins."""
+    text = joined_text(arg.origins)
+    return [Arg(arg.raw, None if HOLE in m.group(0) else m.group(0), arg.var_led, arg.quoted, False,
+                origins=cut(arg.origins, m.start(), m.end())) for m in re.finditer(r'\S+', text)]
+
+
+# an assignment as bash writes it: `NAME=`, `NAME+=`, `NAME[0]=`
+ASSIGNED = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=')
+ALIASES = ('bash expands aliases in this call (`expand_aliases`), so a word may run another program: run the program '
+           'by its name')
+MANY_BRACES = 'the braces of an assignment make too many words to be read: write them out'
 
 CD_NAMES = ('cd', 'pushd', 'set-location', 'sl', 'chdir', 'push-location')
 
@@ -324,18 +363,30 @@ class State:
         self.oldcwd = self.oldcwd if self.oldcwd == other.oldcwd else None
         if self.stack != other.stack:
             self.stack = [None] * max(len(self.stack), len(other.stack))
+        keys = set(self.origins) | set(other.origins)
+        met = {key: mine if mine == theirs else either(mine, theirs)
+               for key in keys for mine, theirs in [(self.held(*key), other.held(*key))]}
         for mine, theirs in ((self.shell, other.shell), (self.env, other.env), (self.ps, other.ps)):
             for name in set(mine) | set(theirs):
                 if name not in mine or name not in theirs or mine[name] != theirs[name]:
                     mine[name] = None
                     self.lost_names.add(name)
-        self.origins = {k: v for k, v in self.origins.items() if other.origins.get(k) == v}
+        for key, brought in met.items():
+            self.origins[key] = brought
         self.drives = {k: v for k, v in self.drives.items() if other.drives.get(k) == v}
         self.cands = {k: v for k, v in self.cands.items() if other.cands.get(k) == v}
         self.exported, self.lost_names = self.exported | other.exported, self.lost_names | other.lost_names
         self.failing, self.lost = self.failing and other.failing, self.lost or other.lost
         self.cdable, self.lastpipe = self.cdable or other.cdable, self.lastpipe or other.lastpipe
         self.allexport = self.allexport or other.allexport
+
+    def held(self, table: str, name: str) -> tuple:
+        """The origins of what a variable of `shell` or `env` holds, or the session's variable of that name."""
+        values = getattr(self, table)
+        if name in values:
+            return traced(values[name], self.origins.get((table, name), ()))
+        found, value = self.environ(name)
+        return traced(value, ((value or '', name.upper()),)) if found and value != '' else ()
 
     def unknown(self, written: dict) -> None:
         """What a loop's body may write is not known: on entry to its passes, and after a body that may leave early."""
@@ -517,8 +568,7 @@ class Reader:
         first = word.parts[0].kind if word.parts else 'lit'
         for part in word.parts:
             value, brought = self.part_value(part, st, dialect, subs)
-            if ''.join(text for text, _ in brought) != (value or ''):
-                brought = ((value, None),) if value else ()
+            brought = traced(value, brought)
             origins += brought
             unset = False
             if part.kind != 'lit':
@@ -538,7 +588,7 @@ class Reader:
         unset_led = first == 'var' and self.unset(word.parts[0], st, dialect)
         piped = any(process_substitution(part) for part in word.parts)
         return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal, unset_led,
-                   tuple(unread), piped=piped, origins=tuple(origins) if readable else ()), pieces
+                   tuple(unread), piped=piped, origins=tuple(origins)), pieces
 
     def fields(self, word: Word, st: State, dialect: str, subs: list) -> list[Arg]:
         """The words a command word becomes. Bash splits an unquoted expansion's value on blanks (the default IFS)
@@ -633,15 +683,15 @@ class Reader:
                 # the commands in a default's substitutions (`${X:-$(...)}`) are read whether or not it is used
                 self.expand(part.arg, st, dialect, subs)
             return self.variable(part, st, dialect)
+        if part.kind == 'tilde' and not part.text:
+            return st.lookup('HOME', 'bash')[1], st.origin('HOME', 'bash')
         return self.other_value(part, st, subs), ()
 
     def other_value(self, part: Part, st: State, subs: list) -> str | None:
         if part.kind == 'lit':
             return part.text
         if part.kind == 'tilde':
-            if part.text:
-                return None
-            return st.lookup('HOME', 'bash')[1]
+            return None  # another account's home
         if part.kind == 'sub':
             subs.append((part.text, part.dialect))
             if process_substitution(part):
@@ -719,6 +769,10 @@ class Reader:
         empty = value == '' or not found
         # `:-`, `:=`, `:+` act on an unset or empty name; `-`, `=`, `+` on an unset one only
         trigger = empty if colon else not found
+        if value is None and base in ('-', '=', '+') and part.arg:
+            # whether the written text stands in is not known
+            alt = self.expand(part.arg, st, 'bash', [])
+            return None, either(alt.origins, () if base == '+' else traced(None, origins))
         if base in ('-', '='):
             if value is None:
                 return None, ()
@@ -731,13 +785,37 @@ class Reader:
         if base == '+':
             if value is None:
                 return None, ()
-            if trigger or empty:
+            if trigger:
                 return '', ()
             alt = self.expand(part.arg, st, 'bash', []) if part.arg else Arg('', '')
             return alt.value, alt.origins
         if base == '?':
             return value, origins
         return None, ()
+
+    def appended(self, name: str, arg: Arg, st: State, dialect: str) -> Arg:
+        """What `NAME+=value` leaves in the name: what it held, then the value."""
+        plain = name[4:] if name.lower().startswith('env:') else name
+        old = st.lookup(plain, dialect)[1]
+        value = None if old is None or arg.value is None else old + arg.value
+        return Arg(arg.raw, value, arg.var_led, arg.quoted, False, unread=arg.unread,
+                   origins=traced(old, st.origin(plain, dialect)) + traced(arg.value, arg.origins))
+
+    def argument_words(self, word: Word, dialect: str) -> list[Word]:
+        """The words an argument written `NAME=value` becomes before its expansion: bash expands its braces, then the
+        tildes of its value."""
+        if dialect != 'bash' or not plain_assignment(word):
+            return [word]
+        made = lexers.braces(word)
+        if made is None:
+            self.problems.append(MANY_BRACES)
+            return [word]
+        out = []
+        for each in made:
+            prefix = lexers.ASSIGNMENT.match(each.parts[0].text).group(0)  # type: ignore[union-attr]
+            value = lexers.tildes(lexers.strip_prefix(each, len(prefix)))
+            out.append(Word([Part('lit', prefix), *value.parts], each.raw))
+        return out
 
     def substitution(self, body: str, dialect: str, st: State) -> str | None:
         text = body.strip()
@@ -1109,15 +1187,23 @@ class Reader:
         for name in simple.nonliteral:
             st.set_shell(name, None, dialect)
         assigns = []
+        # each assignment sees those before it; before a program they hold for that program alone, and only what an
+        # expansion assigns (`${X:=y}`) stays
+        seen = st.copy() if simple.words and len(simple.assigns) > 1 else st
         for name, op, word in simple.assigns:
-            arg = self.expand(word, st, dialect, subs)
+            arg = self.expand(lexers.tildes(word) if dialect == 'bash' else word, seen, dialect, subs)
             if op == '+=':
-                arg = Arg(arg.raw, None, arg.var_led, arg.quoted, False)
+                arg = self.appended(name, arg, seen, dialect)
             assigns.append((name, arg))
+            if len(simple.assigns) > 1:
+                seen.set_shell(name, arg.value, dialect, origins=arg.origins)
+        for name, value in list(seen.shell.items()) if seen is not st else ():
+            if name not in assigning and (name not in st.shell or st.shell[name] != value):
+                st.set_shell(name, value, dialect, origins=seen.origins.get(('shell', name), ()))
         for word in getattr(simple, 'extra', ()):
             self.expand(word, st, dialect, subs)  # a test's, a case word's or a loop list's substitutions
         declares = dialect == 'bash' and self.declares(simple.words)
-        argv = [field_ for w in simple.words
+        argv = [field_ for word in simple.words for w in self.argument_words(word, dialect)
                 for field_ in ([self.expand(w, st, dialect, subs)] if declares and plain_assignment(w)
                                else self.fields(w, st, dialect, subs))]
         redirs: list[tuple[str, Arg | None]] = []
@@ -1264,7 +1350,7 @@ class Reader:
         self.add(inv, line)
         if name is None:
             # a bash assignment read in PowerShell or cmd names no program those shells could run as written
-            bash_assignment = dialect != 'bash' and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', program.raw)
+            bash_assignment = dialect != 'bash' and ASSIGNED.match(program.raw)
             if program.value is None and not bash_assignment:
                 self.problems.append(f'the program {program.raw} cannot be read')
             return
@@ -1516,6 +1602,8 @@ class Reader:
         assigns = []
         while k < len(args):
             v = args[k].value
+            if v is None and not args[k].fields_unknown and ASSIGNED.match(joined_text(args[k].origins)):
+                v = joined_text(args[k].origins)  # one word, whose name is written and whose value is not known
             if v is None:
                 break
             if v == '--':
@@ -1553,10 +1641,11 @@ class Reader:
                 continue
             m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$', v, re.DOTALL)
             if m:
+                value = None if HOLE in m.group(2) else m.group(2)
                 origins = after_prefix(args[k], m.start(2))
-                assigns.append((m.group(1), Arg(args[k].raw, m.group(2), args[k].var_led, args[k].quoted,
+                assigns.append((m.group(1), Arg(args[k].raw, value, args[k].var_led, args[k].quoted,
                                                 origins=origins), 'env-prefix'))
-                inner.set_shell(m.group(1), m.group(2), dialect, exported=True, origins=origins)
+                inner.set_shell(m.group(1), value, dialect, exported=True, origins=origins)
                 k += 1
                 continue
             break
@@ -1577,6 +1666,8 @@ class Reader:
             st = st.copy()
             st.cdable = True  # `bash -O cdable_vars`, or a shell option that cannot be read
         options = st.lookup('BASHOPTS', 'bash')[1]
+        if options and 'expand_aliases' in options or any(values[k + 1:k + 2] == ['expand_aliases'] for k in takes):
+            self.problems.append(ALIASES)
         if options is None or 'lastpipe' in options or any(
                 k + 1 < len(values) and values[k + 1] in (None, 'lastpipe') for k in takes):
             st = st.copy()
@@ -1911,33 +2002,41 @@ class Reader:
         if name == 'shopt' and dialect == 'bash':
             if 'cdable_vars' in values:
                 st.cdable = '-s' in values or st.cdable and '-u' not in values
+            if 'expand_aliases' in values and '-s' in values:
+                self.problems.append(ALIASES)
             if 'lastpipe' in values:
                 st.lastpipe = '-s' in values or st.lastpipe and '-u' not in values
             return
         if name in LITERAL_DECLARERS and dialect == 'bash':
-            for arg in args:
-                v = arg.value
-                if v is None:
-                    continue
+            # a word an expansion may split is read whole and as its words: `$X` may hold `a PATH=<folder>`
+            for arg in [each for a in args for each in ([a, *arg_words(a)] if a.fields_unknown else [a])]:
+                v = arg.value if arg.value is not None else joined_text(arg.origins)
                 if v.startswith(('-', '+')):
                     continue
-                m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?=)?(.*)$', v, re.DOTALL)
-                if not m:
+                m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)?(.*)$', v, re.DOTALL)
+                if not m or arg.value is None and not m.group(3):
                     continue
                 var = m.group(1)
                 exported = name == 'export' or any((a.value or '').startswith('-') and 'x' in (a.value or '')
                                                    for a in args)
-                if m.group(2):
-                    value = None if m.group(2) == '+=' else m.group(3)
-                    origins = after_prefix(arg, m.start(3)) if value is not None else ()
-                    inv.assigns.append((var, Arg(arg.raw, value, arg.var_led, arg.quoted, origins=origins), name))
-                    st.set_shell(var, value, 'bash', exported=exported, literal=arg.literal, origins=origins)
+                if m.group(2) not in (None, '0'):
+                    st.set_shell(var, None, 'bash')  # another element of an array: `$NAME` is no longer known
+                elif m.group(3):
+                    value = None if HOLE in m.group(4) else m.group(4)
+                    held = Arg(arg.raw, value, arg.var_led, arg.quoted, unread=arg.unread,
+                               origins=after_prefix(arg, m.start(4)))
+                    if m.group(3) == '+=':
+                        held = self.appended(var, held, st, 'bash')
+                    inv.assigns.append((var, held, name))
+                    st.set_shell(var, held.value, 'bash', exported=exported, origins=held.origins,
+                                 literal=arg.literal and m.group(3) == '=')
                 elif exported:
                     st.exported.add(var.upper())
                     found, value = st.lookup(var, 'bash')
                     if var in st.shell:
                         st.env[var.upper()] = st.shell[var]
                         st.origins['env', var.upper()] = st.origins.get(('shell', var), ())
+                        inv.assigns.append((var, Arg(arg.raw, value, origins=st.origin(var, 'bash')), name))
             return
         if name == 'set' and dialect == 'bash':
             # `set -a` or `set -o allexport` exports every later assignment; `set +a` or `set +o allexport` stops it

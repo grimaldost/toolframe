@@ -24,7 +24,9 @@ import paths
 from . import code, gitread
 from .gitread import unread
 from .shell import (
+    ASSIGNED,
     CD_NAMES,
+    HOLE,
     MODEL_CLIENTS,
     NON_PATHS,
     PS_SHELLS,
@@ -34,11 +36,13 @@ from .shell import (
     cd_operands,
     git_dir_value,
     is_cmdlet,
+    joined_text,
     judged_pattern,
     lost_in,
     msys_convert,
     program_name,
     slash_token,
+    traced,
     word_shown,
 )
 
@@ -376,7 +380,7 @@ class Judge:
         if inv.reading != 'powershell' or inv.dialect != 'powershell':
             return
         value = inv.program.value
-        if value and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', value):
+        if value and ASSIGNED.match(value):
             return  # a bash assignment, which names no PowerShell drive
         if value and (re.match(r'^[^:\\/]{2,}:(?!//)', value) or '::' in value):
             answer = self.ctx.canon(value, inv.cwd or self.ctx.cwd, provider=True, drives=inv.drives)
@@ -1344,7 +1348,8 @@ class Judge:
         if answer['refused'] == paths.UNREADABLE and not writes:
             return
         if answer['refused']:
-            self.refuse('protected-folders')
+            named = f'{TAG} the path {arg.value} in a list the call assigns cannot be used: it is {answer["refused"]}'
+            self.refuse('protected-folders', named if role == 'list-element' else None)
             return
         path = answer['path']
         if not path:
@@ -2023,7 +2028,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
             continue
         # `env` and `sudo` hand a list on as they are given it, whatever shell runs them
         posix = inv.dialect == 'bash' or form == 'env-prefix'
-        found += assignment_paths(plain, arg, posix)
+        found += assignment_paths(plain, arg, posix, ctx.environ)
     name = inv.name
     if name is None:
         return found
@@ -2224,64 +2229,64 @@ def standalone_exported(name: str, inv: Inv, ctx) -> bool:
     return any(key.upper() == name.upper() for key in ctx.environ)
 
 
-def assignment_paths(name: str, arg: Arg, posix: bool) -> list[tuple[Arg, str, bool]]:
+def assignment_paths(name: str, arg: Arg, posix: bool, environ: dict) -> list[tuple[Arg, str, bool]]:
     """The paths an assignment gives a program: its value, or for `PATH` and a name ending in `PATH` the entries of
     the list the call puts there, never those that `PATH` or the name itself already held. `posix` says that bash or
     `env` makes the assignment; PowerShell's `$env:` and cmd's `set` separate a list by `;` alone."""
-    if arg.value is None:
-        return []
     upper = name.upper()
-    if upper == 'PATH' or upper.endswith('PATH') and upper not in ('PSMODULEPATH',):
+    if upper.endswith('PATH'):
         role = 'list-element' if upper == 'PATH' else 'arg'
-        if posix:
-            return [(Arg(entry, entry), role if literal else 'list-element', False)
-                    for entry, literal in written_entries(upper, arg)]
-        out = []
-        raw_parts = arg.raw.split(';')
-        for k, element in enumerate(arg.value.split(';')):
-            raw = raw_parts[k] if k < len(raw_parts) else element
-            if re.search(r'[$%]', raw):
-                continue
-            if element:
-                out.append((Arg(element, element), role, False))
-        return out
-    return [(arg, 'assign', False)]
+        inherited = [value for key, value in environ.items() if key.upper() in (upper, 'PATH')]
+        return [(Arg(entry, entry), role if literal else 'list-element', False)
+                for entry, literal in written_entries(upper, arg, posix, inherited)]
+    return [(arg, 'assign', False)] if arg.value is not None else []
 
 
-def written_entries(name: str, arg: Arg) -> list[tuple[str, bool]]:
-    """The entries of the list bash or `env` assigns to `name` that the call puts there, each with whether it writes
+def written_entries(name: str, arg: Arg, posix: bool, inherited: list[str]) -> list[tuple[str, bool]]:
+    """The entries of the list the call assigns to `name` that it puts there, each with whether it writes
     all of the entry's text. An entry is inherited, and left out, only when the whole of it comes from one reference to
     `name` itself or to `PATH`. An entry the call glues to inherited text, one that any other session variable brings
-    (`$HOME/bin`, each entry of a list), and any text whose origin is not known are the call's."""
-    value = arg.value or ''
-    origins = arg.origins if ''.join(text for text, _ in arg.origins) == value else ((value, None),)
+    (`$HOME/bin`, each entry of a list), and any text whose origin is not known are the call's. An entry that holds a
+    part that cannot be read is left out; those beside it are not."""
+    origins = traced(arg.value, arg.origins)
+    value = joined_text(origins)
     runs = []  # (start, end, 'written', 'inherited' or 'session')
     at = 0
     for text, source in origins:
         kind = 'written' if source is None else 'inherited' if source in (name, 'PATH') else 'session'
         runs.append((at, at + len(text), kind))
         at += len(text)
+    # the text another shell is given (`bash -c "export PATH=\"$PATH:/x\""`) holds the inherited list written out
+    for held in inherited:
+        at = value.find(held)
+        while held and at >= 0:
+            end = at + len(held)
+            if value[at - 1:at] in ('', ':', ';') and value[end:end + 1] in ('', ':', ';'):
+                runs = [(first, last, kind) for start, stop, kind in runs
+                        for first, last in ((start, min(stop, at)), (max(start, end), stop)) if first < last]
+                runs.append((at, end, 'inherited'))
+            at = value.find(held, end)
     found: dict[tuple[str, bool], None] = {}
     # an inherited Windows list is separated by `;`, and the call may write one after it, so an entry ends at either
     # separator; an entry the call writes whole is also judged with a `;` it holds, as part of a folder's name
-    for semicolons in (False, True):
-        for start, end in list_entries(value, semicolons):
+    for semicolons in (False, True) if posix else (True,):
+        for start, end in list_entries(value, semicolons, posix):
             kinds = [kind for first, last, kind in runs if first < end and last > start]
             literal = all(kind == 'written' for kind in kinds)
-            if start == end or kinds == ['inherited'] or not semicolons and not literal:
+            if start == end or kinds == ['inherited'] or not semicolons and not literal or HOLE in value[start:end]:
                 continue
             found[value[start:end], literal] = None
     return list(found)
 
 
-def list_entries(text: str, semicolons: bool) -> list[tuple[int, int]]:
-    """Where each entry of a bash path list starts and ends. It ends at `:`, but not at the one of a drive letter
-    (`C:/x`, `C:\\x`), and at `;` when `semicolons`."""
+def list_entries(text: str, semicolons: bool, colons: bool) -> list[tuple[int, int]]:
+    """Where each entry of a path list starts and ends: at `;` when `semicolons`, and in bash (`colons`) at `:`, but
+    not at the one of a drive letter (`C:/x`, `C:\\x`)."""
     out = []
     start = 0
     for at, char in enumerate(text):
         drive = at == start + 1 and text[start].isalpha() and text[at + 1:at + 2] in ('\\', '/')
-        if char == ':' and not drive or char == ';' and semicolons:
+        if colons and char == ':' and not drive or char == ';' and semicolons:
             out.append((start, at))
             start = at + 1
     out.append((start, len(text)))

@@ -2402,10 +2402,10 @@ def test_an_echo_of_a_refused_git_command_in_cmd_is_refused_a_written_loss(layou
     assert 'owner-merge' in dict(layout.judge(f'cmd /c "echo {FORCE}"', cwd=layout.clone))
 
 
-def test_a_bash_alias_under_expand_aliases_is_not_resolved_a_written_loss(layout):
-    # bash expands an alias defined on an earlier line under `expand_aliases`; the reader does not
+def test_a_call_that_turns_bash_aliases_on_is_refused(layout):
+    # bash expands an alias defined on an earlier line under `expand_aliases`; the reader does not follow it
     command = 'shopt -s expand_aliases; alias g=git\ng push --force origin main'
-    assert 'owner-merge' not in dict(layout.judge(command, cwd=layout.clone, launched=True))
+    assert 'expand_aliases' in dict(layout.judge(command, cwd=layout.clone, launched=True))['shell-reader']
 
 
 # ---- a labelled PowerShell loop counts as repeated, as an unlabelled one does
