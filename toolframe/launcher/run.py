@@ -434,9 +434,25 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
                 lock=lock)
 
 
+def env_file_notices(pol: Policy) -> list[str]:
+    """One line for each root of a `real` policy that holds `.env` files. The start is not refused: opencode cannot
+    deny `grep` and `glob` by folder, so what is left open is said."""
+    lines = []
+    for root in pol.roots if pol.real else ():
+        held = tree.env_files(root)
+        if held:
+            named = ', '.join(str(path) for path in held[:3]) + (f' and {len(held) - 3} more' if len(held) > 3 else '')
+            many = f'{len(held)} .env files' if len(held) > 1 else 'a .env file'
+            them, one = ('them', 'one') if len(held) > 1 else ('it', 'it')
+            lines.append(f'launcher: loss: the root {root} holds {many} ({named}): the session is refused a read of '
+                         f"{them} and a command that names {one}, but opencode's grep and glob, and a program that goes "
+                         f'through a folder (grep -r, a script), can still read {them}')
+    return lines
+
+
 def notices(found: Plan) -> list[str]:
     """The lines a start prints before the canary: the repository's rules files, each MCP server left out, each plugin
-    whose hook entries will not run, and opencode's search without ripgrep. Their names come from files a repository, a
+    whose hook entries will not run, opencode's search without ripgrep, and the `.env` files inside the roots. Their names come from files a repository, a
     plugin or the list carries, so each line is shown with its control and format characters escaped (`policy.shown`)."""
     lines = rules.lines(found.rules.instructions, found.rules.notes, found.rules.left_out)
     lines += [f'launcher: loss: the MCP server {server} of {plugin} is left out: the policy field mcp_servers does not '
@@ -445,6 +461,7 @@ def notices(found: Plan) -> list[str]:
     search = programs.ripgrep_notice(found.policy.ripgrep, found.env)
     if search:
         lines.append(search)
+    lines += env_file_notices(found.policy)
     return [policy_mod.shown(line) for line in lines]
 
 

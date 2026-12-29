@@ -16,6 +16,8 @@ from pathlib import Path
 
 REPARSE = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
 PYCACHE = '__pycache__'
+NOT_SEARCHED = {'.git', '.venv', 'node_modules', PYCACHE}
+TEMPLATES = ('.example', '.sample', '.template', '.dist')
 # How a local path starts. A share (`\\server\share`) or a device form (`\\?\C:\...`) can name the same folder in a text
 # no comparison here sees as that folder.
 DRIVE = re.compile(r'[A-Za-z]:[\\/]')
@@ -120,6 +122,22 @@ def remove_pycache(root: Path | str) -> list[Path]:
             else:
                 stack.append(path)
     return sorted(removed)
+
+
+def env_files(root: Path | str) -> list[Path]:
+    """Every `.env` and `.env.*` file under `root`, no link followed; a template (`.env.example`) holds no secret, and a
+    dependency's or git's own folder is not entered."""
+    out: list[Path] = []
+    stack = [Path(root)]
+    while stack:
+        for entry in _entries(stack.pop()):
+            name = entry.name.casefold()
+            if entry.is_dir(follow_symlinks=False):
+                if name not in NOT_SEARCHED and not _is_reparse(entry):
+                    stack.append(Path(entry.path))
+            elif (name == '.env' or name.startswith('.env.')) and not name.endswith(TEMPLATES):
+                out.append(Path(entry.path))
+    return sorted(out, key=lambda path: (len(path.parts), str(path)))
 
 
 def files(root: Path | str) -> list[Path]:
