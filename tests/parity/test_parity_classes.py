@@ -161,6 +161,8 @@ def test_the_entry_of_each_class_fails_against_a_stand_in_broken_where_it_reads(
     result = run_parity(FIXTURE, standin(tmp_path, broken), tmp_path / 'out', records, '--no-cache')
     assert result['code'] != 0, explain(result)
     for name in BREAKS[broken][2]:
+        # A replay that ended before it wrote its records (stopped from outside, say) is no verdict on the entry.
+        assert name in result['records'], f'the replay wrote no record of {name}: {explain(result)}'
         assert result['records'][name]['verdict'] == 'fail', (broken, name)
 
 
