@@ -136,7 +136,19 @@ def test_the_committed_list_holds_one_row_per_record_as_the_hooks_files_write_th
     assert sorted(row['parity_record'] for row in data['row']) == RECORD_NAMES
 
 
-HOME_PATH = re.compile(r'[A-Za-z]:[\\/]|/home/|/Users/|AppData|[\\/]tmp[\\/]', re.IGNORECASE)
+# A drive path, but not the `s:/` of a web address, which the plugins' own tests hold.
+HOME_PATH = re.compile(r'[A-Za-z]:[\\/](?<!http:/)(?<!https:/)|/home/|/Users/|AppData|[\\/]tmp[\\/]',
+                       re.IGNORECASE)
+
+
+@pytest.mark.parametrize('text, found', [
+    ('https://u:x@example.com', False), ('http://example.com', False),
+    (r'C:\\Users\\x', True), ('file:///C:/Users/x', True), ('https://example.com C:/x', True),
+    (r'a line\nC:\\Users\\x', True), (r'a line\nc:\\users\\x', True), ('https://example.com c:/x', True),
+    ('file:///c:/users/x', True)])
+def test_a_web_address_is_no_drive_path_and_a_drive_path_beside_one_is_found(text, found):
+    # The texts are a record's raw JSON: a line end in a command is the two characters `\\` and `n`.
+    assert bool(HOME_PATH.search(text)) is found
 
 
 def test_no_record_carries_a_home_path_or_the_machine_s_name(replay):
