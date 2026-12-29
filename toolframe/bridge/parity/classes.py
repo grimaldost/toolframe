@@ -61,6 +61,9 @@ LOSSES: dict[str, str] = {
                                                      'loads, which opencode does not keep',
     'session-workflow/feedback_nudge-prompt': 'it reads Claude Code\'s plugin cache and the transcript\'s skill loads, '
                                               'which opencode does not keep',
+    'session-workflow/panel-session-start': 'it tells a starting session which report panels cover its folder and what '
+                                            'is wrong in the report settings; no adapter carries it yet, so a session '
+                                            'on opencode is not told',
 }
 
 

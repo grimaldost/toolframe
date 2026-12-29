@@ -449,7 +449,19 @@ SessionStart; a matcher that function cannot read is a problem of the replay, ne
 release the replay fails when the replayed calls drop or a skip class grows beside the previous record, unless
 `--accept-count-change` accepts it and the record names the previous counts.
 
+craft-collection's plugins hold sixteen hook entries at the pinned commit. Five run on opencode, the ones above. The
+adapter carries eight more (`ruff_format`, both `anchor_inject` entries, both `governance_notice` entries, both
+`final_block_gate` entries and `inject_dispatch`), which do not run while they have no row on the committed list. The
+last three are written losses.
+
 ## Written losses of the adapter
+
+Three hook entries of session-workflow have no counterpart on opencode:
+
+- `feedback_nudge` at a session's start and at a prompt: it reads Claude Code's plugin cache and the skill loads of
+  the transcript, which opencode does not keep, so nobody is reminded there of feedback still to be written.
+- `panel.py session-start`: it tells a starting session which report panels cover its folder and what is wrong in the
+  report settings. The adapter does not carry it yet, so a session on opencode is not told.
 
 opencode's user shell, a line the person types starting with `!`, runs with no `execute.before` event, so no entry
 judges it.
