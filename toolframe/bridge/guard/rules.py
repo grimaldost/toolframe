@@ -30,12 +30,16 @@ from .shell import (
     PS_SHELLS,
     Arg,
     Inv,
+    advised,
     cd_operands,
+    git_dir_value,
     is_cmdlet,
     judged_pattern,
+    lost_in,
     msys_convert,
     program_name,
     slash_token,
+    word_shown,
 )
 
 TAG = '[toolframe bridge]'
@@ -58,8 +62,32 @@ WORKFLOWS = '.github/workflows'  # the folder whose files run on the remote's ow
 # files the guard did not read.
 SEPARATE = f'{TAG} publish in a separate call, so the guard reads the repository as it ended up'
 # A publish in the command `git submodule foreach` runs goes from repositories the guard does not read.
-EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule foreach runs its command in '
-                   'repositories the guard does not read')
+EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule foreach and git for-each-repo run '
+                   'their command in repositories the guard does not read')
+# what the guard cannot follow in a git command, each with what the model can do instead
+BRACED = ('a word of the push holds a brace expansion ({...}), which the shell makes several words: write each refspec '
+          'out as its own word')
+GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
+            'told: quote it ("{0}"), or write the value out')
+LOST_FOLDER = ('the folder, the branch or a value this command uses is not known at this point of the call (a `cd` '
+               'or an assignment in a branch, a loop or a function, or after `&&` or `||`, may not have run): put the '
+               '`cd` first, or use `git -C "<folder>"`, or run it in a call of its own, with the folder and the '
+               'branch written out')
+UNKNOWN_DIR = (TAG + ' the folder git runs in ({}) cannot be read, so its protected roots, hooks and hooks path cannot be '
+               'checked: write the folder out, or run git there in a call of its own')
+NO_FOLDER = (TAG + ' the folder git runs in, {}, does not exist, so where the push lands cannot be read: run git in a '
+             'folder that exists, in a call of its own')
+UNREAD_REFSPEC = ('a word of the push holds a variable or a substitution whose value cannot be read, so the branch it '
+                  'sends cannot be told: write the branch name out, or push HEAD')
+UNREAD_BODY = ("the comment's body cannot be read: write it out, or in a quoted heredoc "
+               "(--body \"$(cat <<'EOF' ... EOF)\")")
+UNREAD_ENDPOINT = 'the endpoint of a gh api call that writes cannot be read: write the endpoint out'
+UNREAD_URL = 'the URL of a request that writes cannot be read, so what it changes cannot be told: write the URL out'
+# the environment variables that hold the session's token in the launcher's `token` mode
+CREDENTIAL_VARIABLES = {'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_TOKEN'}
+PRINTERS = {'echo', 'printf', 'write-output', 'write-host', 'write', 'print'}
+# the variables a word names: bash's `$NAME` and `${NAME}`, PowerShell's `$env:NAME`, cmd's `%NAME%`
+NAMES_IN = re.compile(r'\$(?:\{|env:)?([A-Za-z_][A-Za-z0-9_]*)|%([A-Za-z_][A-Za-z0-9_]*)%', re.IGNORECASE)
 GIT_READS = {'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'}
 BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
                   '--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort',
@@ -68,7 +96,7 @@ BRANCH_LISTING = {'-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-
 TAG_LISTING = {'-l', '--list', '-n', '--sort', '--format', '--merged', '--no-merged', '--contains', '--no-contains',
                '--points-at', '--column', '--no-column', '--color', '--no-color', '-i', '--ignore-case'}
 # the gh commands that change the local repository (`co` is gh's own alias of `pr checkout`)
-GH_MOVES = {('pr', 'checkout'), ('pr', 'co'), ('co', None), ('repo', 'sync')}
+GH_MOVES = {('pr', 'checkout'), ('pr', 'co'), ('co', None), ('repo', 'sync'), ('repo', 'clone'), ('repo', 'fork')}
 GH_VALUE_FLAGS = {'-R', '--repo', '--hostname'}
 ORDER = ('owner-merge', 'owner-repo', 'owner-credential', 'model-clients', 'protected-folders', 'shell-reader')
 
@@ -141,9 +169,8 @@ class Judge:
         # whether an earlier invocation of the reading may have changed the repository in a way the guard does not
         # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
         self.moved = False
-        # the branches an earlier invocation of the reading created at the current position, which do not exist
-        # before the call, each with its repository and whether it surely ran (`Inv.sure`, a valid name): a publish
-        # of one of them sends what HEAD holds
+        # the branches an earlier invocation created at the current position, each with its repository and whether it
+        # surely ran (`Inv.sure`, a valid name): a publish of one of them sends what HEAD holds
         self.created: list[tuple[str, object, bool]] = []
         # the branches such an invocation also switched to, the same way: a later publish of HEAD sends the last
         # one that surely ran in its repository, and is judged for each one that may have run as well
@@ -169,6 +196,11 @@ class Judge:
         separate call; a refusal the rule made already for another reason keeps its own text."""
         self.found.setdefault('owner-repo', REASONS['owner-repo'] + '\n' + SEPARATE)
 
+    def known(self, arg: Arg) -> str | None:
+        """A word's value where a rule acts on what it names (a refspec, a `gh` word): a literal word's, and an expanded
+        word's when it reads whole and names no unset variable; otherwise None, which the rule refuses."""
+        return arg.value if arg.literal or arg.value and not arg.unread else None
+
     def answer(self) -> list[tuple[str, str]]:
         return [(rule, self.found[rule]) for rule in ORDER if rule in self.found]
 
@@ -179,21 +211,29 @@ class Judge:
             self.refuse('owner-credential')
         for reader in readers:
             if reader.problems:
-                self.refuse('shell-reader')
+                # a problem that says what to do instead becomes the reason's second line
+                advice = next((problem for problem in reader.problems if advised(problem)), None)
+                if advice is not None:
+                    self.refuse_naming('shell-reader', advice)
+                else:
+                    self.refuse('shell-reader')
             self.staging = False
             self.created = []
             self.switches = []
             moved = False
-            # a loop's body is read once however often it runs: what any of its invocations does counts before each
+            # what any command of a loop does counts before each of them, however often it was read
             loops: dict = {}
             for inv in reader.invs:
-                if inv.loop is not None:
+                if inv.loop is not None and not inv.alt:
                     stages, moves = loops.get(inv.loop, (False, False))
                     loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
             for inv in reader.invs:
-                if inv.loop is not None and loops[inv.loop][0]:
-                    self.staging = True
-                self.moved = moved or (inv.loop is not None and loops[inv.loop][1])
+                if inv.alt:
+                    self.paths(inv, reader)  # a reading for a value a loop may leave: its paths only
+                    continue
+                stages, moves = loops.get(inv.loop, (False, False))
+                self.staging = self.staging or stages
+                self.moved = moved or moves
                 self.invocation(inv, reader)
                 moved = moved or moves_repository(inv)
             self.moved = False
@@ -221,10 +261,14 @@ class Judge:
             if any(v in ('get', 'store', 'erase') for v in values):
                 self.refuse('owner-credential')
         elif name == 'gh':
-            # an endpoint, a body or a flag held in a variable or a substitution counts as unreadable
-            self.gh(inv, [a.value if a.literal else None for a in args])
+            # an endpoint, a body or a flag held in a variable or a substitution is read by its value when it is known
+            self.gh(inv, [self.known(a) for a in args])
         elif name in ('curl', 'wget', 'invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr'):
             self.web(inv, name, values)
+        if name == 'printenv' and any((v or '').upper() in CREDENTIAL_VARIABLES for v in values) or \
+                name in PRINTERS and any((m.group(1) or m.group(2)).upper() in CREDENTIAL_VARIABLES
+                                         for a in args if not a.literal for m in NAMES_IN.finditer(a.raw)):
+            self.refuse('owner-credential')  # the session's token printed from the environment
         if name == 'cmdkey' and any((v or '').lower() in ('/list', '-list', '//list') or (v or '').lower()
                                     .startswith(('/list:', '//list:')) for v in values):
             self.refuse('owner-credential')
@@ -401,12 +445,19 @@ class Judge:
         if not self.ctx.real_guard:
             return
         if inv.cwd is None:
-            quiet = inv.name in ('echo', 'printf', 'true', 'exit', None) and not inv.redirs and not any(
-                a.value is None or re.search(r'[\\/]|^\.|^~', a.value or '') for a in inv.args)
+            # a command that reads no folder, or a `cd` to a folder written out from its root
+            quiet = not inv.redirs and (inv.name in ('echo', 'printf', 'true', ':', 'exit', 'break', 'continue',
+                                                     'return', None) and not any(
+                a.value is None or re.search(r'[\\/]|^\.|^~', a.value or '') for a in inv.args) or inv.name in (
+                'cd', 'pushd') and inv.args and all(re.match(r'[\\/~]|\w:', a.value or '') for a in inv.args))
             if inv.name is None and not inv.redirs and not inv.assigns:
                 return
             if not quiet or inv.name is None and inv.assigns:
-                self.refuse('protected-folders')
+                if inv.cwd_lost:
+                    # the folder was lost by leaving a branch: say so, rather than name a protected folder
+                    self.refuse_naming('shell-reader', LOST_FOLDER)
+                else:
+                    self.refuse('protected-folders')
             return
         if inv.cwd not in self.cwd_cache:
             answer = self.ctx.canon(inv.cwd, inv.cwd)
@@ -434,6 +485,10 @@ class Judge:
                 self.refuse('owner-credential')
         if g.git_dir:
             self.refuse('owner-credential')
+        lead = next((a for a in inv.args[:g.index + 1 if g.sub is not None else len(inv.args)] if a.fields_unknown),
+                    None)
+        if lead is not None:
+            self.refuse_naming('shell-reader', GIT_LEAD.format(word_shown(lead)))
         if g.sub is None:
             return
         sub = g.sub
@@ -452,10 +507,16 @@ class Judge:
                     self.refuse('owner-repo')
                 if '--no-gpg-sign'.startswith(stem) and len(stem) >= len('--no-gpg'):
                     self.refuse('owner-repo')
-        folder = gitread.repo_folder(inv.cwd, g.dir_value)
+        dir_value = git_dir_value(g.dir_value, inv.dialect, self.ctx)
+        folder = gitread.repo_folder(inv.cwd, dir_value)
         if inv.env.get('GIT_DIR') is not None and inv.env.get('GIT_DIR') != '':
             gd = inv.env['GIT_DIR']
             folder = ntpath.dirname(ntpath.normpath(ntpath.join(inv.cwd or '', gd))) if inv.cwd else None
+        if g.dir_unknown:
+            # a folder the reader cannot tell: its protected roots, hooks and hooks path cannot be checked
+            folder = None
+            self.refuse('protected-folders', UNKNOWN_DIR.format(
+                next((word_shown(a) for a in inv.args[:g.index] if a.value is None), '-C')))
         configs = tuple(g.configs)
         opts, operands = gitread.sub_options(sub, rest)
         names = {o.name for o in opts}
@@ -468,6 +529,8 @@ class Judge:
                 if o.name in ('-c', '--config'):
                     if o.value is None or not config_key_allowed(o.value.split('=', 1)[0]):
                         self.refuse('owner-credential')
+        if sub in ('commit', 'push', 'send-pack', 'http-push', 'subtree') and None in inv.env.values():
+            self.refuse_naming('shell-reader', LOST_FOLDER)  # the repository or the branch is not known
         if sub == 'config':
             self.git_config(opts, operands)
         elif sub == 'credential':
@@ -515,20 +578,43 @@ class Judge:
             self.elsewhere(inv)
             if self.moved:
                 self.separate()
-            # a refspec or a repository held in a variable or a substitution counts as unreadable
-            literal = [a.value if a.literal else None for a in inv.args][g.index + 1:]
+            if not self.push_folder(inv, g, folder):
+                return
+            # a refspec or a repository held in a variable or a substitution is read by its value when it is known
+            literal = [self.known(a) for a in inv.args][g.index + 1:]
             opts, operands = gitread.sub_options(sub, literal)
             self.push_readings(inv, sub, opts, operands, folder, configs)
         elif sub == 'subtree' and operands and operands[0] == 'push':
             self.elsewhere(inv)
             if self.moved:
                 self.separate()
+            if not self.push_folder(inv, g, folder):
+                return
             sub_opts, sub_operands = gitread.sub_options('push', [v for v in operands[1:] if not (
                 v or '').startswith('--prefix')])
             self.push_readings(inv, 'push', sub_opts, sub_operands, folder, configs)
         if sub in ('rm', 'mv', 'checkout', 'restore', 'apply', 'am', 'checkout-index', 'read-tree',
                    'sparse-checkout', 'update-index'):
             self.hooks_pathspec(inv, sub, opts, operands, folder)
+
+    def push_folder(self, inv: Inv, g, folder: str | None) -> bool:
+        """Whether a publish can be judged in its folder and words: a folder the reader cannot tell, or one `-C`
+        names that does not exist (`git -C {} push` under `find -exec`), refuses it, as does a word the shell would
+        make several by brace expansion."""
+        if any(a.braced for a in inv.args[g.index + 1:]):
+            self.refuse_naming('shell-reader', BRACED)
+        if None in (inv.env.get('GIT_DIR', ''), inv.env.get('GIT_WORK_TREE', '')):
+            self.refuse_naming('shell-reader', LOST_FOLDER)  # the repository a variable names is not known
+            return False
+        if folder is None:
+            # where the push lands cannot be read
+            self.refuse_naming('shell-reader' if inv.cwd_lost and not g.dir_unknown else 'owner-merge', LOST_FOLDER)
+            return False
+        if g.dir_value is not None and not os.path.isdir(folder):
+            self.refuse('protected-folders', NO_FOLDER.format(g.dir_value))
+            self.refuse('owner-merge')
+            return False
+        return True
 
     def elsewhere(self, inv: Inv) -> None:
         """`owner-repo` for a publish inside `git submodule foreach`, which runs it in other repositories, telling the
@@ -666,8 +752,7 @@ class Judge:
         rel = relative(hooks, top) if top else None
         if rel is None:
             return False
-        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$|^(?:rename|copy) to (.*)$', text,
-                             re.MULTILINE):
+        for m in re.finditer(r'^(?:\+\+\+|---) (.*)$|^diff --git (.*)$|^(?:rename|copy) to (.*)$', text, re.MULTILINE):
             if m.group(3) is not None:
                 # a rename's or a copy's destination carries no `a/` or `b/`: git strips one part less from it
                 line = m.group(3).rstrip('\r')
@@ -732,7 +817,7 @@ class Judge:
             if o.name == '--repo' and o.value is not None and not operands:
                 operands = [o.value]
         if operands and operands[0] is None:
-            self.refuse('owner-merge')
+            self.refuse_naming('owner-merge', UNREAD_REFSPEC)
             return
         repo_arg = operands[0] if operands else None
         refspecs = operands[1:]
@@ -770,10 +855,9 @@ class Judge:
         if any(unread(d) for d in found):
             self.refuse('owner-merge')  # the remote's default branch cannot be read
             return
-        defaults = found[0] if remote else (set().union(*found) | {'main', 'master'} if remotes else
-                                            {'main', 'master'})
+        defaults = found[0] if remote else (set().union(*found) | {'main', 'master'} if remotes else {'main', 'master'})
         if any(r is None for r in refspecs):
-            self.refuse('owner-merge')
+            self.refuse_naming('owner-merge', UNREAD_REFSPEC)
         if not refspecs and not deleting:
             configured = repos.config(folder, configs).get(f'remote.{remote}.push') if remote else None
             if configured:
@@ -813,6 +897,8 @@ class Judge:
                 src, dst = text.split(':', 1)
             else:
                 src, dst = text, None
+            if src != 'HEAD' and src.upper() == 'HEAD' and repos.rev(folder, f'refs/heads/{src}') is None:
+                src = 'HEAD'  # a case-insensitive filesystem opens `.git/HEAD` for `head`
             if src == '':
                 self.refuse('owner-repo')
                 d = branch_name(dst or '')
@@ -831,6 +917,8 @@ class Judge:
                     dst = current
                     if dst is None:
                         continue
+                elif (mapped := self.mapped_destination(folder, configs, remote, src)) is not None:
+                    dst = mapped
                 elif full_src.startswith('refs/heads/'):
                     dst = full_src[len('refs/heads/'):]
                 elif full_src.startswith('refs/remotes/'):
@@ -845,6 +933,35 @@ class Judge:
                 self.refuse('owner-merge')
             commit = (current or 'HEAD') if src in ('HEAD', '@') else src
             self.push_files(folder, commit, remote or 'origin', dst, defaults)
+
+    def mapped_destination(self, folder, configs, remote: str | None, src: str) -> str | None:
+        """The destination git gives a refspec with no `:` that names one local branch: the remote's
+        `remote.<name>.push` refspecs first, then, under `push.default` `upstream` (or `tracking`), the branch's
+        upstream; None when neither applies and the branch goes under its own name."""
+        repos = self.ctx.repos
+        full = full_ref(src)
+        local = full if full.startswith('refs/heads/') else 'refs/heads/' + src
+        found = repos.rev(folder, local)
+        if found is None or unread(found):
+            return None
+        if remote:
+            for spec in repos.config(folder, configs).get(f'remote.{remote}.push'.lower()) or []:
+                text = spec.lstrip('+')
+                if ':' not in text:
+                    continue
+                source, target = text.split(':', 1)
+                if '*' in source and '*' in target:
+                    head, tail = source.split('*', 1)
+                    if local.startswith(head) and local.endswith(tail) and len(local) >= len(head) + len(tail):
+                        return target.replace('*', local[len(head):len(local) - len(tail)], 1)
+                elif full_ref(source) == local or source == src:
+                    return target
+        mode = repos.get(folder, 'push.default', configs)
+        if not unread(mode) and (mode or '').lower() in ('upstream', 'tracking'):
+            merge = repos.get(folder, f'branch.{local[len("refs/heads/"):]}.merge', configs)
+            if merge and not unread(merge):
+                return merge
+        return None
 
     def push_files(self, folder, commit, remote, dst, defaults) -> None:
         readings = [commit]
@@ -903,30 +1020,37 @@ class Judge:
                                            '--json', '--sha', '--subject', '--match-head-commit', '-w'})
         if not positional:
             return
-        if any(p is None for p in positional[:2]):
+        top = positional[0]
+        sub = positional[1] if len(positional) > 1 else None
+        # a command or subcommand that cannot be read; `gh api` judges its endpoint itself
+        if top is None or (top != 'api' and len(positional) > 1 and sub is None):
             self.refuse('owner-merge')
             self.refuse('owner-repo')
             self.refuse('owner-credential')
             return
-        top = positional[0]
-        sub = positional[1] if len(positional) > 1 else None
         get = lambda *keys: [v for k, v in flags if k in keys]
         if top == 'pr' and sub == 'merge':
             self.refuse('owner-merge')
         if top in ('pr', 'issue') and sub == 'comment':
             for body in get('-b', '--body'):
-                if body is None or body.strip().lower().startswith(BOT_COMMANDS):
+                if body is None:
+                    self.refuse_naming('owner-repo', UNREAD_BODY)
+                elif body.strip().lower().startswith(BOT_COMMANDS):
                     self.refuse('owner-repo')
-        if top == 'repo' and sub in ('edit', 'sync', 'delete', 'rename', 'archive'):
+        if top == 'repo' and sub in ('edit', 'sync', 'delete', 'rename', 'archive', 'create'):
             self.refuse('owner-repo')
-        if top == 'ruleset' or top == 'release' or (top == 'workflow' and sub in ('run', 'enable')):
+        if top == 'ruleset' or (top == 'release' and sub not in (None, 'list', 'view')) or \
+                (top == 'workflow' and sub in ('run', 'enable')):
             self.refuse('owner-repo')
+        if top in ('secret', 'variable') and sub not in (None, 'list', 'get'):
+            self.refuse('owner-repo')  # the repository's secrets and variables, which its workflows read
         if top == 'auth':
             if sub != 'status' or get('-t', '--show-token') or any(k in ('-t', '--show-token') for k, _ in flags):
                 self.refuse('owner-credential')
         if top == 'config' and sub == 'get':
-            key = positional[2] if len(positional) > 2 else None
-            if key is None or 'token' in key.lower():
+            # `-h`/`--host` takes a value gh's flag table here does not list, so every word after `get` counts
+            keys = positional[2:]
+            if not keys or any(key is None or 'token' in key.lower() for key in keys):
                 self.refuse('owner-credential')
         if top == 'alias' and sub in ('set', 'import'):
             self.refuse('owner-credential')
@@ -945,8 +1069,8 @@ class Judge:
         if method == 'GET':
             return
         if endpoint is None:
-            self.refuse('owner-merge')
-            self.refuse('owner-repo')
+            self.refuse_naming('owner-merge', UNREAD_ENDPOINT)
+            self.refuse_naming('owner-repo', UNREAD_ENDPOINT)
             return
         body: dict[str, str | None] = {}
         from_file = bool(inputs)
@@ -1030,14 +1154,18 @@ class Judge:
         self.web_as(inv, name, values, name in ('invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr'))
 
     def web_as(self, inv: Inv, name: str, values: list, ps: bool) -> None:
+        if name == 'curl' and not ps:
+            values = curl_words(values)
         url = None
         method = None
         data: list[str | None] = []
         from_file = False
+        unread = False  # a word that may be the URL cannot be read
         k = 0
         while k < len(values):
             v = values[k]
             if v is None:
+                unread = True
                 k += 1
                 continue
             low = v.lower()
@@ -1060,6 +1188,7 @@ class Judge:
                     continue
                 if flag in ('uri', 'u'):
                     url = nxt
+                    unread = unread or nxt is None
                     k += 2
                     continue
                 k += 2 if flag in ('outfile', 'headers', 'contenttype', 'useragent', 'credential',
@@ -1081,8 +1210,7 @@ class Judge:
                 if v in ('-d', '--data', '--data-binary', '--data-raw', '--data-urlencode', '--json', '-F',
                          '--form', '-T', '--upload-file'):
                     data.append(nxt)
-                    if nxt is not None and (nxt.startswith('@') and v != '--data-raw' or v in ('-T',
-                                                                                              '--upload-file')):
+                    if nxt is not None and (nxt.startswith('@') and v != '--data-raw' or v in ('-T', '--upload-file')):
                         from_file = True
                     if nxt is not None and v in ('-F', '--form') and '=@' in nxt:
                         from_file = True
@@ -1110,10 +1238,15 @@ class Judge:
         if method in ('GET', 'HEAD', 'OPTIONS'):
             return
         if url is None:
+            if unread:
+                self.refuse_naming('owner-merge', UNREAD_URL)
             return
         host_path = re.sub(r'^[A-Za-z][A-Za-z0-9+.-]*://', '', url)
         host, _, path = host_path.partition('/')
-        forge = host.lower().startswith('api.') or '/api/' in '/' + path
+        # a forge's API: its own host, or a path shaped as GitHub's (and GitHub Enterprise's `api/v3`) or another
+        # forge's repository API. A local app's `/api/items` is not one
+        forge = host.lower().startswith('api.') or re.match(r'^(?:api/(?:v\d+/)?)?(?:repos|projects)/|^api/graphql',
+                                                            path.lower()) is not None
         if from_file and forge:
             self.refuse('owner-merge')
         body: dict[str, str | None] = {}
@@ -1174,6 +1307,13 @@ class Judge:
             # led by a variable nothing sets, the path cannot be read
             self.refuse('protected-folders')
             return
+        if arg.value is None and inv.cands and {u.strip('${}.') for u in arg.unread} <= inv.cands:
+            return  # read again with each value a loop's body may leave in it (`Inv.alt`)
+        if arg.value is None and lost_in(arg, inv.lost_names) and (writes or writer or role in (
+                'read', 'redirect-read', 'link')):
+            # built from a variable a branch or a loop set: say so, rather than name a protected folder
+            self.refuse_naming('shell-reader', LOST_FOLDER)
+            return
         if arg.value is None and writer:
             # any operand or option value of a writing command (a copier's source, `cp -t`'s folder) must be read
             self.refuse('protected-folders')
@@ -1191,9 +1331,8 @@ class Judge:
             return
         msys = re.match(r'^/([A-Za-z])(/.*)$', arg.value) if inv.dialect in ('powershell', 'cmd') else None
         if msys:
-            # an MSYS program run from PowerShell or cmd converts `/c/x` to `C:\x`, while PowerShell's own commands
-            # resolve it on the working folder's drive (`C:\c\x`, what `text` holds): the native reading is held to
-            # the forbidden roots and the protected paths, and the drive reading is judged in full
+            # an MSYS program converts `/c/x` to `C:\x`, PowerShell resolves it on the folder's drive (`C:\c\x`):
+            # the first is held to the forbidden roots and the protected paths, the second judged in full
             native = ctx.canon(text, inv.cwd, provider=provider, drives=inv.drives)['path']
             excepted = native and role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(native) and \
                 qualifies(inv, role, native, ctx)
@@ -1217,8 +1356,7 @@ class Judge:
             return
         # the exception under the plugin roots and the installation stands over the forbidden roots, the protected
         # paths and the allowed roots alike; a write there is never excepted
-        if role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(path) and qualifies(inv, role, path,
-                                                                                               ctx):
+        if role not in ('write', 'redirect', 'link', 'cd') and ctx.in_zone(path) and qualifies(inv, role, path, ctx):
             return
         if ctx.under_forbidden(path) or ctx.under_protected(path):
             self.refuse('protected-folders', ctx.placed(path, arg.value))
@@ -1661,8 +1799,10 @@ def fed_writer(inv: Inv) -> bool:
         explicit = [a for a in inv.args if not (a.value or '').startswith('-')]
         named = any((a.value or '').lower() in ('-path', '-literalpath', '-filepath', '-destination', '-lp')
                     for a in inv.args)
-        values_only = all((inv.args[k - 1].value or '').lower() in ('-value', '-encoding', '-itemtype')
-                          for k, a in enumerate(inv.args) if a in explicit and k > 0) and explicit
+        # a word by position names the target (`Tee-Object log.txt`, `Out-File log.txt`), unless an option before it
+        # takes it as its value
+        values_only = all(k > 0 and (inv.args[k - 1].value or '').lower() in ('-value', '-encoding', '-itemtype')
+                          for k, a in enumerate(inv.args) if a in explicit) and explicit
         return not named and (not explicit or values_only)
     return False
 
@@ -1950,8 +2090,7 @@ def path_args(inv: Inv, ctx) -> list[tuple[Arg, str, bool]]:
             if v.startswith('--') and '=' in v:
                 value = v.split('=', 1)[1]
                 if value:
-                    found.append((Arg(value, value, arg.var_led, arg.quoted), roles.get(k, 'option-value'),
-                                  False))
+                    found.append((Arg(value, value, arg.var_led, arg.quoted), roles.get(k, 'option-value'), False))
             elif not v.startswith('--') and name in SHORT_VALUE_LETTERS and len(v) > 2:
                 # a bundle's attached value starts after its first value-taking letter (`-rf<file>`)
                 letters = SHORT_VALUE_LETTERS[name]
@@ -2037,6 +2176,29 @@ def curl_files(values: list) -> list[tuple[Arg, str, bool]]:
             k += step
             continue
         k += 1
+    return out
+
+
+def curl_words(values: list) -> list:
+    """curl's words with each bundle of short options split as curl splits it (`-sX PUT` is `-s -X PUT`, `-sXPUT` is
+    `-s -X PUT`): a letter that takes a value (`CURL_VALUE_SHORT`) takes the bundle's rest, or the next word."""
+    out: list = []
+    takes_next = False
+    for v in values:
+        if takes_next or v is None or not v.startswith('-') or v.startswith('--') or len(v) <= 2:
+            out.append(v)
+            takes_next = not takes_next and v is not None and len(v) == 2 and v[0] == '-' and v[1] in CURL_VALUE_SHORT
+            continue
+        letters = v[1:]
+        for j, letter in enumerate(letters):
+            out.append('-' + letter)
+            if letter in CURL_VALUE_SHORT:
+                rest = letters[j + 1:]
+                if rest:
+                    out.append(rest)
+                else:
+                    takes_next = True
+                break
     return out
 
 

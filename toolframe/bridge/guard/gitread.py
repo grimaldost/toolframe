@@ -85,11 +85,14 @@ SUB_LONG = {
               '--continue', '--quit', '--strategy', '--strategy-option', '--log', '--no-log', '--stat', '--signoff',
               '--allow-unrelated-histories', '--autostash', '--into-name'],
     'stash': ['--message', '--keep-index', '--patch', '--staged', '--include-untracked', '--all', '--quiet'],
+    # git-subtree reads its options before or after its command (`git subtree --prefix docs push ...`)
+    'subtree': ['--prefix', '--branch', '--message', '--onto', '--annotate', '--squash', '--no-squash', '--rejoin',
+                '--ignore-joins', '--no-ignore-joins', '--quiet', '--debug', '--gpg-sign', '--no-gpg-sign'],
 }
 SUB_SHORT_VALUE = {
     'push': {'o'}, 'commit': {'m', 'F', 'c', 'C', 't', 'u'}, 'tag': {'m', 'F', 'u'}, 'config': {'f'},
     'clone': {'o', 'b', 'u', 'c', 'j'}, 'merge': {'m', 'F', 's', 'X'}, 'stash': {'m'}, 'apply': {'p', 'C'},
-    'am': {'p', 'C'},
+    'am': {'p', 'C'}, 'subtree': {'P', 'b', 'm'},
 }
 SUB_LONG_VALUE = {'--repo', '--receive-pack', '--exec', '--push-option', '--reuse-message', '--reedit-message',
                   '--fixup', '--squash', '--file', '--author', '--date', '--message', '--template', '--trailer',
@@ -98,7 +101,8 @@ SUB_LONG_VALUE = {'--repo', '--receive-pack', '--exec', '--push-option', '--reus
                   '--comment', '--reference', '--reference-if-able', '--server-option', '--origin', '--branch',
                   '--revision', '--upload-pack', '--depth', '--shallow-since', '--shallow-exclude',
                   '--separate-git-dir', '--ref-format', '--jobs', '--filter', '--bundle-uri', '--config',
-                  '--object-format', '--initial-branch', '--strategy', '--strategy-option', '--into-name'}
+                  '--object-format', '--initial-branch', '--strategy', '--strategy-option', '--into-name',
+                  '--prefix', '--onto', '--annotate'}
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,8 @@ class Runner:
     every_value: bool = False  # every option takes the next word as its value, and the first operand ends them
     no_value: frozenset = frozenset()  # under `every_value`, the options that take none
     loop: bool = False  # the command runs again and again (per commit, per submodule, per bisection step)
+    # the words after the options are the arguments of this program, which it runs (`git for-each-repo`: git)
+    program: str | None = None
     elsewhere: bool = False  # the command runs in other repositories, which the guard does not read
 
 
@@ -139,6 +145,8 @@ RUNS_COMMAND = {
         no_value=frozenset({'-f', '--force', '--remap-to-ancestor', '--prune-empty'}), loop=True),
     'grep': Runner(short='O', long={'--open-files-in-pager': '--op'}, attached=True,
                    short_values=frozenset('efABCm')),
+    'for-each-repo': Runner(every_value=True, no_value=frozenset({'--keep-going'}), program='git', loop=True,
+                            elsewhere=True),
 }
 ELSEWHERE = 'git submodule foreach'  # the mark a command run in other repositories carries among the wrappers it sits in
 
@@ -205,8 +213,13 @@ def run_commands(sub: str, values: list[str | None],
             if names_command(runner, raws[k]):
                 unread = True
             elif runner.every_value and not raws[k].lstrip('"\'').startswith('-'):
+                if runner.program:
+                    found.append((k, -1))
                 break  # an operand ends the options of a subcommand that reads options first
         elif v == '--' or runner.every_value and not v.startswith('-'):
+            start = k + 1 if v == '--' else k
+            if runner.program and start < len(values):
+                found.append((start, -1))  # the program's arguments: every word from here on
             break  # the options end: at `--`, or at the first operand of a subcommand that reads options first
         elif v.startswith('--'):
             name, eq, _ = v.partition('=')
@@ -255,13 +268,15 @@ class Global:
     configs: list[str] = field(default_factory=list)  # `key=value` of -c, and `key=ENV` of --config-env
     config_env: list[str] = field(default_factory=list)
     dir_value: str | None = None
+    dir_unknown: bool = False  # a `-C` value the reader cannot read: the folder git runs in is not known
     git_dir: bool = False
     sub: str | None = None
     index: int = 0  # the subcommand's index in the arguments
 
 
 def global_options(values: list[str | None]) -> Global | None:
-    """git's own options before the subcommand; None when one of them cannot be read."""
+    """git's own options before the subcommand; None when one of them cannot be read. A `-C` value that cannot be
+    read leaves the subcommand known (the word after it) and the folder unknown."""
     found = Global()
     k = 0
     while k < len(values):
@@ -289,7 +304,11 @@ def global_options(values: list[str | None]) -> Global | None:
         if name in GLOBAL_VALUE and value is None:
             value = values[k + 1] if k + 1 < len(values) else ''
             if value is None:
-                return None
+                if name != '-C':
+                    return None
+                found.dir_unknown = True
+                k += 2
+                continue
             k += 1
         if name == '-c':
             found.configs.append(value or '')
@@ -355,6 +374,22 @@ def sub_options(sub: str, values: list[str | None]) -> tuple[list[Opt], list[str
             j += 1
         k += 1
     return opts, operands
+
+
+def moves_branch(values: list[str | None]) -> bool:
+    """Whether a git command may change the branch HEAD is on or the commit it names: `switch`, `rebase`, `bisect`,
+    `update-ref`, `checkout` and `reset` but in their path forms (after `--`, or `reset` with no operand), `branch -m`
+    and `symbolic-ref HEAD <ref>`. A word before the subcommand that cannot be read may name any of them."""
+    g = global_options(values)
+    if g is None or g.sub in ('switch', 'rebase', 'bisect', 'update-ref'):
+        return True
+    rest = values[g.index + 1:]
+    opts, operands = sub_options(g.sub or '', rest)
+    if g.sub in ('checkout', 'reset'):
+        return '--' not in rest and bool(operands)
+    if g.sub == 'branch':
+        return any(o.name in ('-m', '-M', '--move') for o in opts)
+    return g.sub == 'symbolic-ref' and len(operands) > 1
 
 
 def repo_folder(cwd: str | None, dir_value: str | None) -> str | None:

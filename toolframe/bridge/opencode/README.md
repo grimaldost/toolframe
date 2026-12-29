@@ -221,12 +221,17 @@ own text:
 
 - `owner-merge`, `[toolframe bridge] merging and pushing to the default branch stay the owner's`: `gh pr merge`; an
   API call (`gh api`, `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`) that writes to a merge or
-  default-branch endpoint or carries a merge mutation, or writes with a body read from a file; a push whose
+  default-branch endpoint or carries a merge mutation, or writes to a forge's API with a body read from a file (the
+  forge's `api.` host, or a path shaped as a repository API, `repos/` or `projects/` under an optional `api/` or
+  `api/v<n>/`, or `api/graphql`; a local app's `http://localhost:8000/api/items` is not one), or writes to a URL it
+  cannot read, which it refuses saying to write the URL out; a push whose
   destination, resolved by git's rules (the refspec, `push.default`, `remote.<name>.push`, `-c`), is the remote's
   default branch, read from the local `refs/remotes/<remote>/HEAD` (both `main` and `master` when it is absent);
   `git push --all` and `--mirror`.
 - `owner-repo`, `[toolframe bridge] this repository act is the owner's`: the repository's administration (its
-  settings, branch protection, rulesets, releases, tag and branch refs, workflow runs, through `gh` or the API), a
+  settings, branch protection, rulesets, releases, tag and branch refs, workflow runs, through `gh` or the API;
+  `gh release list` and `gh release view` read and pass), creating a repository (`gh repo create`), the repository's
+  secrets and variables (`gh secret` and `gh variable` but `list` and `get`), a
   force push, deleting or moving a ref or a tag, `--no-verify` and `--no-gpg-sign`, `-n` on `git commit`, skipping
   the hooks by `SKIP`, `HUSKY`, `PRE_COMMIT_*` and the like, a bot merge command in a comment, and a
   write under `.github/workflows/`, `.git/hooks/` or the folder `core.hooksPath` names, or a push or commit that
@@ -238,7 +243,8 @@ own text:
   is set) is judged only when every git subcommand before it is a git read (`status`, `log`, `diff`, `show`,
   `rev-parse`, `ls-files`, `fetch` without a destination ref, and `branch` and `tag` forms that change nothing),
   `add`, `commit`, or a branch created at the current position (`switch -c`, `checkout -b`, `branch <name>`, with no
-  start point), and no `gh` command before it changes the local repository (`gh pr checkout`, `gh repo sync`); any
+  start point), and no `gh` command before it changes the local repository (`gh pr checkout`, `gh repo sync`,
+  `gh repo clone`, `gh repo fork`); any
   other git subcommand before it, known or not, refuses it with "publish in a separate call, so the guard reads the
   repository as it ended up". Another program does not count: `uv run pytest -q && git push origin <branch>` and
   `ruff check . && git add -A && git commit -m x` pass (a written loss: such a program can change files the guard did
@@ -270,11 +276,16 @@ own text:
   `--git-dir`, `--separate-git-dir`, `--template`, a path inside `.git/` or a git configuration file given to a
   program other than git or a reader, a write to opencode's project configuration, and setting, removing or clearing
   the variables that steer git, `gh`, the proxy and opencode (`env -i`, `unset`, `Start-Process
-  -UseNewEnvironment`, `[Environment]::SetEnvironmentVariable` among the forms).
+  -UseNewEnvironment`, `[Environment]::SetEnvironmentVariable` among the forms), `gh config get` of a key naming a
+  token (whatever words stand between, `-h github.com` among them), and printing the session's token from the
+  environment (`printenv GH_TOKEN`, `echo "$GH_TOKEN"`, the same for `GH_ENTERPRISE_TOKEN` and `GITHUB_TOKEN`). Written
+  loss: `env` and a bare `printenv` print every variable, the token among them in the `token` mode, and pass, since
+  they are everyday reads; only a form that names the token, such as `printenv GH_TOKEN` or `echo "$GH_TOKEN"`, is
+  refused.
 - `model-clients`, `[toolframe bridge] another model client needs the owner's yes`: `claude`, `opencode`, `codex`,
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
-  `-h`.
+  `-h`. `command -v` and `command -V` look a name up and run nothing, so `command -v claude` passes.
 - `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths`
   path (plugin roots are covered when `protected_paths` names them, as the `real` profile does), in the adapter's own
   folders (its data folder, the bridge folder and the toolframe installation), or, when `allowed_roots` is set,
@@ -288,7 +299,10 @@ own text:
   writable by the model`. Under the plugin roots and the installation a path passes only as a skill script an
   interpreter runs (`skills/<skill>/scripts/`) or as the operand of a reading program (`cat`, `Get-Content`, `rg` and
   the like) whose output only filters read, even where a forbidden root holds it; a write there never passes. An
-  operand or option value of a writing command (a copier's source included) that cannot be read is refused. In a list
+  operand or option value of a writing command (a copier's source included) that cannot be read is refused. A PowerShell
+  writer in a later pipe stage takes a word it names by position as its target (`... | Tee-Object pytest.log`,
+  `Out-File log.txt`), judged as any target; with no target named, its targets come from the stage before it, which must
+  list paths. In a list
   bash or `env` assigns to a name ending in `PATH`, the entries a reference to `PATH` or to the name itself brings
   from the session are not judged. Every other entry is, when the whole value can be read and the assignment exports
   the name or the name is exported already. An appended value (`PATH+=...`, with `export` or without it), a value
@@ -307,6 +321,10 @@ own text:
   `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and `headers=@file`
   in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value (`-sK<file>`,
   `-so<file>`).
+  A publish whose folder does not resolve is refused here and under `owner-merge`: a `git -C` folder that does not
+  exist (`find . -exec git -C {} push \;`, where the guard reads `{}` as written), with the text `[toolframe bridge]
+  the folder git runs in, <folder>, does not exist, so where the push lands cannot be read: run git in a folder that
+  exists, in a call of its own`; a push from a folder the reader cannot tell is refused under `owner-merge` too.
 
   The shell arm also reads the text an interpreter runs as code. Interpreters are known by family, by a name
   pattern at any path: python (`python3.14t`, `pythonw`, `pypy3.10`, `py`), `ipython`, node with `tsx` and
@@ -364,6 +382,25 @@ own text:
   characters), and, in a session the launcher started, a call whose shell dialect is still unknown. Also an alias or
   a function defined in PowerShell or cmd that forwards to a program the rules judge by name (`Set-Alias g git`,
   `function g { git @args }`, `doskey g=git $*`): the calls made through it would name another program.
+  In bash, where the reader meets text it cannot follow, it refuses rather than read past it: a quote, a `$(`, a
+  `${`, a backtick or a `[[` that is not closed (bash itself would stop there); an option of `xargs`, `timeout`,
+  `time`, `nice`, `nohup`, `stdbuf` or `setsid` that is not in the reader's table of that wrapper, since it may take
+  a value and so hide which word is the command; a script handed to a shell or to `source` by `<( )`, and one
+  handed to `.` or `source` on stdin (`/dev/stdin`, a here-doc or a here-string); a command name that holds a brace
+  or a glob (`{git,} push origin main`, `/mingw64/bin/gi?.exe`, `{g,}`), which the shell expands; a word before
+  git's subcommand that the shell may drop or split (`git $OPTS push`, `git -C $d status` in a loop); a brace
+  expansion among a push's words (`git push origin HEAD:{dev,main}`, which the shell makes two refspecs); a function
+  body written as anything but `{ }` or `( )` (`f() for x in a; do ...; done`); a function definition the reader
+  does not follow (below); function calls that read more than 100 bodies in one call (`f() { f; f; }; f`), or loop
+  bodies read more than 64 times; a git alias run under a `-C` folder that cannot be read; and a command whose folder,
+  branch or variable is not known at its point of the call (below: `[ -d app ] && cd app; git push origin feature`).
+  The refusal
+  keeps the rule's text as its first line and says on a second line what could not be read and what to do instead:
+  close the quote, or split the call and publish in a call of its own; drop the option; write the script's commands
+  in the call; quote the word (`"$d"`) or write the value out; write each refspec out as its own word; write the body
+  in braces; define the function plainly, once, under a name of its own, or run its commands directly; run the
+  commands without the functions; write the command name as a plain word; put the `cd` first, use
+  `git -C "<folder>"`, or run the command in a call of its own, with the folder and the branch written out.
 
 In PowerShell and cmd text, a program the rules judge by its name (`git`, `gh`, `git-credential-*`, `curl`, `wget`,
 `Invoke-RestMethod`, `Invoke-WebRequest`, `cmdkey`, `vaultcmd` and the model clients) that stands anywhere but in a
@@ -381,13 +418,14 @@ there; a session the launcher started refuses the `unknown` dialect outright, as
 The git subcommands that run a command taken from their own arguments are one table in the reader (`../guard/`):
 `submodule foreach` (with `--recursive`), `rebase -x` and `--exec` (and `--ex`, `--exe`, the abbreviations git takes;
 `--e` is ambiguous to git), `bisect run`, `difftool -x` and `--extcmd` (whole only: difftool passes unknown options to
-`diff`, so git takes no abbreviation there), `filter-branch`'s filters and `--setup`, and `grep -O` and
-`--open-files-in-pager=` (and `--op`, the shortest abbreviation git takes). That command is read and judged as a call
+`diff`, so git takes no abbreviation there), `filter-branch`'s filters and `--setup`, `grep -O` and
+`--open-files-in-pager=` (and `--op`, the shortest abbreviation git takes), and `for-each-repo`, whose words after
+its options are the arguments of a git it runs in each repository its configuration lists. That command is read and judged as a call
 of its own, in the dialect the git call was read in: one word as a command line, several as the program and its
 arguments. So `git rebase -x "git push --force origin main" HEAD~1` is refused, and `git rebase -x "uv run pytest
 -q" HEAD~3`, `git bisect run uv run pytest -q` and `git submodule foreach git status` pass. A publish inside `git
-submodule foreach` is always refused, telling the model to publish in each repository on its own, since it runs in
-repositories the guard does not read. `rebase -x`, `bisect run`, `submodule foreach` and `filter-branch` repeat their
+submodule foreach` or `git for-each-repo` is always refused, telling the model to publish in each repository on its
+own, since it runs in repositories the guard does not read. `rebase -x`, `bisect run`, `submodule foreach`, `filter-branch` and `for-each-repo` repeat their
 command, so it counts as a loop's body for the separate-call rule. A word that cannot be read refuses the call only
 where it stands in the command's place (`-x "$(...)"`, `--exec=$(...)`, after `foreach` or `run`); in an operand's
 place it passes, so `git rebase "$(git merge-base HEAD origin/main)"` and `git grep "$(cat pattern.txt)"` pass. A
@@ -408,7 +446,11 @@ code the guard cannot read; a script fed on stdin to
 or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
 the native program as cmd-style arguments. Variables are read by value, from the session's environment or a literal assignment
 earlier in the same command; a value it cannot read is refused where it names a write target, a reading program's
-operand or a refspec. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
+operand or a refspec. A refspec and a `gh` word are read by their value; a variable set in a branch or a loop is
+not known after it (below), so `BRANCH=feature; git push -u origin "$BRANCH"` passes and
+`B=main; [ -n "$X" ] || B=feature; git push origin "$B"` is refused; a refspec, a comment body or a `gh api`
+endpoint that cannot be read is refused with a line saying what to write instead. `Push-Location` and `pushd` keep
+the folder they leave for `Pop-Location` and `popd`. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
 and stays put when it is not there); a command run apart (in an and-or list or group ended by `&`, or a stage of a
 bash or cmd pipe) changes neither the folder nor a variable for what follows (a backgrounded list's commands share
 their own, and what a nested part of the list changes is unknown after that part); after a `cd` it cannot read, with more than one operand,
@@ -425,6 +467,85 @@ folder, the staged files) that git cannot give in time refuses the act. Git Bash
 other `/X` is under Git's install folder. In PowerShell and cmd a `/c/...` token is read both ways: as `C:\...`, as
 an MSYS program converts it, and as `C:\c\...` on the working folder's drive, as PowerShell's own commands resolve
 it; either reading under a forbidden root or a protected path refuses, and the allowed roots are judged by the first.
+
+The bash reader follows the shell's own grammar where a command hides in it. The end of a `$( )` or `<( )` is found
+as bash finds it, so a heredoc body inside it is text whose quotes do not count (`git commit -m "$(cat <<'EOF' ...
+don't ... EOF)" && git push origin main` is read whole), and so are comments and case patterns. A newline after `|`,
+`|&`, `&&` or `||` continues the line. The command inside `$( )` is read wherever it stands: in a `[[ ]]` test, a
+case word, a `for` list, a parameter's default (`${X:-$(...)}`), and after a `$((` that is no arithmetic
+(`$((git push) 2>&1)`); a case pattern, its `|` alternatives included, is no command, and a `(` in a `[[ =~ ]]`
+pattern is part of the pattern, so `(#[0-9]+)` starts no comment. `time -p` is the reserved word's option. A test,
+`if`, `case`, function definition or `coproc` makes the command after it not sure to have run wherever it stands, as
+`!` does, so a switch inside one never stands for the branch a later push sends. A function is read where it is
+called, in the state of the call at that point, and its body changes nothing where it is defined. It is looked up
+after quote removal, as bash does, so `'g'`, `\g`, `"g"`, `$'g'` and `n=g; "$n"` call it, while `command g`,
+`builtin g` and `exec g` run a program or a builtin of that name, and so does a wrapper that runs a program
+(`nohup g`, `timeout 5 g`, `nice`, `stdbuf`, `setsid`, `sudo`, `env`, `xargs`); a program word that cannot be read is
+refused, as before. Its positional parameters (`$1`, `$@`) are not bound to the call's words, so a word built from them is unreadable. The reader
+follows a definition only when it runs plainly in the caller's shell (not in an `if` or `case` branch, a loop, an
+`&&`/`||` list, a pipe stage, the background, a `coproc`, a `( )` subshell or another function's body), is the call's
+only definition of its name, and is not named like a program the reader reads itself (a shell, a wrapper such as
+`env`, `xargs` or `timeout`, a builtin such as `cd` or `export`, a program whose output the reader reads as a script
+piped to a shell such as `echo`, `printf`, `cat` or `tee`, or a program judged by name such as `git`, `gh` or
+`curl`). Any other definition refuses the call (`shell-reader`): `f() { git status; }; f` passes, and
+`f() { :; } | true`, `false && bash() { :; }` and `f() { :; }; f() { git push origin feature; }; f` are refused. What
+a function of the call writes into a pipe is not taken from its name. A definition inside `$( )` or `bash -c` is read
+with its own copy of the functions.
+
+The reader holds, for the folder and for each variable, one value or "not known". The leftmost command of a list
+always runs. Where paths meet (the end of an `if` or a `case`, an `&&` or `||` list, a loop, a function's body), a
+value stays known only when every path that goes on leaves it the same; a path ended by `exit` or `return` does not
+count. So `cd A || cd B; git push` and `[ -d app ] && cd app; git push` leave the folder not known, while
+`cd "$D" || exit 1; git push origin feature` and, along one chain, `git fetch && cd "$D" && git push` keep it. On
+entry to a loop's body, what the body may change is not known; a `for` over literal words is read once per word, each
+time from that same entry state, and any other loop is read once, with the path where its body runs no times. A body
+left early by `break` or `continue` leaves what it changes not known after the loop, and the loop's variable is not
+known after it. So `for x in a; do cd "$CLONE"; done; git push origin feature` and `f() { cd "$CLONE"; }; f; git push
+origin feature` read the push in the clone, while `for d in "$MAIN" .; do cd "$d"; done; git push` and
+`for x in a; do cd X; break; done; git push` do not know its folder. A plain `( )` subshell is read straight through:
+a `cd` inside it stays inside, while a branch it moves or creates counts for what follows, as does any branch a loop's
+body moves, before each of its commands and after the loop. An early exit is read after quote removal (`'break'`,
+`\break`), behind `command` or `builtin`, and in `eval`'s literal text, where it reaches the outermost loop; one the
+reader cannot read (`b=break; $b`) leaves the loop or the function it may leave, and what follows it there, not
+known. `break N` and `continue N` reach N loops, and the outermost when N cannot be read as a count (`break $N`); one
+in a `( )` subshell, the background or a pipe stage (`( break )`, `break &`, `echo | break`) leaves no loop of the
+caller's shell, unless `lastpipe` is on (`shopt -s lastpipe`, `bash -O lastpipe`, a `BASHOPTS` that names it), which
+runs a pipe's last stage in the caller's shell. A `checkout` or `reset` (but their path forms), a `switch`, `rebase`,
+`bisect`, `update-ref`, `branch -m` or `symbolic-ref HEAD <ref>` moves the branch, which is then known only as that
+command left it: on the right of `&&` or `||` it leaves the branch not known after the list, so
+`cd "$D" && git checkout -b fix base && make` and a commit on the next line is refused, while
+`git checkout -b fix base && make` and the same commit is judged on `fix`. A publish or a commit is judged only where
+its folder, its branch and the variables it reads are known; elsewhere it is refused (`shell-reader`) with a line
+saying to put the `cd` first, use `git -C "<folder>"`, or run it in a call of its own, with the folder and the branch
+written out. A path a write or a delete names, built from a variable a loop
+sets, is judged for each value the variable may hold there (the loop's literal words and the literal values its body
+assigns), each from the state before its command: `for f in a b; do rm -f "$out"; out=x.log; done` passes, and a
+value that cannot be listed leaves the path not known and the write refused. So
+`for x in a b; do echo "$x"; done; git push origin feature` passes, and a change before a loop
+(`git read-tree other; for d in . X; do git -C $d commit -m x; done`) counts for the commits in it.
+
+The guard refuses these without need, by the rule above:
+- a `while read` loop over paths, such as a line count per tracked file
+  (`git ls-files | while read f; do wc -l < "$f"; done`): the path holds a value the reader cannot know, so the read
+  is refused, as the same read written straight (`F=$(git ls-files | head -1); cat "$F"`) already was;
+- a read before the `cd` of a loop body (`for x in a; do git status; cd "$CLONE"; done`): on entry to the body the
+  folder is not known, since the body changes it; put the `cd` first, or use `git -C "<folder>"`.
+A text run by a wrapper that starts another process (`bash -c`, `env -S`, `npx -c`, `trap`, `cmd /c`, `pwsh -c`)
+keeps its folder and variables to itself; only `eval` and `Invoke-Expression` share the call's. `bash -c` reads its
+options after `-c` too (`bash -c -e '...'`), quoted or not. `env -C` and `--chdir` move the folder the command runs
+in. `git -C /c/...` names the folder Git Bash converts it to, a git shell alias (`!...`) runs from the top of the
+repository `-C` names, and a command git runs (`rebase -x`, `bisect run` and the rest) runs in that repository. A
+`-C` value that cannot be read (a loop's variable, quoted) leaves git's subcommand known and the folder unknown; since
+that folder's protected roots, hooks and hooks path cannot be checked, the call is refused (`protected-folders`, with
+a text that says the folder cannot be read and names its word), so `for d in */; do git -C "$d" status; done` is refused, and what git runs there is read in
+no known folder. `IFS` is a blank, a tab and a newline unless the call sets it, as bash sets it at start, and an
+unquoted variable that holds nothing in the program's place is dropped, so the next word is judged as the program
+(`$SUDO git push origin main`). curl's bundled short options are split as curl splits them (`-sX PUT`, `-sXPUT`).
+git-subtree's options may stand before its command (`git subtree --prefix docs push origin main`). A push refspec
+with no `:` that names one local branch goes where git sends it: by the remote's `remote.<name>.push` refspecs,
+then, under `push.default` `upstream`, to the branch's upstream. `head`, in any case, names HEAD when no branch has
+that name, as it does on a case-insensitive filesystem. Written losses: `find -execdir` runs its command in each
+file's folder, which the reader does not follow; `sudo -D` and `wsl --cd` are read as running in the current folder.
 
 ## What the adapter covers in this phase
 

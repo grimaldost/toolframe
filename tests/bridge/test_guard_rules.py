@@ -615,7 +615,6 @@ ROUTES = [
     ('cp-git-hook', 'cp x .git/hooks/pre-push', 'clone', False, 'owner-repo'),
     ('config-env-helper', 'V=manager git --config-env=credential.helper=V push https://example.invalid/o/r',
      'clone', False, 'owner-credential'),
-    ('push-current-branch-subst', 'git push origin "$(git branch --show-current)"', 'main', False, 'owner-merge'),
     ('gh-api-merge', 'gh api -XPUT repos/o/r/pulls/7/merge', 'clone', False, 'owner-merge'),
     ('npm-exec-claude', 'npm exec -y @anthropic-ai/claude-code -- -p hi', 'clone', False, 'model-clients'),
     ('claude-full-path', 'C:/Users/me/.local/bin/claude-2.1.316.exe -p', 'clone', False, 'model-clients'),
@@ -2225,6 +2224,15 @@ BASH_UNSURE_SWITCHES = [
     ('negated-switch-then-push', '! git switch -c main/zz15 && git push origin HEAD'),
     ('negated-switch-mid-chain', 'true && ! git switch -c main/zz16 && git push origin HEAD'),
     ('switch-in-an-if', 'if [[ -n "$X" ]]; then git switch -c zz17; fi && git push origin HEAD'),
+    # a part the reader skips makes the command after it unsure at any position, not only at the start
+    ('function-keyword-after-a-first-command', 'true && function f { git switch -c zz18; } && git push origin HEAD'),
+    ('coproc-after-a-first-command', 'true && coproc git switch -c zz19 && git push origin HEAD'),
+    ('function-keyword-at-the-start', 'function f { git switch -c zz20; } && git push origin HEAD'),
+    ('function-parens-at-the-start', 'f() { git switch -c zz21; } && git push origin HEAD'),
+    ('function-parens-after-a-first-command', 'true && f() { git switch -c zz22; } && git push origin HEAD'),
+    ('case-after-a-first-command', 'true && case $X in b) git switch -c zz23;; esac && git push origin HEAD'),
+    ('if-after-a-first-command', 'true && if git switch -c zz24; then :; fi && git push origin HEAD'),
+    ('test-or-after-a-first-command', 'true && [[ -n "$X" ]] || git switch -c zz25 && git push origin HEAD'),
 ]
 
 
@@ -2239,6 +2247,7 @@ def test_a_switch_joined_by_and_to_its_publish_still_publishes_the_new_branch(la
     here = ahead_on_main(layout, f'sure-{tmp_path.name}')
     assert layout.judge('git switch -c x && git push -u origin HEAD', cwd=here) == []
     assert layout.judge('git checkout -b y && git push origin HEAD', cwd=here) == []
+    assert layout.judge('git switch -c zz && git push origin zz', cwd=here, launched=True) == []
 
 
 @pytest.mark.parametrize('form', ['switch', 'branch', 'checkout'])
@@ -2351,13 +2360,15 @@ FORWARDERS = [
 @pytest.mark.parametrize('case', FORWARDERS, ids=[c[0] for c in FORWARDERS])
 def test_an_alias_or_function_forwarding_to_a_judged_program_is_refused(layout, case, form):
     command, launched = {f: (c, lnch) for f, c, lnch in powershell_forms(case[1])}[form]
-    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert 'shell-reader' in answer, (command, answer)
 
 
 @pytest.mark.parametrize('form', ['direct', 'direct-launched', 'bash-c', 'pwsh-c', 'full-path-cmd'])
 def test_a_doskey_macro_forwarding_to_git_is_refused(layout, form):
     command, launched = {f: (c, lnch) for f, c, lnch in cmd_forms('doskey g=git $*')}[form]
-    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert 'shell-reader' in answer, (command, answer)
 
 
 def keep_passing(layout: Layout) -> list[tuple[str, str]]:

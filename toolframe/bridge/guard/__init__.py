@@ -204,9 +204,11 @@ class Context:
 
     def folder_of(self, value: str, cwd: str | None, reading: str, dialect: str, drives: dict,
                   cmdlet: bool = False) -> str | None:
-        """The folder a `cd` operand names, or None when it cannot be read."""
+        """The folder a `cd` operand names, or None when it cannot be read: a relative one, from a folder not known."""
         if cwd is None:
-            return None
+            if not (value.startswith(('/', '~')) or value[1:3] in (':/', ':\\')):
+                return None
+            cwd = 'C:\\'  # not read: the operand names its own root
         text = value
         if text.startswith('/') and not text.startswith('//'):
             mapped = shell.slash_token(text, dialect, cwd, self, after_cmdlet=cmdlet or dialect == 'powershell')
