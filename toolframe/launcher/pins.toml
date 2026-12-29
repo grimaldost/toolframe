@@ -2,7 +2,7 @@
 # another, and the version each plugin's manifest must hold at that commit. This table is the only place they are
 # pinned; a new pin is a new release of toolframe.
 source = "https://github.com/grimaldost/craft-collection.git"
-commit = "d90de93a7c29aa12cee8527a28230e8ed3aac2e8"
+commit = "af19e1cd8ddf534253142fd3780c7d9a6b7c83c4"
 # The interpreter the policy names: its folder comes first on the session's PATH.
 python = "3.14.3"
 # The opencode version whose grep and glob tools run ripgrep 15.1.0, and the SHA-256 of the rg.exe opencode extracts
@@ -13,7 +13,7 @@ ripgrep_version = "15.1.0"
 ripgrep_sha256 = "decdd4992f3f1b9a5ef9898f1b40ab16886d579d6516b4efd3d5eaa19364e408"
 
 [plugins]
-engineering-discipline = "0.7.0"
-experiment-discipline = "0.3.8"
-humblepowers = "0.19.0"
-session-workflow = "0.33.0"
+engineering-discipline = "0.7.1"
+experiment-discipline = "0.3.9"
+humblepowers = "0.20.1"
+session-workflow = "0.35.0"
