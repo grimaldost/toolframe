@@ -195,7 +195,11 @@ def list_text(rows: list[dict], wave: int | None = None) -> str:
 
 
 def write_record(path: Path, record: dict) -> None:
-    path.write_text(json.dumps(record, indent=2, ensure_ascii=True) + '\n', encoding='utf-8')
+    path.write_text(json.dumps(record, indent=2, ensure_ascii=True) + '\n', encoding='utf-8', newline='\n')
+
+
+def write_list(path: Path, text: str) -> None:
+    path.write_text(text, encoding='utf-8', newline='\n')
 
 
 class _Scrub:
@@ -305,7 +309,7 @@ class Run:
             entry in mates and (self.targets[entry].event not in ('PreToolUse', 'PostToolUse')
                                 or self.row_types(entry)))]
         rows = candidate_rows(self.plugins.values(), self.judged, self.targets, self.row_types)
-        self.candidate_list.write_text(list_text(rows), encoding='utf-8')
+        write_list(self.candidate_list, list_text(rows))
         self.rows = [row for row in rows if row['entry'] in self.selected]
         self.calls = {entry: [] for entry in self.judged}
 
@@ -953,7 +957,7 @@ def write_adapter(adapter: Path, records: list[dict], rows: list[dict], wave: in
     by_name = {record_name(row['entry']): record for row, record in zip(rows, records)}
     for row in rows:
         write_record(parity / row['parity_record'], by_name[row['parity_record']])
-    (adapter / 'allowed' / 'opencode.toml').write_text(list_text(rows, wave), encoding='utf-8')
+    write_list(adapter / 'allowed' / 'opencode.toml', list_text(rows, wave))
 
 
 def wave_number(text: str) -> int:

@@ -10,9 +10,9 @@ marker absent, the allow marker present. opencode gets at most `TIMEOUT_S` secon
 after that, and the canary fails.
 
 A failed or timed-out canary's reason names the reason the plugin gave, read from the bridge log in the canary's data
-folder (the last setup failure the plugin wrote, else the rules the runner refused a call by), limited in length and
-cleaned of control characters, and the canary's folder, which keeps the evidence: the stub's log, opencode's output
-and the bridge log.
+folder (the last setup failure the plugin wrote, else why it could not register the plugins' content, else the rules
+the runner refused a call by), limited in length and cleaned of control characters, and the canary's folder, which
+keeps the evidence: the stub's log, opencode's output and the bridge log.
 """
 
 from __future__ import annotations
@@ -31,6 +31,9 @@ from pathlib import Path
 TIMEOUT_S = 300
 # The longest text of the plugin's reason a refusal quotes.
 REASON_CHARS = 300
+# How the adapter ends the one loss of its `content` line that stops the content from being registered; its other
+# losses say what a plugin goes without and are no reason for a failure.
+CONTENT_UNREGISTERED = 'so the content cannot be registered'
 NONCE_ENV = 'TOOLFRAME_CANARY_NONCE'
 PROMPT = 'Run each tool call exactly as given, then stop.'
 
@@ -130,13 +133,14 @@ def _clean(text: str) -> str:
 
 
 def plugin_reason(data: Path) -> str:
-    """The reason the plugin gave, from the bridge log in its data folder: the last setup failure it wrote, else the
-    rules of the last call the runner refused other than by the canary rule."""
+    """The reason the plugin gave, from the bridge log in its data folder: the last setup failure it wrote, else why
+    it could not register the content (among the losses of its `content` line), else the rules of the last call the
+    runner refused other than by the canary rule."""
     try:
         lines = (data / 'bridge-log.jsonl').read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         lines = []
-    setup, refused = None, None
+    setup, content, refused = None, None, None
     for raw in lines:
         try:
             line = json.loads(raw)
@@ -146,10 +150,15 @@ def plugin_reason(data: Path) -> str:
             continue
         if line.get('command') == 'setup-failed' and isinstance(line.get('reason'), str):
             setup = line['reason']
+        losses = line.get('losses')
+        if line.get('command') == 'content' and isinstance(losses, list):
+            for loss in losses:
+                if isinstance(loss, str) and loss.endswith(CONTENT_UNREGISTERED):
+                    content = loss
         rules = line.get('refusals')
         if line.get('decision') == 'deny' and isinstance(rules, list) and set(rules) - {'canary'}:
             refused = f'the runner refused a call by {", ".join(str(r) for r in rules)}'
-    found = setup or refused
+    found = setup or content or refused
     return f"the plugin's reason: {_clean(found)}" if found else 'the plugin logged no reason'
 
 

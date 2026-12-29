@@ -34,12 +34,16 @@ SWITCHED_OFF = ('execute', 'opencode_worktree_create', 'opencode_session_move', 
 # opencode's own tools that read any allowed MCP server's resources whatever its tool list; every home denies them
 # (names read in opencode 2.2.5's binary, not measured)
 MCP_RESOURCE_TOOLS = ('opencode_list_mcp_resources', 'opencode_read_mcp_resource')
+# How long an MCP server has to start, in place of opencode 2.2.5's 30 s.
+MCP_STARTUP_MS = 120_000
 WATCHER_OFF = ('OPENCODE_DISABLE_FILEWATCHER', 'OPENCODE_FILEWATCHER_DISABLE')
 LAYERS_OFF = ('OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_PROJECT_DISABLE', 'OPENCODE_DISABLE_CLAUDE_CODE',
               'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS')
 OPENCODE_SWITCHES = ('OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_MODELS_FETCH', 'OPENCODE_DISABLE_FREE_MODELS')
 READ_TOOLS = ('read', 'grep', 'glob', 'list')
 WRITE_ACTION = 'edit'
+# The tools of an agent's tool list the adapter maps to opencode's write tools, both ruled by `WRITE_ACTION`.
+AGENT_WRITE_TOOLS = ('Write', 'Edit')
 CLAUDE_FILES = ('feedback-targets.toml', 'model-mirrors.toml')
 # Names opencode's environment never carries: an opencode configuration the launcher did not render, the bytecode
 # prefix, and the credential channels `none` closes.
@@ -414,6 +418,8 @@ def plugin_options(policy: Policy, home: Home, facts: Facts, digest: str, *, all
         'launch_token': digest,
         # The adapter registers only these MCP servers and writes a loss for each other server a plugin declares.
         'mcp_servers': list(policy.mcp_servers),
+        # On each server the adapter registers: `mcp.timeout` of the configuration does not reach those.
+        'mcp_startup_ms': MCP_STARTUP_MS,
         'config_shell': '',
         'env_shell': str(facts.git_bash),
     }
@@ -441,8 +447,21 @@ def provider(policy: Policy, url: str) -> tuple[str, dict]:
     }
 
 
+def read_only_agents(plugins: list[dict]) -> list[str]:
+    """The agents, of the plugins' content as the adapter reads it, whose tool list holds no write tool."""
+    return sorted({agent['name'] for plugin in plugins for agent in plugin['agents']
+                   if agent['tools'] is not None and not set(agent['tools']) & set(AGENT_WRITE_TOOLS)})
+
+
 def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options: dict,
-                    session_folders: list[Path] = ()) -> dict:
+                    session_folders: list[Path] = (), read_only: list[str] = (),
+                    instructions: list[str] = ()) -> dict:
+    """The session's `opencode.json`. `read_only` names the agents offered no write tool: opencode adds an agent's
+    own `permissions` entry after `permissions`, whose allow of the session's temporary folder would otherwise give
+    such an agent `edit` and `write` back. The entry gives the mode the adapter gives, since opencode creates an
+    agent its configuration names when no plugin registered it, as a primary one unless the entry says otherwise.
+    `instructions` are the repository's rules files (`rules.find`), which opencode reads by absolute path with its
+    project layer off (measured on 2.2.5)."""
     name, entry = provider(policy, url)
     rules = permissions(policy, home, facts, session_folders)
     return {
@@ -453,7 +472,11 @@ def opencode_config(policy: Policy, home: Home, facts: Facts, url: str, options:
         'plugins': [{'package': posix(PACKAGE), 'options': options}],
         'policies': policies(name, rules, policy.mcp_servers),
         'permissions': rules,
+        'mcp': {'timeout': {'startup': MCP_STARTUP_MS}},
+        'agents': {agent: {'mode': 'subagent', 'permissions': [statement(WRITE_ACTION, '*', 'deny')]}
+                   for agent in read_only},
         'experimental': {'image_generate': False},
+        **({'instructions': list(instructions)} if instructions else {}),
     }
 
 

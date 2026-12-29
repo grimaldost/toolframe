@@ -324,7 +324,7 @@ def test_skill_names_that_two_plugins_share_are_reported_as_collisions(tmp_path)
 
 
 
-def test_the_pinned_clone_has_eight_skill_folders_that_use_the_plugin_folder_variable():
+def test_the_pinned_clone_has_nine_skill_folders_that_use_the_plugin_folder_variable():
     import os
 
     root = os.environ.get('TOOLFRAME_CRAFT_COLLECTION')
@@ -333,7 +333,7 @@ def test_the_pinned_clone_has_eight_skill_folders_that_use_the_plugin_folder_var
 
         pytest.skip('TOOLFRAME_CRAFT_COLLECTION is unset')
     found = analysis.skill_folders(root)
-    assert len(found) == 8
+    assert len(found) == 9
     assert all(folder.startswith('plugins/') and '/skills/' in folder for folder in found)
 
 

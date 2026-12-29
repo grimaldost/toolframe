@@ -8,6 +8,7 @@ junction or any other reparse point first and never descends into one.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 from collections.abc import Iterator
@@ -15,6 +16,9 @@ from pathlib import Path
 
 REPARSE = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
 PYCACHE = '__pycache__'
+# How a local path starts. A share (`\\server\share`) or a device form (`\\?\C:\...`) can name the same folder in a text
+# no comparison here sees as that folder.
+DRIVE = re.compile(r'[A-Za-z]:[\\/]')
 
 
 def norm(path: Path | str) -> str:
@@ -33,6 +37,11 @@ def real(path: Path | str) -> Path:
     return Path(os.path.realpath(str(path)))
 
 
+def stat_is_reparse(found: os.stat_result) -> bool:
+    """Whether an `os.lstat` result is a symbolic link's, a junction's or any other reparse point's."""
+    return stat.S_ISLNK(found.st_mode) or bool(getattr(found, 'st_file_attributes', 0) & REPARSE)
+
+
 def is_reparse(path: Path | str) -> bool:
     """Whether `path` is a symbolic link, a junction or any other reparse point, by its file attributes read without
     following it. False when nothing is there; true when it cannot be read."""
@@ -42,7 +51,7 @@ def is_reparse(path: Path | str) -> bool:
         return False
     except OSError:
         return True
-    return stat.S_ISLNK(found.st_mode) or bool(getattr(found, 'st_file_attributes', 0) & REPARSE)
+    return stat_is_reparse(found)
 
 
 def _is_reparse(entry: os.DirEntry) -> bool:

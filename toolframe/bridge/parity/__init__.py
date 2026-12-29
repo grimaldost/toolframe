@@ -6,11 +6,11 @@ through the bridge's plugin, compared by the entry's parity class.
 
 The entries and their classes (`classes.py`): the thirteen hook entries of craft-collection's four plugins that are
 not written losses, each with its parity classes (`decision`, `output`, `state`), its named acceptance check when it
-has one, whether it marks the session, and the wave whose adapter carries it. feedback_nudge's two entries are written
-losses and have no record. With no `--entry`, the replay selects every entry the adapter carries: an adapter whose
-plan, given a list of every entry, runs no SessionStart, Stop or PostToolBatch entry is a first-wave adapter, and its
-selection is the first wave's five entries; a tool entry whose types the adapter's type table does not type is left
-out too. Each left-out entry is named in the output.
+has one, whether it marks the session, and the wave whose adapter carries it. feedback_nudge's two entries and the
+report panels' SessionStart entry are written losses and have no record. With no `--entry`, the replay selects every
+entry the adapter carries: an adapter whose plan, given a list of every entry, runs no SessionStart, Stop or
+PostToolBatch entry is a first-wave adapter, and its selection is the first wave's five entries; a tool entry whose
+types the adapter's type table does not type is left out too. Each left-out entry is named in the output.
 
 The same calls run two ways:
 

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.parity.conftest import BRIDGE, REPO, RECORD_NAMES
+from toolframe.bridge.parity import engine
 
 pytestmark = pytest.mark.committed_list
 
@@ -37,6 +38,14 @@ def test_the_committed_list_checks_0_with_one_row_per_record():
     done = check_committed()
     assert done.returncode == 0, done.stdout + done.stderr
     assert f'ok: {len(RECORD_NAMES)} rows' in done.stdout, done.stdout
+
+
+def test_a_record_and_the_list_are_written_with_line_feeds_alone(tmp_path):
+    engine.write_record(tmp_path / 'record.json', {'verdict': 'pass', 'problems': []})
+    engine.write_list(tmp_path / 'opencode.toml', engine.list_text([]))
+    for name in ('record.json', 'opencode.toml'):
+        written = (tmp_path / name).read_bytes()
+        assert b'\n' in written and b'\r' not in written, name
 
 
 def test_an_unchanged_copy_checks_0(tmp_path):

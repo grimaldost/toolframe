@@ -41,12 +41,18 @@ def run(options_path: str) -> str:
 MCP_LEFT_OUT = re.compile(r"^the MCP server (\S+) of (\S+) is left out: the launcher's option mcp_servers ")
 
 
+def _items(line: dict, key: str) -> list:
+    """The list a log line holds under `key`; empty when what it holds there is no list."""
+    value = line.get(key)
+    return value if isinstance(value, list) else []
+
+
 def mcp_left_out(log: list[dict]) -> list[tuple[str, str]]:
     """(server, plugin) for each MCP server the last plugin `content` line of the log records as left out."""
     last = next((line for line in reversed(log)
                  if line.get('source') == 'plugin' and line.get('command') == 'content'), None)
     found = []
-    for loss in (last or {}).get('losses') or []:
+    for loss in _items(last or {}, 'losses'):
         match = MCP_LEFT_OUT.match(loss) if isinstance(loss, str) else None
         if match:
             found.append((match.group(1), match.group(2)))
@@ -98,8 +104,8 @@ def render(plan: dict, log: list[dict], *, options_path: str, planned: bool, ada
     for line in log:
         if line.get('source') == 'plugin' and line.get('command') == 'unknown-tool':
             unknown[str(line.get('tool'))] = unknown.get(str(line.get('tool')), 0) + 1
-        for ending in line.get('entries') or []:
-            if not isinstance(ending, dict) or 'entry' not in ending:
+        for ending in _items(line, 'entries'):
+            if not isinstance(ending, dict) or not isinstance(ending.get('entry'), str):
                 continue
             last[ending['entry']] = (ending.get('ending'), line.get('time'), line.get('command'))
             if ending.get('ending') == 'failure':

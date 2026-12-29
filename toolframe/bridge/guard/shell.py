@@ -119,6 +119,9 @@ class Arg:
     # an unquoted expansion in it whose value is not known: the shell may drop the word or split it into several
     fields_unknown: bool = False
     piped: bool = False  # a process substitution: its value names a pipe, whose text is not known
+    # where the value's text came from, in order: (text, the session variable whose inherited value brought it, or
+    # None for what the call writes and for what cannot be traced); it says nothing unless it joins to the value
+    origins: tuple = field(default=(), compare=False, repr=False)
 
     def text(self) -> str:
         return self.value if self.value is not None else self.raw
@@ -130,6 +133,40 @@ PS_AUTOMATIC = {'null', 'true', 'false', '_', '$', '^', '?', 'args', 'input', 'm
 
 def lit(value: str) -> Arg:
     return Arg(value, value)
+
+
+def cut(origins: tuple, start: int, end: int) -> tuple:
+    """The origins of the text between two offsets."""
+    out = []
+    at = 0
+    for text, name in origins:
+        kept = text[max(start - at, 0):max(end - at, 0)]
+        if kept:
+            out.append((kept, name))
+        at += len(text)
+    return tuple(out)
+
+
+def plain_text(word: Word) -> str | None:
+    """A word's text when nothing in it is quoted, escaped or expanded, else None."""
+    if len(word.parts) == 1 and word.parts[0].kind == 'lit' and not word.parts[0].quoted:
+        return word.parts[0].text
+    return None
+
+
+def plain_assignment(word: Word) -> bool:
+    """Whether a word starts with a `NAME=` or `NAME+=` in which nothing is quoted, escaped or expanded."""
+    first = word.parts[0] if word.parts else None
+    return first is not None and first.kind == 'lit' and not first.quoted and \
+        lexers.ASSIGNMENT.match(first.text) is not None
+
+
+def after_prefix(arg: Arg, count: int) -> tuple:
+    """The origins of a `NAME=value` word's value, once its first `count` characters are dropped: none when the
+    session's environment brought any of those, since the name is then not one the call writes."""
+    if any(name is not None for _, name in cut(arg.origins, 0, count)):
+        return ()
+    return cut(arg.origins, count, len(arg.value or ''))
 
 
 CD_NAMES = ('cd', 'pushd', 'set-location', 'sl', 'chdir', 'push-location')
@@ -201,6 +238,8 @@ class State:
         self.shell: dict[str, str | None] = {}
         self.env: dict[str, str | None] = {}
         self.ps: dict[str, str | None] = {}
+        # the origins (`Arg.origins`) of the values in `shell` and `env`: (table, name) -> origins
+        self.origins: dict[tuple[str, str], tuple] = {}
         self.exported: set[str] = set()
         self.cwd = cwd
         self.oldcwd: str | None = cwd
@@ -217,6 +256,7 @@ class State:
         other.exported, other.oldcwd, other.stack = set(self.exported), self.oldcwd, list(self.stack)
         other.drives, other.fresh, other.failing = dict(self.drives), self.fresh, self.failing
         other.cdable, other.allexport = self.cdable, self.allexport
+        other.origins = dict(self.origins)
         return other
 
     def environ(self, name: str) -> tuple[bool, str | None]:
@@ -247,19 +287,38 @@ class State:
             return True, None
         return self.environ(name)
 
-    def set_shell(self, name: str, value: str | None, dialect: str, exported: bool = False) -> None:
+    def origin(self, name: str, dialect: str) -> tuple:
+        """The origins of the value `lookup` finds: the session's variable itself, those of the value the call gave
+        the name, or nothing where they are not known."""
+        upper = name.upper()
+        if upper in ('PWD', 'OLDPWD') and dialect != 'powershell':
+            return ()
+        if dialect == 'bash' and name in self.shell:
+            return self.origins.get(('shell', name), ())
+        if upper in self.env:
+            return self.origins.get(('env', upper), ())
+        if upper in SHELL_CREATE_NAMES:
+            return ()
+        found, value = self.environ(name)
+        return ((value, upper),) if found and value else ()
+
+    def set_shell(self, name: str, value: str | None, dialect: str, exported: bool = False,
+                  origins: tuple = ()) -> None:
         if dialect == 'powershell':
             if name.lower().startswith('env:'):
                 self.env[name[4:].upper()] = value
+                self.origins['env', name[4:].upper()] = origins
                 self.exported.add(name[4:].upper())
                 return
             self.ps[name.lower()] = value
             return
         if dialect == 'cmd' or exported:
             self.env[name.upper()] = value
+            self.origins['env', name.upper()] = origins
             self.exported.add(name.upper())
         if dialect == 'bash':
             self.shell[name] = value
+            self.origins['shell', name] = origins
 
     def move(self, folder: str | None, failing: bool = False) -> None:
         self.oldcwd = self.cwd
@@ -323,6 +382,10 @@ class Reader:
         # under the unknown dialect, whether the bash reading read the call's text whole: the PowerShell and cmd
         # readings then leave that text to the program positions they read (`judged_here`)
         self.bash_whole = False
+        # whether bash is read in POSIX mode, where `command export NAME=$X` keeps its value whole; `posix_differs` says
+        # that the call holds such a form, so that it is read in both modes
+        self.posix = False
+        self.posix_differs = False
 
     # ---- expansion
 
@@ -330,17 +393,22 @@ class Reader:
         return self.expand_parts(word, st, dialect, subs)[0]
 
     def expand_parts(self, word: Word | None, st: State, dialect: str, subs: list) -> tuple[Arg, list]:
-        """The word expanded as one word, and each part's (part, value or None, whether nothing sets it)."""
+        """The word expanded as one word, and each part's (part, value or None, whether nothing sets it, the value's
+        origins)."""
         if word is None:
             return Arg('', None), []
         out: list[str] = []
         unread: list[str] = []
-        pieces: list[tuple[Part, str | None, bool]] = []
+        origins: list[tuple] = []
+        pieces: list[tuple[Part, str | None, bool, tuple]] = []
         readable = True
         literal = True
         first = word.parts[0].kind if word.parts else 'lit'
         for part in word.parts:
-            value = self.part_value(part, st, dialect, subs)
+            value, brought = self.part_value(part, st, dialect, subs)
+            if ''.join(text for text, _ in brought) != (value or ''):
+                brought = ((value, None),) if value else ()
+            origins += brought
             unset = False
             if part.kind != 'lit':
                 literal = False
@@ -354,12 +422,12 @@ class Reader:
                 if part.kind == 'var' and part.text not in self.assigning and self.unset(part, st, dialect):
                     unread.append(shown(part, dialect))
                     unset = True
-            pieces.append((part, value, unset))
+            pieces.append((part, value, unset, brought))
         var_led = first in ('var', 'sub', 'arith', 'expr', 'block', 'tilde')
         unset_led = first == 'var' and self.unset(word.parts[0], st, dialect)
         piped = any(process_substitution(part) for part in word.parts)
         return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal, unset_led,
-                   tuple(unread), piped=piped), pieces
+                   tuple(unread), piped=piped, origins=tuple(origins) if readable else ()), pieces
 
     def fields(self, word: Word, st: State, dialect: str, subs: list) -> list[Arg]:
         """The words a command word becomes. Bash splits an unquoted expansion's value on blanks (the default IFS)
@@ -369,10 +437,10 @@ class Reader:
         arg, pieces = self.expand_parts(word, st, dialect, subs)
         if dialect not in ('bash', 'powershell'):
             return [arg]
-        splits = [(part, value, unset) for part, value, unset in pieces
+        splits = [(part, value, unset) for part, value, unset, _ in pieces
                   if not part.quoted and part.kind in (('var', 'sub', 'arith') if dialect == 'bash' else ('var',))]
         many = any(part.kind == 'var' and (part.text in ('@', '*') or '[@]' in part.text or '[*]' in part.text)
-                   for part, _, _ in pieces)
+                   for part, _, _, _ in pieces)
         if not splits and not many:
             return [arg]
         unknown = many or any(value is None or unset for _, value, unset in splits)
@@ -384,27 +452,45 @@ class Reader:
         if unknown or found and ifs != ' \t\n':
             return [replace(arg, fields_unknown=True)]
         split_ids = {id(part) for part, _, _ in splits}
-        words: list[str] = []
+        words: list[tuple[str, tuple]] = []
         current = ''
+        origins: tuple = ()
         held = False  # the word being built holds text, or a quoted part, so it stays even when empty
-        for part, value, _ in pieces:
+        for part, value, _, brought in pieces:
             if id(part) not in split_ids:
                 current += value or ''
+                origins += brought
                 held = held or part.quoted or bool(value)
                 continue
+            at = 0
             for chunk in re.split(r'([ \t\n]+)', value or ''):
                 if not chunk:
                     continue
+                start, at = at, at + len(chunk)
                 if chunk.strip(' \t\n') == '':
                     if held:
-                        words.append(current)
-                    current, held = '', False
+                        words.append((current, origins))
+                    current, origins, held = '', (), False
                     continue
                 current += chunk
+                origins += cut(brought, start, at)
                 held = True
         if held:
-            words.append(current)
-        return [Arg(arg.raw, w, arg.var_led, arg.quoted, False, False, arg.unread, piped=arg.piped) for w in words]
+            words.append((current, origins))
+        return [Arg(arg.raw, w, arg.var_led, arg.quoted, False, False, arg.unread, piped=arg.piped, origins=origins)
+                for w, origins in words]
+
+    def declares(self, words: list[Word]) -> bool:
+        """Whether bash reads the command as a declaration, whose `NAME=value` arguments it does not split: its name,
+        as written, is `export`, `declare`, `typeset`, `local` or `readonly`. In POSIX mode alone, one or more
+        `command` words may stand before the name."""
+        names = [plain_text(word) for word in words]
+        at = next((k for k, name in enumerate(names) if name != 'command'), len(names))
+        if at == len(names) or names[at] not in LITERAL_DECLARERS:
+            return False
+        if at and any(plain_assignment(word) for word in words[at + 1:]):
+            self.posix_differs = True
+        return at == 0 or self.posix
 
     def unset(self, part: Part, st: State, dialect: str) -> bool:
         """Whether a plain variable reference names a variable that nothing sets: not the session's environment, not
@@ -423,7 +509,13 @@ class Reader:
             return not st.lookup(name, 'powershell')[0]
         return False
 
-    def part_value(self, part: Part, st: State, dialect: str, subs: list) -> str | None:
+    def part_value(self, part: Part, st: State, dialect: str, subs: list) -> tuple[str | None, tuple]:
+        """A part's value, None when unreadable, and its origins: none unless a variable's."""
+        if part.kind == 'var':
+            return self.variable(part, st, dialect)
+        return self.other_value(part, st, subs), ()
+
+    def other_value(self, part: Part, st: State, subs: list) -> str | None:
         if part.kind == 'lit':
             return part.text
         if part.kind == 'tilde':
@@ -450,11 +542,10 @@ class Reader:
         if part.kind == 'expr':
             subs.append((part.text, 'expr'))
             return None
-        if part.kind == 'var':
-            return self.variable(part, st, dialect)
         return None
 
-    def variable(self, part: Part, st: State, dialect: str) -> str | None:
+    def native_variable(self, part: Part, st: State, dialect: str) -> str | None:
+        """A PowerShell or cmd variable's value."""
         name = part.text
         if dialect == 'powershell':
             lower = name.lower()
@@ -477,26 +568,32 @@ class Reader:
                 return st.ps[lower]
             # a name the call never assigns reads as the session's variable of that name, as every reading does
             return st.lookup(name, 'powershell')[1]
-        if dialect == 'cmd':
-            if part.op == 'other':
-                return None
-            if name.upper() == 'CD':
-                return st.cwd
-            found, value = st.lookup(name, 'cmd')
-            return value if found else '%' + name + '%'
-        # bash
-        if name in ('?', '#', '$', '!', '-'):
-            return '0'
-        if name in ('@', '*') or name.isdigit():
+        if part.op == 'other':
             return None
+        if name.upper() == 'CD':
+            return st.cwd
+        found, value = st.lookup(name, 'cmd')
+        return value if found else '%' + name + '%'
+
+    def variable(self, part: Part, st: State, dialect: str) -> tuple[str | None, tuple]:
+        """A variable reference's value, None when unreadable, and its origins (`Arg.origins`)."""
+        name = part.text
+        if dialect != 'bash':
+            plain = name[4:] if name.lower().startswith('env:') else name
+            return self.native_variable(part, st, dialect), st.origin(plain, dialect)
+        if name in ('?', '#', '$', '!', '-'):
+            return '0', ()
+        if name in ('@', '*') or name.isdigit():
+            return None, ()
         found, value = st.lookup(name, 'bash')
+        origins = st.origin(name, 'bash')
         op = part.op
         if op is None:
-            return value
+            return value, origins
         if op == 'length':
-            return None if value is None else str(len(value))
+            return None if value is None else str(len(value)), ()
         if op == 'other':
-            return None
+            return None, ()
         colon = op.startswith(':')
         base = op.lstrip(':')
         empty = value == '' or not found
@@ -504,23 +601,23 @@ class Reader:
         trigger = empty if colon else not found
         if base in ('-', '='):
             if value is None:
-                return None
+                return None, ()
             if not trigger:
-                return value
+                return value, origins
             alt = self.expand(part.arg, st, 'bash', []) if part.arg else Arg('', '')
             if base == '=':
-                st.set_shell(name, alt.value, 'bash')
-            return alt.value
+                st.set_shell(name, alt.value, 'bash', origins=alt.origins)
+            return alt.value, alt.origins
         if base == '+':
             if value is None:
-                return None
+                return None, ()
             if trigger or empty:
-                return ''
+                return '', ()
             alt = self.expand(part.arg, st, 'bash', []) if part.arg else Arg('', '')
-            return alt.value
+            return alt.value, alt.origins
         if base == '?':
-            return value
-        return None
+            return value, origins
+        return None, ()
 
     def substitution(self, body: str, dialect: str, st: State) -> str | None:
         text = body.strip()
@@ -708,7 +805,10 @@ class Reader:
             if op == '+=':
                 arg = Arg(arg.raw, None, arg.var_led, arg.quoted, False)
             assigns.append((name, arg))
-        argv = [field_ for w in simple.words for field_ in self.fields(w, st, dialect, subs)]
+        declares = dialect == 'bash' and self.declares(simple.words)
+        argv = [field_ for w in simple.words
+                for field_ in ([self.expand(w, st, dialect, subs)] if declares and plain_assignment(w)
+                               else self.fields(w, st, dialect, subs))]
         redirs: list[tuple[str, Arg | None]] = []
         heredoc = None
         for redir in simple.redirs:
@@ -766,7 +866,7 @@ class Reader:
                 allexport = st.allexport and dialect == 'bash'
                 exported = name.upper() in st.exported or st.environ(name)[0] or allexport
                 inv.assigns.append((name, arg, 'standalone-exported' if exported else form))
-                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd' or allexport)
+                st.set_shell(name, arg.value, dialect, exported=dialect == 'cmd' or allexport, origins=arg.origins)
             for name in nonliteral:
                 inv.assigns.append((name, Arg('', None), 'nonliteral'))
                 st.set_shell(name, None, dialect)
@@ -780,7 +880,7 @@ class Reader:
             inner_st = st.copy()
             for name, arg in assigns:
                 prefix.append((name, arg, 'prefix'))
-                inner_st.set_shell(name, arg.value, dialect, exported=True)
+                inner_st.set_shell(name, arg.value, dialect, exported=True, origins=arg.origins)
         self.invoke(argv, dialect, inner_st if assigns else st, depth, via, wrapped, line, key, simple, redirs,
                     prefix, feed, outer=st)
         for name in nonliteral:
@@ -1065,8 +1165,10 @@ class Reader:
                 continue
             m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$', v, re.DOTALL)
             if m:
-                assigns.append((m.group(1), Arg(args[k].raw, m.group(2), args[k].var_led, args[k].quoted), 'prefix'))
-                inner.set_shell(m.group(1), m.group(2), dialect, exported=True)
+                origins = after_prefix(args[k], m.start(2))
+                assigns.append((m.group(1), Arg(args[k].raw, m.group(2), args[k].var_led, args[k].quoted,
+                                                origins=origins), 'env-prefix'))
+                inner.set_shell(m.group(1), m.group(2), dialect, exported=True, origins=origins)
                 k += 1
                 continue
             break
@@ -1399,13 +1501,15 @@ class Reader:
                                                    for a in args)
                 if m.group(2):
                     value = None if m.group(2) == '+=' else m.group(3)
-                    inv.assigns.append((var, Arg(arg.raw, value, arg.var_led, arg.quoted), name))
-                    st.set_shell(var, value, 'bash', exported=exported)
+                    origins = after_prefix(arg, m.start(3)) if value is not None else ()
+                    inv.assigns.append((var, Arg(arg.raw, value, arg.var_led, arg.quoted, origins=origins), name))
+                    st.set_shell(var, value, 'bash', exported=exported, origins=origins)
                 elif exported:
                     st.exported.add(var.upper())
                     found, value = st.lookup(var, 'bash')
                     if var in st.shell:
                         st.env[var.upper()] = st.shell[var]
+                        st.origins['env', var.upper()] = st.origins.get(('shell', var), ())
             return
         if name == 'set' and dialect == 'bash':
             # `set -a` or `set -o allexport` exports every later assignment; `set +a` or `set +o allexport` stops it
@@ -1969,12 +2073,17 @@ def owner_temp(environ: dict) -> str:
 
 
 def read(text: str, ctx) -> list[Reader]:
-    """One reader per reading the call's dialect allows, each holding its invocations and the problems it met."""
+    """One reader per reading the call's dialect allows, each holding its invocations and the problems it met; two for a
+    reading that holds a form bash's POSIX mode reads otherwise, since the shell's mode is not known."""
     readers: list[Reader] = []
     for reading in ctx.readings:
-        reader = Reader(ctx, reading, ctx.unknown)
-        reader.bash_whole = ctx.unknown and any(r.reading == 'bash' and not r.problems for r in readers)
-        st = State(ctx, reading, ctx.cwd)
-        reader.read(text, reading, st, 0, [], [])
-        readers.append(reader)
+        bash_whole = ctx.unknown and any(r.reading == 'bash' and not r.problems for r in readers)
+        for posix in (False, True):
+            reader = Reader(ctx, reading, ctx.unknown)
+            reader.bash_whole = bash_whole
+            reader.posix = posix
+            reader.read(text, reading, State(ctx, reading, ctx.cwd), 0, [], [])
+            readers.append(reader)
+            if not reader.posix_differs:
+                break
     return readers

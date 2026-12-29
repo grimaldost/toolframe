@@ -292,6 +292,8 @@ NAMED = {
                          'hooks/hooks.json', 'hooks/owner_acts_gate.py', 'hooks/owner_acts_gate_0_31_0.py',
                          'hooks/prompt_kind.py', 'hooks/series_guard.py', 'hooks/tool_call.py',
                          'skills/compaction-survival/scripts/anchor_inject.py',
+                         'skills/reader-reports/scripts/panel.py',
+                         'skills/reader-reports/scripts/report_form.py',
                          'skills/tool-feedback/scripts/feedback_nudge.py',
                          'skills/tool-feedback/scripts/plugin_version.py'],
     'humblepowers': ['hooks/hooks.json', 'skills/choosing-tools/scripts/inject_dispatch.py',

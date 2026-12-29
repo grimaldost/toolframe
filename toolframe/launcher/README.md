@@ -22,7 +22,8 @@ builds the test homes.
 a daily start is `cd` into a clone under `~/opencode-daily/daily`, then `toolframe run`. `status` prints the adapter's
 entries, losses, unknown tools, MCP servers left out and the last decision of each entry, from the options file of a
 rendered home (`<home>/data/bridge-options.json`), and writes no bytecode. Before them it says what the policy's ripgrep
-is (see "ripgrep" below).
+is (see "ripgrep" below) and which of the repository's rules files the last start named (see "The repository's rules
+files").
 
 ## ripgrep
 
@@ -49,6 +50,11 @@ A hand-edited policy that names another copy loses what setup's dedicated folder
 session's PATH ahead of System32 (a shared folder such as Git's `usr/bin` puts every program in it there), the path is
 compared by text (a path through a link into a root passes, and the session can then write the copy), the folder is
 not watched (a change made during a session is caught at the next start), and no `--version` check is made.
+
+Plugin names, versions, hook entries, MCP server names, the list's entries and the paths of a repository's rules files
+come from files the launcher did not write. A refusal, a start's notices, `status` and the `launcher: stopped:` line,
+which names a file the session may have made, show their control and format characters and line breaks escaped (`\x1b`,
+`\x0a`, `\u202e`), so none moves the cursor, reorders a line or prints a line of its own.
 
 `run` starts opencode from the current folder with the arguments given (`run ...`, `serve ...`, or none for the
 interface). A refused start exits 3 and prints one line on standard error, `launcher: refused: <reason>`. A session
@@ -99,7 +105,30 @@ adapter's README and in the section "What the launcher does not hold" below.
    `__pycache__` folder there, never descending into a link. Then reads the MCP servers the plugin roots declare
    (`.mcp.json` and the manifest's `mcpServers`, as the adapter reads them) and refuses a server in the policy's
    `mcp_servers` that no plugin root declares, naming it. Tool names are not checked: a server says its tools only
-   once it runs, so a misspelt tool name is never allowed, and nothing says so at the start.
+   once it runs, so a misspelt tool name is never allowed, and nothing says so at the start. When `mcp_servers` allows
+   the `research` tool of mantis-research's server, the start is refused unless `MANTIS_HOME` will reach the session and
+   keep the runs out of the watched folders: listed in `session_env`, an absolute path that starts with a drive letter
+   in the launcher's environment (a share or a `\\?\` form is refused), and outside the plugin roots, the adapter's
+   folder, the home's opencode configuration, opencode's system folder and the project configuration names, links
+   followed. Without it mantis-research writes its runs at the root of its own
+   code, here a plugin root, and the watch would end the session once the search was paid. The folder need not exist:
+   mantis-research makes it (read in its code). Only the MCP tool is checked. Then reads each plugin's
+   version against the versions the list (`allowed_list`) has entries for. At any other version none of the plugin's
+   hook entries run, its guards among them: `real` refuses the start, naming the plugin, the version found and the
+   versions accepted, before anything of the session starts; `test` starts, and prints `launcher: loss: ...` naming
+   the entries that will not run. A plugin with hook entries and none on the list gets that line in both profiles,
+   and refuses neither. Three more things are a line in both profiles: each plugin the list has rows for that no root
+   carries (left out, or under another name), with the entries the list has for it, so a policy whose `plugin_roots`
+   leave out a plugin of the list gets that line at every start; a plugin whose `plugin.json` declares hooks of its
+   own, which never run, since the adapter reads `hooks/hooks.json` only (no line for an empty field, or one that only
+   names that file); and, at an accepted version, the entries the list has for another version of the plugin and not
+   for this one (an entry dropped on purpose stays named until the old rows leave the list). A list with no rows, or
+   whose rows are under a misspelt key, refuses a `real` start, and `test` says so. The lines about plugins are kept
+   in the start's `runs/<run>/launch.json` under `plugin_losses`. The version is the manifest's; an accepted version
+   whose hooks files differ from the list is judged as before: the calls its rows watch are refused. A list or a
+   plugin's manifest or hooks file that cannot be read as one (a row that is not a table naming an entry, a plugin and
+   a version as text, an event that is not a list of groups of entries) refuses the start in both profiles, in one
+   line.
 7. Renders the home under `<dir>`: `xdg/config/opencode/opencode.json` (the configuration and the adapter's plugin
    entry), `xdg/config/opencode/AGENTS.md` (opencode's global rules file, written empty at every start),
    `xdg/config/opencode/service.json` (opencode's background-service settings, `{"disabled": true}`, with any
@@ -146,8 +175,9 @@ adapter's README and in the section "What the launcher does not hold" below.
    program in the folder it starts it in before PATH, whatever the variable says (measured with 2.2.5: its
    repository discovery ran a planted `git.exe` at the work tree's top, and, in a session whose PATH held no ripgrep,
    its glob tool a planted `rg.exe`).
-9. Starts the relay when the policy names an upstream, checks that the session's environment carries no secret-shaped
-   name other than the ones its credential mode sets, then sets the launch token.
+9. Finds the repository's rules files and names them in the rendered configuration (see "The repository's rules
+   files"). Starts the relay when the policy names an upstream, checks that the session's environment carries no
+   secret-shaped name other than the ones its credential mode sets, then sets the launch token.
 10. Hashes what the watch covers (step 11), then runs the load canary in the same home: opencode with a private
     stub that asks for two shell calls; every call of the canary goes through the runner (`real_guard` on in the
     canary's copy of the plugin entry, so the canary rule is reached even when no listed entry watches `shell`); the
@@ -155,14 +185,87 @@ adapter's README and in the section "What the launcher does not hold" below.
     the adapter loaded and that the `real_guard` route reaches the runner. In `test`, whose session entry has no
     `real_guard`, it does not prove the listed-entry route the session uses. The watch already runs: a change while
     the canary runs stops the start. opencode gets at most 300 s. A failed or timed-out canary's refusal names the
-    reason the plugin wrote in the canary's bridge log (its setup failure, else the rules the runner refused a call
-    by), on one line and cut to length, and the canary's folder `canary/<run>/`, which keeps the evidence.
+    reason the plugin wrote in the canary's bridge log (its setup failure, else why it could not register the plugins'
+    content, such as an agent name two plugins share, else the rules the runner refused a call by), on one line and cut
+    to length, and the canary's folder `canary/<run>/`, which keeps the evidence.
 11. Starts opencode and hashes, every 2 s (each look starts 2 s after the previous one started), the home's opencode
     configuration folder (the global rules file in it), the project configuration names in the working folder and
     above it, the program names of step 8 in the working folder and above it up to the work tree's top, the system
     configuration folder, the installation's `toolframe/bridge/` files and every file under the
-    plugin roots, `__pycache__` folders included. Any change stops the session. A file that reads as unreadable
+    plugin roots, `__pycache__` folders included. Any change stops the session. Each look also asks whether a rules
+    file of the repository would now be read through a link (see "The repository's rules files"); a change of its text
+    stops nothing. A file that reads as unreadable
     where it was read before (a scanner or a backup holding it for a moment) is read once more before that.
+
+## The repository's rules files
+
+A repository's `AGENTS.md` reaches the model through the launcher, not through opencode's own search:
+`OPENCODE_DISABLE_PROJECT_CONFIG`, which keeps a repository's `opencode.json` out of the session, also keeps opencode
+from finding the rules files. So the start finds them and names them by absolute path in the `instructions` of the
+rendered `opencode.json`; measured on 2.2.5, their text is then in the first request, from the repository's top and
+from a subfolder, and the repository's `opencode.json` stays ignored. The code is in `rules.py`.
+
+What goes in: from the session's folder up to the project's top, each folder's `AGENTS.md`, or its `CLAUDE.md` where
+there is no `AGENTS.md`, the session's folder first and the top last. The top is the first folder that holds a `.git`
+entry, whatever that repository's configuration says of its work tree and even when the entry is empty, so a nested
+repository, a submodule or a linked worktree gives its own files and none of the repository around it. The search never
+goes above the policy's root that holds the session. With no `.git` entry above, only the session's folder is looked
+at. Folders below the session's give nothing.
+
+The owner's global rules (`~/.claude/CLAUDE.md`) do not go in, and neither does any other file outside the
+repository: `xdg/config/opencode/AGENTS.md`, opencode's global rules file in the home, is written empty.
+
+What is left out, since opencode reads these files outside the guard's rules and its own read permissions:
+
+- a file that is a link, a junction or any other reparse point, or has one between it and the top, and a file whose
+  real path is another one, wherever the link points (in `real` a link anywhere under the roots refuses the whole
+  start, before this search);
+- a link git wrote as text: with `core.symlinks=false` git checks a link out as a file that holds the link's target and
+  nothing else, not even a line end, so a file that holds only the relative path of another file of the project is
+  taken for one. The same path followed by a line end is a one-line rules file and goes in;
+- a file under a forbidden root, a protected path or an owner secret of the policy, or that the session's `read` rules
+  deny, whatever its name;
+- a file over 64 KiB (65536 bytes), each file on its own; one that cannot be read; one that is not a regular file (a
+  folder named `AGENTS.md`);
+- a file whose path holds `*`, `?`, `[`, `]`, `{`, `}`, or `!`, `@` or `+` before a parenthesis: opencode reads the
+  whole path as a pattern when the file's folder is gone (read in its binary, not measured). A session started in a
+  folder such as `app/[slug]` therefore goes without that folder's file; `~`, `$` and plain parentheses are fine;
+- a file whose path does not start with a drive letter (a network share);
+- a file with a null byte, such as the UTF-16 that Windows PowerShell 5.1's `>` writes; a file in another 8-bit
+  encoding goes in as it is.
+
+A file left out has no stand-in: the `CLAUDE.md` beside a refused `AGENTS.md` does not go in. A `CLAUDE.md` beside an
+`AGENTS.md` that went in stays out too, and the start says so when the two differ, unless the `CLAUDE.md` is a link or
+only names the `AGENTS.md` (`@AGENTS.md`, or a link to it written as text).
+
+The start prints one line on standard error for each file that went in, `launcher: repository rules: <path>`, or
+`launcher: repository rules: none`; `launcher: the rules file <path> has more than one name ...` for one that is a hard
+link; and `launcher: loss: the rules file <path> is left out: <why>` for each file left out. `toolframe status` prints
+the same lines for the last start in the home, whose `runs/<run>/launch.json` keeps them under `rules`, `rules_notes`
+and `rules_left_out`. The canary's configuration names no rules file.
+
+During the session the files are the project's own, and their text is not watched: editing one, deleting it or writing
+it again is ordinary work. Every 2 s the watch asks where each named file is, as the start did, and stops the session
+when the file, or a folder between it and the top, is a link, a junction or any other reparse point by then, or when
+its real path is another one. Windows can also name another path, or none, for a moment while a tool saves the file, so
+the start and the watch ask such an answer again after half a second; only a save caught both times stops the session
+(or, at the start, leaves the file out). The same question is asked once more right before opencode starts.
+
+By what its binary says, opencode 2.2.5 reads a rules file again when it changes only while its file watcher is on, and
+the launcher turns that off: an edit then reaches the model at the next start (not measured).
+
+Limits:
+
+- A link made and removed between two looks of the watch is not seen, and opencode can read through a new link before
+  the look that stops the session: a window of 2 s, the time a look takes added.
+- A hard link goes in: it is a second name of a file, with no target to check, and the `read` tool would open that name
+  too. One already in place whose other name lies outside the project, a secret's included, reaches the model without
+  the model asking for it. No clone brings one.
+- A link written as text whose target is missing or lies outside the project goes in as the one line it is.
+- `@file` lines are not expanded: opencode hands the model the text of a rules file as it is (read in its binary, not
+  measured), so a `CLAUDE.md` that only imports other files gives the names of those files and not their text.
+- The ceiling is checked at the start only: a file that grows past it during the session does not stop the session.
+- The text of a rules file is not judged. It is the repository's, and the model reads it as instructions.
 
 ## The session
 
@@ -174,7 +277,8 @@ adapter's README and in the section "What the launcher does not hold" below.
 - `session_env`: each name the policy lists is taken from the launcher's own environment into the session's (for
   example `FATHOM_HOME`, which the fathom plugin reads); without the key nothing is copied. The list is closed: only
   `<NAME>_HOME`, NAME a plugin of `plugin_roots` (its whole name or its first part, upper case, `-` as `_`:
-  `FATHOM_HOME`, `CONVOY_HOME`, `MANTIS_HOME` or `MANTIS_RESEARCH_HOME`); any other name refuses the start, and so does
+  `FATHOM_HOME`, `CONVOY_HOME`, `MANTIS_HOME` or `MANTIS_RESEARCH_HOME`; mantis-research reads `MANTIS_HOME` alone, and
+  its search needs it, step 6); any other name refuses the start, and so does
   a name that looks like a secret or one the session's environment already carries. A listed name the launcher's
   environment lacks is not set.
   The first-part rule can admit a generic tool's home: a plugin named `cargo-x` would admit `CARGO_HOME`, which
@@ -217,6 +321,12 @@ adapter's README and in the section "What the launcher does not hold" below.
   temporary folder excepted), the adapter's data folder, the bridge folder and the plugin roots, in every profile;
   `external_directory` outside the start roots, the plugin roots, the session's temporary folder and, in `real`,
   the home's `registries/` copies (the Claude Code homes stay denied); and allow `read` under the plugin roots.
+- A plugin's agent whose tool list has neither `Write` nor `Edit` is offered no write tool: the rendered
+  configuration denies `edit` in the agent's own `agents.<name>.permissions`, which opencode adds after
+  `permissions` (read in its binary), whose allow of the session's temporary folder would otherwise give the agent
+  `edit` and `write`. The entry names the agent a `subagent`, as the adapter does: should the adapter register no
+  content, opencode creates the agent from the entry alone, and would make it a primary one otherwise (read in its
+  binary). What such an agent is still offered beyond its list is written in "What the launcher does not hold".
 - The background service: measured on 2.2.5, `run` without `--standalone` starts a background `serve --service`
   that outlives the session on a fixed port (a second home's session then fails on that port) and writes a fresh
   password into `xdg/config/opencode/service.json` mid-session, which the 2 s watch would read as a configuration
@@ -290,9 +400,26 @@ the names case-blind, so the policy refuses a name outside that set (whose rules
 equal up to case, and a server name that followed by `_` begins another (whose rules would match the other's tools).
 opencode's own `opencode_list_mcp_resources` and `opencode_read_mcp_resource` read any allowed server's resources
 whatever its tool list, so every home denies both, in the policy statements and in the permissions; these names and
-the naming rule were read in opencode 2.2.5's binary, not measured. Adding a server or a tool is the owner's act, in
-the owner's policy: calls to an
-allowed tool are not judged by the guard (the adapter types no MCP tool, so such a call passes as an unknown tool
+the naming rule were read in opencode 2.2.5's binary, not measured.
+
+A server has 120 s to start, not opencode's 30 s, past which the session goes on without its tools: the plugin entry's
+option `mcp_startup_ms` puts the limit on each server the adapter registers, and the rendered configuration carries it
+as `mcp.timeout.startup` too, which opencode applies only to a server the configuration declares itself: it does not
+reach a plugin's server (measured). The limit is the start's alone: listing a server's tools keeps opencode's own
+30 s. The session
+does not wait for a slow server, whose tools appear only once it has connected, so the first requests go without them
+(measured: a server that took 40 s to start was offered 52 s after the start of the session).
+
+When the session has ended, however it ended, the launcher reads the lines the session added to opencode's log
+(`xdg/data/opencode/log/opencode.log` of the home) and prints one `launcher: loss: the MCP server <name> ...` line
+for each allowed server the log does not end with connected: it `did not connect` (its last line is a failure), it
+`connected and then could not reconnect` (a failure after a connection), or it `had not connected when the session
+ended` (no line: opencode writes a failure only once the limit expires). With no log at all nothing is said, and
+neither when the session's lines hold none of opencode's server (`role=server`): a run such as `--help` or `--version`
+starts no session.
+
+Adding a server or a tool is the owner's act, in the owner's policy: calls to an allowed tool are not judged by the
+guard (the adapter types no MCP tool, so such a call passes as an unknown tool
 and is only logged). A tool that runs commands is the same as running a script: calling convoy's `convoy_gate` with
 a `series_file` runs every command that series file declares, with the owner's powers, and the guard reads none of
 them.
@@ -387,19 +514,60 @@ Work in a real repository with a push credential waits for the separate-user wav
 7. Owner act: keep no unlocked GitHub key in the Windows ssh-agent or Pageant, and keep Claude Code's files in
    `~/.claude` (closed to the session); edit `feedback-targets.toml` and `model-mirrors.toml` there, since the
    session reads the copies made at its start.
-8. Launcher act: `toolframe record-policy --policy ~/opencode-daily/policy/policy.toml` records the policy's hash
+8. Owner act: to use the searches of mantis-research, add the plugin and its server (see "Adding a Python plugin"),
+   set `MANTIS_HOME` in your environment to an absolute path, and take the line
+   `# session_env = ["MANTIS_HOME"]` of the policy out of its comment, where it stands above the first table. The folder
+   must lie outside the plugin roots and the other folders the watch covers (step 6 of "What a start does"), and under
+   one of the policy's `roots`: anywhere else the searches still write there, and the session cannot read the results. A
+   folder beside the clones does, `~/opencode-daily/daily/mantis` written out in full, such as
+   `C:/Users/<you>/opencode-daily/daily/mantis`; mantis-research makes it.
+9. Launcher act: `toolframe record-policy --policy ~/opencode-daily/policy/policy.toml` records the policy's hash
    (`policy.toml.sha256`, with a copy of the text) after showing the file, or what changed since the last record, and
    the owner typing `record`. Record it again after every change to the policy; the first `toolframe run` after an
    edit offers the same confirmation, and a `real` start refuses a policy that was never recorded.
-9. Launcher act: `cd` into a clone under `daily/`, then `toolframe run` (the policy and home setup made) checks,
+10. Launcher act: `cd` into a clone under `daily/`, then `toolframe run` (the policy and home setup made) checks,
    renders, runs the canary and starts opencode.
-10. Launcher act: `toolframe status` shows the adapter's entries, losses and last decisions. To go back,
+11. Launcher act: `toolframe status` shows the adapter's entries, losses and last decisions. To go back,
     close the session and start opencode or Claude Code as before; `uv tool uninstall toolframe` removes the command,
     and `~/opencode-daily/` can go to the Recycle Bin.
 
 In `none` every `gh` call fails, reads of public repositories included, and skills that write outside the daily clones are refused unless their registries
 name folders inside the roots: refresh-models' edits outside the clones are refused. The token, the branch protection
 with no bypass and the tag ruleset are acts of the separate-user wave, for a machine account.
+
+## Adding a Python plugin
+
+`setup` installs four plugins. Another one that is a Python project (it holds a `pyproject.toml`, as convoy and
+mantis-research do) is added by hand, outside a session and with none open. The commands are written for Git Bash, which
+expands `~`; step 5 needs another window. The paths are `setup`'s; `<name>` is the plugin's folder.
+
+1. Owner act: clone it at a version, beside the four, since a start refuses plugin roots that do not lie under one
+   parent folder:
+   `git clone --depth 1 --branch <tag> <url> ~/opencode-daily/tools/craft-collection/plugins/<name>`. That folder must
+   hold `.claude-plugin/plugin.json` itself.
+2. Owner act: add the line `/plugins/<name>/` to `~/opencode-daily/tools/craft-collection/.git/info/exclude`. The new
+   folder lies inside the clone `setup` keeps, and without that line the next `toolframe setup` stops at a clone with
+   local changes.
+3. Owner act: sync its environment, `uv sync --frozen --project "<the plugin's folder>"`, with uv's default groups. A
+   plugin without a `uv.lock` cannot be added. A start whose plugin is not synced is refused and prints this command
+   (see step 8 of "What a start does").
+4. Owner act: in `~/opencode-daily/policy/policy.toml`, add the plugin's folder to `plugin_roots`, and its MCP server to
+   `mcp_servers` with the tools the session may call, for example `mcp_servers = { convoy = ["convoy_gate"] }`, above
+   the `[relay]` table. The server's name is the one the plugin declares, in `.mcp.json` or under `mcpServers` in its
+   manifest; a server not named there is left out with a `launcher: loss:` line. Calls to a tool listed here are not
+   judged by the guard (see "MCP servers" above). A plugin that reads its data folder from a variable, such as
+   `CONVOY_HOME`, needs that name in `session_env` too, and the searches of mantis-research refuse the start without
+   `MANTIS_HOME` (step 8 of the owner setup).
+5. Launcher act: from PowerShell or Windows Terminal,
+   `toolframe record-policy --policy "$HOME/opencode-daily/policy/policy.toml"` shows the change, and the owner types
+   `record`; or the next `toolframe run` asks the same. Git Bash's own window (mintty) is refused, since its streams are
+   pipes; there, put `winpty` before the command.
+
+The plugin's hooks run only when the policy's list has entries for its version (step 6 of "What a start does" says what
+a start prints or refuses otherwise). The watch covers every file of the plugin's folder, its `.git` and `.venv`
+included, so leave the folder alone while a session runs. To update it, close the session, fetch the new version's tag,
+which the clone of step 1 does not hold (`git -C <folder> fetch --depth 1 origin tag <tag>`), check it out
+(`git -C <folder> checkout <tag>`) and repeat step 3.
 
 ## harness-kit's opencode losses, measured against the launcher
 
@@ -437,7 +605,14 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
   loads plugin skills by id whatever the read rules say.
 - Anything a program the model writes does under the owner's account: reading the relay's key or the owner's
   credential stores, rewriting the ledger, or clearing the environment settings of the credential mode.
-- A write restored within one poll of the 2 s watch.
+- A plugin agent's tool list, beyond the write tools: the rendered `permissions` come after the adapter's rules for
+  the agent, so what they allow is open to it whatever its list says: `read` under the plugin roots, the session's
+  temporary folder and, in `real`, the home's `registries/` copies, and a tool of an MCP server that the policy lists by
+  name. In `real`, `shell`, `grep` and `glob` are also offered to an agent whose list lacks them; their calls stay
+  denied by the agent's own rules.
+- A write restored within one poll of the 2 s watch, a link put in the place of a rules file and removed again included.
+- A hard link named like a rules file, made before the start: its text reaches the model whatever its other name (see
+  "The repository's rules files").
 - A program planted below the working folder: the start refuses such files only in the working folder and the
   folders above it up to the work tree's top. Measured with 2.2.5 and the policy's ripgrep on the session's PATH: a
   `grep` and a `glob` pointed at a subfolder holding a planted `rg.exe`, `rg.cmd` and `rg.bat` each found a file in

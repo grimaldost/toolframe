@@ -18,8 +18,8 @@ sentence such as "pode editar o CLAUDE.md", and not a command run with that sent
 to the global `CLAUDE.md` and the settings files beside it, installing or changing plugins, setting user environment
 variables and writing the global git configuration. On opencode the owner makes those changes by hand, outside the
 session. Claude Code is unchanged: there a typed sentence still authorizes them. The rule needs session-workflow
-0.33.0 or later, whose owner-acts gate reads the prompt's origin; that is the version the launcher's `pins.toml` pins
-and the committed list names.
+0.33.0 or later, whose owner-acts gate reads the prompt's origin; the version the launcher's `pins.toml` pins and the
+committed list names is one of those.
 
 The reason is that opencode does not tell the plugin who sent a prompt. A prompt typed at the input, one another
 plugin sends and one a program sends through opencode's server look the same to the plugin, and anything that can
@@ -275,31 +275,38 @@ own text:
   `mantis`, a version-suffixed `claude-*` or `opencode-*`, and every client the option `model_clients` names, at
   program position or as a package a package runner starts, unless their only argument is `--version`, `--help` or
   `-h`.
-- `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a
-  `protected_paths` path (plugin roots are covered when `protected_paths` names them, as the `real` profile does),
-  in the adapter's own folders (its data folder, the bridge folder and the toolframe installation), or, when
-  `allowed_roots` is set, outside every allowed root. Each cause has its own text, naming the path as written and
-  the folder: `[toolframe bridge] the path <path> lies under a forbidden root (<root>)`; `... lies under a
-  protected path (<path>)`; `[toolframe bridge] the adapter's own folders are not writable by the model: the path
-  <path> lies in <folder>`; and `... lies outside the allowed folders (the roots and the session's temporary folder,
-  $TMPDIR): <the allowed roots>`, for a read as for a write (a path under Git Bash's `/tmp` says instead that Git
-  Bash maps `/tmp` to the owner's temporary folder, outside the roots, and to use `$TMPDIR`). The file arm uses the
-  same texts. A path that cannot be read, and the code arm's refusals, keep the rule's first text, `[toolframe
-  bridge] the adapter's own folders are not writable by the model`. Under the plugin roots and the
-  installation a path passes only as a skill script an interpreter runs (`skills/<skill>/scripts/`) or as the operand
-  of a reading program (`cat`, `Get-Content`, `rg` and the like) whose output only filters read, even where a
-  forbidden root holds it; a write there never passes. An operand or option value of a writing command (a copier's
-  source included) that cannot be read is refused. The file tools' arm refuses a path under a protected path or
-  outside the allowed roots. Through the runner, a file call's path with no drive letter is first joined to the agent
-  folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the
-  agent folder it then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root
-  whatever the drive names, and is refused as a relative path when the agent folder is unknown. A provider form
-  (`FileSystem::C:\x`) is refused even once joined. The arm itself refuses the drive forms as written, but through the
-  runner none reaches it unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters
-  such as `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and
-  `-w`, `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and
-  `headers=@file` in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value
-  (`-sK<file>`, `-so<file>`).
+- `protected-folders`: a working folder or a path argument under a `forbidden_roots` folder, under a `protected_paths`
+  path (plugin roots are covered when `protected_paths` names them, as the `real` profile does), in the adapter's own
+  folders (its data folder, the bridge folder and the toolframe installation), or, when `allowed_roots` is set,
+  outside every allowed root. Each cause has its own text, naming the path as written and the folder: `[toolframe
+  bridge] the path <path> lies under a forbidden root (<root>)`; `... lies under a protected path (<path>)`;
+  `[toolframe bridge] the adapter's own folders are not writable by the model: the path <path> lies in <folder>`; and
+  `... lies outside the allowed folders (the roots and the session's temporary folder, $TMPDIR): <the allowed roots>`,
+  for a read as for a write (a path under Git Bash's `/tmp` says instead that Git Bash maps `/tmp` to the owner's
+  temporary folder, outside the roots, and to use `$TMPDIR`). The file arm uses the same texts. A path that cannot be
+  read, and the code arm's refusals, keep the rule's first text, `[toolframe bridge] the adapter's own folders are not
+  writable by the model`. Under the plugin roots and the installation a path passes only as a skill script an
+  interpreter runs (`skills/<skill>/scripts/`) or as the operand of a reading program (`cat`, `Get-Content`, `rg` and
+  the like) whose output only filters read, even where a forbidden root holds it; a write there never passes. An
+  operand or option value of a writing command (a copier's source included) that cannot be read is refused. In a list
+  bash or `env` assigns to a name ending in `PATH`, the entries a reference to `PATH` or to the name itself brings
+  from the session are not judged. Every other entry is, when the whole value can be read and the assignment exports
+  the name or the name is exported already. An appended value (`PATH+=...`, with `export` or without it), a value
+  holding a command substitution the guard cannot read (`$(cat x)`) and one holding a cut such as `${NAME%%...}` are
+  not judged, even where the folder is written out; `env` with such a substitution is refused. For a name other than
+  `PATH`, an entry outside the allowed roots is refused when the call writes all of its text, there or in a variable
+  (`X=C:/Tools; export PYTHONPATH=$X`), and not when a session variable brings any of it. The value of `PSModulePath`
+  is judged as one path instead. The file tools' arm refuses a path under a protected path or outside the allowed
+  roots. Through the runner, a file call's path with no drive letter is first joined to the agent folder, so a
+  PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the agent folder it
+  then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root whatever the drive
+  names, and is refused as a relative path when the agent folder is unknown. A provider form (`FileSystem::C:\x`) is
+  refused even once joined. The arm itself refuses the drive forms as written, but through the runner none reaches it
+  unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters such as
+  `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and `-w`,
+  `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and `headers=@file`
+  in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value (`-sK<file>`,
+  `-so<file>`).
 
   The shell arm also reads the text an interpreter runs as code. Interpreters are known by family, by a name
   pattern at any path: python (`python3.14t`, `pythonw`, `pypy3.10`, `py`), `ipython`, node with `tsx` and
@@ -442,7 +449,19 @@ SessionStart; a matcher that function cannot read is a problem of the replay, ne
 release the replay fails when the replayed calls drop or a skip class grows beside the previous record, unless
 `--accept-count-change` accepts it and the record names the previous counts.
 
+craft-collection's plugins hold sixteen hook entries at the pinned commit. Five run on opencode, the ones above. The
+adapter carries eight more (`ruff_format`, both `anchor_inject` entries, both `governance_notice` entries, both
+`final_block_gate` entries and `inject_dispatch`), which do not run while they have no row on the committed list. The
+last three are written losses.
+
 ## Written losses of the adapter
+
+Three hook entries of session-workflow have no counterpart on opencode:
+
+- `feedback_nudge` at a session's start and at a prompt: it reads Claude Code's plugin cache and the skill loads of
+  the transcript, which opencode does not keep, so nobody is reminded there of feedback still to be written.
+- `panel.py session-start`: it tells a starting session which report panels cover its folder and what is wrong in the
+  report settings. The adapter does not carry it yet, so a session on opencode is not told.
 
 opencode's user shell, a line the person types starting with `!`, runs with no `execute.before` event, so no entry
 judges it.
@@ -576,8 +595,9 @@ a root with no `hooks/hooks.json` included, and the plugin registers what it ans
   them, so each tool is offered to the model directly. With the launcher's option `mcp_servers` (the server names of
   the policy's table of the same name), only the servers it names are registered, and each other server is a loss
   written in the log and listed by `status` under "MCP servers left out"; without the option (a test session without
-  the launcher) every server is registered. Which tools of a registered server may run is the launcher's rendered
-  policy and permissions, not the adapter's;
+  the launcher) every server is registered. With the launcher's option `mcp_startup_ms`, each server registered
+  carries it as its `timeout.startup`, in place of opencode's 30 s. Which tools of a registered server may run is the
+  launcher's rendered policy and permissions, not the adapter's;
 - each output style with `keep-coding-instructions: true`, added as a system part to every model request of the main
   agent and of subagents;
 - `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}`, expanded in every registered text and MCP server setting to the
@@ -636,8 +656,8 @@ anything, and a block or exit 2 on a prompt is not honoured.
   SessionStart entry planned no hook waits. A start at a prompt is tried again at the session's next prompt when
   the session could not be read or the runner call failed (the runner did not start, ran past its deadline, exited
   with a failure or gave no JSON object, or a file the plan was built from changed after setup). A start the runner
-  answered is not tried again, even when the runner failed inside its command: that answer has no entries and
-  `clean` false, and the runner's `session-start` log line carries the refusal `failure` and the error. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
+  answered is not tried again, even when the runner failed inside its command or on the envelope before it: that
+  answer has no entries and `clean` false, and the runner's `session-start` log line carries the refusal `failure` and the error. An automatic compaction by threshold (`compaction.auto` and a `buffer`, with a model
   context limit) was measured to publish that event with the reason `auto`, so it starts the same run. The matcher
   is read as Claude Code reads one, by the function the parity replay uses (a list of exact names split on `|` or
   `,`, else a regular expression that may match anywhere in the source), and an empty matcher or `*` takes every

@@ -8,6 +8,9 @@ folder, the installation's `toolframe/bridge/`
 files and every file under the plugin roots, `__pycache__` folders included. Any difference (a file added, removed
 or changed, by its SHA-256) stops the session. A file that reads as unreadable where the baseline read it (a scanner
 or a backup holding it for a moment) is read once more, after `READ_AGAIN_S`, before the difference stops anything.
+
+The repository's rules files the start named are the project's own, so their text is not watched: each look asks only
+whether opencode would now read one through a link (`rules.strayed`, handed in as `strayed`), whatever the baseline was.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -78,10 +82,12 @@ def difference(before: dict[str, str], after: dict[str, str]) -> str | None:
 
 
 class Watch:
-    def __init__(self, folders: list[Path], candidates: list[Path], poll_s: float = POLL_S) -> None:
+    def __init__(self, folders: list[Path], candidates: list[Path], poll_s: float = POLL_S,
+                 strayed: Callable[[], str | None] = lambda: None) -> None:
         self.folders = list(folders)
         self.candidates = list(candidates)
         self.poll_s = poll_s
+        self.strayed = strayed
         self.baseline = snapshot(self.folders, self.candidates)
         self.change: str | None = None
         self.changed = threading.Event()
@@ -96,6 +102,9 @@ class Watch:
         self._stop.set()
 
     def check(self) -> str | None:
+        found = self.strayed()
+        if found:
+            return found
         after = snapshot(self.folders, self.candidates)
         found = difference(self.baseline, after)
         if found and any(v == UNREADABLE and self.baseline.get(k) not in (None, UNREADABLE) for k, v in after.items()):

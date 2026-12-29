@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from toolframe.bridge import parity
+from toolframe.bridge import entries, parity
 from toolframe.bridge.parity import classes, convert, reading
 
 SESSION = 'ses_fixture'
@@ -22,13 +22,20 @@ def raw(data: object) -> bytes:
 # ---- the classes
 
 
-def test_the_table_names_the_fifteen_entries_two_of_them_written_losses():
+def test_the_table_names_the_sixteen_entries_three_of_them_written_losses():
     assert len(classes.ENTRIES) == 13
-    assert len(classes.LOSSES) == 2
+    assert len(classes.LOSSES) == 3
     assert set(classes.LOSSES) == {'session-workflow/feedback_nudge-session-start',
-                                   'session-workflow/feedback_nudge-prompt'}
+                                   'session-workflow/feedback_nudge-prompt',
+                                   'session-workflow/panel-session-start'}
     assert not set(classes.LOSSES) & set(classes.ENTRIES)
     assert all(reason for reason in classes.LOSSES.values())
+
+
+def test_every_hook_entry_of_the_pinned_clone_has_a_class_or_a_written_loss(craft):
+    roots = [root for root in sorted((craft / 'plugins').iterdir()) if (root / 'hooks' / 'hooks.json').is_file()]
+    held = {entry.id for root in roots for entry in entries.read_plugin(root).entries}
+    assert held == set(classes.ENTRIES) | set(classes.LOSSES)
 
 
 def test_the_counts_by_first_class_are_three_decision_five_output_five_state_and_four_checks():
