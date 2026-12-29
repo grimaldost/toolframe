@@ -361,7 +361,8 @@ def test_neither_a_command_nor_an_injected_sentence_authorizes_a_governed_write(
         assert 'Owner-acts gate: denied' in denied['message'], denied
         assert 'prompt origin "plugin"' in denied['message'], denied
     left = json.loads(record.read_text(encoding='utf-8'))
-    assert left['prompt'] is None and left['discarded_origin'] == '"plugin"', left
+    # The record's field is `discarded` from session-workflow 0.35.0 on, and `discarded_origin` before it.
+    assert left['prompt'] is None and left.get('discarded', left.get('discarded_origin')) == '"plugin"', left
 
 
 @pytest.mark.parametrize('origin', ['harness', 'command'])
