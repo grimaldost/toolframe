@@ -347,6 +347,8 @@ class Inv:
     later: list[Inv] = field(default_factory=list)  # later stages of its pipeline
     cwd_lost: bool = False  # the folder is not known because paths that left it differently met
     lost_names: frozenset = frozenset()  # the variables not known the same way
+    sourced: str = ''  # the file the call sourced before it
+    since: frozenset = frozenset()  # the variables the call set after that
     alt: bool = False  # a reading with a value a loop's body may leave in a variable: judged for its paths only
     whole: bool = False  # one of the readings that together stand for a command (`Reader.settled`): judged in full
     replaced: object = None  # the command those readings stand for, on it and on each of them
@@ -390,6 +392,8 @@ class State:
         self.arrays: dict[str, tuple] = {}  # a bash array -> the origins of each element the call gave it
         self.locals: dict[str, tuple] = {}  # in a function: its own variables -> (what the caller's held, surely so)
         self.open = False  # something out of sight may have set any variable: only what the call writes later is known
+        self.sourced = ''  # the last file the call sourced, after which a variable is known where the call sets it again
+        self.since: set[str] = set()  # the variables it did set again
         self.fixed: set[str] = set()  # variables an assignment may not leave as written: `readonly`, `declare -l`
 
     def copy(self, share: bool = False) -> State:
@@ -445,6 +449,7 @@ class State:
         self.cdable, self.lastpipe = self.cdable or other.cdable, self.lastpipe or other.lastpipe
         self.allexport = self.allexport or other.allexport
         self.open, self.fixed = self.open or other.open, self.fixed | other.fixed
+        self.sourced, self.since = self.sourced or other.sourced, self.since | other.since
 
     def standing(self) -> frozenset:
         return frozenset((self.cwd,)) if self.cwd is not None else self.places
@@ -596,6 +601,7 @@ class State:
         if name in self.fixed and dialect == 'bash':
             origins, value, literal = either(self.held('shell', name), traced(value, origins)), None, False
         self.lost_names.discard(name)
+        self.since.add(name)
         self.cands.pop(name, None)
         self.written.setdefault(name, set()).add(value if literal else None)
         self.brought.setdefault(name, set()).add(traced(value, origins))
@@ -1594,7 +1600,8 @@ class Reader:
         if not argv:
             inv = Inv(self.reading, dialect, None, Arg('', ''), [], redirs, cwd=st.cwd, stage=simple.stage,
                       pipeline=key, depth=depth, via=list(via), wrapped=list(wrapped), paren=simple.paren,
-                      cwd_lost=st.cwd is None and st.lost, lost_names=frozenset(st.lost_names))
+                      cwd_lost=st.cwd is None and st.lost, lost_names=frozenset(st.lost_names),
+                      sourced=st.sourced, since=frozenset(st.since))
             for (name, arg), (_, _, word) in zip(assigns, simple.assigns):
                 form = 'standalone'
                 allexport = st.allexport and dialect == 'bash'
@@ -1692,7 +1699,8 @@ class Reader:
                   stage=simple.stage if stage is None else stage, pipeline=key, depth=depth, via=list(via),
                   wrapped=list(wrapped), paren=simple.paren, assigned=bool(simple.assigned), xargs=xargs,
                   xargs_unreadable=xargs_unreadable, package=package, drives=dict(st.drives),
-                  cwd_lost=st.cwd is None and st.lost, lost_names=frozenset(st.lost_names), sure=self.sure)
+                  cwd_lost=st.cwd is None and st.lost, lost_names=frozenset(st.lost_names), sure=self.sure,
+                  sourced=st.sourced, since=frozenset(st.since))
         inv.env = {'GIT_DIR': st.lookup('GIT_DIR', dialect)[1], 'GIT_WORK_TREE': st.lookup('GIT_WORK_TREE', dialect)[1],
                    BRANCH: st.shell.get(BRANCH, '')}  # None where the repository or the branch is not known
         inv.exported = {name: st.env[name] for name in st.exported if name in st.env}
@@ -2388,6 +2396,7 @@ class Reader:
         if name in ('source', '.') and dialect == 'bash' and args:
             if not ACTIVATE.search(args[0].value or ''):  # which sets `PATH`, `VIRTUAL_ENV` and the prompt
                 st.unread()
+                st.sourced, st.since = args[0].raw, set()
                 stood = st.standing()
                 st.move(None)  # the file may hold a `cd`, so nor is the folder, which a publish needs
                 st.lost, st.places = True, stood

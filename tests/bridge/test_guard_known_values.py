@@ -59,3 +59,19 @@ def test_the_readings_of_one_command_are_not_run_one_after_the_other(layout):
     # each is a commit; read as a sequence, the second would be a publish after a change
     said = layout.judge(layout.fill(MADE + 'M=one; git commit -m $M x'), launched=True)
     assert not any('separate call' in text for _, text in said), said
+
+
+@pytest.mark.parametrize('command', [
+    'P=<SIDE>; source env.sh; cat $P/x.log', 'P=<SIDE>; source env.sh; make > $P/x.log 2>&1',
+    'source env.sh; cp a.txt "$P/x"', 'P=<SIDE>; source env.sh; cd "$P" && make > x.log',
+])
+def test_a_refusal_after_a_sourced_file_names_the_variable_and_the_way_on(layout, command):
+    said = layout.judge(layout.fill(command), launched=True)
+    assert any('$P is not known after `source env.sh`' in text and 'assign it again' in text for _, text in said), said
+    again = layout.fill(command).replace('source env.sh;', 'source env.sh; P=<SIDE>;')
+    assert layout.judge(layout.fill(again), launched=True) == []
+
+
+@pytest.mark.parametrize('command', ['source env.sh; read f; cat "$f/x"', 'read f; cat "$f/x"'])
+def test_a_value_unread_for_another_reason_is_not_blamed_on_the_sourced_file(layout, command):
+    assert not any('after `source' in text for _, text in layout.judge(command, launched=True))

@@ -29,6 +29,7 @@ from .shell import (
     CD_NAMES,
     HOLE,
     MODEL_CLIENTS,
+    NAME_RE,
     NON_PATHS,
     PS_SHELLS,
     Arg,
@@ -75,8 +76,11 @@ BRACED = ('a word of the push holds a brace expansion ({...}), which the shell m
 MAX_LEADS = 4  # the words before git's subcommand that may be dropped, judged with and without each
 GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
             'told: quote it ("{0}"), or write the value out')
+SOURCED = ('{0} is not known after `source {1}`, which may set any variable: assign it again after the `source`, or write '
+           'the path out')
 LOST_FOLDER = ('the folder, the branch or a value this command uses is not known at this point of the call (a `cd` '
-               'or an assignment in a branch, a loop or a function, or after `&&` or `||`, may not have run): put the '
+               'or an assignment in a branch, a loop or a function, or after `&&` or `||`, may not have run, and a '
+               'sourced file may move or set anything): put the '
                '`cd` first, or use `git -C "<folder>"`, or run it in a call of its own, with the folder and the '
                'branch written out')
 UNKNOWN_DIR = (TAG + ' the folder git runs in ({}) cannot be read, so its protected roots, hooks and hooks path cannot be '
@@ -177,6 +181,7 @@ class Judge:
         # whether an earlier invocation of the reading may have changed the repository in a way the guard does not
         # read (`moves_repository`): a later publish, or a commit while a hooks folder is set, is then refused
         self.moved = False
+        self.sourced = ''
         # the branches an earlier invocation created at the current position, each with its repository and whether it
         # surely ran (`Inv.sure`, a valid name): a publish of one of them sends what HEAD holds
         self.created: list[tuple[str, object, bool]] = []
@@ -482,6 +487,8 @@ class Judge:
                 if inv.cwd_lost:
                     # the folder was lost by leaving a branch: say so, rather than name a protected folder
                     self.refuse_naming('shell-reader', LOST_FOLDER)
+                elif self.sourced:  # a `cd` to a variable a sourced file may have set
+                    self.refuse_naming('protected-folders', self.sourced)
                 else:
                     self.refuse('protected-folders')
             return
@@ -1344,6 +1351,12 @@ class Judge:
             return
         if arg.value is None and inv.cands and {u.strip('${}.') for u in arg.unread} <= inv.cands:
             return  # read again with each value a loop's body may leave in it (`Inv.alt`)
+        if arg.value is None and inv.sourced and (names := [u for u in arg.unread if NAME_RE.fullmatch(u.strip('${}'))
+                                                             and u.strip('${}') not in inv.since]):
+            self.sourced = SOURCED.format(names[0], inv.sourced)
+            if writes or writer or role in ('read', 'redirect-read'):
+                self.refuse_naming('protected-folders', self.sourced)
+                return
         if arg.value is None and lost_in(arg, inv.lost_names) and (writes or writer or role in (
                 'read', 'redirect-read', 'link')):
             # built from a variable a branch or a loop set: say so, rather than name a protected folder
