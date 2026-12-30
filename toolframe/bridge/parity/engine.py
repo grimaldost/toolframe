@@ -536,6 +536,7 @@ class Run:
         return None
 
     def replay_payload(self, corpus: drivers.Corpus, key: tuple, payload: dict, env: dict, directs: dict) -> None:
+        turned = time.time()  # the direct side has ended, and the opencode side begins
         event_name = payload['hook_event_name']
         call_id = self.next_id('msg' if event_name not in ('PreToolUse', 'PostToolUse') else 'call')
         opencode_env = self.twins_for(env)
@@ -585,7 +586,7 @@ class Run:
                 opencode = 'missing' if ending is None else (
                     reading.ending_output(ending) or reading.delivered(entry, event_name, result['capture'], listed,
                                                                        payload.get('source')))
-                if reading.same_but_clock(direct, opencode, self.since, until):
+                if reading.same_but_clock(direct, opencode, self.since, turned, until):
                     opencode = direct
             else:
                 direct = 'clean' if reading.direct_clean(code, stdout) else 'unclean'

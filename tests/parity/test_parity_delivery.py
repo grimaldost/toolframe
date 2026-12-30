@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -76,24 +77,26 @@ both_ways = pytest.mark.skipif(not CRAFT or shutil.which('node') is None,
 
 @pytest.fixture
 def both(tmp_path, monkeypatch):
-    """`both(entries, payloads, env)`: the calls of the entries, each payload run directly and through the plugin."""
+    """`both(entries, payloads, env, adapter)`: the calls of the entries, each payload run directly and through the
+    plugin of `adapter`, the committed one unless another is given."""
     monkeypatch.setenv('PYTHONDONTWRITEBYTECODE', '1')
     craft = Path(CRAFT)
     roots = [craft / 'plugins' / name for name in engine.PLUGIN_FOLDERS]
     made = []
 
-    def go(selected: list[str], payloads: list, env: dict | None = None) -> dict[str, list[dict]]:
+    def go(selected: list[str], payloads: list, env: dict | None = None, adapter: Path = BRIDGE) -> dict[str, list[dict]]:
         for name, value in (env or {}).items():
             monkeypatch.setenv(name, value)
         work = tmp_path / 'run'
         work.mkdir()
-        run = engine.Run(craft, BRIDGE, work, selected, targets=classes.ENTRIES, corpora=(), roots=roots, run_id='r')
+        run = engine.Run(craft, adapter, work, selected, targets=classes.ENTRIES, corpora=(), roots=roots, run_id='r')
         made.append(run)
         plugin = run.plugins[selected[0].split('/')[0]]
         corpus = engine.drivers.Corpus('delivery', plugin.name, 'none.py', tuple(selected), 'cases')
         for payload in payloads:
             payload = payload() if callable(payload) else payload
             payload = {'session_id': SESSION, 'cwd': str(tmp_path / 'project'), **payload}
+            run.since = time.time()
             directs = {entry.id: run._direct(plugin, entry, payload, tmp_path / 'direct', tmp_path / 'project')
                        for entry in plugin.entries if entry.id in selected and run._matches(entry, payload, [])}
             assert directs, payload['hook_event_name']

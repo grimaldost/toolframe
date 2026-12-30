@@ -109,6 +109,22 @@ def without_time(record: dict) -> dict:
             if key not in ('elapsed_s', 'run_id', 'accepted_count_change', 'cached_from')}
 
 
+RESULT = ['adapter_digest', 'counts', 'craft_collection_sha', 'hooks_digest', 'listed_rows', 'opencode_version',
+          'parity_classes', 'plugin', 'plugin_version', 'table_row', 'verdict']
+
+
+@pytest.mark.parametrize('key', RESULT)
+def test_a_difference_in_any_result_of_a_record_is_not_left_out(key):
+    folder = BRIDGE / 'allowed' / 'parity'
+    for path in sorted(folder.glob('*.json')):
+        record = json.loads(path.read_text(encoding='utf-8'))
+        changed = {**record, key: [record[key]]}
+        assert without_time(changed) != without_time(record), path.name
+        missing = {name: value for name, value in record.items() if name != key}
+        assert without_time(missing) != without_time(record), path.name
+        assert set(without_time(record)) <= {*RESULT, 'acceptance_check'}, path.name
+
+
 def test_the_committed_records_are_the_ones_this_run_writes(replay):
     committed = {path.name: json.loads(path.read_text(encoding='utf-8'))
                  for path in sorted((BRIDGE / 'allowed' / 'parity').glob('*.json'))}

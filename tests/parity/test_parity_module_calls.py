@@ -211,18 +211,28 @@ def test_the_other_side_s_writes_in_the_project_folder_reach_no_test(scripted, t
 
 # ---- a stamp each side reads from its own clock
 
-NOW = 1_800_000_000.5  # 2027-01-15T08:00:00Z
+NOW = 1_800_000_000.5  # 2027-01-15T08:00:00Z: the direct side runs 2 s from here, then the opencode side 3 s
 
 
 @pytest.mark.parametrize(('other', 'same'), [
-    ('context:seen 2027-01-15T08:00:03+00:00, file of 2020-01-01T00:00:00Z', True),
-    ('context:seen 2027-01-15T05:00:02-03:00, file of 2020-01-01T00:00:00Z', True),
-    ('context:seen 2027-01-15T07:59:58+00:00, file of 2020-01-01T00:00:00Z', False),  # before the call
-    ('context:seen 2027-01-15T08:00:09+00:00, file of 2020-01-01T00:00:00Z', False),  # after it
-    ('context:seen 2027-01-15T08:00:03+00:00, file of 2020-01-01T00:00:01Z', False),  # another time of the file
-    ('context:heard 2027-01-15T08:00:03+00:00, file of 2020-01-01T00:00:00Z', False),
+    ('context:gone (noticed 2027-01-15T08:00:03+00:00), changed at 2027-01-15T08:00:01+00:00', True),
+    ('context:gone (noticed 2027-01-15T08:00:02+00:00), changed at 2027-01-15T08:00:01+00:00', True),
+    ('context:gone (noticed 2027-01-15T08:00:00+00:00), changed at 2027-01-15T08:00:01+00:00', False),  # before its run
+    ('context:gone (noticed 2027-01-15T08:00:06+00:00), changed at 2027-01-15T08:00:01+00:00', False),  # after it
+    ('context:gone (noticed 2027-01-15T05:00:03-03:00), changed at 2027-01-15T08:00:01+00:00', False),  # another form
+    ('context:gone (noticed 2027-01-15T08:00:03Z), changed at 2027-01-15T08:00:01+00:00', False),
+    ('context:gone (noticed 08:00:03), changed at 2027-01-15T08:00:01+00:00', False),
+    ('context:gone (noticed ), changed at 2027-01-15T08:00:01+00:00', False),
+    ('context:gone (noticed 2027-01-15T08:00:03+00:00), changed at 2027-01-15T08:00:03+00:00', False),  # no clock's
+    ('context:left (noticed 2027-01-15T08:00:03+00:00), changed at 2027-01-15T08:00:01+00:00', False),
     ('none', False)])
-def test_only_a_stamp_taken_during_the_call_may_differ(other, same):
-    text = 'context:seen 2027-01-15T08:00:00+00:00, file of 2020-01-01T00:00:00Z'
-    assert reading.same_but_clock(text, other, NOW, NOW + 5) is same
-    assert reading.same_but_clock(text, text, None, NOW)
+def test_only_the_time_a_side_noticed_may_differ_and_only_within_its_own_run(other, same):
+    text = 'context:gone (noticed 2027-01-15T08:00:01+00:00), changed at 2027-01-15T08:00:01+00:00'
+    assert reading.same_but_clock(text, other, NOW, NOW + 2, NOW + 5) is same
+    assert not reading.same_but_clock(text, other.replace('T08:00:01+00:00)', 'T07:59:59+00:00)'), None, NOW, NOW)
+    assert reading.same_but_clock(text, text, None, NOW, NOW)
+
+
+def test_the_direct_side_s_own_time_is_held_to_its_run_too():
+    late = 'context:(noticed 2027-01-15T08:00:04+00:00)'
+    assert not reading.same_but_clock(late, late.replace(':04', ':05'), NOW, NOW + 2, NOW + 5)

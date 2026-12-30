@@ -113,20 +113,25 @@ def ending_output(ending: dict | None) -> str | None:
     return 'failure'
 
 
-STAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)')
+# The one place a hook writes the time it reads from its own clock: governance_notice, on a file that is gone. Every
+# other time it writes, such as a file's change, is the same on both sides.
+CLOCK = re.compile(r'(?<=\(noticed )\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d(?=\))')
 
 
-def same_but_clock(direct: str, opencode: str, since: float | None, until: float) -> bool:
-    """Whether two outputs are the same text but for the time each side read from its own clock: every stamp that
-    differs lies, on both sides, between `since`, when the direct side's call began, and `until`, when the opencode
-    side's ended. A stamp of anything older, such as a file's change, must be the same."""
+def same_but_clock(direct: str, opencode: str, since: float | None, turned: float, until: float) -> bool:
+    """Whether two outputs are the same text but for the time each side read from its own clock (`CLOCK`). There each
+    side's time has the same form and offset and lies in that side's own run: the direct side's between `since` and
+    `turned`, the opencode side's, which runs after it, between `turned` and `until`. Times are to the second."""
     if direct == opencode:
         return True
-    if since is None or STAMP.sub('', direct) != STAMP.sub('', opencode):
+    if since is None or CLOCK.sub('<now>', direct) != CLOCK.sub('<now>', opencode):
         return False
-    return all(one == other or all(int(since) <= datetime.datetime.fromisoformat(stamp).timestamp() <= until
-                                   for stamp in (one, other))
-               for one, other in zip(STAMP.findall(direct), STAMP.findall(opencode)))
+
+    def within(stamp: str, start: float, end: float) -> bool:
+        return int(start) <= datetime.datetime.fromisoformat(stamp).timestamp() <= end
+
+    return all(one[19:] == other[19:] and within(one, since, turned) and within(other, turned, until)
+               for one, other in zip(CLOCK.findall(direct), CLOCK.findall(opencode)))
 
 
 def _blocks(text: str) -> dict[str, str]:
