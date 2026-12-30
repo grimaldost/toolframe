@@ -17,7 +17,15 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 BRIDGE = REPO / 'toolframe' / 'bridge'
 RECORD_NAMES = sorted([
+    'engineering-discipline--ruff_format-post-tool-batch.json',
     'engineering-discipline--uv_enforce-pre.json',
+    'humblepowers--inject_dispatch-prompt.json',
+    'session-workflow--anchor_inject-post.json',
+    'session-workflow--anchor_inject-session-start.json',
+    'session-workflow--final_block_gate-prompt.json',
+    'session-workflow--final_block_gate-stop.json',
+    'session-workflow--governance_notice-prompt.json',
+    'session-workflow--governance_notice-session-start.json',
     'session-workflow--series_guard-pre.json',
     'session-workflow--series_guard-post.json',
     'session-workflow--owner_acts_gate-pre.json',

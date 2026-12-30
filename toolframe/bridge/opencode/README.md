@@ -579,6 +579,11 @@ file's folder, which the reader does not follow; `sudo -D` and `wsl --cd` are re
 - session-workflow's `series_guard` PreToolUse and PostToolUse entries, on `shell`;
 - session-workflow's `owner_acts_gate` PreToolUse entry on `shell` and, once its list row names `file.modify`, on
   the file tools, and its UserPromptSubmit entry;
+- engineering-discipline's `ruff_format`, once for each step that wrote files, at the step's end;
+- session-workflow's `anchor_inject`, at a session's start, on a resume, after a compaction, and after a file tool;
+  `governance_notice`, at a session's start and at a prompt; `final_block_gate`, when the session stops and at a
+  prompt;
+- humblepowers' `inject_dispatch`, at a prompt;
 - the canary's deny and allow rule, applied by the runner in `pre`. The launcher's canary therefore shows that the
   adapter is loaded and judging shell: with no listed entry for shell, the plugin starts no `pre` for a shell call,
   and the canary is not reached;
@@ -595,9 +600,7 @@ SessionStart; a matcher that function cannot read is a problem of the replay, ne
 release the replay fails when the replayed calls drop or a skip class grows beside the previous record, unless
 `--accept-count-change` accepts it and the record names the previous counts.
 
-craft-collection's plugins hold sixteen hook entries at the pinned commit. Five run on opencode, the ones above. The
-adapter carries eight more (`ruff_format`, both `anchor_inject` entries, both `governance_notice` entries, both
-`final_block_gate` entries and `inject_dispatch`), which do not run while they have no row on the committed list. The
+craft-collection's plugins hold sixteen hook entries at the pinned commit. Thirteen run on opencode, the ones above. The
 last three are written losses.
 
 ## Written losses of the adapter

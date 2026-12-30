@@ -120,14 +120,14 @@ def test_the_committed_records_are_the_ones_this_run_writes(replay):
 def test_the_committed_list_holds_one_row_per_record_as_the_hooks_files_write_the_entries(craft):
     data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
     assert (data['schema'], data['harness']) == (1, 'opencode')
-    # Wave 1's entries: the hooks files give each row's command fields, the class table its types, classes and mark.
-    wave_one = {entry: spec for entry, spec in classes.ENTRIES.items() if spec.wave == 1}
-    types = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': []}
+    # Every entry of the class table: the hooks files give each row's command fields, the table its types, classes and
+    # mark.
+    events = {spec.event: [] for spec in classes.ENTRIES.values()}
     expected = []
-    for plugin in ('engineering-discipline', 'session-workflow'):
-        expected += helpers.rows_for(craft / 'plugins' / plugin, types, only=set(wave_one))
+    for plugin in ('engineering-discipline', 'humblepowers', 'session-workflow'):
+        expected += helpers.rows_for(craft / 'plugins' / plugin, events, only=set(classes.ENTRIES))
     for row in expected:
-        spec = wave_one[row['entry']]
+        spec = classes.ENTRIES[row['entry']]
         row.update(types=list(spec.types), parity_classes=list(spec.classes), marks_session=spec.marks_session)
         if spec.acceptance_check:
             row['acceptance_check'] = spec.acceptance_check
