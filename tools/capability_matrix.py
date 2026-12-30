@@ -125,7 +125,7 @@ def state_of(capability: Capability, folder: Path, prefix: str, root: Path) -> t
     """The matrix cell of a capability, and why it is not `tested`."""
     if capability.loss is not None:
         return {'state': ABSENT, 'records': []}, f'written loss: {capability.loss}'
-    names, why = [], []
+    names, why, commits, lists = [], [], set(), set()
     for tail in capability.probes:
         probe = f'{prefix}-{tail}'
         found, name = passing(folder, probe, root)
@@ -133,6 +133,8 @@ def state_of(capability: Capability, folder: Path, prefix: str, root: Path) -> t
             why.append(name)
             continue
         names.append(name)
+        commits.add((found.get('toolframe_sha'), found.get('craft_collection_sha')))
+        lists.add(found.get('list_sha256'))
         mutated, mutation = passing(folder, f'{probe}-mutation', root)
         if mutated is not None and mutated.get('of') != name:
             mutated, mutation = None, f'{mutation} mutates {mutated.get("of")}, not {name}'
@@ -140,6 +142,9 @@ def state_of(capability: Capability, folder: Path, prefix: str, root: Path) -> t
             why.append(mutation)
         else:
             names.append(mutation)
+            commits.add((mutated.get('toolframe_sha'), mutated.get('craft_collection_sha')))
+    if len(commits) > 1 or len(lists) > 1:
+        why.append('its records come from more than one commit or list, so no one tree showed it')
     if not names:
         return {'state': ABSENT, 'records': []}, '; '.join(why) or 'no probe shows it'
     if why:

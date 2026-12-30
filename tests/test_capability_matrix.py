@@ -114,6 +114,16 @@ def test_a_capability_whose_records_have_no_mutation_run_is_degraded(tmp_path, r
         capsys.readouterr().out)
 
 
+@pytest.mark.parametrize('field', ['toolframe_sha', 'craft_collection_sha'])
+def test_a_capability_whose_records_come_from_two_commits_is_degraded(tmp_path, records, capsys, field):
+    path = records / TASK / f'{TASK}-guard-opencode-dispatch-hint-mutation--1.json'
+    data = json.loads(path.read_text(encoding='utf-8'))
+    path.write_text(json.dumps({**data, field: 'c' * len(data[field])}), encoding='utf-8')
+    code, made = run(tmp_path)
+    assert code == 1 and cell_of(made, *DISPATCH)['state'] == 'degraded'
+    assert 'more than one commit or list' in capsys.readouterr().out
+
+
 def test_a_capability_with_no_record_is_absent(tmp_path, records):
     (records / TASK / f'{TASK}-e2e-uv-rule--1.json').unlink()
     code, made = run(tmp_path)
