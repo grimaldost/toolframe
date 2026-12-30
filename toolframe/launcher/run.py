@@ -445,8 +445,9 @@ def env_file_notices(pol: Policy) -> list[str]:
             many = f'{len(held)} .env files' if len(held) > 1 else 'a .env file'
             them, one = ('them', 'one') if len(held) > 1 else ('it', 'it')
             lines.append(f'launcher: loss: the root {root} holds {many} ({named}): the read tool and a '
-                         f"shell command the guard sees naming {one} are refused, but opencode's grep and glob, and a "
-                         f'program that goes through a folder or finds the name by itself, can still read {them}')
+                         f"shell command the guard sees naming {one} to read it are refused, but opencode's grep and "
+                         f'glob, and a program that goes through a folder or finds the name by itself, can still read '
+                         f'{them} (not looked at: the folders {", ".join(sorted(tree.NOT_SEARCHED))})')
         if unopened or not whole:
             why = [f'{unopened} folder{"s" if unopened > 1 else ""} could not be opened'] if unopened else []
             why += [] if whole else ['the search stopped after a few seconds']

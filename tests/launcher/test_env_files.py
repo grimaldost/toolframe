@@ -30,8 +30,9 @@ def test_a_start_names_the_env_files_of_a_root_and_what_still_reads_them(s):
     first, second = write(root / '.env'), write(root / 'service' / '.env.production')
     [line] = said(s)
     assert line == (f'launcher: loss: the root {root} holds 2 .env files ({first}, {second}): the read tool and a '
-                    'shell command the guard sees naming one are refused, but opencode\'s grep and glob, and a program '
-                    'that goes through a folder or finds the name by itself, can still read them')
+                    'shell command the guard sees naming one to read it are refused, but opencode\'s grep and glob, '
+                    'and a program that goes through a folder or finds the name by itself, can still read them (not '
+                    'looked at: the folders .git, .venv, __pycache__, node_modules)')
 
 
 def test_one_file_reads_in_the_singular_and_many_are_counted(s):
