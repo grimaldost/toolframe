@@ -16,14 +16,20 @@ Kinds of driver:
   environment is the fixture's own (`env`). Each fixture instance gets its own plugin instance.
 - `helper`: a function of the test module that runs the hook script through `subprocess.run`; while it runs,
   `subprocess.run` is watched, and each call it makes to the script is recorded with its input, environment and
-  folder. Calls sharing a state folder share a plugin instance.
+  folder. Calls sharing a state folder share a plugin instance. In a corpus whose script writes in the project's
+  folder (`folder`), the opencode side starts from the folder as the direct side found it, what it leaves there is
+  compared with what the direct side left (`Folder.unlike`), and the folder is then put back as the direct side left
+  it, so neither side, nor the test, sees the other's writes.
 - `main`: a script's `main`, which the test module calls in its own process with a stand-in stdin; the recorder reads
-  that stdin, gives it back, copies stdout as it is written, and takes the environment of the process.
+  that stdin and gives it back, takes the environment of the process, and runs the script once more as a process of its
+  own, as Claude Code does: that run is the direct side, since what the test put in the script's module, and a stdout
+  that ends its lines another way, reach no other process.
+
+A unit test may leave out of a payload what its script does not read; `complete` adds what Claude Code always sends.
 """
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import inspect
 import io
@@ -34,6 +40,8 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import convert
 
 ED_HOOKS = 'plugins/engineering-discipline/hooks'
 SW_HOOKS = 'plugins/session-workflow/hooks'
@@ -82,6 +90,7 @@ def seam_problems(rows, craft_rows) -> list[str]:
 # The environment variables naming a hook script's state folder outside `CLAUDE_PLUGIN_DATA` (which the runner sets
 # for the opencode side itself): the opencode side gets a twin of each folder, copied when the folder is first seen,
 # so the two sides never share state.
+READERS = Path.read_text, Path.open
 STATE_ENV = ('SESSION_WORKFLOW_FINAL_BLOCK_GATE_DIR', 'SESSION_WORKFLOW_GOVERNANCE_NOTICE_DIR',
              'HUMBLEPOWERS_DISPATCH_STATE_DIR', 'ENGINEERING_DISCIPLINE_STATE_DIR')
 
@@ -98,6 +107,10 @@ class Corpus:
     seam: str = ''
     script: str = ''
     flags: tuple[str, ...] = field(default=())  # for `main`: a call is a hook call when its argv holds one of these
+    # (event, field, value): what Claude Code always sends and the module's payloads leave out, since the script does
+    # not read it; an event of None is any payload's.
+    fills: tuple[tuple[str | None, str, str], ...] = field(default=())
+    folder: bool = False  # for `helper`: the script writes in the project's `.claude` folder
 
     @property
     def path(self) -> str:
@@ -108,7 +121,8 @@ CORPORA: tuple[Corpus, ...] = (
     Corpus('uv', 'engineering-discipline', 'hooks/test_uv_enforce.py', ('engineering-discipline/uv_enforce-pre',),
            'uv', 'verdict', 'uv_enforce'),
     Corpus('ruff', 'engineering-discipline', 'hooks/test_ruff_format.py',
-           ('engineering-discipline/ruff_format-post-tool-batch',), 'main', 'ruff_format.main', 'ruff_format'),
+           ('engineering-discipline/ruff_format-post-tool-batch',), 'main', 'ruff_format.main', 'ruff_format',
+           fills=((None, 'hook_event_name', 'PostToolBatch'), (None, 'session_id', 'parity-session'))),
     Corpus('series', 'session-workflow', 'hooks/test_series_guard.py',
            ('session-workflow/series_guard-pre', 'session-workflow/series_guard-post'), 'method', 'Box.run',
            'series_guard'),
@@ -117,19 +131,19 @@ CORPORA: tuple[Corpus, ...] = (
            'Sandbox.run', 'owner_acts_gate'),
     Corpus('governance', 'session-workflow', 'hooks/test_governance_notice.py',
            ('session-workflow/governance_notice-session-start', 'session-workflow/governance_notice-prompt'),
-           'method', 'Rig.run', 'governance_notice'),
+           'method', 'Rig.run', 'governance_notice', fills=(('SessionStart', 'source', 'startup'),)),
     Corpus('final', 'session-workflow', 'hooks/test_final_block_gate.py',
            ('session-workflow/final_block_gate-stop', 'session-workflow/final_block_gate-prompt'), 'helper', '_hook',
            'final_block_gate'),
     Corpus('anchor', 'session-workflow', 'skills/compaction-survival/scripts/test_anchor_inject.py',
            ('session-workflow/anchor_inject-session-start', 'session-workflow/anchor_inject-post'), 'helper',
-           'run_hook,_post_write', 'anchor_inject'),
+           'run_hook,_post_write', 'anchor_inject', folder=True),
     Corpus('anchor-records', 'session-workflow', 'skills/compaction-survival/scripts/test_anchor_hook_records.py',
            ('session-workflow/anchor_inject-session-start', 'session-workflow/anchor_inject-post'), 'helper', '_run',
-           'anchor_inject'),
+           'anchor_inject', folder=True),
     Corpus('anchor-ownership', 'session-workflow', 'skills/compaction-survival/scripts/test_anchor_ownership.py',
            ('session-workflow/anchor_inject-session-start', 'session-workflow/anchor_inject-post'), 'helper', '_run',
-           'anchor_inject'),
+           'anchor_inject', folder=True),
     Corpus('dispatch', 'humblepowers', 'skills/choosing-tools/scripts/test_inject_dispatch.py',
            ('humblepowers/inject_dispatch-prompt',), 'main', 'inject_dispatch.main', 'inject_dispatch',
            ('--prompt-submit',)),
@@ -199,27 +213,81 @@ def as_bytes(value: object) -> bytes:
     return b''
 
 
+def complete(corpus: Corpus, data: bytes) -> bytes:
+    """The payload with the fields of the corpus's `fills` it does not hold; any other input as it is."""
+    try:
+        payload = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return data
+    if not isinstance(payload, dict):
+        return data
+    event = payload.get('hook_event_name')
+    added = {name: value for when, name, value in corpus.fills if when in (None, event) and name not in payload}
+    return json.dumps({**payload, **added}).encode('utf-8') if added else data
+
+
+LOGS = ('log.ndjson',)
+
+
+class Folder:
+    """The files under some folders, with their times, to be put back later."""
+
+    def __init__(self, roots: list[Path]) -> None:
+        self.roots = roots
+        self.folders, self.files = self._read()
+
+    def _read(self) -> tuple[set[Path], dict[Path, tuple[bytes, int]]]:
+        folders, files = set(), {}
+        for root in self.roots:
+            for path in [root, *root.rglob('*')] if root.is_dir() else []:
+                if path.is_dir():
+                    folders.add(path)
+                else:
+                    files[path] = (path.read_bytes(), path.stat().st_mtime_ns)
+        return folders, files
+
+    def unlike(self) -> list[str]:
+        """The files that now differ in presence or bytes from the ones held here, but for the scripts' own logs, whose
+        lines carry times."""
+        now = {path: data for path, (data, _) in self._read()[1].items()}
+        then = {path: data for path, (data, _) in self.files.items()}
+        return sorted(path.name for path in now.keys() | then.keys()
+                      if path.name not in LOGS and now.get(path) != then.get(path))
+
+    def restore(self) -> None:
+        folders, files = self._read()
+        for path in set(files) - set(self.files):
+            path.unlink()
+        for path in sorted(folders - self.folders, key=lambda p: len(p.parts), reverse=True):
+            path.rmdir()
+        for path in sorted(self.folders - folders, key=lambda p: len(p.parts)):
+            path.mkdir()
+        for path, (data, stamp) in self.files.items():
+            if files.get(path) != (data, stamp):
+                path.write_bytes(data)
+                os.utime(path, ns=(stamp, stamp))
+
+
+def folder_state(data: bytes) -> Folder:
+    """The `.claude` folders a call can write in: its own folder's, its session's first folder's, and the folder of
+    the file it names when that lies in a `.claude` folder."""
+    try:
+        payload = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        payload = {}
+    payload = payload if isinstance(payload, dict) else {}
+    cwd = payload.get('cwd')
+    roots = {Path(folder) / '.claude' for folder in (cwd, convert.start_folder(payload, cwd))
+             if isinstance(folder, str) and folder}
+    given = payload.get('tool_input')
+    named = given.get('file_path') if isinstance(given, dict) else None
+    if isinstance(named, str) and '.claude' in Path(named).parts:
+        roots.add(Path(named).parent)
+    return Folder(sorted(roots))
+
+
 def payload_bytes(payload: object) -> bytes:
     return payload if isinstance(payload, bytes) else json.dumps(payload).encode('utf-8')
-
-
-class _Tee(io.TextIOBase):
-    """A text stream that writes to the stream it stands for and keeps a copy."""
-
-    def __init__(self, inner) -> None:
-        self.inner, self.copy = inner, io.StringIO()
-
-    def write(self, text: str) -> int:
-        self.copy.write(text)
-        return self.inner.write(text)
-
-    def flush(self) -> None:
-        with contextlib.suppress(Exception):
-            self.inner.flush()
-
-    @property
-    def encoding(self):
-        return getattr(self.inner, 'encoding', 'utf-8')
 
 
 def _read_stdin() -> bytes:
@@ -266,7 +334,7 @@ def drive_method(run, corpus: Corpus, module) -> list[str]:
     if cls_name == 'Box':
         def wrapped(box, flag, payload, mode=None, raw=None):
             env = env_of(box, mode)
-            run.twins_for(env)
+            run.starting(env)
             proc = real(box, flag, payload, mode, raw)
             data = raw if raw is not None else json.dumps(payload).encode('utf-8')
             run.replay_call(corpus, key_of(box), data, env, proc.returncode, as_bytes(proc.stdout),
@@ -275,21 +343,25 @@ def drive_method(run, corpus: Corpus, module) -> list[str]:
     elif cls_name == 'Sandbox':
         def wrapped(box, payload, flag):
             env = env_of(box)
-            run.twins_for(env)
+            run.starting(env)
             proc = real(box, payload, flag)
             run.replay_call(corpus, key_of(box), payload_bytes(payload), env, proc.returncode,
                             as_bytes(proc.stdout), as_bytes(proc.stderr))
             return proc
     else:
         signature = inspect.signature(real)
+        script = signature.parameters.get('script')
+        default = script.default if script is not None and script.default is not inspect.Parameter.empty else None
 
         def wrapped(rig, *args, **kwargs):
             bound = signature.bind(rig, *args, **kwargs)
             bound.apply_defaults()
             env = env_of(rig)
-            run.twins_for(env)
+            run.starting(env)
             proc = real(rig, *args, **kwargs)
-            if Path(str(bound.arguments.get('script'))).stem == corpus.script:
+            given = bound.arguments.get('script')
+            # a copy of the script elsewhere (with a helper left out) is another program, which no side here runs
+            if (given == default) if default is not None else Path(str(given)).stem == corpus.script:
                 run.replay_call(corpus, key_of(rig), payload_bytes(bound.arguments['payload']), env,
                                 proc.returncode, as_bytes(proc.stdout), as_bytes(proc.stderr))
             return proc
@@ -314,16 +386,22 @@ def drive_helper(run, corpus: Corpus, module) -> list[str]:
         if not state['active'] or not _is_script(argv, corpus.script):
             return real_run(*args, **kwargs)
         env = dict(kwargs.get('env') if kwargs.get('env') is not None else os.environ)
-        run.twins_for(env)
-        proc = real_run(*args, **kwargs)
         data = kwargs.get('input')
+        found = folder_state(as_bytes(data)) if corpus.folder else None
+        run.starting(env)
+        proc = real_run(*args, **kwargs)
+        left = folder_state(as_bytes(data)) if corpus.folder else None
+        if found is not None:
+            found.restore()
         state['active'] -= 1
         try:
             key = ('state', env.get('CLAUDE_PLUGIN_DATA'), *(env.get(name) for name in STATE_ENV))
             run.replay_call(corpus, key, as_bytes(data), env, proc.returncode, as_bytes(proc.stdout),
-                            as_bytes(proc.stderr), cwd=kwargs.get('cwd'))
+                            as_bytes(proc.stderr), cwd=kwargs.get('cwd'), left=left)
         finally:
             state['active'] += 1
+            if left is not None:
+                left.restore()
         return proc
 
     def wrap(real):
@@ -349,31 +427,30 @@ def drive_helper(run, corpus: Corpus, module) -> list[str]:
 def drive_main(run, corpus: Corpus, module) -> list[str]:
     """A script's `main`, run by the test module in its own process."""
     script = sys.modules.get(corpus.script) or import_from(Path(module.__file__).parent, corpus.script)
-    real = script.main
+    real, real_run = script.main, subprocess.run
 
     def wrapped(*args, **kwargs):
         argv = args[0] if args else kwargs.get('argv')
         if corpus.flags and not (isinstance(argv, (list, tuple)) and any(flag in argv for flag in corpus.flags)):
             return real(*args, **kwargs)
+        if (Path.read_text, Path.open) != READERS:
+            return real(*args, **kwargs)  # the test put its own reader in this process, which no other one sees
         data = _read_stdin()
         env = dict(os.environ)
-        run.twins_for(env)
-        tee = _Tee(sys.stdout)
-        saved = sys.stdout
-        sys.stdout = tee
-        ended = {'code': 1}  # an exception other than SystemExit ends the script as a failure
+        run.starting(env)
+        direct_env = run.twins_for(env, 'direct')
         try:
-            code = real(*args, **kwargs)
-            ended['code'] = 0 if code is None else code
-            return code
-        except SystemExit as error:
-            ended['code'] = error.code if isinstance(error.code, int) else (0 if error.code is None else 1)
-            raise
+            return real(*args, **kwargs)
         finally:
-            sys.stdout = saved
-            key = ('state', env.get('CLAUDE_PLUGIN_DATA'), *(env.get(name) for name in STATE_ENV))
-            run.replay_call(corpus, key, data, env, ended['code'], tee.copy.getvalue().encode('utf-8'), b'',
-                            cwd=os.getcwd())
+            flags = argv if isinstance(argv, (list, tuple)) else ()  # ruff_format's one parameter is no argv
+            stand_in, subprocess.run = subprocess.run, real_run  # a test may have put its own `run` in the module
+            try:
+                proc = subprocess.run([run.python, '-B', str(script.__file__), *flags], input=data,
+                                      capture_output=True, env=direct_env, cwd=os.getcwd(), check=False)
+                key = ('state', env.get('CLAUDE_PLUGIN_DATA'), *(env.get(name) for name in STATE_ENV))
+                run.replay_call(corpus, key, data, env, proc.returncode, proc.stdout, proc.stderr, cwd=os.getcwd())
+            finally:
+                subprocess.run = stand_in
 
     script.main = wrapped
     try:

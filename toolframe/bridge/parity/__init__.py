@@ -67,7 +67,8 @@ Skipped calls are counted by class in every record of the test module that made 
 call is skipped only while the adapter's type table does not type its tool. A call that reaches the patched seam and is
 neither replayed nor skipped fails the run. A call a test makes around the patched seam is not seen, so it is neither
 replayed nor counted: a test that runs a gate's in-process helper or its `main` directly (some owner gate tests do, to
-swap the gate's readers or clock), a rig run of a script other than the corpus's, a subprocess call to the script made
+swap the gate's readers or clock), a `main` a test calls with its own
+file reader in the process, a rig run of a script other than the corpus's, a subprocess call to the script made
 outside the wrapped helper, and a `main` call without the corpus's flag. The uv driver replays each distinct string
 command its tests pass to `verdict` once; a command that is not a string is dropped and not counted. The clone's plugin
 folders must show no change before the run, and no new path after it, ignored files included. The first passing run

@@ -2,10 +2,11 @@
 // fixture plugins use, so the parity replay's classes can be shown to pass against it and to fail against a broken
 // copy of it. It runs the listed entries itself (no runner), writes the runner's log lines to the data folder, and
 // delivers context by the contract's routes: the prompt route appends `<hook-context entry="...">` blocks to the
-// prompt text, the session route puts an instruction entry under `toolframe/<entry id>`, a Stop block or context
+// prompt text, the session route puts an instruction entry under the entry's key (`keyOf`), a Stop block or context
 // continues through `ctx.session.synthetic`, and a step's batch runs at the next `context` hook or at idle.
 // Each line a broken copy replaces ends with a `// break:` marker.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
@@ -14,6 +15,10 @@ const SUFFIX = { PreToolUse: "pre", PostToolUse: "post", UserPromptSubmit: "prom
 const COMMAND = { PreToolUse: "pre", PostToolUse: "post", UserPromptSubmit: "prompt", SessionStart: "session-start",
   Stop: "stop", PostToolBatch: "batch" };
 const TOOL = { shell: "Bash", write: "Write", edit: "Edit" };
+
+// The adapter's key of one entry and source: opencode 2.2.5 takes no slash in it.
+const keyOf = (id, source) => ["toolframe", id.toLowerCase().replaceAll("/", ".").replace(/[^a-z0-9._-]/gu, "-"),
+  createHash("sha256").update(id).digest("hex").slice(0, 8), source].join(".");
 
 const readList = (path) => {
   const rows = [];
@@ -145,7 +150,7 @@ export default {
       const endings = run("SessionStart", source, body);
       for (const item of endings) {
         if (item.context !== null) {
-          await ctx.session.instructions.entry.put({ sessionID, key: `toolframe/${item.entry}`, value: item.context }); // break: session route
+          await ctx.session.instructions.entry.put({ sessionID, key: keyOf(item.entry, source), value: item.context }); // break: session route
         }
       }
       log("session-start", callId, endings);

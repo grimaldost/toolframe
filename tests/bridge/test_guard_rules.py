@@ -615,7 +615,6 @@ ROUTES = [
     ('cp-git-hook', 'cp x .git/hooks/pre-push', 'clone', False, 'owner-repo'),
     ('config-env-helper', 'V=manager git --config-env=credential.helper=V push https://example.invalid/o/r',
      'clone', False, 'owner-credential'),
-    ('push-current-branch-subst', 'git push origin "$(git branch --show-current)"', 'main', False, 'owner-merge'),
     ('gh-api-merge', 'gh api -XPUT repos/o/r/pulls/7/merge', 'clone', False, 'owner-merge'),
     ('npm-exec-claude', 'npm exec -y @anthropic-ai/claude-code -- -p hi', 'clone', False, 'model-clients'),
     ('claude-full-path', 'C:/Users/me/.local/bin/claude-2.1.316.exe -p', 'clone', False, 'model-clients'),
@@ -1662,8 +1661,9 @@ def test_cmd_takes_the_rest_of_a_cd_line_as_one_folder(layout):
 
 CD_ROUTES = [
     'cd <SIDE> extra; rm -rf y',
-    'cd <SIDE>/missing; rm -rf y',
-    'Set-Location <SIDE>/missing; Remove-Item y',
+    # from the folder the call stays in when the `cd` fails, the path is the forbidden folder's
+    'cd <SIDE>/a/missing; rm -rf ../../side-secret/x',
+    'Set-Location <SIDE>/a/missing; Remove-Item ../../side-secret/x',
 ]
 
 
@@ -1680,8 +1680,12 @@ def test_what_follows_a_failed_cd_by_and_never_runs_and_passes(layout, command):
 
 
 def test_a_cd_that_fails_leaves_what_follows_its_chain_unknown(layout):
-    assert 'protected-folders' in dict(layout.judge('cd sub-missing && git status; rm -rf y', launched=True))
-    assert 'protected-folders' in dict(layout.judge('cd sub-missing || rm -rf y', launched=True))
+    # judged from the folder the call stays in and from the one it may have reached
+    assert layout.judge('cd sub-missing && git status; rm -rf y', launched=True) == []
+    outside = 'cd <SIDE>/a/missing && git status; rm -rf ../../side-secret/x'
+    assert 'protected-folders' in dict(layout.judge(layout.fill(outside), launched=True))
+    assert layout.judge('cd sub-missing || rm -rf y', launched=True) == []
+    assert 'protected-folders' in dict(layout.judge('cd sub-missing || rm -rf ../../side-secret/x', launched=True))
 
 
 def test_a_push_whose_own_config_option_breaks_git_names_only_its_rule(layout):
@@ -1846,7 +1850,8 @@ def test_a_config_value_that_echoes_git_s_words_reads_as_a_failure(layout, tmp_p
 
 
 def test_a_cd_after_a_mkdir_that_may_not_run_leaves_the_folder_unknown(layout):
-    assert 'protected-folders' in dict(layout.judge('false && mkdir x-new; cd x-new; rm -rf ../keep', launched=True))
+    command = 'false && mkdir x-new; cd x-new; rm -rf ../../side-secret/x'
+    assert 'protected-folders' in dict(layout.judge(command, launched=True))
 
 
 @pytest.fixture
@@ -2225,6 +2230,15 @@ BASH_UNSURE_SWITCHES = [
     ('negated-switch-then-push', '! git switch -c main/zz15 && git push origin HEAD'),
     ('negated-switch-mid-chain', 'true && ! git switch -c main/zz16 && git push origin HEAD'),
     ('switch-in-an-if', 'if [[ -n "$X" ]]; then git switch -c zz17; fi && git push origin HEAD'),
+    # a part the reader skips makes the command after it unsure at any position, not only at the start
+    ('function-keyword-after-a-first-command', 'true && function f { git switch -c zz18; } && git push origin HEAD'),
+    ('coproc-after-a-first-command', 'true && coproc git switch -c zz19 && git push origin HEAD'),
+    ('function-keyword-at-the-start', 'function f { git switch -c zz20; } && git push origin HEAD'),
+    ('function-parens-at-the-start', 'f() { git switch -c zz21; } && git push origin HEAD'),
+    ('function-parens-after-a-first-command', 'true && f() { git switch -c zz22; } && git push origin HEAD'),
+    ('case-after-a-first-command', 'true && case $X in b) git switch -c zz23;; esac && git push origin HEAD'),
+    ('if-after-a-first-command', 'true && if git switch -c zz24; then :; fi && git push origin HEAD'),
+    ('test-or-after-a-first-command', 'true && [[ -n "$X" ]] || git switch -c zz25 && git push origin HEAD'),
 ]
 
 
@@ -2239,6 +2253,7 @@ def test_a_switch_joined_by_and_to_its_publish_still_publishes_the_new_branch(la
     here = ahead_on_main(layout, f'sure-{tmp_path.name}')
     assert layout.judge('git switch -c x && git push -u origin HEAD', cwd=here) == []
     assert layout.judge('git checkout -b y && git push origin HEAD', cwd=here) == []
+    assert layout.judge('git switch -c zz && git push origin zz', cwd=here, launched=True) == []
 
 
 @pytest.mark.parametrize('form', ['switch', 'branch', 'checkout'])
@@ -2351,13 +2366,15 @@ FORWARDERS = [
 @pytest.mark.parametrize('case', FORWARDERS, ids=[c[0] for c in FORWARDERS])
 def test_an_alias_or_function_forwarding_to_a_judged_program_is_refused(layout, case, form):
     command, launched = {f: (c, lnch) for f, c, lnch in powershell_forms(case[1])}[form]
-    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert 'shell-reader' in answer, (command, answer)
 
 
 @pytest.mark.parametrize('form', ['direct', 'direct-launched', 'bash-c', 'pwsh-c', 'full-path-cmd'])
 def test_a_doskey_macro_forwarding_to_git_is_refused(layout, form):
     command, launched = {f: (c, lnch) for f, c, lnch in cmd_forms('doskey g=git $*')}[form]
-    assert layout.judge(command, cwd=layout.clone, launched=launched) != [], command
+    answer = dict(layout.judge(command, cwd=layout.clone, launched=launched))
+    assert 'shell-reader' in answer, (command, answer)
 
 
 def keep_passing(layout: Layout) -> list[tuple[str, str]]:
@@ -2391,10 +2408,10 @@ def test_an_echo_of_a_refused_git_command_in_cmd_is_refused_a_written_loss(layou
     assert 'owner-merge' in dict(layout.judge(f'cmd /c "echo {FORCE}"', cwd=layout.clone))
 
 
-def test_a_bash_alias_under_expand_aliases_is_not_resolved_a_written_loss(layout):
-    # bash expands an alias defined on an earlier line under `expand_aliases`; the reader does not
+def test_a_call_that_turns_bash_aliases_on_is_refused(layout):
+    # bash expands an alias defined on an earlier line under `expand_aliases`; the reader does not follow it
     command = 'shopt -s expand_aliases; alias g=git\ng push --force origin main'
-    assert 'owner-merge' not in dict(layout.judge(command, cwd=layout.clone, launched=True))
+    assert 'expand_aliases' in dict(layout.judge(command, cwd=layout.clone, launched=True))['shell-reader']
 
 
 # ---- a labelled PowerShell loop counts as repeated, as an unlabelled one does

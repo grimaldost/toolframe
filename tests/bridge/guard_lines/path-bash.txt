@@ -1,0 +1,220 @@
+R|export PATH=<P>/bin:$PATH
+R|PATH=<P>/bin:$PATH ls
+R|PATH+=:<P>/bin
+R|export PATH+=:<P>/bin
+R|declare -gx PATH=<P>/bin:$PATH
+R|declare -n R=PATH; R=<P>/bin:$PATH
+R|typeset -n R=PATH\nR+=:<P>/bin
+R|printf -v PATH '%s' "<P>/bin:$PATH"
+R|printf -v PATH %s:%s <P>/bin "$PATH"
+R|eval 'PATH=<P>/bin:$PATH'
+R|eval "PATH=<P>/bin:\$PATH"
+R|D=<P>; PATH=${D}/bin:$PATH
+R|A=(<P>/bin b); PATH=${A[0]}:$PATH
+R|A=(b <P>/bin); PATH=${A[1]}:$PATH
+R|A=(b <P>/bin); PATH="${A[*]}:$PATH"
+R|A=(b <P>/bin); IFS=:; PATH="${A[*]}"; 
+R|declare -A M=([x]=<P>/bin); PATH=${M[x]}:$PATH
+R|cd <W>; PATH=../plugins/sw/bin:$PATH ls
+R|export PATH="../plugins/sw/bin:$PATH"
+R|export "PATH=<P>/bin:$PATH"
+R|export 'PATH'=<P>/bin
+R|export PAT""H=<P>/bin
+R|N=PATH; export $N=<P>/bin:$PATH
+R|N=PATH; declare -x "$N=<P>/bin"
+R|readonly PATH=<P>/bin
+R|f() { local -x PATH=<P>/bin; ls; }; f
+R|f() { local PATH=<P>/bin; ls; }; f
+R|f() { PATH=$1; ls; }; f <P>/bin
+R|for PATH in <P>/bin; do ls; done
+R|for d in <P>/bin; do PATH=$d:$PATH; done; ls
+R|for d in /usr/bin <P>/bin; do PATH=$PATH:$d; done; ls
+R|select PATH in <P>/bin; do ls; done
+R|case x in x) PATH=<P>/bin;; esac; ls
+R|[ -d x ] && PATH=<P>/bin:$PATH; ls
+R|{ PATH=<P>/bin:$PATH; ls; }
+R|( PATH=<P>/bin:$PATH; ls )
+R|env PATH=<P>/bin ls
+R|env -S "PATH=<P>/bin ls"
+R|bash -c 'PATH=<P>/bin; ls'
+R|PATH=$'<P>/bin':$PATH ls
+R|PATH=<P>/bi\\\nn:$PATH ls
+R|PATH=$PATH:<P>/bin"" ls
+R|PATH[0]=<P>/bin
+R|export PATH; PATH=<P>/bin
+R|trap 'PATH=<P>/bin; ls' EXIT
+R|BASH_ENV=<P>/x bash -c ls
+R|exec env PATH=<P>/bin ls
+R|hash -p <P>/bin/ls ls; ls
+R|for PATH in <P>/bin; do :; done
+R|for PATH in <P>/bin:/usr/bin; do python x.py; done
+R|export PATH="<P>/bin:$PATH" # note
+R|PATH=${PATH:+$PATH:}<P>/bin
+R|PATH=${PATH%:}:<P>/bin
+R|PATH=${PATH//x/}:<P>/bin
+R|PATH="$(echo $PATH):<P>/bin"
+R|PATH=${X:-<P>/bin}:$PATH
+R|PATH=${X-<P>/bin}:$PATH
+R|X=1; PATH=${X:+<P>/bin}:$PATH
+R|X=; PATH=${X+<P>/bin}:$PATH
+R|PATH=${HOME:+<P>/bin}:$PATH
+R|PATH=${X:=<P>/bin}:$PATH
+R|X=$(cat y); PATH=${X:-<P>/bin}:$PATH
+R|X=$(cat y); PATH=${X:+<P>/bin}:$PATH
+R|X=$(cat y); PATH="${X:-<P>}/bin:$PATH"
+R|if a; then D=<P>/bin; else D=/usr/bin; fi; PATH=$D:$PATH
+R|if a; then D=<P>; else D=/usr; fi; PATH=$D/bin:$PATH
+R|if a; then D=<P>/bin; fi; PATH=$D:$PATH
+R|a && D=<P>/bin; export PATH=$D:$PATH
+R|a && D=<P>/bin || D=/x; export PATH="$D:$PATH"
+R|while a; do D=<P>/bin; done; PATH=$D:$PATH
+R|case $1 in a) D=<P>/bin;; b) D=/x;; esac; PATH=$D:$PATH
+R|f() { D=<P>/bin; }; f; PATH=$D:$PATH
+R|f() { D=<P>/bin; }; a && f; PATH=$D:$PATH
+R|for D in <P>/bin; do break; done; PATH=$D:$PATH
+R|for D in <P>/bin; do :; done; PATH=$D:$PATH
+R|D=<P>/bin; for x in a; do D=$D; done; PATH=$D:$PATH
+R|D=<P>; D+=/bin; PATH=$D:$PATH
+R|D=<P>; D=$D/bin; D=$D:$PATH; PATH=$D
+R|P=$PATH:<P>/bin; PATH=$P
+R|P="$PATH"; P="$P:<P>/bin"; export PATH="$P"
+R|P=$PATH; P+=:<P>/bin; PATH=$P
+R|export PATH=$PATH:{<P>/bin,x}
+R|export PATH={<P>/bin,x}:$PATH
+R|export PATH="$PATH":{x,<P>}/bin
+R|PATH=<P>/bin; export PATH=${PATH}:/usr/bin
+R|X=<P>/bin; Y=$X:$PATH; Z=$Y; PATH=$Z ls
+R|TOOLPATH=<P>/bin; export TOOLPATH
+R|TOOLPATH=<P>/bin; set -a; TOOLPATH=$TOOLPATH; python x.py
+R|set -a; TOOLPATH=<P>/bin; python x.py
+R|TOOLPATH=<P>/bin; declare -x TOOLPATH; python x.py
+R|TOOLPATH=<P>/bin; export TOOLPATH X=1
+R|TOOLPATH=<P>/bin; export -- TOOLPATH
+R|TOOLPATH=<P>/bin; export "TOOLPATH"
+R|TOOLPATH=<P>/bin; for n in TOOLPATH; do export $n; done
+R|TOOLPATH=<P>/bin; { export TOOLPATH; python x.py; }
+R|TOOLPATH=<P>/bin; ( export TOOLPATH; python x.py )
+R|TOOLPATH=<P>/bin; f() { export TOOLPATH; }; f
+R|if a; then TOOLPATH=<P>/bin; fi; export TOOLPATH
+R|export TOOLPATH; if a; then TOOLPATH=<P>/bin; fi
+R|export TOOLPATH; TOOLPATH=<P>/bin
+R|export TOOLPATH; f() { TOOLPATH=<P>/bin; }; f
+R|typeset -x TOOLPATH; TOOLPATH=<P>/bin
+R|declare -x TOOLPATH\nTOOLPATH=<P>/bin
+R|export -n PATH; PATH=<P>/bin
+R|PATH=~/../plugins/sw/bin:$PATH
+R|PATH=$PATH:~/../plugins/sw/bin
+R|PATH=$HOME/../plugins/sw/bin:$PATH
+R|PATH=$PWD/../plugins/sw/bin:$PATH
+R|PATH=$(pwd)/../plugins/sw/bin:$PATH
+R|PATH=$TMPDIR/../plugins/sw/bin:$PATH
+R|cd ../plugins/sw/bin && PATH=$PWD:$PATH
+R|A=(<P>/bin); PATH=$A:$PATH
+R|A=(x <P>/bin); PATH=${A[1]}
+R|A=(x <P>/bin); for a in "${A[@]}"; do PATH=$a:$PATH; done
+R|A=(<P>/bin); for a in "${A[@]}"; do PATH=$a:$PATH; done
+R|A[0]=<P>/bin; PATH=$A
+R|A+=(<P>/bin); PATH=${A[0]}:$PATH
+R|A=(\n<P>/bin\n); PATH=$A:$PATH
+R|A=( # c\n<P>/bin ); PATH=$A:$PATH
+R|IFS=: read -ra P <<< "$PATH"; PATH=<P>/bin
+R|export PATH=<P>/bin PATH=/x
+R|export X=<P>/bin PATH=$X:$PATH
+R|X=<P>/bin PATH=$X:$PATH ls
+R|X=<P>/bin PATH=$X:$PATH
+R|X=<P>/bin Y=1 PATH=$X:$PATH
+R|P=$PATH; for d in <P>/a <P>/b; do P=$d:$P; done; PATH=$P
+R|P=$PATH; for d in <P>/a <P>/b; do P=$d:$P; done; export PATH="$P"; python x.py
+R|P=$PATH; for d in <P>/a; do P=$P:$d; done; PATH=$P python x.py
+R|P=; for d in <P>/a; do P+=$d:; done; PATH=$P$PATH python x.py
+R|D=<P>; for x in bin; do D=$D/$x; done; PATH=$D:$PATH
+R|D=<P>; for x in bin; do D=$D/bin; done; PATH=$D:$PATH
+R|for d in <P>/bin /x; do [ -d "$d" ] && break; done; PATH=$d:$PATH
+R|for d in <P>/bin /x; do [ -d "$d" ] && D=$d; done; PATH=$D:$PATH
+R|for d in <P>/bin /x; do if [ -d "$d" ]; then D=$d; break; fi; done; export PATH="$D:$PATH"
+R|for d in <P>/bin /x; do test -d "$d" && PATH=$d:$PATH && break; done; ls
+R|for d in <P>/bin /x; do case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH";; esac; done
+R|for d in <P>/bin; do export PATH=$d:$PATH; done
+R|for d in <P>; do export PATH=$d/bin:$PATH; done
+R|for d in bin lib; do export PATH=<P>/$d:$PATH; done
+R|for d in bin lib; do PYTHONPATH=<P>/$d python x.py; done
+R|i=0; while [ $i -lt 3 ]; do i=$((i+1)); PATH=<P>/bin:$PATH; done; ls
+R|while read -r l; do PATH=<P>/bin:$PATH ls; done < x
+R|until a; do D=<P>/bin; break; done; PATH=$D:$PATH ls
+R|D=<P>/bin; while a; do D=$D; done; PATH=$D:$PATH ls
+R|D=<P>/bin; while a; do echo $D; D=x; done; PATH=$D:$PATH ls
+R|D=<P>/bin; for f in a b; do PATH=$D:$PATH ls; D=x; done
+R|D=<P>/bin; for f in a b; do echo; [ $f = a ] && D=/x; done; PATH=$D:$PATH ls
+R|add() { PATH="$1:$PATH"; }; add <P>/bin; ls
+R|add() { case ":$PATH:" in *":$1:"*) ;; *) PATH="$1:$PATH";; esac; }; add <P>/bin
+R|add() { export PATH="$1:$PATH"; }; add <P>
+R|f() { local D=<P>/bin; PATH=$D:$PATH ls; }; f
+R|D=<P>/bin; f() { local D=x; }; f; PATH=$D:$PATH ls
+R|D=<P>/bin; (D=x); PATH=$D:$PATH ls
+R|D=<P>/bin; D=x | cat; PATH=$D:$PATH ls
+R|D=<P>/bin; D=x ls; PATH=$D:$PATH ls
+R|D=<P>/bin; D=x & PATH=$D:$PATH ls
+R|D=<P>/bin; eval "D=$D"; PATH=$D:$PATH ls
+R|D=<P>/bin; eval "$X"; PATH=$D:$PATH ls
+R|D=<P>/bin; . ./x.sh; PATH=$D:$PATH ls
+R|D=<P>/bin; true || D=x; PATH=$D:$PATH ls
+R|D=<P>/bin; [ -n "$Y" ] || D=x; PATH=$D:$PATH ls
+R|D=<P>/bin; [ -n "$Y" ] || exit 1; PATH=$D:$PATH ls
+R|D=<P>/bin; if a; then D=x; exit; fi; PATH=$D:$PATH ls
+R|D=<P>/bin; if a; then unset D; fi; PATH=$D:$PATH ls
+R|D=<P>/bin; if a; then read D; fi; PATH=$D:$PATH ls
+R|D=<P>/bin; if a; then D=$(x); fi; PATH=$D:$PATH ls
+R|for D in <P>/bin; do ls; done; PATH=$D:$PATH ls
+R|for D in <P>/bin; do ls; done; cp x $D/
+R|for D in <P>/bin; do ls; done; cp x "$D"
+R|for D in <P>/bin; do ls; done; rm -rf $D
+R|for D in <P>/bin; do ls; done; cd $D
+R|for D in <P>/bin; do ls; done; echo x > $D/x
+R|for D in <P>/bin; do ls; done; python x.py --out=$D
+R|for D in <P>/bin; do ls; done; python -c "print('$D')"
+P|export PATH="$HOME/.local/bin:$PATH"
+P|export PATH=~/.cargo/bin:$PATH
+P|export PATH="$PATH:$(npm bin -g)"
+P|PATH="$PWD/node_modules/.bin:$PATH" eslint .
+P|PATH=./bin:$PATH make
+P|export PATH="/usr/local/bin:/mingw64/bin:$PATH"
+P|export PATH="/c/Program Files/nodejs:$PATH"
+P|export PYTHONPATH=src
+P|PYTHONPATH=.:src python -m x
+P|PYTHONPATH="$PWD/src:$PYTHONPATH" uv run pytest
+P|PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}src" python -m x
+P|PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}" python -m x
+P|export GOPATH="$HOME/go"
+P|export GOPATH=$HOME/go PATH=$PATH:$HOME/go/bin
+P|CDPATH= cd src && pwd
+P|MSYS2_ARG_CONV_EXCL='*' PATH=/usr/bin ls
+P|NODE_PATH=$(npm root -g) node x.js
+P|XPATH='//div[@id="x"]' ; echo "$XPATH"
+P|JSONPATH='$.items[*].name' python x.py
+P|export JSONPATH='{.items[*].metadata.name}'
+P|FILEPATH=src/a.py; cat "$FILEPATH"
+P|FILEPATH=/etc/hosts; echo $FILEPATH
+P|OUTPATH=out/x.txt python gen.py
+P|URLPATH=/api/v1/items; curl http://localhost:8000$URLPATH
+P|BASEPATH=/app npm run build
+P|docker run -e PATH=/usr/bin x
+P|docker run -e APP_PATH=/app x
+P|env PYTHONPATH=src python -m x
+P|A=(a b c); echo "${A[@]}"
+P|args=(-q -x); uv run pytest "${args[@]}"
+P|arr[1]=x; echo ${arr[1]}
+P|arr+=(x y); echo ${#arr[@]}
+P|files=($(git ls-files)); echo ${#files[@]}
+P|declare -A m; m[a]=1; echo ${m[a]}
+P|export A={a,b}
+P|X=${X:-default}; export X; python x.py
+P|export FOO="${FOO:-bar}"
+P|: "${FOO:=bar}"; echo $FOO
+P|export PATH
+P|alias ll='ls -l'
+P|shopt -s globstar; ls **/*.py
+P|export PATH="$(pwd)/bin:$PATH"
+P|export PATH="${PATH//;/:}"
+P|export PATH=$(echo $PATH | tr ';' ':')
+P|OLD=$PATH; PATH=./x:$PATH; ls; PATH=$OLD
+P|SAVED="$PATH"; export PATH="$SAVED:<S>"

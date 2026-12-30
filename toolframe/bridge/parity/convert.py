@@ -1,15 +1,16 @@
 """A Claude Code hook call as opencode 2.2.5 delivers it to a plugin: its class, and the hooks and events that carry it.
 
 Classes (`classify`): `replay`, a skip class, or `unhandled` (a call in no class, which fails the run). Skipped, each
-class counted on its own: a payload that is not a JSON object (`skip_unreadable`); one with no string `session_id`
+class counted on its own: a payload that is not a JSON object (`skip_unreadable`); one with no string `session_id`,
+and a SessionStart whose id is empty or only dots, which no session has and the adapter's prompt hook refuses
 (`skip_no_session`); a call to `Write`, `Edit` or `MultiEdit` while the adapter's type table does not type the opencode
 tool it becomes (`skip_file_tool`); a call to `NotebookEdit`, which opencode has no counterpart for (`skip_notebook`);
 a result carrying `backgroundTaskId` (`skip_background`); a call naming a tool other than Claude Code's shell and file
-tools, or a typed file call sent to an entry whose matcher does not cover its tool (`skip_foreign_tool`: Claude Code
-would never send it to that entry, and the plan lists the entry for no such type; the engine applies the second
-form, since it needs the entry, through the adapter's own `entries.matcher_covers`, which the runner's plan uses too;
-a matcher that function cannot read is a problem of the replay); a SessionStart of the `clear` source, which opencode
-has no counterpart for
+tools, a PostToolBatch of no call, which a unit test sends and no harness does, or a typed file call sent to an entry
+whose matcher does not cover its tool (`skip_foreign_tool`: Claude Code would never send it to that entry, and the plan
+lists the entry for no such type; the engine applies the second form, since it needs the entry, through the adapter's
+own `entries.matcher_covers`, which the runner's plan uses too; a matcher that function cannot read is a problem of the
+replay); a SessionStart of the `clear` source, which opencode has no counterpart for
 (`skip_clear`); and a typed file call whose path is not a string, the class `unreadable-path`
 (`skip_unreadable_path`): Claude Code's hooks read such a call as they read any malformed input, while the runner refuses
 it before any entry runs, since no path can be judged.
@@ -27,7 +28,9 @@ The conversion (`to_actions`), one list of actions per call, run in order agains
   prompt given on its command line.
 - SessionStart: `startup` and `resume` start a new plugin process (`fresh`) whose session context is empty for
   `startup` and holds an earlier assistant message for `resume`, then the session's `prompt` hook; `compact` is the bus
-  event `session.compaction.ended` followed by the session's `context` hook, which awaits the compaction's run.
+  event `session.compaction.ended` followed by the session's `context` hook, which awaits the compaction's run. The
+  session's own folder is the one a continued session's transcript says it started in, else the call's (`start_folder`):
+  Claude Code names it through the transcript, opencode through the session's record.
 - Stop: `experimental.idle`, with the session's context holding the last assistant message.
 - PostToolBatch: one `execute.after` per element of `tool_calls`, sharing one `messageID`, in their order, then the
   session's `context` hook.
@@ -43,6 +46,7 @@ import json
 import ntpath
 import posixpath
 from dataclasses import dataclass, field
+from pathlib import Path
 
 SHELL_TOOLS = ('Bash', 'PowerShell')
 FILE_TOOLS = {'Write': 'write', 'Edit': 'edit', 'MultiEdit': 'patch'}
@@ -70,9 +74,13 @@ def classify(data: bytes, typed: object = ()) -> str:
     if not isinstance(payload.get('session_id'), str):
         return 'skip_no_session'
     event = payload.get('hook_event_name')
+    if event == 'PostToolBatch' and not (isinstance(payload.get('tool_calls'), list) and payload['tool_calls']):
+        return 'skip_foreign_tool'  # a batch of no call, which a unit test sends and no harness does
     if event in ('UserPromptSubmit', 'Stop', 'PostToolBatch'):
         return 'replay'
     if event == 'SessionStart':
+        if not payload['session_id'].strip('.'):
+            return 'skip_no_session'
         source = payload.get('source')
         if source == 'clear':
             return 'skip_clear'
@@ -95,6 +103,27 @@ def classify(data: bytes, typed: object = ()) -> str:
     if event == 'PostToolUse' and isinstance(response, dict) and 'backgroundTaskId' in response:
         return 'skip_background'
     return 'replay'
+
+
+def start_folder(payload: dict, cwd: str) -> str:
+    """The folder the session of a SessionStart call started in: for a continued session, the first `cwd` its
+    transcript's records name; `cwd` when it has no transcript that can be read or none names one."""
+    path = payload.get('transcript_path')
+    if payload.get('source') == 'startup' or not isinstance(path, str) or not path:
+        return cwd
+    try:
+        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return cwd
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        found = record.get('cwd') if isinstance(record, dict) else None
+        if isinstance(found, str) and found:
+            return found
+    return cwd
 
 
 # ---- tool inputs and results
@@ -242,12 +271,15 @@ def to_actions(payload: dict, *, call_id: str, agent_folder: str) -> Converted:
         return Converted([{'op': 'hook', 'hook': hook, 'event': event}])
     if event_name == 'SessionStart':
         source = payload.get('source')
+        started_in = start_folder(payload, cwd)
         if source == 'compact':
             bus = {'id': f'evt_{call_id}', 'type': 'session.compaction.ended',
                    'data': {'sessionID': session, 'reason': 'manual', 'model': MODEL, 'text': 'a summary'}}
-            return Converted([{'op': 'bus', 'event': bus}, {'op': 'context', 'sessionID': session}])
+            named = [{'op': 'session', 'sessionID': session, 'directory': started_in}] if 'transcript_path' in payload \
+                else []
+            return Converted([*named, {'op': 'bus', 'event': bus}, {'op': 'context', 'sessionID': session}])
         messages = [] if source == 'startup' else [EARLIER]
-        return Converted([{'op': 'session', 'sessionID': session, 'messages': messages, 'directory': cwd},
+        return Converted([{'op': 'session', 'sessionID': session, 'messages': messages, 'directory': started_in},
                           {'op': 'hook', 'hook': 'session.prompt',
                            'event': prompt_event(session, SESSION_START_PROMPT, call_id)}], fresh=True)
     if event_name == 'Stop':

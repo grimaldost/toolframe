@@ -1,0 +1,7 @@
+R|Get-Content (gci .env)
+R|Get-Content $f
+R|if ($a) { $f='.env' } else { $f='x' }; gc $f
+R|gci -Force -Filter .env* | % { gc $_ }
+R|".env" | % { gc $_ }
+R|foreach ($f in '.env','.env.local') { gc $f }
+R|Get-ChildItem -Force | Where-Object { $_.Name -eq '.env' } | ForEach-Object { Get-Content $_ }

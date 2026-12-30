@@ -11,13 +11,15 @@
   `additionalContext` is the text the turn continues with. Any other ending is a failure. The opencode side
   (`delivered`) is what the stand-in plugin context captured for the entry: for UserPromptSubmit the entry's block
   `<hook-context entry="<entry id>">text</hook-context>` appended to the prompt text; for SessionStart the
-  instruction entry put under the key `toolframe/<entry id>`; for PostToolUse that instruction entry or a synthetic
-  message holding the entry's block; for Stop a synthetic message, holding the entry's block or, when the entry is the
-  only listed Stop entry, its whole text. Nothing captured is `none`.
+  instruction entry put under the entry's key (`own_key`); for PostToolUse that instruction entry; for PostToolUse and
+  Stop a synthetic message, holding the entry's block or, when the entry is the only one of its event that hands on a
+  text (`listed`), its whole text. Nothing captured is `none`.
 """
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import re
 
@@ -111,6 +113,27 @@ def ending_output(ending: dict | None) -> str | None:
     return 'failure'
 
 
+# The one place a hook writes the time it reads from its own clock: governance_notice, on a file that is gone. Every
+# other time it writes, such as a file's change, is the same on both sides.
+CLOCK = re.compile(r'(?<=\(noticed )\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d(?=\))')
+
+
+def same_but_clock(direct: str, opencode: str, since: float | None, turned: float, until: float) -> bool:
+    """Whether two outputs are the same text but for the time each side read from its own clock (`CLOCK`). There each
+    side's time has the same form and offset and lies in that side's own run: the direct side's between `since` and
+    `turned`, the opencode side's, which runs after it, between `turned` and `until`. Times are to the second."""
+    if direct == opencode:
+        return True
+    if since is None or CLOCK.sub('<now>', direct) != CLOCK.sub('<now>', opencode):
+        return False
+
+    def within(stamp: str, start: float, end: float) -> bool:
+        return int(start) <= datetime.datetime.fromisoformat(stamp).timestamp() <= end
+
+    return all(one[19:] == other[19:] and within(one, since, turned) and within(other, turned, until)
+               for one, other in zip(CLOCK.findall(direct), CLOCK.findall(opencode)))
+
+
 def _blocks(text: str) -> dict[str, str]:
     found: dict[str, str] = {}
     for match in re.finditer(r'<hook-context entry="([^"]*)">(.*?)</hook-context>', text, re.DOTALL):
@@ -123,9 +146,20 @@ def _blocks(text: str) -> dict[str, str]:
     return found
 
 
-def delivered(entry: str, event: str, capture: dict, listed: list[str]) -> str:
+def own_key(key: object, entry: str, source: str | None = None) -> bool:
+    """Whether `key` is the instruction key of `entry`: `toolframe.`, the id lowercased with `/` written `.` and every
+    other character outside `[a-z0-9._-]` written `-`, then `.` and the first 8 hex digits of the id's SHA-256, and,
+    for a SessionStart, `.` and its `source`, as the plugin's `entryKey` writes it (opencode 2.2.5 refuses a key with a
+    slash)."""
+    readable = re.sub(r'[^a-z0-9._-]', '-', entry.lower().replace('/', '.'))
+    digest = hashlib.sha256(entry.encode('utf-8')).hexdigest()[:8]
+    base = f'toolframe.{readable}.{digest}'
+    return key == (f'{base}.{source}' if source else base)
+
+
+def delivered(entry: str, event: str, capture: dict, listed: list[str], source: str | None = None) -> str:
     """What the plugin delivered for `entry` during one call, from the stand-in context's capture; `listed` holds the
-    listed entries of the call's event."""
+    listed entries of the call's event that may hand on a text, and `source` a SessionStart's."""
     if event == 'UserPromptSubmit':
         for prompt in capture.get('prompts') or []:
             after = prompt.get('after') if isinstance(prompt, dict) else None
@@ -136,7 +170,7 @@ def delivered(entry: str, event: str, capture: dict, listed: list[str]) -> str:
         return 'none'
     if event in ('SessionStart', 'PostToolUse'):
         values = [put.get('value') for put in capture.get('instructions') or []
-                  if isinstance(put, dict) and put.get('key') == f'toolframe/{entry}']
+                  if isinstance(put, dict) and own_key(put.get('key'), entry, source)]
         if values:
             return _context(str(values[-1]))
     if event in ('PostToolUse', 'Stop'):
@@ -145,6 +179,6 @@ def delivered(entry: str, event: str, capture: dict, listed: list[str]) -> str:
             blocks = _blocks(text)
             if entry in blocks:
                 return _context(blocks[entry])
-        if event == 'Stop' and texts and listed == [entry]:
+        if texts and listed == [entry]:
             return _context(texts[-1])
     return 'none'

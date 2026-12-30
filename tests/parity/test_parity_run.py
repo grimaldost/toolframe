@@ -103,10 +103,26 @@ def test_every_listed_row_of_an_entry_still_differs_and_the_uv_rule_lists_none(r
 def without_time(record: dict) -> dict:
     # A run's own id and duration differ from run to run, and so does `accepted_count_change`, which says that this
     # run's counts were accepted beside an earlier record (the run that wrote the committed record had one; a fresh
-    # replay beside the same counts has nothing to accept): each describes the run, not its result. Everything else is
-    # the replay's result.
+    # replay beside the same counts has nothing to accept). `cached_from` names the run a reused record came from, and
+    # this replay reuses none. Each describes the run, not its result. Everything else is the replay's result.
     return {key: value for key, value in record.items()
-            if key not in ('elapsed_s', 'run_id', 'accepted_count_change')}
+            if key not in ('elapsed_s', 'run_id', 'accepted_count_change', 'cached_from')}
+
+
+RESULT = ['adapter_digest', 'counts', 'craft_collection_sha', 'hooks_digest', 'listed_rows', 'opencode_version',
+          'parity_classes', 'plugin', 'plugin_version', 'table_row', 'verdict']
+
+
+@pytest.mark.parametrize('key', RESULT)
+def test_a_difference_in_any_result_of_a_record_is_not_left_out(key):
+    folder = BRIDGE / 'allowed' / 'parity'
+    for path in sorted(folder.glob('*.json')):
+        record = json.loads(path.read_text(encoding='utf-8'))
+        changed = {**record, key: [record[key]]}
+        assert without_time(changed) != without_time(record), path.name
+        missing = {name: value for name, value in record.items() if name != key}
+        assert without_time(missing) != without_time(record), path.name
+        assert set(without_time(record)) <= {*RESULT, 'acceptance_check'}, path.name
 
 
 def test_the_committed_records_are_the_ones_this_run_writes(replay):
@@ -120,14 +136,14 @@ def test_the_committed_records_are_the_ones_this_run_writes(replay):
 def test_the_committed_list_holds_one_row_per_record_as_the_hooks_files_write_the_entries(craft):
     data = tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8'))
     assert (data['schema'], data['harness']) == (1, 'opencode')
-    # Wave 1's entries: the hooks files give each row's command fields, the class table its types, classes and mark.
-    wave_one = {entry: spec for entry, spec in classes.ENTRIES.items() if spec.wave == 1}
-    types = {'PreToolUse': ['shell'], 'PostToolUse': ['shell'], 'UserPromptSubmit': []}
+    # Every entry of the class table: the hooks files give each row's command fields, the table its types, classes and
+    # mark.
+    events = {spec.event: [] for spec in classes.ENTRIES.values()}
     expected = []
-    for plugin in ('engineering-discipline', 'session-workflow'):
-        expected += helpers.rows_for(craft / 'plugins' / plugin, types, only=set(wave_one))
+    for plugin in ('engineering-discipline', 'humblepowers', 'session-workflow'):
+        expected += helpers.rows_for(craft / 'plugins' / plugin, events, only=set(classes.ENTRIES))
     for row in expected:
-        spec = wave_one[row['entry']]
+        spec = classes.ENTRIES[row['entry']]
         row.update(types=list(spec.types), parity_classes=list(spec.classes), marks_session=spec.marks_session)
         if spec.acceptance_check:
             row['acceptance_check'] = spec.acceptance_check

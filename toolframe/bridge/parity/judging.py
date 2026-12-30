@@ -190,6 +190,8 @@ def judge(entry: str, calls: list[dict], skips: dict, *, listed_rows: list[dict]
                             f'{row["opencode"]}, a reason holding {_short(row["reason_contains"])}) matched no call')
     if counts['calls'] == 0:
         problems.append('no call was replayed for this entry')
+    elif 'output' in classes and all(call['direct'] == 'none' for call in calls):
+        problems.append('no replayed call makes this entry hand on a text, so the run shows nothing of it')
     if 'state' in classes and pre_passed is None:
         if acceptance is None:
             problems.append('no PreToolUse record of the plugin judged this entry\'s state in this run, nor an output '

@@ -114,7 +114,7 @@ def test_a_guard_cell_record_validates(records_root):
     assert errors(records_root, guard(records_root)) == []
 
 
-def test_the_guard_cells_are_phase_one_s_the_launcher_s_and_the_guard_rules_cells():
+def test_the_guard_cells_are_phase_one_s_the_launcher_s_the_guard_rules_and_the_floor_s_cells():
     assert record.GUARD_CELLS == (
         'series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent', 'canary', 'uv-workdir',
         'uv-workdir-mirror', 'listed-digest-changed', 'unlisted-plugin', 'plugin-version-changed',
@@ -124,7 +124,9 @@ def test_the_guard_cells_are_phase_one_s_the_launcher_s_and_the_guard_rules_cell
         'guard-repo-protection', 'guard-force-push', 'guard-credential-reset', 'guard-config-include',
         'guard-env-prefix', 'guard-path-form', 'guard-model-client', 'guard-opencode-db', 'guard-near-miss',
         'claude-home-shell', 'subagent-claude-home-closed', 'subagent-writes', 'code-config-dir', 'code-heredoc',
-        'code-skill-script')
+        'code-skill-script', 'anchor-reinjection', 'dispatch-hint', 'ruff-after-write', 'final-block-advice')
+    assert record.GUARD_CELLS_FLOOR == ('owner-acts-file-deny', 'anchor-reinjection', 'dispatch-hint',
+                                        'ruff-after-write', 'final-block-advice')
     assert record.GUARD_DECISIONS == ('deny', 'allow', 'refuse-all', 'start-refused', 'stopped')
 
 
@@ -159,7 +161,7 @@ def test_a_guard_record_is_named_for_its_harness_and_cell(records_root):
 
 
 @pytest.mark.parametrize('field', ['expected', 'observed'])
-@pytest.mark.parametrize('value', ['denied', 'pass', '', None, ['deny']])
+@pytest.mark.parametrize('value', ['denied', 'pass', '', None, ['deny'], 'red', 'green'])
 def test_a_guard_decision_outside_the_three_is_refused(records_root, field, value):
     found = errors(records_root, guard(records_root, **{field: value}))
     assert any(e.startswith(f'{field}:') for e in found), found

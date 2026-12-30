@@ -51,7 +51,8 @@ HERE = Path(__file__).resolve().parent
 ADAPTER_FILES = (
     'runner.py', 'bridge_plan.py', 'datafolder.py', 'entries.py', 'payload.py', 'shell_rule.py', 'canary.py',
     'patch_text.py', 'paths.py',
-    'guard/__init__.py', 'guard/code.py', 'guard/gitread.py', 'guard/lexers.py', 'guard/rules.py', 'guard/shell.py',
+    'guard/__init__.py', 'guard/code.py', 'guard/env_files.py', 'guard/gitread.py', 'guard/lexers.py', 'guard/rules.py',
+    'guard/shell.py',
     'status.py', 'content.py', 'events/__init__.py', 'events/shared.py', 'events/pre.py', 'events/post.py',
     'events/prompt.py',
     'events/session_start.py', 'events/stop.py', 'events/batch.py', 'tables/opencode.toml',
@@ -221,10 +222,11 @@ def _live_problem(name: str, cited: object) -> str | None:
         held.append(data)
     if not held:
         return f'names {cited!r}, which the records folder does not hold'
-    if not any(isinstance(data, dict) and data.get('live') is not False
+    if not any(isinstance(data, dict) and data.get('live') is not False and data.get('verdict', 'pass') == 'pass'
                and not ('expected' in data and 'observed' in data and data['expected'] != data['observed'])
                for data in held):
-        return f'names {cited!r}, which the records folder holds marked live: false or with observed unlike expected'
+        return f'names {cited!r}, which the records folder holds marked live: false, with a verdict other than pass '\
+               'or with observed unlike expected'
     return None
 
 

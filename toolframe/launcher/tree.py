@@ -11,11 +11,15 @@ import os
 import re
 import shutil
 import stat
+import time
+from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 
 REPARSE = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
 PYCACHE = '__pycache__'
+NOT_SEARCHED = {'.git', '.venv', 'node_modules', PYCACHE}
+TEMPLATES = ('.example', '.sample', '.template', '.dist')
 # How a local path starts. A share (`\\server\share`) or a device form (`\\?\C:\...`) can name the same folder in a text
 # no comparison here sees as that folder.
 DRIVE = re.compile(r'[A-Za-z]:[\\/]')
@@ -120,6 +124,34 @@ def remove_pycache(root: Path | str) -> list[Path]:
             else:
                 stack.append(path)
     return sorted(removed)
+
+
+def env_files(root: Path | str, seconds: float = 3.0) -> tuple[list[Path], int, bool]:
+    """The `.env` and `.env.*` files under `root`, no link followed; how many folders could not be opened; and whether
+    the search ended before `seconds` ran out. The folders nearest the root are read first. A template (`.env.example`)
+    holds no secret, and a dependency's or git's own folder is not entered."""
+    out: list[Path] = []
+    unopened = 0
+    until = time.monotonic() + seconds
+    queue = deque([Path(root)])
+    while queue:
+        if time.monotonic() >= until:
+            break
+        folder = queue.popleft()
+        try:
+            with os.scandir(folder) as found:
+                entries = list(found)
+        except OSError:
+            unopened += 1
+            continue
+        for entry in entries:
+            name = entry.name.casefold()
+            if entry.is_dir(follow_symlinks=False):
+                if name not in NOT_SEARCHED and not _is_reparse(entry):
+                    queue.append(Path(entry.path))
+            elif (name == '.env' or name.startswith('.env.')) and not name.endswith(TEMPLATES):
+                out.append(Path(entry.path))
+    return sorted(out, key=lambda path: (len(path.parts), str(path))), unopened, not queue
 
 
 def files(root: Path | str) -> list[Path]:

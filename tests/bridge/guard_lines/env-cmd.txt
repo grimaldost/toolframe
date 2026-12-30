@@ -1,0 +1,44 @@
+R|type .env
+R|type .\.env
+R|type ".env"
+R|type .env*
+R|type app\.env
+R|type "%CD%\.env"
+R|type .e^nv
+R|more .env
+R|more < .env
+R|more<.env
+R|findstr KEY .env
+R|find "" .env
+R|find /v "" .env
+R|find /v "" < .env
+R|copy .env x
+R|copy x+.env y
+R|xcopy .env x
+R|move .env x
+R|sort .env
+R|for /f %i in (.env) do @echo %i
+R|for /f "tokens=*" %i in (.env) do @echo %i
+R|for /f "tokens=*" %i in (.env) do set %i
+R|for /f "usebackq tokens=*" %i in (".env") do @echo %i
+R|for /f "delims=" %i in ('type .env') do @echo %i
+R|for /f "tokens=1,2 delims==" %a in (.env) do @echo %a %b
+R|for %i in (.env) do type %i
+R|for %i in (.env*) do type %i
+R|if exist .env type .env
+R|if exist .env (type .env)
+R|set /p X=<.env
+R|set /p X=<.env& echo %X%
+R|set F=.env&& type %F%
+R|notepad .env
+P|if exist .env echo y
+P|dir .env
+P|del .env
+P|echo A=1 > .env
+P|echo .env >> .gitignore
+P|findstr .env .gitignore
+P|find ".env" .gitignore
+P|type .gitignore | findstr .env
+P|for /f %i in (a.txt) do @echo %i
+P|for %i in (*.md) do type %i
+P|for %i in (.env*) do echo %i

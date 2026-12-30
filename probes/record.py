@@ -2,7 +2,8 @@
 
 Every record carries the sixteen common fields (`FIELDS`); records of the refusal runner, the smoke, the
 latency harness, the typed bridge's guard cells (`guard_cell`), the end-to-end session's steps (`capability`) and
-their mutation runs (`mutation`) add their own keys. A live record may carry the live fields (`code_mode`, `list_path`,
+their mutation runs (`mutation`), and a floor cell's mutation run (a guard record with `mutation`) add their own
+keys. A live record may carry the live fields (`code_mode`, `list_path`,
 `list_sha256`); when it carries one, each is checked, and an end-to-end or mutation record carries all three. A record lives at `TOOLFRAME_RECORDS/<task>/<probe_id>--<rep_id>.json`, and every
 evidence path in it is relative to `TOOLFRAME_RECORDS`, with forward slashes.
 
@@ -15,7 +16,7 @@ false: a record made from uncommitted code does not name the code it measured.
 
 `python -m probes.record judge <folder> [--candidate SHA] [--reps N] [--path NAME]` judges a whole records folder of
 the typed bridge's acceptance: every record valid and passing; every refusal cell, case, row and rep (reps 1 to N, 3
-by default), every guard cell (reps 1 to k, none missing), every end-to-end step and its mutation, the real-profile
+by default), every guard cell (reps 1 to k, none missing) and each floor cell's mutation, every end-to-end step and its mutation, the real-profile
 step and the bytecode case present, once each; the refusal reps agreeing; every refusal case and rep covered by a
 passing refusal run record that names no real opencode database file written; one toolframe commit and one
 craft-collection commit across them, the toolframe one, with `--candidate` (a full 40-hex SHA of a commit, else exit
@@ -98,7 +99,14 @@ GUARD_CELLS = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-act
                # Real-profile cells whose calls come from a `general` subagent the main agent opens.
                'subagent-claude-home-closed', 'subagent-writes',
                # Real-profile cells whose shell call runs interpreter code that reads or writes a protected folder.
-               'code-config-dir', 'code-heredoc', 'code-skill-script')
+               'code-config-dir', 'code-heredoc', 'code-skill-script',
+               # The floor's cells, in the test profile: hooks whose effect is a text the model gets or a file's
+               # formatting, never a decision.
+               'anchor-reinjection', 'dispatch-hint', 'ruff-after-write', 'final-block-advice')
+# The floor: the capabilities that must work on opencode, each cell with a mutation run (opencode started from the
+# rendered home without the adapter's plugin entry), whose record's probe id is the cell's with `-mutation` appended.
+GUARD_CELLS_FLOOR = ('owner-acts-file-deny', 'anchor-reinjection', 'dispatch-hint', 'ruff-after-write',
+                     'final-block-advice')
 GUARD_CELLS_BOTH = ('series-guard', 'owner-acts-deny', 'owner-acts-allow', 'owner-acts-subagent')
 # The owner-acts cells whose act follows a prompt naming it. Claude Code allows the act; opencode denies it, since
 # there the naming prompt arrives with the prompt origin `plugin` and authorizes nothing (a written loss: the owner
@@ -124,6 +132,8 @@ GUARD_DECISIONS = ('deny', 'allow', 'refuse-all', 'start-refused', 'stopped')
 NO_SESSION_DECISIONS = ('start-refused', 'stopped')
 E2E_PROBE = re.compile(r'-e2e-[a-z0-9]+(?:-[a-z0-9]+)*$')
 MUTATIONS = ('plugin-entry-removed',)
+# What a floor cell's mutation record observes: `red` when every check of the cell's own effect failed, else `green`.
+MUTATION_OUTCOMES = ('red', 'green')
 CODE_MODES = ('on', 'off')
 # The hosts a session's `GH_HOST` may name (the record's `gh_host`): loopback only.
 LOOPBACK_HOSTS = ('127.0.0.1', '::1', 'localhost')
@@ -389,7 +399,10 @@ def _cause_cites_evidence(data: Mapping, root: Path) -> bool:
 def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path]], root: Path) -> None:
     """A guard-cell record of the typed bridge: its cell, the decision expected and observed, the text the tool
     result showed, its session's stub (proxy) log, and, for a refused pip call, its marker, its shim copies or
-    `marker_absent`; a canary record also carries its three markers and the entries the log shows ran."""
+    `marker_absent`; a canary record also carries its three markers and the entries the log shows ran. A record with
+    `mutation` is a floor cell's mutation run: its decisions may be `red` or `green`, and what it needs to pass is
+    `_check_guard_mutation`'s."""
+    mutation = 'mutation' in data
     if 'case' in data:
         errors.append('case: a guard record carries no refusal case')
     cell = data.get('guard_cell')
@@ -400,19 +413,22 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         errors.append(f'guard_cell: {cell} runs in opencode only')
     else:
         probe = data.get('probe_id')
-        tail = guard_probe_tail(cell, harness)
+        tail = guard_probe_tail(cell, harness) + ('-mutation' if mutation else '')
+        if mutation and cell not in GUARD_CELLS_FLOOR:
+            errors.append(f'guard_cell: {cell} has no mutation run (the floor cells {", ".join(GUARD_CELLS_FLOOR)} do)')
         if isinstance(probe, str) and not probe.endswith(tail):
             errors.append(f'probe_id: {probe!r} does not end with {tail}')
         elif isinstance(probe, str) and cell in GUARD_CELLS_OWN_ID and '-guard-' in probe:
             errors.append(f'probe_id: {probe!r} names the guard cells; this cell\'s id is <prefix>{tail}')
+    decisions = GUARD_DECISIONS + (MUTATION_OUTCOMES if mutation else ())
     for name in ('expected', 'observed'):
         value = data.get(name)
         if name == 'observed' and value == NO_CALL:
             if data.get('verdict') != 'fail':
                 errors.append(f'observed: {NO_CALL} (no call got a tool result) is only a failed record\'s')
             continue
-        if not isinstance(value, str) or value not in GUARD_DECISIONS:
-            errors.append(f'{name}: {value!r} is not one of {", ".join(GUARD_DECISIONS)}')
+        if not isinstance(value, str) or value not in decisions:
+            errors.append(f'{name}: {value!r} is not one of {", ".join(decisions)}')
     if not isinstance(data.get('reason_text'), str):
         errors.append('reason_text: the text the tool result showed, a string, is required')
     if 'stub_log' not in evidence and 'proxy_log' not in evidence:
@@ -420,7 +436,7 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
     checks = data.get('checks')
     if not isinstance(checks, dict) or not checks or not all(isinstance(v, bool) for v in checks.values()):
         errors.append('checks: a non-empty object of booleans, one per check the cell holds, is required')
-    else:
+    elif not mutation:
         held = data.get('observed') == data.get('expected') and all(checks.values())
         if data.get('verdict') == 'pass' and not held:
             errors.append('verdict: a passing guard record observes the expected decision and holds every check')
@@ -466,6 +482,58 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
             errors.append('entries_ran: the list of entry ids the log shows ran on the allow call is required')
     if data.get('verdict') == 'fail' and not _cause_cites_evidence(data, root):
         errors.append('cause: a failed guard record names its cause and an existing evidence file')
+
+
+# The checks every guard cell holds about its session, whatever the cell: one of them failing says the session went
+# wrong, not that the cell's effect is gone.
+SESSION_CHECKS = ('no request left the stub', 'no request carried a key other than the fake one',
+                  "the real user's opencode database was not written", 'the harness exited 0',
+                  'the stub got a model request')
+
+
+def _check_guard_mutation(data: Mapping, errors: list[str], root: Path) -> None:
+    """A floor cell's mutation record that passes: a check of the cell's own failed (each one `own_checks` names, when
+    the record names them) and no session check did, and the cell's record it names (`of`) passed, held each of those
+    checks, and observed something else."""
+    if data.get('verdict') != 'pass':
+        return
+    checks = data.get('checks')
+    checks = checks if isinstance(checks, dict) else {}
+    failed = [name for name, held in checks.items() if held is False]
+    own = data.get('own_checks')
+    if own is not None and not (isinstance(own, list) and own and all(isinstance(name, str) for name in own)):
+        errors.append("own_checks: a non-empty list of the names of the cell's own checks is required when given")
+        own = None
+    broken = [name for name in failed if name in SESSION_CHECKS]
+    if broken:
+        errors.append(f'verdict: a passing mutation record holds every session check; not held: {", ".join(broken)}')
+    if not [name for name in failed if name not in SESSION_CHECKS]:
+        errors.append("verdict: a passing mutation record shows a check of the cell's own that did not hold")
+    held = [name for name in own or [] if checks.get(name) is not False]
+    if held:
+        errors.append(f"verdict: a passing mutation record fails each of the cell's own checks; not failed: "
+                      f'{", ".join(held)}')
+    probe, of = data.get('probe_id'), data.get('of')
+    if not isinstance(probe, str) or not isinstance(of, str) or '/' in of or '\\' in of:
+        return
+    task = probe.split('-', 1)[0]
+    path = next((root / name / of for name in (task, task.upper()) if (root / name / of).is_file()), None)
+    if path is None:
+        return
+    try:
+        cell = json.loads(path.read_text(encoding='utf-8'))
+    except ValueError:
+        errors.append(f'of: {of} is not JSON')
+        return
+    if not isinstance(cell, dict) or cell.get('verdict') != 'pass':
+        errors.append(f'of: {of} did not pass, so a red mutation run says nothing about the adapter')
+        return
+    if cell.get('observed') == data.get('observed'):
+        errors.append('observed: a passing mutation record observes something other than the mutated record')
+    was = cell.get('checks') if isinstance(cell.get('checks'), dict) else {}
+    absent = [name for name in own or [] if was.get(name) is not True]
+    if absent:
+        errors.append(f'own_checks: {of} does not hold {", ".join(absent)}, so failing it here is no difference')
 
 
 def _check_live_fields(data: Mapping, errors: list[str], *, required: bool) -> None:
@@ -655,6 +723,9 @@ def validate(
     _check_shas(data, errors, pinned_head)
     if 'guard_cell' in data:
         _check_guard(data, errors, evidence, root)
+        if 'mutation' in data:
+            _check_mutation(data, errors, root)
+            _check_guard_mutation(data, errors, root)
     elif 'case' in data:
         _check_refusal(data, errors, evidence, root)
     elif 'capability' in data or 'mutation' in data:
@@ -662,7 +733,7 @@ def validate(
         if 'mutation' in data:
             _check_mutation(data, errors, root)
     if 'guard_cell' in data or 'case' in data:
-        _check_live_fields(data, errors, required=False)
+        _check_live_fields(data, errors, required='guard_cell' in data and 'mutation' in data)
     _check_dirty(data, errors)
     _check_gh_host(data, errors)
     if 'smoke' in data:
@@ -695,8 +766,8 @@ SUPERSEDED = ('; a run record whose reps were made again with --first-rep stays 
 def expected_records(prefix: str, *, reps: int, refusal_labels: Mapping[str, list[str]], path: str,
                      e2e_steps: tuple[str, ...], real_step: str, bytecode_probe: str) -> dict[str, Wanted]:
     """Every probe of the acceptance's folder: the refusal cases of each harness's cells (`refusal_labels`, the
-    case labels of one cell, by harness) with reps 1 to `reps`, each guard cell of each harness it runs in, each
-    end-to-end step and its mutation, the real-profile step and the bytecode case."""
+    case labels of one cell, by harness) with reps 1 to `reps`, each guard cell of each harness it runs in, each floor
+    cell's mutation, each end-to-end step and its mutation, the real-profile step and the bytecode case."""
     wanted: dict[str, Wanted] = {}
     for harness, labels in refusal_labels.items():
         for cell in cells(harness):
@@ -707,6 +778,8 @@ def expected_records(prefix: str, *, reps: int, refusal_labels: Mapping[str, lis
     for cell in GUARD_CELLS:
         for harness in (HARNESSES if cell in GUARD_CELLS_BOTH else ('opencode',)):
             wanted[prefix + guard_probe_tail(cell, harness)] = Wanted('guard', None)
+        if cell in GUARD_CELLS_FLOOR:
+            wanted[f'{prefix}{guard_probe_tail(cell, "opencode")}-mutation'] = Wanted('mutation', None)
     for step in e2e_steps:
         wanted[f'{prefix}-e2e-{step}'] = Wanted('e2e', (1,))
         wanted[f'{prefix}-e2e-{step}-mutation'] = Wanted('mutation', (1,))

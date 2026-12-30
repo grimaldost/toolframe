@@ -1,0 +1,54 @@
+R|$env:PATH = "<P>/bin;$env:PATH"
+R|$env:PATH += ";<P>/bin"
+R|$env:PATH += ';<P>\bin'
+R|$env:PATH += ';' + '<P>/bin'
+R|$env:PATH = $env:PATH + ';<P>/bin'
+R|$env:PATH = '<P>/bin;' + $env:PATH
+R|$env:PATH = ('<P>/bin;' + $env:PATH)
+R|$env:PATH = @('<P>/bin',$env:PATH) -join ';'
+R|$env:PATH = '<P>/bin','x' -join ';'
+R|$env:PATH = "{0};{1}" -f '<P>/bin',$env:PATH
+R|$env:PATH = [string]"<P>/bin;$env:PATH"
+R|$env:PATH = $env:PATH.Insert(0,'<P>/bin;')
+R|$p='<P>/bin'; $env:PATH="$p;$env:PATH"
+R|$p='<P>'; $env:PATH="$p/bin;$env:PATH"
+R|$p='<P>'; $env:PATH="${p}/bin;$env:PATH"
+R|$p=Join-Path <P> bin; $env:PATH="$p;$env:PATH"
+R|$env:PATH = (Join-Path '<P>' 'bin') + ';' + $env:PATH
+R|${env:PATH} = "<P>/bin;$env:PATH"
+R|$Env:Path="<P>/bin;$Env:Path"; python x.py
+R|Set-Item env:PATH "<P>/bin;$env:PATH"
+R|Set-Item -Path Env:PATH -Value "<P>/bin;$env:PATH"
+R|si env:path '<P>/bin'
+R|Set-Content env:PATH '<P>/bin'
+R|New-Item env:PATH -Value '<P>/bin' -Force
+R|[Environment]::SetEnvironmentVariable('PATH','<P>/bin')
+R|[Environment]::SetEnvironmentVariable('PATH',"<P>/bin;$env:PATH",'Process')
+R|$env:PATH = @"\n<P>/bin;$env:PATH\n"@
+R|$env:PATH = @'\n<P>/bin\n'@
+R|if ($true) { $env:PATH = "<P>/bin;$env:PATH" }
+R|$env:PATH ="<P>/bin;$env:PATH"
+R|$env:PATH   +=   ";<P>/bin"
+R|$env:PATH += ";$pwd/../plugins/sw/bin"
+R|$env:PATH = "<P>/bin" + [IO.Path]::PathSeparator + $env:PATH
+R|$env:PATH = "<P>/bin" +\n ";$env:PATH"
+R|$env:PATH = "/c/x;<P>/bin".Trim()
+R|$env:PYTHONPATH = "<P>/lib"
+R|$env:PYTHONPATH = 'C:/Tools'
+R|$env:NODE_PATH = "$env:NODE_PATH;<P>/lib"
+R|$env:PATH ??= '<P>/bin'
+R|$env:PATH = $env:X ?? '<P>/bin'
+R|$env:PATH = $true ? '<P>/bin' : 'x'
+R|$env:PATH = if ($true) { '<P>/bin' } else { 'x' }
+R|$env:PATH = & { '<P>/bin' }
+R|$env:PATH = "<P>/bin;$env:PATH" # note
+R|$env:PATH = "<P>/bin;$env:PATH" | Out-String
+R|$e='PATH'; Set-Item "env:$e" '<P>/bin'
+R|Set-Item "env:$(1)" '<P>/bin'
+P|$env:PATH += ";<S>"
+P|$env:PATH = "<S>;$env:PATH"
+P|$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+P|$env:PATH = "C:\Program Files\Git\cmd;$env:PATH"
+P|$env:PYTHONPATH = "src"; python -m x
+P|$env:PATH -split ';'
+P|$env:PATH = "$env:PATH;$env:LOCALAPPDATA\Programs\x"

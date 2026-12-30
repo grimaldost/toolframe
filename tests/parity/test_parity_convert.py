@@ -4,6 +4,7 @@ output, and how what the plugin delivered is found for one entry."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -198,7 +199,7 @@ def test_the_converter_covers_every_event_of_the_listed_entries():
         'UserPromptSubmit': {'prompt': 'go'},
         'SessionStart': {'source': 'startup'},
         'Stop': {'last_assistant_message': 'x'},
-        'PostToolBatch': {'tool_calls': []},
+        'PostToolBatch': {'tool_calls': [{'tool_name': 'Bash', 'tool_input': {'command': 'ls'}}]},
     }
     for event in convert.EVENTS:
         data = {'session_id': SESSION, 'hook_event_name': event, 'cwd': FOLDER, **samples[event]}
@@ -243,6 +244,10 @@ def capture(**parts) -> dict:
     return base
 
 
+def key(entry: str, *source: str) -> str:
+    return '.'.join(['toolframe', entry.replace('/', '.'), hashlib.sha256(entry.encode()).hexdigest()[:8], *source])
+
+
 def test_a_prompt_context_is_found_in_the_entry_s_block_of_the_prompt_text():
     text = ('"go"\n\n<hook-context entry="p/a-prompt">first</hook-context>\n'
             '<hook-context entry="p/b-prompt">two\nlines</hook-context>')
@@ -254,9 +259,10 @@ def test_a_prompt_context_is_found_in_the_entry_s_block_of_the_prompt_text():
 
 
 def test_a_session_start_context_is_found_in_the_entry_s_instruction_entry():
-    found = capture(instructions=[{'sessionID': SESSION, 'key': 'toolframe/p/a-session-start', 'value': 'v'}])
-    assert reading.delivered('p/a-session-start', 'SessionStart', found, ['p/a-session-start']) == 'context:v'
-    assert reading.delivered('p/b-session-start', 'SessionStart', found, ['p/b-session-start']) == 'none'
+    found = capture(instructions=[{'sessionID': SESSION, 'key': key('p/a-session-start', 'startup'), 'value': 'v'}])
+    assert reading.delivered('p/a-session-start', 'SessionStart', found, ['p/a-session-start'], 'startup') == 'context:v'
+    assert reading.delivered('p/a-session-start', 'SessionStart', found, ['p/a-session-start'], 'resume') == 'none'
+    assert reading.delivered('p/b-session-start', 'SessionStart', found, ['p/b-session-start'], 'startup') == 'none'
 
 
 def test_a_stop_continuation_is_found_in_a_synthetic_message():
@@ -266,7 +272,7 @@ def test_a_stop_continuation_is_found_in_a_synthetic_message():
 
 
 def test_a_post_context_is_found_in_an_instruction_entry_or_a_synthetic_block():
-    put = capture(instructions=[{'sessionID': SESSION, 'key': 'toolframe/p/a-post', 'value': 'w'}])
+    put = capture(instructions=[{'sessionID': SESSION, 'key': key('p/a-post'), 'value': 'w'}])
     assert reading.delivered('p/a-post', 'PostToolUse', put, ['p/a-post']) == 'context:w'
     block = capture(synthetic=[{'sessionID': SESSION, 'text': '<hook-context entry="p/a-post">w</hook-context>'}])
     assert reading.delivered('p/a-post', 'PostToolUse', block, ['p/a-post']) == 'context:w'
