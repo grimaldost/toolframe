@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import re
@@ -112,6 +113,22 @@ def ending_output(ending: dict | None) -> str | None:
     return 'failure'
 
 
+STAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)')
+
+
+def same_but_clock(direct: str, opencode: str, since: float | None, until: float) -> bool:
+    """Whether two outputs are the same text but for the time each side read from its own clock: every stamp that
+    differs lies, on both sides, between `since`, when the direct side's call began, and `until`, when the opencode
+    side's ended. A stamp of anything older, such as a file's change, must be the same."""
+    if direct == opencode:
+        return True
+    if since is None or STAMP.sub('', direct) != STAMP.sub('', opencode):
+        return False
+    return all(one == other or all(int(since) <= datetime.datetime.fromisoformat(stamp).timestamp() <= until
+                                   for stamp in (one, other))
+               for one, other in zip(STAMP.findall(direct), STAMP.findall(opencode)))
+
+
 def _blocks(text: str) -> dict[str, str]:
     found: dict[str, str] = {}
     for match in re.finditer(r'<hook-context entry="([^"]*)">(.*?)</hook-context>', text, re.DOTALL):
@@ -124,20 +141,20 @@ def _blocks(text: str) -> dict[str, str]:
     return found
 
 
-def own_key(key: object, entry: str) -> bool:
+def own_key(key: object, entry: str, source: str | None = None) -> bool:
     """Whether `key` is the instruction key of `entry`: `toolframe.`, the id lowercased with `/` written `.` and every
     other character outside `[a-z0-9._-]` written `-`, then `.` and the first 8 hex digits of the id's SHA-256, and,
-    for a SessionStart, `.` and its source, as the plugin's `entryKey` writes it (opencode 2.2.5 refuses a key with a
-    slash); or `toolframe/<entry id>`, the plain form."""
+    for a SessionStart, `.` and its `source`, as the plugin's `entryKey` writes it (opencode 2.2.5 refuses a key with a
+    slash)."""
     readable = re.sub(r'[^a-z0-9._-]', '-', entry.lower().replace('/', '.'))
     digest = hashlib.sha256(entry.encode('utf-8')).hexdigest()[:8]
     base = f'toolframe.{readable}.{digest}'
-    return key in (f'toolframe/{entry}', base, *(f'{base}.{source}' for source in ('startup', 'resume', 'compact')))
+    return key == (f'{base}.{source}' if source else base)
 
 
-def delivered(entry: str, event: str, capture: dict, listed: list[str]) -> str:
+def delivered(entry: str, event: str, capture: dict, listed: list[str], source: str | None = None) -> str:
     """What the plugin delivered for `entry` during one call, from the stand-in context's capture; `listed` holds the
-    listed entries of the call's event that may hand on a text."""
+    listed entries of the call's event that may hand on a text, and `source` a SessionStart's."""
     if event == 'UserPromptSubmit':
         for prompt in capture.get('prompts') or []:
             after = prompt.get('after') if isinstance(prompt, dict) else None
@@ -148,7 +165,7 @@ def delivered(entry: str, event: str, capture: dict, listed: list[str]) -> str:
         return 'none'
     if event in ('SessionStart', 'PostToolUse'):
         values = [put.get('value') for put in capture.get('instructions') or []
-                  if isinstance(put, dict) and own_key(put.get('key'), entry)]
+                  if isinstance(put, dict) and own_key(put.get('key'), entry, source)]
         if values:
             return _context(str(values[-1]))
     if event in ('PostToolUse', 'Stop'):

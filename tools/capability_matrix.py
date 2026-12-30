@@ -87,9 +87,8 @@ CAPABILITIES: dict[str, dict[str, Capability]] = {
         'anchor size warning': Capability((step('anchor-size'),)),
         'governance notice': Capability((step('governance-notice'),)),
         'pending-asks advice': Capability((cell('final-block-advice'), step('final-block'))),
-        'pending asks cleared by a new prompt': Capability(
-            loss=f'{NO_OWNER_PROMPT}, so the asks of earlier turns stay owed, and the advice may name one the person '
-                 'already answered'),
+        'pending asks owed again at a new prompt': Capability(
+            loss=f'{NO_OWNER_PROMPT}, so the advice names an open ask once and not again after a later prompt'),
         'feedback nudge': Capability(loss=TRANSCRIPT),
         'stale skill notice': Capability(loss=TRANSCRIPT),
         'skills listed': SKILLS,

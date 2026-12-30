@@ -1,7 +1,8 @@
 """A Claude Code hook call as opencode 2.2.5 delivers it to a plugin: its class, and the hooks and events that carry it.
 
 Classes (`classify`): `replay`, a skip class, or `unhandled` (a call in no class, which fails the run). Skipped, each
-class counted on its own: a payload that is not a JSON object (`skip_unreadable`); one with no string `session_id`
+class counted on its own: a payload that is not a JSON object (`skip_unreadable`); one with no string `session_id`,
+and a SessionStart whose id is empty or only dots, which no session has and the adapter's prompt hook refuses
 (`skip_no_session`); a call to `Write`, `Edit` or `MultiEdit` while the adapter's type table does not type the opencode
 tool it becomes (`skip_file_tool`); a call to `NotebookEdit`, which opencode has no counterpart for (`skip_notebook`);
 a result carrying `backgroundTaskId` (`skip_background`); a call naming a tool other than Claude Code's shell and file
@@ -73,9 +74,13 @@ def classify(data: bytes, typed: object = ()) -> str:
     if not isinstance(payload.get('session_id'), str):
         return 'skip_no_session'
     event = payload.get('hook_event_name')
+    if event == 'PostToolBatch' and not (isinstance(payload.get('tool_calls'), list) and payload['tool_calls']):
+        return 'skip_foreign_tool'  # a batch of no call, which a unit test sends and no harness does
     if event in ('UserPromptSubmit', 'Stop', 'PostToolBatch'):
         return 'replay'
     if event == 'SessionStart':
+        if not payload['session_id'].strip('.'):
+            return 'skip_no_session'
         source = payload.get('source')
         if source == 'clear':
             return 'skip_clear'

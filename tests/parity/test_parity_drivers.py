@@ -16,16 +16,24 @@ from toolframe.bridge.parity import drivers
 
 REPO = Path(__file__).resolve().parents[2]
 PROBE = """
-import json, sys
+import json, sys, tempfile
 from pathlib import Path
 from toolframe.bridge.parity import drivers
 
 class Recorder:
     def __init__(self):
-        self.calls = []
+        self.calls, self.python = [], sys.executable
 
-    def twins_for(self, env):
+    def starting(self, env):
         return None
+
+    def twins_for(self, env, side='opencode'):
+        # each side's own state folders, as the engine makes them: the direct process writes in no folder a test reads
+        found = dict(env)
+        for name in drivers.STATE_ENV:
+            if env.get(name):
+                found[name] = tempfile.mkdtemp(prefix=side)
+        return found
 
     def replay_call(self, corpus, key, data, env, code, stdout, stderr, cwd=None):
         self.calls.append({'code': code, 'bytes': len(data or b'')})

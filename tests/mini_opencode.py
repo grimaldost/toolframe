@@ -111,7 +111,7 @@ class Mini:
         self.asks = [] if missing else self.asks
         if said.strip() == guard_cells.ASK:
             self.asks.append(said.strip())
-        advice = f'{guard_cells.ADVICE} Your last message does not carry these asks:\n- {missing[0]}\n' if missing else None
+        advice = f'{guard_cells.ADVICE}\n- {missing[0]}\n' if missing else None
         if advice is None and self.extra_turns and said == guard_cells.RESTATED:
             self.extra_turns -= 1
             return 'once more'

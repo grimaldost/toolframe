@@ -37,15 +37,25 @@ def test_a_session_start_context_is_found_under_the_key_the_plugin_puts(source):
     entry = 'session-workflow/anchor_inject-session-start'
     assert key(entry, source).endswith(f'.{hashlib.sha256(entry.encode()).hexdigest()[:8]}.{source}')
     found = capture(instructions=[put(entry, source, 'v')])
-    assert reading.delivered(entry, 'SessionStart', found, [entry]) == 'context:v'
+    assert reading.delivered(entry, 'SessionStart', found, [entry], source) == 'context:v'
     other = 'session-workflow/governance_notice-session-start'
-    assert reading.delivered(other, 'SessionStart', found, [other]) == 'none'
+    assert reading.delivered(other, 'SessionStart', found, [other], source) == 'none'
+    for wrong in {'startup', 'resume', 'compact'} - {source}:
+        assert reading.delivered(entry, 'SessionStart', found, [entry], wrong) == 'none'
+
+
+def test_a_key_with_a_slash_which_opencode_refuses_delivers_nothing():
+    entry = 'session-workflow/anchor_inject-session-start'
+    found = capture(instructions=[{'sessionID': SESSION, 'key': f'toolframe/{entry}', 'value': 'v'}])
+    assert reading.delivered(entry, 'SessionStart', found, [entry], 'startup') == 'none'
 
 
 def test_two_entries_whose_ids_read_alike_are_told_apart_by_their_key_s_digest():
     found = capture(instructions=[put('p/a b-session-start', 'startup', 'v')])
-    assert reading.delivered('p/a b-session-start', 'SessionStart', found, ['p/a b-session-start']) == 'context:v'
-    assert reading.delivered('p/a-b-session-start', 'SessionStart', found, ['p/a-b-session-start']) == 'none'
+    assert reading.delivered('p/a b-session-start', 'SessionStart', found, ['p/a b-session-start'],
+                             'startup') == 'context:v'
+    assert reading.delivered('p/a-b-session-start', 'SessionStart', found, ['p/a-b-session-start'],
+                             'startup') == 'none'
 
 
 def test_a_post_context_is_the_whole_synthetic_message_when_no_other_listed_entry_gives_a_text():
@@ -200,17 +210,19 @@ def test_the_pending_asks_advice_reaches_the_model_as_the_script_gives_it(both):
 
 
 @both_ways
-def test_a_typed_prompt_clears_the_pending_asks_in_claude_code_and_not_on_opencode(both):
+def test_a_typed_prompt_makes_an_open_ask_owed_again_in_claude_code_and_not_on_opencode(both):
     # The written loss, seen: the prompt's own ending is the same on both sides, and the next Stop differs.
     prompt = 'session-workflow/final_block_gate-prompt'
     calls = both([guard_cells.STOP_ENTRY, prompt], [
         {'hook_event_name': 'Stop', 'last_assistant_message': guard_cells.ASK, 'background_tasks': []},
-        {'hook_event_name': 'UserPromptSubmit', 'prompt': 'yes, delete it'},
+        {'hook_event_name': 'Stop', 'last_assistant_message': guard_cells.REPORT, 'background_tasks': []},
+        {'hook_event_name': 'UserPromptSubmit', 'prompt': 'thanks, go on'},
         {'hook_event_name': 'Stop', 'last_assistant_message': guard_cells.REPORT, 'background_tasks': []},
     ], {guard_cells.FINAL_BLOCK_SWITCH: 'on'})
     assert pairs(calls[prompt]) == [('clean', 'clean')]
-    direct, opencode = pairs(calls[guard_cells.STOP_ENTRY])[1]
-    assert direct == 'none' and guard_cells.ADVICE in opencode
+    _, once, (direct, opencode) = pairs(calls[guard_cells.STOP_ENTRY])
+    assert once[0] == once[1] and guard_cells.ADVICE in once[0]
+    assert guard_cells.ADVICE in direct and opencode == 'none'
 
 
 @both_ways

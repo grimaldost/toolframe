@@ -94,7 +94,7 @@ def test_the_plugins_are_the_four_and_the_written_losses_are_named():
     assert tuple(sorted(matrix.CAPABILITIES)) == typed_setup.PLUGINS
     losses = {name for c in matrix.CAPABILITIES.values() for name, capability in c.items() if capability.loss}
     assert losses == {'feedback nudge', 'stale skill notice', 'owner-acts gate, typed authorization',
-                      'pending asks cleared by a new prompt'}
+                      'pending asks owed again at a new prompt'}
 
 
 def cell_of(made: dict, plugin: str, name: str) -> dict:

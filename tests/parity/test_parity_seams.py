@@ -109,7 +109,7 @@ class _Recorder:
     def __init__(self) -> None:
         self.keys: list[tuple] = []
 
-    def twins_for(self, env: dict) -> None:
+    def starting(self, env: dict) -> None:
         return None
 
     def replay_call(self, corpus, key, data, env, code, stdout, stderr, cwd=None) -> None:

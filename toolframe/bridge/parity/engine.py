@@ -284,7 +284,8 @@ class Run:
         self.elapsed: dict[str, float] = {}
         self.plan_version: str | None = None
         self.count = 0
-        self.twins: dict[str, Path] = {}
+        self.twins: dict[tuple[str, str], Path] = {}
+        self.since: float | None = None  # when the direct side of the call under way began
         self.instances: dict[tuple, Instance] = {}
         self.sent: dict[tuple, int] = {}
         self.recorded: dict[str, int] = {}  # the calls each corpus's driver recorded
@@ -334,23 +335,28 @@ class Run:
         if problems:
             self.enforcement.setdefault((plugin, event_name), []).extend(f'{text}: {p}' for p in problems)
 
-    def twins_for(self, env: dict) -> dict:
-        """The opencode side's environment: each state folder of `drivers.STATE_ENV` replaced by its twin, copied
-        from the folder when first seen (before the direct side's call that first names it runs)."""
+    def starting(self, env: dict) -> None:
+        """The direct side of a call is about to run with `env`."""
+        self.twins_for(env)
+        self.since = time.time()
+
+    def twins_for(self, env: dict, side: str = 'opencode') -> dict:
+        """One side's environment: each state folder of `drivers.STATE_ENV` replaced by that side's twin, copied from
+        the folder when first seen (before the direct side's call that first names it runs)."""
         found = dict(env)
         for name in drivers.STATE_ENV:
             value = env.get(name)
             if not value:
                 continue
-            if value not in self.twins:
+            if (side, value) not in self.twins:
                 twin = self.work / 'twins' / str(len(self.twins) + 1)
                 source = Path(value)
                 if source.is_dir():
                     shutil.copytree(source, twin, ignore_dangling_symlinks=True)
                 else:
                     twin.mkdir(parents=True, exist_ok=True)
-                self.twins[value] = twin
-            found[name] = str(self.twins[value])
+                self.twins[side, value] = twin
+            found[name] = str(self.twins[side, value])
         return found
 
     # -- uv_enforce, as phase 1 replays it
@@ -494,6 +500,7 @@ class Run:
                     stdout: bytes, stderr: bytes, *, cwd: str | None = None) -> None:
         """One call a driver recorded: classed, run on the opencode side, and compared for the entry it reaches."""
         self.recorded[corpus.name] = self.recorded.get(corpus.name, 0) + 1
+        data = drivers.complete(corpus, data)
         skips = self.skips.setdefault(corpus.name, dict.fromkeys(convert.SKIPS, 0))
         problems = self.problems.setdefault(corpus.name, [])
         kind = convert.classify(data, set(self.typed))
@@ -559,6 +566,7 @@ class Run:
             failure, instance, result = str(error), None, None
         tool_kind = self.typed.get(convert.opencode_tool(payload.get('tool_name')))
         # The entries that may hand on a text: an unlabelled message of the event is the only such entry's own.
+        until = time.time()
         listed = [e for e in self.judged if self.targets[e].event == event_name
                   and 'output' in self.targets[e].classes]
         for entry, (code, stdout, stderr) in directs.items():
@@ -575,7 +583,10 @@ class Run:
             elif 'output' in spec.classes:
                 direct = reading.direct_output(event_name, code, stdout, stderr)
                 opencode = 'missing' if ending is None else (
-                    reading.ending_output(ending) or reading.delivered(entry, event_name, result['capture'], listed))
+                    reading.ending_output(ending) or reading.delivered(entry, event_name, result['capture'], listed,
+                                                                       payload.get('source')))
+                if reading.same_but_clock(direct, opencode, self.since, until):
+                    opencode = direct
             else:
                 direct = 'clean' if reading.direct_clean(code, stdout) else 'unclean'
                 opencode = 'missing' if ending is None else ('clean' if reading.ending_clean(ending) else 'unclean')
@@ -604,6 +615,7 @@ class Run:
                     self.problems.setdefault(corpus.name, []).append(f'a case is in no class: {data[:200]!r}')
                     continue
                 directs = {}
+                self.since = time.time()
                 for plugin in self.plugins.values():
                     for entry in plugin.entries:
                         if entry.id in self.targets and self._matches(entry, payload,
