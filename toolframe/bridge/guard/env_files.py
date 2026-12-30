@@ -12,9 +12,9 @@ from . import gitread
 from .shell import HOLE, Arg, Inv, braced_words, joined_text
 
 # what tells a file by its name only, or removes it
-NAME_ONLY = {'ls', 'dir', 'gci', 'get-childitem', 'get-item', 'gi', 'test', '[', '[[', 'test-path', 'stat', 'touch', 'rm',
-             'del', 'erase', 'ri', 'remove-item', 'find', 'fd', 'basename', 'dirname', 'realpath', 'chmod', 'cd', 'echo',
-             'printf', 'file', 'du', 'icacls', 'attrib', 'tree', 'virtualenv', 'write-host', 'write-output', 'wsl'}
+NAME_ONLY = {'ls', 'dir', 'gci', 'get-childitem', 'get-item', 'gi', 'test', '[', '[[', 'test-path', 'stat', 'touch',
+             'rm', 'del', 'erase', 'ri', 'remove-item', 'find', 'fd', 'basename', 'dirname', 'realpath', 'chmod', 'cd',
+             'echo', 'printf', 'file', 'du', 'icacls', 'attrib', 'tree', 'virtualenv', 'write-host', 'write-output', 'wsl'}
 MOVES = {'mv', 'move', 'mi', 'move-item', 'ren', 'rni', 'rename', 'rename-item'}  # under another name it could be read
 GIT_NAME_ONLY = {'add', 'rm', 'check-ignore', 'check-attr', 'ls-files', 'ls-tree', 'status', 'commit', 'checkout',
                  'restore', 'update-index', 'reset', 'stash', 'clean', 'tag', 'notes', 'switch', 'branch'}
@@ -40,7 +40,8 @@ WRITES = re.compile(r"""open\(\s*[^,()]*,\s*(?:mode\s*=\s*)?['"][wax]|write|exis
 NAMED = re.compile(r'(?:^|[\s(,{])(?:(?:const|let|var|my|for)\s+)?([$@A-Za-z_]\w*)\s*(?:=(?!=)|\s(?:in|of)\s)')
 # PowerShell forms no command holds: a .NET call, a statement's own expression, a drive's variable
 PS_FORMS = re.compile(r'\]::\s*(?:Read|Open)\w*\s*\([^)]*\.env\b|\$\{[A-Za-z]:[^}]*\.env\b'
-                      rf'|\bin\s+\(?\s*{PS_READERS}\s[^;){{]*\.env\b|\bswitch\b[^{{]*\s-file\s+\S*\.env\b', re.IGNORECASE)
+                      rf'|\bin\s+\(?\s*{PS_READERS}\s[^;){{]*\.env\b'
+                      r'|\bswitch\b[^{]*\s-file\s+\S*\.env\b', re.IGNORECASE)
 # cmd's `for` reads the file its list names under `/f`, and hands the names of any other list to its body
 CMD_FORMS = re.compile(r'\bfor\s+/f\b[^(]*\([^)]*\.env\b|'
                        r'\bfor\s+(?:/\w\s+)*%+\w\s+in\s*\([^)]*\.env\b[^)]*\)\s*do\b[^&|]*'

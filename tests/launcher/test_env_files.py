@@ -15,8 +15,8 @@ def s(tmp_path):
 
 
 def said(s, policy=None) -> list[str]:
-    return [line for line in run.notices(s.plan(
-        policy or s.real_policy(), home=s.tmp / 'realhome', workdir=None if policy else s.tmp / 'daily')) if '.env' in line]
+    found = s.plan(policy or s.real_policy(), home=s.tmp / 'realhome', workdir=None if policy else s.tmp / 'daily')
+    return [line for line in run.notices(found) if '.env' in line]
 
 
 def write(path, text='KEY=1\n'):

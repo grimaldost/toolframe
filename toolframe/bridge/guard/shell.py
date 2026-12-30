@@ -1286,8 +1286,8 @@ class Reader:
             self.add(inv, [])
 
     def changes(self, node, st: State, var: str | None, listed: list[Arg]) -> tuple[dict, dict]:
-        """What a loop's condition and body may write, with its origins, from a reading on a scratch copy of the state whose
-        invocations and problems are dropped. A body that ends in the folder it starts in, whatever its variables hold,
+        """What a loop's condition and body may write, with its origins, from a reading on a scratch copy of the state
+        whose invocations and problems are dropped. A body that ends in the folder it starts in, whatever its variables hold,
         does not change the folder."""
         mark = len(self.invs), len(self.problems), self.function_reads, dict(self.defined), self.functions
 
