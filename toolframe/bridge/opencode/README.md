@@ -322,10 +322,17 @@ own text:
   too, since the name matches. Listing, testing, staging, writing or removing the file passes, and so does a name to
   leave out (`--exclude .env`, `':!.env'`, a `-prune`), a text to look for (`grep .env .gitignore`,
   `git grep -l 'process\.env' | xargs wc -l`), the filter of `jq`, `yq` or `gh --jq`, a string that code only compares,
-  replaces or prints, and a URL. Not seen: a program that goes through a folder (`grep -r`,
+  replaces, prints or writes, the file a copy makes (`shutil.copy('env.sample', '.env')`), and a URL. A comparison
+  counts as a read when the same statement lists a folder and opens what it finds. Not seen: a program that goes through a folder (`grep -r`,
   `rg --hidden`, `tar`), one that opens `.env` by itself (`dotenv`, `docker compose`), a name put together while a
-  program runs, handed to a function of the code (`load('.env')`) or handed on by a PowerShell text
-  (`'.env' | Get-Content`), and git's own record of the file (`git stash show -p`, `git log -p` with no path). The file
+  program runs, handed to a function of the code (`load('.env')`), compared in one statement and opened in another, put in
+  a `Path(n)` that a later statement reads, or handed on by a PowerShell text (`'.env' | Get-Content`), a
+  `Where-Object` that holds a second, negated condition (`-like '.env*' -and ... -notlike '*node_modules*'`), a list
+  kept in a file (`git ls-files > l; grep .env l | xargs cat`) or a `printf` whose text holds a line break
+  (`printf '.env\n' | xargs cat`), `jq` and `yq` with the file in a less common place (`jq -rf .env`,
+  `yq .env -o json`), and git's own record of the file (`git stash show -p`, `git log -p` with no path). Refused
+  without need: `find . ! \( -name .env -o -name '*.pem' \) -exec cat {} \;`, `gh search code .env`,
+  `vercel env pull .env.local` and `cat x.yml | yq '.env.A'`. The file
   tools' arm refuses a path under a protected path or outside the allowed roots. Through the runner, a file call's path
   with no drive letter is first joined to the agent folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`,
   `HKCU:\Software\x`) is judged as the path under the agent folder it then names (`<agent folder>\Temp:\x.txt`), never
@@ -465,13 +472,16 @@ code the guard cannot read; a script fed on stdin to
 or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
 the native program as cmd-style arguments. Variables are read by value, from the session's environment or a literal assignment
 earlier in the same command; a value it cannot read is refused where it names a write target, a reading program's
-operand or a refspec. A refspec and a `gh` word are read by their value, so `BRANCH=feature; git push -u origin
+operand or a refspec, but not (a written loss) the folder that `find ... -delete`, `rsync`, `unzip -d`, `git clone` or
+`dd of=` write in, nor `$A $B git push origin main`, whose two words nothing sets and the shell drops. A refspec and a `gh` word are read by their value, so `BRANCH=feature; git push -u origin
 "$BRANCH"` passes. A variable that a branch, or the right side of `&&` or `||`, may have set is judged with each value
 it may hold, the empty one among them, when every one of them is written in the call: `mkdir -p d && PY=...; "$PY" x.py`
-passes, and `B=main; [ -n "$X" ] || B=feature; git push origin "$B"` is refused. The empty value of `mkdir -p d &&
+passes, and `B=main; [ -n "$X" ] || B=feature; git push origin "$B"` is refused. A command that changes the folder, a
+variable or a function with one of the values (`eval "$CMD"`) is judged as one whose value cannot be read. The empty value of `mkdir -p d &&
 W=...; cat $W/x` reads `/x`, outside the roots, so it is refused: set the variable in a statement of its own. A `cd` that
 opens the call, into a folder that is there, is taken to succeed (`cd <folder> && W=...; cat $W/x` passes). A path that
-a known variable starts and an unread one ends (`"$T/$f"`) is read in the known folder. A refspec, a comment body or a `gh api`
+a known variable starts and an unread one ends (`"$T/$f"`) is refused, since the unread part may name a `.env` or a
+protected file; with the folder written out (`cat app/"$f"`) it passes, a written loss. A refspec, a comment body or a `gh api`
 endpoint that cannot be read is refused with a line saying what to write instead. `Push-Location` and `pushd` keep
 the folder they leave for `Pop-Location` and `popd`. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
 and stays put when it is not there); a command run apart (in an and-or list or group ended by `&`, or a stage of a
@@ -536,10 +546,12 @@ words are read, not run.
 or the right of `&&` too), no variable is known, neither one the call set before nor one it never wrote, since the
 file may set it; nor is the folder for a publish, since the file may hold a `cd`. So `BRANCH=feature; . ./vars.sh; git
 push origin "$BRANCH"`, `. ./env.sh; git -C "$W" log` and `. ./env.sh; git push origin feature` are refused: after the
-`source`, `cd` to a folder written out, and write the values out. Any other command is judged from the folder the call
+`source`, `cd` to a folder written out, and write the values out, or assign them again. Any other command is judged from the folder the call
 was in, so `. ./env.sh; make` passes (a written loss: an `rm x` or a commit after a file that moves the folder is judged
-in the wrong one). A virtual environment's `bin/activate` is the exception, since what it sets is known. The same holds
-after a command that sets a variable whose name cannot be read (`printf -v "$k"`, `declare "$k=..."`, `read "$k"`), and
+in the wrong one). A virtual environment's `bin/activate` is the exception, since what it sets is known. In
+PowerShell, `. ./vars.ps1` and `Import-Module` are not held to this, a written loss. The same holds
+after a command that sets a variable whose name cannot be read (`printf -v "$k"`, `declare "$k=..."`, `local "$1"`,
+`read "$k"`), and
 `REPLY`, `MAPFILE`, `OPTARG`, `OPTIND` and `BASH_REMATCH` are never known. A `trap`'s command is read with the state of
 each place the shell may end. An extended pattern (`+([0-9])`, `!(keep)`) is read as `*`, whether or not `extglob` is
 on.
@@ -572,7 +584,8 @@ value that cannot be listed leaves the path not known and the write refused. So
 
 Written losses of this reading: a push in
 the background is judged on the branch the call was on, though a `git checkout` after it may win the race; a block's
-redirection (`{ cd x; ...; } > file`) is judged from the folder the block ends in; a name bash reads in another case
+redirection (`{ cd x; ...; } > file`, `{ f=x; ...; } > "$f"`) is judged with the folder and the values the block ends
+with; a name bash reads in another case
 than an exported one (`$path` for `PATH`) is taken as the same; a root path of Git Bash with one part (`rm -rf /name`)
 is judged as a folder of Git's install; a text a PowerShell command redirects is not read as its input; and a default
 inside a default some twenty deep (`${x:-${x:-...}}`) takes seconds to read. `set -- <folder>; PATH=$1:$PATH`, `read`
