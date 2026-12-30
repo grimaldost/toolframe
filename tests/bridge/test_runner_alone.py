@@ -80,3 +80,12 @@ def test_a_copy_of_the_bridge_folder_alone_plans_and_runs_entries(tmp_path):
     answer = bridge.pre('echo x')
     assert answer['decision'] == 'none'
     assert len(bridge.recorded('gates', 'gate')) == 1
+
+
+def test_a_command_nested_past_what_python_reads_is_refused(tmp_path):
+    root = make_plugin(tmp_path / 'roots', 'gates', {'PreToolUse': [{'hooks': [recording('gate')]}]})
+    bridge = Bridge(tmp_path / 'b', [root], rows_for(root), real_guard=True)
+    bridge.plan()
+    answer = bridge.pre('echo ' + '$(echo ' * 500 + 'x' + ')' * 500)
+    assert answer['decision'] == 'deny'
+    assert any('the runner failed: RecursionError' in reason for reason in answer['reasons']), answer['reasons']
