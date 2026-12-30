@@ -1,0 +1,42 @@
+R|git log -p --all -- '*.env'
+R|git log -p --all -- '.env*'
+R|git log -p -- '*.env*'
+R|git diff HEAD~1 -- '.env*'
+R|git show HEAD -- '*.env'
+R|git grep KEY -- '.env*'
+R|git grep KEY HEAD -- 'app/*.env'
+R|git log -p -- ':(glob)**/.env'
+R|git log -p -- ':(top).env'
+R|git log -p -- ':/.env'
+R|git log -U5 -- .env
+R|git log --unified=5 -- .env
+R|git log -pU3 -- .env
+R|git log -c -- .env
+R|git log --cc -- .env
+R|git log -L 1,1:.env
+R|git log -L1,1:.env
+R|git log -p -- ':!docs' .env
+R|git grep -e KEY -- .env
+R|git grep -n -e KEY .env
+R|git diff -S KEY .env
+R|git stash show -p -- .env
+P|git log -p -- . ':!.env'
+P|git log -p -- . ':^*.env'
+P|git log -p -- . ':(exclude).env*'
+P|git log -p -- . ':(top,exclude).env'
+P|git log --oneline -- '*.env'
+P|git log --stat -- '.env*'
+P|git diff --name-only -- '.env*'
+P|git log -p -- '*.md'
+P|git log -p -- 'src/*'
+P|git ls-files '*.env'
+P|git add '.env*'
+P|git grep -n -e dotenv -e '\.env'
+P|git grep -e '\.env' -- src
+P|git grep -e '\.env'
+P|git grep '\.env' -- src
+P|git diff -S .env
+P|git diff -G .env -- src
+P|git log -p -S .env -- src
+P|git log -p --grep .env
+P|git log -c --oneline -- src

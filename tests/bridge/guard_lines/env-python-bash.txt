@@ -1,0 +1,31 @@
+P|python -c "print('.env' in open('.gitignore').read())"
+P|python -c "print('.env' not in open('.gitignore').read())"
+P|python - <<'E'\nfrom pathlib import Path\np = Path('README.md')\np.write_text(p.read_text().replace('.env', '.envrc'))\nE
+P|python - <<'E'\ns = open('README.md').read()\ns = s.replace('cp .env.example .env', 'cp a b')\nopen('README.md', 'w').write(s)\nE
+P|python -c "print('run: cat .env')"
+P|python - <<'E'\nfrom pathlib import Path\nfor p in Path('.').glob('.env*'):\n    print(p)\nE
+P|python -c "import re; print(re.sub('.env', '', open('a.md').read()))"
+P|node -e "const s = fs.readFileSync('a.md','utf8').replace('.env', 'x')"
+R|python -c "print(open('.env').read())"
+R|python -c "print(open('.env').read().replace('.env', 'x'))"
+R|python -c "print('.env' in open('.env').read())"
+R|python -c "print(open('a'.replace('a', '.env')).read())"
+R|python - <<'E'\nfrom pathlib import Path\nfor p in Path('.').glob('.env*'):\n    print(p.read_text())\nE
+R|python - <<'E'\nfrom pathlib import Path\nprint([p.read_text() for p in Path('.').glob('.env*')])\nE
+R|python - <<'E'\nimport os\nos.rename('.env', 'x.txt')\nprint(open('x.txt').read())\nE
+R|python -c "import shutil; shutil.copy('.env', 'x.txt')"
+R|python -c "import shutil; shutil.copyfile('.env', 'x.txt')"
+R|python -c "import shutil; shutil.copy2('.env', 'x.txt')"
+R|python -c "import shutil; shutil.move('.env', 'x.txt')"
+R|python -c "from pathlib import Path; Path('.env').rename('x.txt')"
+R|python -c "import os; os.replace('.env', 'x.txt')"
+R|python -c "import os; os.link('.env', 'x.txt')"
+R|python -c "import os; os.system('cat .env')"
+R|python -c "import subprocess; print(subprocess.check_output('cat .env', shell=True))"
+R|python - <<'E'\nfiles = ['.env', '.env.local']\nfor name in files:\n    with open(name) as f:\n        print(f.read())\nE
+P|python - <<'E'\nfiles = ['.env', '.env.local']\nfor name in files:\n    print(name)\nE
+R|pwsh -c "Get-ChildItem -Force | Where-Object { \$_.Name -like '.env*' } | Get-Content"
+P|python -c "from pathlib import Path; print(Path('a.md').read_text().replace('.env', 'x'))"
+P|python -c "from pathlib import Path; p=Path('a.md'); p.write_text(p.read_text().replace('.env', '.env.local'))"
+R|python -c "import os; os.replace('.env', 'x')"
+R|python -c "from pathlib import Path; Path('.env').replace('x')"

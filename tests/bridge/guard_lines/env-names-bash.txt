@@ -1,0 +1,59 @@
+R|find . -name '.env*' -exec echo "== {}" \; -exec cat {} \;
+R|find . -name '.env*' -exec ls -l {} \; -exec cat {} \;
+R|find . -name .env -exec test -f {} \; -exec cat {} +
+R|find . -name .env -execdir file {} \; -okdir head {} \;
+R|find . -name '.env' -exec cat {} +
+P|find . -name '.env*' -exec echo "== {}" \; -exec ls -l {} \;
+P|find . -name '.env*' -exec git add {} \;
+R|find . -name '.env*' -exec git diff {} \;
+P|find . \( -name .env -o -name .git \) -prune -o -type f -exec cat {} +
+P|find . -name .env -prune -o -type f -exec cat {} +
+R|find . \( -name .env -o -name x \) -exec cat {} +
+P|jq '.env' package.json
+P|jq -r '.env.NODE_ENV' package.json
+P|jq -r --arg k v '.env' package.json
+P|jq --argjson k 1 .env package.json
+P|jq --indent 2 .env package.json
+P|cat x.json | jq .env
+P|yq '.env' ci.yml
+P|yq -r '.env.CI' ci.yml
+P|yq eval '.env' ci.yml
+P|yq -o json '.env' ci.yml
+P|gh run view 1 --json env --jq .env
+P|gh api repos/o/r/actions/runs/1 -q .env
+P|gh api repos/o/r/actions/runs/1 --jq=.env
+P|npm pkg get .env
+R|jq . .env
+R|jq -r .env .env
+R|jq -R . .env
+R|jq . < .env
+R|jq -f f.jq .env
+R|jq --rawfile e .env '$e' x.json
+R|jq --slurpfile e .env '$e' x.json
+R|jq -n --rawfile e .env '$e'
+R|yq -p props . .env
+R|cat .env | jq .env
+P|git grep -l 'process\.env' | xargs grep -n x
+P|grep -rl 'process\.env' src | xargs sed -i 's/a/b/'
+P|rg -l 'import\.meta\.env' src | xargs wc -l
+P|grep -rl '\.env' docs | xargs wc -l
+P|grep -l '\.env' README.md docs/a.md | xargs wc -l
+P|rg --files-with-matches '\.env' | xargs wc -l
+R|ls -a | grep .env | xargs cat
+R|git ls-files | grep '\.env' | xargs cat
+R|find . -type f | grep -E '\.env$' | xargs cat
+R|rg --files --hidden | rg '\.env' | xargs cat
+R|rg --files --hidden -g '.env*' | xargs cat
+R|grep -l KEY .env | xargs cat
+P|rg --files --hidden -g '.env*'
+R|rg KEY --hidden -g '.env*'
+P|unlink .env
+P|readlink -f .env
+P|chown me .env
+P|chgrp me .env
+P|trash .env
+P|zip -r x.zip . -x "*.git*" ".env"
+P|zip -r x.zip . -x ".env" "*.git*"
+P|zip -r x.zip . -x ".env" -q
+R|zip x.zip .env -x a
+R|zip -r x.zip .env

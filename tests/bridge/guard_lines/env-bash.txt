@@ -317,7 +317,7 @@ P|find . -type f ! -name '.env*' -print0 | xargs -0 wc -l
 P|find . -name .env -prune -o -type f -print | xargs wc -l
 P|find . -name .env | xargs ls -l
 P|find . -name .env -exec ls -l {} \;
-P|find . -name .env | xargs rm
+P|find app -name .env | xargs rm
 P|find . -name .env | wc -l
 P|ls .env | wc -l
 P|rsync -a --exclude .env src/ dst/

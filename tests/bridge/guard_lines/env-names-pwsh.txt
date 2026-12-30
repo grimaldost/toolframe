@@ -1,0 +1,8 @@
+R|Get-ChildItem -Recurse -Force | Where-Object { $_.Name -like '.env*' } | Get-Content
+R|Get-ChildItem -Force | ? { $_.Name -eq '.env' } | Get-Content
+R|Get-ChildItem -Force | where Name -like '.env*' | Get-Content
+R|Get-ChildItem -Force | ? { $_.Name -match '\.env' } | Select-String KEY
+P|Get-ChildItem -Force | Where-Object { $_.Name -notlike '.env*' } | Get-Content
+P|Get-ChildItem -Force | Where-Object { $_.Name -ne '.env' } | Get-Content
+P|Get-ChildItem -Force | Where-Object { $_.Name -like '.env*' }
+P|Get-ChildItem -Force | Where-Object { $_.Name -like '*.md' } | Get-Content

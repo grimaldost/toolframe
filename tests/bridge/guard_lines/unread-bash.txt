@@ -5,3 +5,4 @@ R|cat `ls -a .env`
 R|for f in *; do cat "$f"; done
 R|cat $'\x2eenv'
 R|pwsh -c 'gci -Force | % { gc $_ }'
+R|cat "$(readlink -f .env)"
