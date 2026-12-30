@@ -497,8 +497,10 @@ class Run:
         return instance
 
     def replay_call(self, corpus: drivers.Corpus, key: tuple, data: bytes, env: dict, code: int | None,
-                    stdout: bytes, stderr: bytes, *, cwd: str | None = None) -> None:
-        """One call a driver recorded: classed, run on the opencode side, and compared for the entry it reaches."""
+                    stdout: bytes, stderr: bytes, *, cwd: str | None = None,
+                    left: drivers.Folder | None = None) -> None:
+        """One call a driver recorded: classed, run on the opencode side, and compared for the entry it reaches, with
+        the files the direct side left in the project's folder (`left`) when its script writes there."""
         self.recorded[corpus.name] = self.recorded.get(corpus.name, 0) + 1
         data = drivers.complete(corpus, data)
         skips = self.skips.setdefault(corpus.name, dict.fromkeys(convert.SKIPS, 0))
@@ -525,7 +527,7 @@ class Run:
             if not covered:
                 skips['skip_foreign_tool'] += 1  # a unit test's direct call that Claude Code would never send
                 return
-        self.replay_payload(corpus, key, payload, env, {entry: (code, stdout, stderr)})
+        self.replay_payload(corpus, key, payload, env, {entry: (code, stdout, stderr)}, left)
 
     def entry_matcher(self, entry_id: str) -> str | None:
         """The matcher of the plugin entry `entry_id`, or None when no plugin root holds it."""
@@ -535,7 +537,8 @@ class Run:
                     return entry.matcher
         return None
 
-    def replay_payload(self, corpus: drivers.Corpus, key: tuple, payload: dict, env: dict, directs: dict) -> None:
+    def replay_payload(self, corpus: drivers.Corpus, key: tuple, payload: dict, env: dict, directs: dict,
+                       left: drivers.Folder | None = None) -> None:
         turned = time.time()  # the direct side has ended, and the opencode side begins
         event_name = payload['hook_event_name']
         call_id = self.next_id('msg' if event_name not in ('PreToolUse', 'PostToolUse') else 'call')
@@ -568,6 +571,7 @@ class Run:
         tool_kind = self.typed.get(convert.opencode_tool(payload.get('tool_name')))
         # The entries that may hand on a text: an unlabelled message of the event is the only such entry's own.
         until = time.time()
+        unlike = left.unlike() if left is not None and failure is None else []
         listed = [e for e in self.judged if self.targets[e].event == event_name
                   and 'output' in self.targets[e].classes]
         for entry, (code, stdout, stderr) in directs.items():
@@ -591,6 +595,8 @@ class Run:
             else:
                 direct = 'clean' if reading.direct_clean(code, stdout) else 'unclean'
                 opencode = 'missing' if ending is None else ('clean' if reading.ending_clean(ending) else 'unclean')
+            if unlike:
+                opencode = f'{opencode}, leaving {", ".join(unlike)} unlike the direct side'
             self.calls[entry].append({'command': text, 'tool': payload.get('tool_name'), 'direct': direct,
                                       'opencode': opencode, 'note': note, 'direct_exit': code,
                                       'opencode_exit': ending.get('exit_code') if ending else None,

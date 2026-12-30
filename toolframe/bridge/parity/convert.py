@@ -6,11 +6,11 @@ and a SessionStart whose id is empty or only dots, which no session has and the 
 (`skip_no_session`); a call to `Write`, `Edit` or `MultiEdit` while the adapter's type table does not type the opencode
 tool it becomes (`skip_file_tool`); a call to `NotebookEdit`, which opencode has no counterpart for (`skip_notebook`);
 a result carrying `backgroundTaskId` (`skip_background`); a call naming a tool other than Claude Code's shell and file
-tools, or a typed file call sent to an entry whose matcher does not cover its tool (`skip_foreign_tool`: Claude Code
-would never send it to that entry, and the plan lists the entry for no such type; the engine applies the second
-form, since it needs the entry, through the adapter's own `entries.matcher_covers`, which the runner's plan uses too;
-a matcher that function cannot read is a problem of the replay); a SessionStart of the `clear` source, which opencode
-has no counterpart for
+tools, a PostToolBatch of no call, which a unit test sends and no harness does, or a typed file call sent to an entry
+whose matcher does not cover its tool (`skip_foreign_tool`: Claude Code would never send it to that entry, and the plan
+lists the entry for no such type; the engine applies the second form, since it needs the entry, through the adapter's
+own `entries.matcher_covers`, which the runner's plan uses too; a matcher that function cannot read is a problem of the
+replay); a SessionStart of the `clear` source, which opencode has no counterpart for
 (`skip_clear`); and a typed file call whose path is not a string, the class `unreadable-path`
 (`skip_unreadable_path`): Claude Code's hooks read such a call as they read any malformed input, while the runner refuses
 it before any entry runs, since no path can be judged.

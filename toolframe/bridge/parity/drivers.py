@@ -17,8 +17,9 @@ Kinds of driver:
 - `helper`: a function of the test module that runs the hook script through `subprocess.run`; while it runs,
   `subprocess.run` is watched, and each call it makes to the script is recorded with its input, environment and
   folder. Calls sharing a state folder share a plugin instance. In a corpus whose script writes in the project's
-  folder (`folder`), the opencode side starts from the folder as the direct side found it, and the folder is then put
-  back as the direct side left it, so neither side, nor the test, sees the other's writes.
+  folder (`folder`), the opencode side starts from the folder as the direct side found it, what it leaves there is
+  compared with what the direct side left (`Folder.unlike`), and the folder is then put back as the direct side left
+  it, so neither side, nor the test, sees the other's writes.
 - `main`: a script's `main`, which the test module calls in its own process with a stand-in stdin; the recorder reads
   that stdin and gives it back, takes the environment of the process, and runs the script once more as a process of its
   own, as Claude Code does: that run is the direct side, since what the test put in the script's module, and a stdout
@@ -225,6 +226,9 @@ def complete(corpus: Corpus, data: bytes) -> bytes:
     return json.dumps({**payload, **added}).encode('utf-8') if added else data
 
 
+LOGS = ('log.ndjson',)
+
+
 class Folder:
     """The files under some folders, with their times, to be put back later."""
 
@@ -241,6 +245,14 @@ class Folder:
                 else:
                     files[path] = (path.read_bytes(), path.stat().st_mtime_ns)
         return folders, files
+
+    def unlike(self) -> list[str]:
+        """The files that now differ in presence or bytes from the ones held here, but for the scripts' own logs, whose
+        lines carry times."""
+        now = {path: data for path, (data, _) in self._read()[1].items()}
+        then = {path: data for path, (data, _) in self.files.items()}
+        return sorted(path.name for path in now.keys() | then.keys()
+                      if path.name not in LOGS and now.get(path) != then.get(path))
 
     def restore(self) -> None:
         folders, files = self._read()
@@ -385,7 +397,7 @@ def drive_helper(run, corpus: Corpus, module) -> list[str]:
         try:
             key = ('state', env.get('CLAUDE_PLUGIN_DATA'), *(env.get(name) for name in STATE_ENV))
             run.replay_call(corpus, key, as_bytes(data), env, proc.returncode, as_bytes(proc.stdout),
-                            as_bytes(proc.stderr), cwd=kwargs.get('cwd'))
+                            as_bytes(proc.stderr), cwd=kwargs.get('cwd'), left=left)
         finally:
             state['active'] += 1
             if left is not None:

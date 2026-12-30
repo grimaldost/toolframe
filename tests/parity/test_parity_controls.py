@@ -7,13 +7,14 @@ import os
 import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from probes import guard_cells
 from tests.parity.test_parity_classes import explain, run_parity
 from tests.parity.test_parity_delivery import BRIDGE, CRAFT, both, both_ways  # noqa: F401
-from toolframe.bridge.parity import classes, drivers, judging
+from toolframe.bridge.parity import classes, drivers, engine, judging
 
 START, PROMPT = 'session-workflow/governance_notice-session-start', 'session-workflow/governance_notice-prompt'
 SIZE = 'session-workflow/anchor_inject-post'
@@ -170,6 +171,33 @@ def test_a_real_difference_planted_in_the_adapter_fails(both, tmp_path, name, pl
 # Each way the replay runs the published tests: a test's call of `main`, of a method, and of a helper.
 DRIVEN = {'main': (guard_cells.DISPATCH_ENTRY, TEXT), 'method': (PROMPT, shifted(120)),
           'helper': (guard_cells.STOP_ENTRY, LOST)}
+
+
+# What the anchor script writes in the project's folder, which its published tests' `Write` calls make it do.
+WRITES = 'session-workflow/anchor_inject-post'
+LEFT = {'the owner': body('post_tool_use', "body['session_id'] = 'another-session'"),
+        'no owner': body('post_tool_use', "body.pop('session_id', None)")}
+
+
+@both_ways
+@pytest.mark.parametrize('plant', [None, *LEFT])
+def test_what_the_adapter_side_writes_beside_an_anchor_is_compared(tmp_path, monkeypatch, plant):
+    # one of the published tests is enough, the one whose call makes the script write an owner
+    one, every = 'test_post_write_records_the_last_writer_of_an_open_anchor', drivers.run_tests
+    monkeypatch.setattr(drivers, 'run_tests', lambda module: every(SimpleNamespace(**{one: vars(module)[one]})))
+    only = [next(c for c in drivers.CORPORA if c.name == 'anchor-ownership')]
+    (tmp_path / 'work').mkdir()
+    run = engine.Run(Path(CRAFT), planted(tmp_path, LEFT.get(plant)), tmp_path / 'work', [WRITES],
+                     targets=classes.ENTRIES, corpora=only,
+                     roots=[Path(CRAFT) / 'plugins' / name for name in engine.PLUGIN_FOLDERS], run_id='r')
+    try:
+        run.replay_module(only[0])
+    finally:
+        run.close()
+    unlike = [call['opencode'] for call in run.calls[WRITES] if 'unlike the direct side' in call['opencode']]
+    assert run.calls[WRITES]
+    assert bool(unlike) == (plant is not None), unlike[:3]
+    assert all('.owners.json' in each for each in unlike)
 
 
 @both_ways
