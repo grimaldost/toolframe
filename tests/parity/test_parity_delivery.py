@@ -84,7 +84,8 @@ def both(tmp_path, monkeypatch):
     roots = [craft / 'plugins' / name for name in engine.PLUGIN_FOLDERS]
     made = []
 
-    def go(selected: list[str], payloads: list, env: dict | None = None, adapter: Path = BRIDGE) -> dict[str, list[dict]]:
+    def go(selected: list[str], payloads: list, env: dict | None = None, adapter: Path = BRIDGE,
+           between=lambda: None) -> dict[str, list[dict]]:
         for name, value in (env or {}).items():
             monkeypatch.setenv(name, value)
         work = tmp_path / 'run'
@@ -100,6 +101,7 @@ def both(tmp_path, monkeypatch):
             directs = {entry.id: run._direct(plugin, entry, payload, tmp_path / 'direct', tmp_path / 'project')
                        for entry in plugin.entries if entry.id in selected and run._matches(entry, payload, [])}
             assert directs, payload['hook_event_name']
+            between()
             run.replay_payload(corpus, ('session',), payload, dict(os.environ), directs)
         assert not run.enforcement, run.enforcement
         return run.calls
@@ -237,10 +239,24 @@ def test_the_dispatch_hint_reaches_the_model_as_the_script_gives_it(both):
     assert hint[0] == hint[1] and guard_cells.hint_names_skill([hint[0]])
 
 
+UGLY = "x = {  'a':1,'b' :2 }\n"
+
+
 @both_ways
-def test_ruff_format_ends_clean_on_a_step_that_wrote_a_python_file(both, tmp_path):
+@pytest.mark.skipif(shutil.which('uvx') is None, reason='needs uvx on PATH')
+def test_ruff_format_formats_the_file_a_step_wrote_as_the_script_does(both, tmp_path):
     path = tmp_path / 'project' / 'a.py'
-    path.write_text('x = 1\n', encoding='utf-8')
+    path.write_text(UGLY, encoding='utf-8')
+    (tmp_path / 'project' / 'ruff.toml').write_text('line-length = 100\n', encoding='utf-8')
     batch = {'hook_event_name': 'PostToolBatch', 'tool_calls': [
-        {'tool_name': 'Write', 'tool_input': {'file_path': str(path), 'content': 'x = 1\n'}, 'tool_response': 'ok'}]}
-    assert pairs(both([guard_cells.RUFF_ENTRY], [batch])[guard_cells.RUFF_ENTRY]) == [('clean', 'clean')]
+        {'tool_name': 'Write', 'tool_input': {'file_path': str(path), 'content': UGLY}, 'tool_response': 'ok'}]}
+    written = []
+
+    def ugly_again() -> None:
+        written.append(path.read_text(encoding='utf-8'))
+        path.write_text(UGLY, encoding='utf-8')
+
+    calls = both([guard_cells.RUFF_ENTRY], [batch], between=ugly_again)[guard_cells.RUFF_ENTRY]
+    assert pairs(calls) == [('clean', 'clean')]
+    written.append(path.read_text(encoding='utf-8'))
+    assert written == ["x = {'a': 1, 'b': 2}\n".replace("'", '"')] * 2
