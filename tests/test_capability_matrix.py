@@ -124,6 +124,24 @@ def test_a_capability_whose_records_come_from_two_commits_is_degraded(tmp_path, 
     assert 'more than one commit or list' in capsys.readouterr().out
 
 
+def test_the_matrix_names_the_one_tree_its_records_come_from(tmp_path, records):
+    code, made = run(tmp_path)
+    assert code == 0
+    assert made['from'] == [{'toolframe_sha': TOOLFRAME_SHA, 'craft_collection_sha': '833b568',
+                             'list_sha256': 'a' * 64}]
+
+
+@pytest.mark.parametrize('field', ['toolframe_sha', 'craft_collection_sha', 'list_sha256'])
+def test_capabilities_each_whole_but_from_two_trees_fail_the_matrix(tmp_path, records, capsys, field):
+    for path in (records / TASK).glob(f'{TASK}-e2e-uv-rule*.json'):
+        data = json.loads(path.read_text(encoding='utf-8'))
+        path.write_text(json.dumps({**data, field: 'c' * len(data[field])}), encoding='utf-8')
+    code, made = run(tmp_path)
+    assert cell_of(made, 'engineering-discipline', 'uv rule')['state'] == 'tested'
+    assert code == 1 and len(made['from']) == 2
+    assert 'its records come from 2 trees' in capsys.readouterr().out
+
+
 def test_a_capability_with_no_record_is_absent(tmp_path, records):
     (records / TASK / f'{TASK}-e2e-uv-rule--1.json').unlink()
     code, made = run(tmp_path)

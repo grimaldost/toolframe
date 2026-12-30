@@ -18,9 +18,12 @@ of the probe root (`TOOLFRAME_RECORDS/<last segment of TOOLFRAME_PROBE_ROOT>`).
 The harness of every cell is opencode, where the adapter runs. Claude Code runs the plugins natively: no adapter
 leaves its home, so no mutation run can back a `tested` there, and the matrix states nothing about it.
 
+Beside the plugins, the key `from` lists what the records were made from, each `{"toolframe_sha",
+"craft_collection_sha", "list_sha256"}`. The matrix states what one tree does, so more than one is a failure.
+
 It prints one line per capability, with the reason for a state other than `tested`, and exits 0 when every
-capability that is no written loss is `tested`, 1 when one is not (the file is written all the same), 2 on a
-setup error.
+capability that is no written loss is `tested` and the records come from one tree, 1 when not (the file is written all
+the same), 2 on a setup error.
 """
 
 from __future__ import annotations
@@ -99,6 +102,9 @@ CAPABILITIES: dict[str, dict[str, Capability]] = {
 }
 
 
+TREE = ('toolframe_sha', 'craft_collection_sha', 'list_sha256')
+
+
 def passing(folder: Path, probe: str, root: Path) -> tuple[dict | None, str]:
     """The latest rep of `probe` in `folder` when it is valid and passes, else None; and its file name, or why it does
     not count."""
@@ -120,8 +126,9 @@ def passing(folder: Path, probe: str, root: Path) -> tuple[dict | None, str]:
     return data, name
 
 
-def state_of(capability: Capability, folder: Path, prefix: str, root: Path) -> tuple[dict, str | None]:
-    """The matrix cell of a capability, and why it is not `tested`."""
+def state_of(capability: Capability, folder: Path, prefix: str, root: Path,
+             trees: set[tuple] | None = None) -> tuple[dict, str | None]:
+    """The matrix cell of a capability, and why it is not `tested`; `trees` gains what its records were made from."""
     if capability.loss is not None:
         return {'state': ABSENT, 'records': []}, f'written loss: {capability.loss}'
     names, why, commits, lists = [], [], set(), set()
@@ -134,6 +141,8 @@ def state_of(capability: Capability, folder: Path, prefix: str, root: Path) -> t
         names.append(name)
         commits.add((found.get('toolframe_sha'), found.get('craft_collection_sha')))
         lists.add(found.get('list_sha256'))
+        if trees is not None:
+            trees.add(tuple(found.get(field) for field in TREE))
         mutated, mutation = passing(folder, f'{probe}-mutation', root)
         if mutated is not None and mutated.get('of') != name:
             mutated, mutation = None, f'{mutation} mutates {mutated.get("of")}, not {name}'
@@ -153,16 +162,18 @@ def state_of(capability: Capability, folder: Path, prefix: str, root: Path) -> t
 
 def build(folder: Path, prefix: str, root: Path) -> tuple[dict, list[tuple[str, str, str, str | None]], bool]:
     """The matrix, one (plugin, capability, state, reason) per row, and whether every capability that is no written
-    loss is tested."""
+    loss is tested and every record comes from one tree."""
     matrix: dict = {}
+    trees: set[tuple] = set()
     rows, whole = [], True
     for plugin, capabilities in CAPABILITIES.items():
         for name, capability in capabilities.items():
-            made, why = state_of(capability, folder, prefix, root)
+            made, why = state_of(capability, folder, prefix, root, trees)
             matrix.setdefault(plugin, {})[name] = {HARNESS: made}
             rows.append((plugin, name, made['state'], why))
             whole = whole and (capability.loss is not None or made['state'] == TESTED)
-    return matrix, rows, whole
+    matrix['from'] = [dict(zip(TREE, tree, strict=True)) for tree in sorted(trees, key=str)]
+    return matrix, rows, whole and len(trees) == 1
 
 
 def records_folder(given: Path | None, environ=os.environ) -> tuple[Path, Path]:
@@ -195,6 +206,10 @@ def main(argv: list[str] | None = None) -> int:
     args.out.write_text(json.dumps(matrix, indent=2) + '\n', encoding='utf-8', newline='\n')
     for plugin, name, state, why in rows:
         print(f'{plugin}: {name}: {state}' + (f' ({why})' if why else ''))
+    for tree in matrix['from']:
+        print('from ' + ', '.join(f'{field} {value}' for field, value in tree.items()))
+    if len(matrix['from']) > 1:
+        print(f'its records come from {len(matrix["from"])} trees, so no one tree showed the whole')
     counts = {state: sum(1 for row in rows if row[2] == state) for state in (TESTED, DEGRADED, ABSENT)}
     print(', '.join(f'{n} {state}' for state, n in counts.items()))
     return 0 if whole else 1
