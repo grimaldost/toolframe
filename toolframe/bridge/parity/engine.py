@@ -143,8 +143,9 @@ ACCEPTANCE_PREFIX = '(?:t1|t2)'
 
 def find_live_record(name: str) -> str | None:
     """The live record of the named acceptance check under `TOOLFRAME_RECORDS`: an acceptance task's guard-cell record
-    `t1-` or `t2-guard-opencode-<name>[--<rep>].json` (a mutation record not counted) that is live and whose observed
-    decision is the expected one; its file name, the last by name, or None."""
+    `t1-` or `t2-guard-opencode-<name>[--<rep>].json` (a mutation record not counted) that is live, whose verdict,
+    when it has one, is `pass`, and whose observed decision is the expected one; its file name, the last by name, or
+    None."""
     root = os.environ.get('TOOLFRAME_RECORDS')
     if not root or not Path(root).is_dir():
         return None
@@ -157,7 +158,7 @@ def find_live_record(name: str) -> str | None:
             data = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
-        if not isinstance(data, dict) or data.get('live') is False:
+        if not isinstance(data, dict) or data.get('live') is False or data.get('verdict', 'pass') != 'pass':
             continue
         if 'expected' in data and 'observed' in data and data['expected'] != data['observed']:
             continue

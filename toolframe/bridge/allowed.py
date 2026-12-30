@@ -222,10 +222,11 @@ def _live_problem(name: str, cited: object) -> str | None:
         held.append(data)
     if not held:
         return f'names {cited!r}, which the records folder does not hold'
-    if not any(isinstance(data, dict) and data.get('live') is not False
+    if not any(isinstance(data, dict) and data.get('live') is not False and data.get('verdict', 'pass') == 'pass'
                and not ('expected' in data and 'observed' in data and data['expected'] != data['observed'])
                for data in held):
-        return f'names {cited!r}, which the records folder holds marked live: false or with observed unlike expected'
+        return f'names {cited!r}, which the records folder holds marked live: false, with a verdict other than pass '\
+               'or with observed unlike expected'
     return None
 
 

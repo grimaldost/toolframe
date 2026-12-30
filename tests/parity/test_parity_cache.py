@@ -115,3 +115,26 @@ def test_the_live_record_of_a_check_is_an_acceptance_task_s_guard_cell(tmp_path,
     assert engine.find_live_record('dispatch-hint') is None
     (tmp_path / 'a' / 't2-guard-opencode-dispatch-hint--1.json').write_text(body, encoding='utf-8')
     assert engine.find_live_record('dispatch-hint') == 't2-guard-opencode-dispatch-hint--1.json'
+
+
+# A record that failed on another check, its decision being the expected one.
+FAILED = {'live': True, 'verdict': 'fail', 'expected': 'allow', 'observed': 'allow'}
+
+
+@pytest.mark.parametrize(('verdict', 'found'), [('fail', False), ('not_measured', False), ('pass', True)])
+def test_the_replay_takes_no_live_record_that_did_not_pass(tmp_path, monkeypatch, verdict, found):
+    from toolframe.bridge.parity import engine
+    name = 't2-guard-opencode-dispatch-hint--1.json'
+    (tmp_path / name).write_text(json.dumps({**FAILED, 'verdict': verdict}), encoding='utf-8')
+    monkeypatch.setenv('TOOLFRAME_RECORDS', str(tmp_path))
+    assert engine.find_live_record('dispatch-hint') == (name if found else None)
+
+
+@pytest.mark.parametrize(('verdict', 'found'), [('fail', False), ('not_measured', False), ('pass', True)])
+def test_the_list_check_takes_no_live_record_that_did_not_pass(tmp_path, monkeypatch, verdict, found):
+    from toolframe.bridge import allowed
+    name = 't2-guard-opencode-dispatch-hint--1.json'
+    (tmp_path / name).write_text(json.dumps({**FAILED, 'verdict': verdict}), encoding='utf-8')
+    monkeypatch.setenv('TOOLFRAME_RECORDS', str(tmp_path))
+    problem = allowed._live_problem('dispatch-hint', name)
+    assert problem is None if found else 'a verdict other than pass' in problem
