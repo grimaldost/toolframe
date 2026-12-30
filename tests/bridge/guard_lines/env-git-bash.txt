@@ -40,3 +40,16 @@ P|git diff -G .env -- src
 P|git log -p -S .env -- src
 P|git log -p --grep .env
 P|git log -c --oneline -- src
+R|git ls-files '*.env*' | xargs cat
+R|git ls-files -- '.env*' | xargs cat
+R|git ls-files '*.env' | xargs head
+R|git ls-files -z '.env*' | xargs -0 cat
+R|git diff --name-only HEAD~1 -- '.env*' | xargs cat
+P|git ls-files ':!:.env' | xargs cat
+P|git ls-files -- '*.py' ':(exclude).env*' | xargs cat
+P|git ls-files '*.py' | xargs cat
+R|git log --binary -- .env
+R|git log --remerge-diff -- .env
+R|git log --dd -- .env
+R|git log --diff-merges=on -- .env
+P|git log --oneline -- .env

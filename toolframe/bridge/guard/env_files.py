@@ -29,7 +29,7 @@ GIT_NAMES = {'--name-only', '--name-status', '--stat', '--numstat', '--shortstat
              '--exit-code'}
 # what makes a log print the patch: `-p`, alone or among other letters, a number of context lines, a combined diff
 GIT_PATCH = re.compile(r'-(?!-)[A-Za-z]*(?:[pu]|U\d*)[A-Za-z0-9]*|--unified(?:=\d+)?|-W|--function-context|-c|--cc'
-                       r'|--patch(?:-with-stat|-with-raw)?|--word-diff(?:=.*)?|--color-words(?:=.*)?')
+                       r'|--binary|--remerge-diff|--dd|--diff-merges(?:=.*)?|--patch(?:-with-stat|-with-raw)?|--word-diff(?:=.*)?|--color-words(?:=.*)?')
 GIT_EXCLUDES = re.compile(r':(?:[!^]|\([^)]*\bexclude\b[^)]*\))')
 GIT_LOG_VALUES = {'-S', '-G', '--grep', '--author', '--committer', '--since', '--until', '--after', '--before', '-n',
                   '--format', '--date', '-e'}
@@ -51,9 +51,19 @@ WRITES = re.compile(r"""open\(\s*[^,()]*,\s*(?:mode\s*=\s*)?['"][wax]|write|exis
 # a call that reads its text argument as a text: the name in it opens nothing
 STRING = r"""r?(?:'[^'\n]*'|"[^"\n]*")"""
 AS_TEXT = re.compile(rf"""\bread(?:_text)?\([^()]*\)\.replace\(\s*{STRING}\s*,\s*{STRING}"""
-                     r"""|\b(?:replace|print|sub|subn|startswith|endswith|split|count|index|find|removeprefix"""
+                     rf"""|(?<!['"]\.)\b(?:replace|subn?)\(\s*{STRING}(?:\s*,\s*{STRING})?"""
+                     rf"""|(?<!stdin\.)\bwrite(?:_text)?\(\s*{STRING}"""
+                     r"""|\b(?:print|startswith|endswith|split|count|index|find|removeprefix"""
                      rf"""|removesuffix|(?:console\.)?log|info|warning|error)\(\s*{STRING}"""
                      rf"""|{STRING}\s+(?:not\s+)?in\b(?!\s*[\[(])""", re.IGNORECASE)
+# a listing whose names the statement compares and then opens
+LISTS = re.compile(r'\b(?:listdir|scandir|walk|iterdir|rglob|glob|iglob|readdir(?:Sync)?)\(')
+COMPARES = re.compile(rf'\.startswith\(\s*{STRING}|{STRING}\s+in\b', re.IGNORECASE)
+NOT_THOSE = re.compile(rf'(?:\bnot\s+|!\s*)[\w.]+\.(?:startswith|endswith|includes)\(\s*{STRING}'
+                       rf'|{STRING}\s+not\s+in\b', re.IGNORECASE)
+# where a copy goes, or whether a file is there: nothing of it is read
+MADE_OR_ASKED = re.compile(rf'(\b(?:copy\w*|move|rename|renames|os\.replace)\(\s*(?:[^,()]|\([^()]*\))*,\s*'
+                           rf'|\bexists(?:Sync)?\(\s*){STRING}')
 # a text's `replace` is no copy
 COPIES = re.compile(r'\b(?:copy\w*|move|rename|renames|link|symlink|os\.replace)\(|\bPath\([^()]*\)\.replace\(')
 LISTED = re.compile(rf"""\br?(?:glob|iglob)\(\s*{STRING}""", re.IGNORECASE)
@@ -106,6 +116,11 @@ def names(arg: Arg, inv: Inv, pattern: bool | None = None) -> bool:
                for part in (text.split(',' if ps else '+') if ps or inv.name == 'copy' else [text]))
 
 
+def unmagic(arg: Arg) -> Arg:
+    """A pathspec without git's `:/` or `:(...)`."""
+    return replace(arg, value=re.sub(r'^:(?:\([^)]*\)|/)', '', arg.value)) if arg.value else arg
+
+
 def shown(arg: Arg) -> str:
     return arg.raw if arg.value is None else arg.value
 
@@ -117,7 +132,7 @@ def read_env_file(inv: Inv, found: list) -> str | None:
         args = [arg for arg, role, _ in found if role not in ('write', 'redirect', 'cd', 'assign', 'list-element')]
         return next((shown(arg) for arg in args if names(arg, inv)), None)
     for arg in option_files(inv):
-        if names(arg, inv, pattern=True if name == 'rg' else None):
+        if names(arg, inv, pattern=True if name in SEARCHES else None):
             return shown(arg)
     if inv.xargs is not None and name not in NAME_ONLY and (given := handed(inv.xargs.feeders, inv)):
         return given
@@ -132,8 +147,7 @@ def read_env_file(inv: Inv, found: list) -> str | None:
     if name == 'git':
         args = git_reads(inv)
         for arg in args:  # git expands a pattern itself, quoted or not
-            path = replace(arg, value=re.sub(r'^:(?:\([^)]*\)|/)', '', arg.value)) if arg.value else arg
-            if not GIT_EXCLUDES.match(shown(arg)) and names(path, inv, pattern=True):
+            if not GIT_EXCLUDES.match(shown(arg)) and names(unmagic(arg), inv, pattern=True):
                 return shown(arg)
         return None
     if name == 'npm' and [arg.value for arg in inv.args[:1]] == ['pkg']:
@@ -194,7 +208,8 @@ def option_files(inv: Inv) -> list[Arg]:
         value = arg.value if arg.value is not None else joined_text(arg.origins)
         after = inv.args[k + 1:k + 2]
         if value in ('--env-file', '--env-file-if-exists') or inv.name == 'xargs' and value in ('-a', '--arg-file') or \
-                inv.name == 'rg' and value in ('-g', '--glob', '--iglob'):
+                inv.name == 'rg' and value in ('-g', '--glob', '--iglob') or \
+                inv.name in ('grep', 'egrep', 'fgrep') and value == '--include':
             out += after
         elif m := re.match(r'--(?:env-file|env-file-if-exists|env|arg-file|i?glob)=(.*)', value, re.DOTALL):
             out.append(Arg(m.group(1), m.group(1)))
@@ -249,7 +264,10 @@ def handed(feeders: list[Inv], inv: Inv) -> str | None:
             named = [] if re.search(r'-(?:c|i)?(?:not|ne\b)|!', text) else IN_TEXT.findall(text)
         elif feeder.name == 'git' and any(a.value == 'grep' for a in feeder.args[:3]):
             named = [shown(a) for a in git_reads(feeder) if names(a, feeder, pattern=True)]
-        elif feeder.name in NAME_ONLY or feeder.name == 'git':
+        elif feeder.name == 'git':  # which expands a pattern itself, quoted or not
+            named = [shown(a) for a in feeder.args if not GIT_EXCLUDES.match(shown(a)) and
+                     names(unmagic(a), feeder, pattern=True)]
+        elif feeder.name in NAME_ONLY:
             left = left_out(feeder)
             named = [shown(a) for k, a in enumerate(feeder.args) if shown(a) not in left and
                      names(a, feeder) and (feeder.args[k - 1].value if k else '') not in ('-Exclude', '-E')]
@@ -376,6 +394,11 @@ def named_in_code(text: str) -> str | None:
     the name in a variable that a statement which opens something uses."""
     statements = re.split(r'[;\n]', text)
     for statement in statements:
+        statement = MADE_OR_ASKED.sub(r'\1', statement)
+        if LISTS.search(statement) and COMPARES.search(asked := NOT_THOSE.sub('(', statement)) and \
+                IN_CODE.search(asked) and OPENS.search(WRITES.sub('', LISTS.sub('', asked))):
+            m = IN_CODE.search(asked)
+            return m.group(1) or m.group(2)
         bare = AS_TEXT.sub('(', statement)
         copied = COPIES.search(statement)
         m = IN_CODE.search(bare) or (IN_CODE.search(statement) if copied and re.search(

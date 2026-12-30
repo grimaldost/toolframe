@@ -416,3 +416,10 @@ P|findstr .env .gitignore
 P|findstr /c:".env" .gitignore
 P|find ".env" .gitignore
 P|type .gitignore | findstr .env
+R|grep -rn KEY --include '.env*' .
+R|grep -r --include '.env*' KEY .
+R|grep -rh KEY --include .env .
+R|grep -rn KEY --include='.env*' .
+P|grep -rn KEY --include '*.py' .
+P|grep -rn KEY --exclude '.env*' .
+P|grep -rn .env --include '*.md' .
