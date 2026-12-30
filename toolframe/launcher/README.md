@@ -603,11 +603,13 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
   Claude home inside a root. An owner secret the policy lists inside a root is accepted: `read` of it is
   denied, and `grep` and `glob` can still read it. 2.2.5 has no `list` tool (measured: "No tool named list"), so its deny rules are inert.
 - A `.env` file inside a root. Closed: `read` is denied any `.env` and `.env.*`, and the guard refuses a shell command
-  that names one to read it. Open: `grep` and `glob`, by the item above, and a program that goes through a folder
-  (`grep -r`, a script). A `real` start is not refused for it; it prints one line for each root that holds such files:
+  it sees naming one to read it. Open: `grep` and `glob`, by the item above, a program that goes through a folder
+  (`grep -r`, a script) or finds the name by itself, and the forms the guard does not see (the adapter's README lists
+  them). A `real` start is not refused for it; it prints one line for each root that holds such files:
   `launcher: loss: the root <root> holds 2 .env files (<path>, <path>): ...`, with what can still read them. The line
   leaves out templates (`.env.example`, `.sample`, `.template`, `.dist`) and does not look inside `.git`, `.venv`,
-  `node_modules` or `__pycache__`, nor through a link. Keep real secrets out of the roots.
+  `node_modules` or `__pycache__`, nor through a link. The search stops after three seconds a root, the folders nearest
+  the root first, and a line says so, as one does of folders that could not be opened. Keep real secrets out of the roots.
 - Reads by shell programs: the rendered permissions reach the `read`, `grep`, `glob` and `list` tools only; a
   shell command (`cat`, `rg`, an interpreter) is judged by the guard rules where they read it, and the `skill` tool
   loads plugin skills by id whatever the read rules say.
