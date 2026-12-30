@@ -3,8 +3,6 @@
 # file writes them, the types it covers, its parity record's file name under `parity/`, its parity classes, its named
 # acceptance check when it has one, and whether its failure leaves the session's prompt mark. Rows are written only
 # from passing parity records; `python -m toolframe.bridge.allowed --check` holds them to those records.
-# Written by the parity replay with `--wave 1`: the entries of a later wave that the adapter carries were left
-# out of this list, so they do not run; `toolframe status` names each entry that does not run.
 schema = 1
 harness = "opencode"
 
@@ -20,6 +18,50 @@ args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/uv_e
 types = ["shell"]
 parity_record = "engineering-discipline--uv_enforce-pre.json"
 parity_classes = ["decision"]
+marks_session = false
+
+[[row]]
+entry = "engineering-discipline/ruff_format-post-tool-batch"
+plugin = "engineering-discipline"
+plugin_version = "0.7.1"
+hooks_digest = "cc569c9ec866250945c7ee0b3a031ffbfb601fb163d7af3397f6a078e363993a"
+event = "PostToolBatch"
+matcher = ""
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/ruff_format.py"]
+types = []
+parity_record = "engineering-discipline--ruff_format-post-tool-batch.json"
+parity_classes = ["state"]
+acceptance_check = "ruff-after-write"
+marks_session = false
+
+[[row]]
+entry = "session-workflow/anchor_inject-session-start"
+plugin = "session-workflow"
+plugin_version = "0.35.0"
+hooks_digest = "a6649632cd23dbf16878d497f3a262dc5d441eaa3ccb164a8bb30b917e20b28e"
+event = "SessionStart"
+matcher = "compact|resume|clear|startup"
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/skills/compaction-survival/scripts/anchor_inject.py"]
+types = []
+parity_record = "session-workflow--anchor_inject-session-start.json"
+parity_classes = ["output"]
+acceptance_check = "anchor-reinjection"
+marks_session = false
+
+[[row]]
+entry = "session-workflow/governance_notice-session-start"
+plugin = "session-workflow"
+plugin_version = "0.35.0"
+hooks_digest = "a6649632cd23dbf16878d497f3a262dc5d441eaa3ccb164a8bb30b917e20b28e"
+event = "SessionStart"
+matcher = "startup|resume|clear|compact"
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/governance_notice.py", "--session-start"]
+types = []
+parity_record = "session-workflow--governance_notice-session-start.json"
+parity_classes = ["state"]
 marks_session = false
 
 [[row]]
@@ -51,6 +93,20 @@ parity_classes = ["decision"]
 marks_session = false
 
 [[row]]
+entry = "session-workflow/anchor_inject-post"
+plugin = "session-workflow"
+plugin_version = "0.35.0"
+hooks_digest = "a6649632cd23dbf16878d497f3a262dc5d441eaa3ccb164a8bb30b917e20b28e"
+event = "PostToolUse"
+matcher = "Write|Edit|MultiEdit"
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/skills/compaction-survival/scripts/anchor_inject.py", "--post-write"]
+types = ["file.modify"]
+parity_record = "session-workflow--anchor_inject-post.json"
+parity_classes = ["output", "state"]
+marks_session = false
+
+[[row]]
 entry = "session-workflow/series_guard-post"
 plugin = "session-workflow"
 plugin_version = "0.35.0"
@@ -61,6 +117,35 @@ command = "uv"
 args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/series_guard.py", "--post-tool-use"]
 types = ["shell"]
 parity_record = "session-workflow--series_guard-post.json"
+parity_classes = ["state"]
+marks_session = false
+
+[[row]]
+entry = "session-workflow/final_block_gate-stop"
+plugin = "session-workflow"
+plugin_version = "0.35.0"
+hooks_digest = "a6649632cd23dbf16878d497f3a262dc5d441eaa3ccb164a8bb30b917e20b28e"
+event = "Stop"
+matcher = ""
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/final_block_gate.py", "--stop"]
+types = []
+parity_record = "session-workflow--final_block_gate-stop.json"
+parity_classes = ["output"]
+acceptance_check = "final-block-advice"
+marks_session = false
+
+[[row]]
+entry = "session-workflow/final_block_gate-prompt"
+plugin = "session-workflow"
+plugin_version = "0.35.0"
+hooks_digest = "a6649632cd23dbf16878d497f3a262dc5d441eaa3ccb164a8bb30b917e20b28e"
+event = "UserPromptSubmit"
+matcher = ""
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/final_block_gate.py", "--prompt-submit"]
+types = []
+parity_record = "session-workflow--final_block_gate-prompt.json"
 parity_classes = ["state"]
 marks_session = false
 
@@ -77,3 +162,32 @@ types = []
 parity_record = "session-workflow--owner_acts_gate-prompt.json"
 parity_classes = ["state"]
 marks_session = true
+
+[[row]]
+entry = "session-workflow/governance_notice-prompt"
+plugin = "session-workflow"
+plugin_version = "0.35.0"
+hooks_digest = "a6649632cd23dbf16878d497f3a262dc5d441eaa3ccb164a8bb30b917e20b28e"
+event = "UserPromptSubmit"
+matcher = ""
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/hooks/governance_notice.py", "--prompt-submit"]
+types = []
+parity_record = "session-workflow--governance_notice-prompt.json"
+parity_classes = ["output"]
+marks_session = false
+
+[[row]]
+entry = "humblepowers/inject_dispatch-prompt"
+plugin = "humblepowers"
+plugin_version = "0.20.1"
+hooks_digest = "578831e89ef2672a3d486f4348ac2d769956b5bda057aebc665b872d2f34861c"
+event = "UserPromptSubmit"
+matcher = ""
+command = "uv"
+args = ["run", "--no-project", "--", "python", "${CLAUDE_PLUGIN_ROOT}/skills/choosing-tools/scripts/inject_dispatch.py", "--prompt-submit"]
+types = []
+parity_record = "humblepowers--inject_dispatch-prompt.json"
+parity_classes = ["output"]
+acceptance_check = "dispatch-hint"
+marks_session = false
