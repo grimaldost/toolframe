@@ -937,7 +937,13 @@ class Reader:
         if value is None and base in ('-', '=', '+') and part.arg:
             # whether the written text stands in is not known
             alt = self.expand(part.arg, st, 'bash', [])
-            return None, either(alt.origins, () if base == '+' else traced(None, origins))
+            made = either(alt.origins, () if base == '+' else traced(None, origins))
+            if base == '=':  # the default joins the values the variable may hold
+                may = st.may_hold(name) - ({''} if colon else set()) | {alt.value}
+                st.set_shell(name, None, 'bash', origins=made)
+                if None not in may:
+                    st.cands[name] = may
+            return None, made
         if base in ('-', '='):
             if value is None:
                 return None, ()
@@ -1402,12 +1408,22 @@ class Reader:
         unread += [{u.strip('${}') for u in inv.stdin_unread}, {inv.lead.strip('"${}')} if inv.lead else set()]
         return all(each <= set(names) for each in unread)
 
+    def shape(self, st: State, moves: bool) -> tuple:
+        """What a command may leave to the next: the variables, the functions, the options, and, but for a plain `cd`
+        whose folders the caller follows, the folder."""
+        shell, env = ({name: value for name, value in held.items() if name != '_' and not (moves and name == BRANCH)}
+                      for held in (st.shell, st.env))
+        place = () if moves else (st.cwd, list(st.stack), st.lost, st.places)
+        return (shell, env, dict(st.ps), st.removed - {'_'}, st.exported - {'_'}, set(st.fixed), st.open, place,
+                dict(self.functions), st.cdable, st.lastpipe, st.allexport, dict(st.drives))
+
     def alternatives(self, simple: lexers.Simple, st: State, key, feed, first: int, noted: int, line: list,
-                     after: State) -> None:
+                     after: State, whole: bool = True) -> None:
         """A command that reads a variable holding one of a few values, or runs in one of a few folders, is read again
         with each, from the state before it. Where those values are all that is unread in it, outside a loop, the
-        readings are judged in its place; otherwise it is judged too, and they for the paths they name only. `after`,
-        the state it leaves, takes the folders a `cd` to such a variable may leave the call in."""
+        readings are judged in its place; otherwise, and where one changes what the next command finds (`eval "$CMD"`), it
+        is judged too, and they for the paths they name only. `after`, the state it leaves, takes the folders a `cd` to
+        such a variable may leave the call in."""
         words = simple.words + [r.target for r in simple.redirs if r.target is not None]
         names = sorted({p.text for w in words for p in w.parts if p.kind == 'var' and p.text in st.cands})
         places = sorted(st.places) if st.cwd is None else []
@@ -1415,31 +1431,40 @@ class Reader:
                 math.prod(len(st.cands[n]) for n in names) * max(len(places), 1) > MAX_LOOP_READINGS:
             return
         # an integer's two values stand for it in a path alone
-        whole = bool(names) and not places and not self.loops and not simple.in_loop and not simple.loop_body and \
+        whole = whole and bool(names) and not places and not self.loops and not simple.in_loop and not simple.loop_body and \
             not any(st.cands[n] & INTEGERS for n in names) and \
             all(self.settled(inv, names) for inv in self.invs[first:])
-        for made in self.invs[first:]:
-            made.cands = made.cands | frozenset(names)
-            made.placed = made.placed or bool(places)
-            made.replaced = id(simple) if whole else None
+        mark, problems, given = len(self.invs), len(self.problems), self.problems[noted:]
         if whole:
             del self.problems[noted:]  # each reading gives its own
-        mark, problems = len(self.invs), len(self.problems)
         later = self.invs[first].later if whole and first < mark else []
         moves = bool(names) and first < mark and self.invs[mark - 1].name in ('cd', 'pushd')
         ends = []
+        changed = False
         for place, *values in itertools.product(places or [st.cwd], *(sorted(st.cands[n]) for n in names)):
             other = st.copy()
             other.cands = {}  # so no command it reads is read again
             other.shell.update(zip(names, values))
             if places:
                 other.cwd, other.lost, other.places = place, False, frozenset()
+            before = self.shape(other, moves)
             try:
                 self.simple(simple, self.ctxt[0], other, self.ctxt[1], self.ctxt[2], self.ctxt[3],
                             list(line) if whole else [], key, feed)
             except Ended:
+                changed = True
                 continue
+            changed = changed or self.shape(other, moves) != before
             ends.append(other)
+        if whole and changed:
+            del self.invs[mark:]
+            self.problems[noted:] = given
+            self.alternatives(simple, st, key, feed, first, noted, line, after, False)
+            return
+        for made in self.invs[first:mark]:
+            made.cands = made.cands | frozenset(names)
+            made.placed = made.placed or bool(places)
+            made.replaced = id(simple) if whole else None
         if moves and ends:
             folders = [place for end in ends for place in end.standing() or [None]]
             if None not in folders and len(set(folders)) <= MAX_PLACES:
@@ -1711,6 +1736,10 @@ class Reader:
             if self.function_reads > MAX_FUNCTION_READS:
                 if FUNCTION_CALLS not in self.problems:
                     self.problems.append(FUNCTION_CALLS)
+                return
+            if isinstance(body, lexers.Simple):  # `f() [[ ... ]]`, `f() (( ... ))`
+                if lexers.FUNCTION_BODY not in self.problems:
+                    self.problems.append(lexers.FUNCTION_BODY)
                 return
             frame: list = ['function', [], False, []]
             self.frames.append(frame)
@@ -2380,7 +2409,7 @@ class Reader:
                     continue
                 m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)?(.*)$', v, re.DOTALL)
                 if not m or arg.value is None and not m.group(3):
-                    if arg.value is None and name != 'local':
+                    if arg.value is None:
                         st.unread()  # the name itself is not known
                     continue
                 var = m.group(1)
@@ -2461,6 +2490,10 @@ class Reader:
                     st.set_shell(v, None, 'bash')
             return
         if name == 'printf' and dialect == 'bash':
+            if args and args[0].raw.startswith('-v') and args[0].raw != '-v':  # `-vNAME`
+                named = values[0][2:] if values[0] else None
+                args = [Arg('-v', '-v'), Arg(args[0].raw[2:], named), *args[1:]]
+                values = ['-v', named, *values[1:]]
             for k, v in enumerate(values):
                 if v == '-v' and k + 1 < len(values) and values[k + 1] is None:
                     st.unread()

@@ -18,8 +18,6 @@ PASSES = [
     'cd <SIDE> && W=.; grep -rn x $W/skills/', 'cd <SIDE> && W=<SIDE>; git -C $W log --oneline -1',
     # a word before git's subcommand that nothing in the call sets
     'git -C $W log --oneline -1', 'git -C $W diff --stat',
-    # a folder a variable names, and a file whose name is read
-    'T=<SIDE>; ls | while read f; do wc -l < "$T/$f"; done', 'T=<SIDE>; read f; cat "$T/$f"',
 ]
 PUBLISH = 'git push origin main'
 REFUSED = [
@@ -43,7 +41,7 @@ REFUSED = [
     'W=$(cat f); git -C $W status', 'IFS=x; W="axpush"; git -C $W origin main', 'git $@ status', 'git -c $X status',
     # a known folder outside the roots, or one not known
     'T=C:/Windows; read f; cat < "$T/$f"', 'T=../../../../../../..; read f; cat < "$T/$f"', 'T=; read f; cat < "$T$f"',
-    'T=<SIDE>; read f; echo x > "$T/$f"',
+    'T=<SIDE>; read f; echo x > "$T/$f"', 'T=<SIDE>; read f; cat "$T/$f"',
 ]
 
 

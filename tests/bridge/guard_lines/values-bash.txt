@@ -66,3 +66,35 @@ R|[ -d app ] && cd app; git push origin feature
 R|source env.sh; git -C $W log --oneline -1
 R|source env.sh; git -C $S/work status -sb
 P|git -C $W log --oneline -1
+R|CMD="make"; [ -d app ] && CMD="cd app && make"; eval "$CMD"; git push
+R|D=app; [ -d nada ] || D=src; eval "cd $D"; git push
+R|if no1; then b=feature; fi; : ${b:=main}; git push origin $b
+R|[ -n "$RELEASE" ] && BRANCH=release; : "${BRANCH:=main}"; git push origin HEAD:$BRANCH
+R|b=feature; ENVCMD=true; [ -f bad.sh ] && ENVCMD=". ./bad.sh"; $ENVCMD; git push origin "$b"
+R|[ -n "$X" ] && A=view; : "${A:=merge}"; gh pr $A 5
+R|[ -n "$X" ] && C=echo; : "${C:=claude}"; $C -p hi
+R|if [ -n "$X" ]; then D=app; fi; : "${D:=<P>/x}"; rm -rf "$D"
+R|D=app; no1 || D=; : ${D:=<P>}; rm -rf "$D/x"
+R|b=feature; K=true; no1 || K="b=main"; eval "$K"; git push origin "$b"
+R|b=feature; K=true; no1 || K="export b=main"; $K; git push origin "$b"
+P|if [ -d app ]; then P=python3; else P=python; fi; $P -m pytest
+P|if [ -d app ]; then D=app; else D=src; fi; mkdir -p $D/x
+P|if [ -d app ]; then D=app; else D=src; fi; cd $D; ls
+P|[ -n "$X" ] && b=feature; : ${b:=feature}; git push origin $b
+R|D=app; f=$(ls -a $D | grep .env); cat "$D/$f"
+R|D=app; for f in $(ls -a $D | grep .env); do cat "$D/$f"; done
+R|D=$PWD; for f in $(git ls-files | grep .env); do cat "$D/$f"; done
+R|for f in $(ls -a | grep .env); do cat "$PWD/$f"; done
+R|D=app; cat "$D/$(ls -a $D | grep .env)"
+R|D=app; read f; grep KEY < "$D/$f"
+R|b=feature; printf -vb main; git push origin "$b"
+P|b=main; printf -vb feature; git push origin "$b"
+R|b=feature; f() { local "$1"; git push origin "$b"; }; f b=main
+P|f() { local a=$1 c; echo "$a"; }; b=feature; f x; git push origin "$b"
+R|P=<P>/x; n=$(( $(P=app; ls $P | wc -l) + 1 )); rm -rf "$P"
+R|D=<P>/x; n=$(( `git log --format=%h --grep D=1 | wc -l` + 1 )); echo a > "$D"
+R|D=<P>/x; for ((i=$(D=1; echo 0); i<2; i++)); do echo a > "$D"; done
+P|n=0; (( n = $(ls app | wc -l) + 1 )); echo a > app/$n
+R|is_num() [[ $1 =~ ^[0-9]+$ ]]; is_num 5 && echo a
+R|f() (( $1 > 2 )); f 5
+P|mkdir -p app && cp a.md app/b.md && PY=python; "$PY" x.py

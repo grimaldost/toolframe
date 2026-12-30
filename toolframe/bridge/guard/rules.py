@@ -1354,11 +1354,6 @@ class Judge:
             self.refuse('protected-folders')
             return
         if arg.value is None:
-            folder = re.match(r'.*[\\/]', arg.led)
-            if not writes and role in ('read', 'redirect-read') and arg.var_led and folder:
-                # a variable whose value is known names the folder, and the rest of the path is not known
-                self.path(inv, Arg(arg.raw, folder.group(0)), role, provider)
-                return
             if writes or (role in ('read', 'redirect-read') and arg.var_led) or role == 'link':
                 self.refuse('protected-folders')
             if role in ('write', 'redirect') and arg.var_led:

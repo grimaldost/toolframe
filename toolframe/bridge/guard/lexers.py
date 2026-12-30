@@ -649,7 +649,17 @@ class Node:
 
 
 def arithmetic_names(text: str) -> list[str]:
-    return [one or other for one, other in ARITH_NAMES.findall(text)]
+    return [one or other for one, other in ARITH_NAMES.findall(without_substitutions(text))]
+
+
+def without_substitutions(text: str) -> str:
+    """An arithmetic text without its command substitutions: what one assigns stays in it."""
+    for part in expansions(text):
+        if part.kind == 'sub':
+            text = text.replace(f'$({part.text})', ' ').replace(f'`{part.text}`', ' ')
+        elif part.kind == 'arith':
+            text = text.replace(part.text, without_substitutions(part.text))
+    return text
 
 
 def loop_words(word: Word) -> list[str] | None:
