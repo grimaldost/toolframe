@@ -1,0 +1,72 @@
+R|for ((i=0;i<1;i++)) { git push origin main; }
+R|for ((i=0;i<1;i++)) { rm -rf <P>/x; }
+R|for ((i=0;i<1;i++)) { :; }; git push origin main
+R|for ((i=0;i<1;i++)) { :; }; claude -p hi
+R|B=main; f() { local B=feature; }; f; git push origin $B
+R|b=main; show() { local b=feature; echo $b; }; show; git push origin HEAD:$b
+R|D=<P>/x; f() { local D=<S>; }; f; rm -rf "$D"
+R|D=<P>/x; f() { declare D=<S>; }; f; echo x > $D
+R|f() { local d=<S>; cd "$d"; }; d=<P>; f; cd "$d"; rm x
+R|B=feature; unset B; git push origin ${B:-main}
+R|if a; then unset B; fi; git push origin ${B:-main}
+R|D=<S>/x; unset D; echo x > ${D:-<P>/x}
+R|B=feature; case x in x) B=main;& y) git push origin $B;; esac
+R|B=feature; case x in x) B=main;;& *) git push origin $B;; esac
+R|D=<S>/x; case x in x) D=<P>/x;& y) rm -rf "$D";; esac
+R|for d in <P>/bin /x; do [ -d "$d" ] && break; done; PATH=$d:$PATH
+R|for d in <P>/bin /x; do if [ -d "$d" ]; then D=$d; break; fi; done; export PATH="$D:$PATH"
+R|D=<P>; for x in bin; do D=$D/$x; done; PATH=$D:$PATH
+R|for PATH in <P>/bin; do ls; done
+R|f() { cd <P>; }; X=1 f; echo x > y
+R|B=feature; X=1 eval 'B=main'; git push origin $B
+R|X=1 eval 'cd <P>'; echo x > y
+R|uv run --only-group dev git push origin main
+R|uv run --no-group dev claude -p hi
+R|uv run --color never git push origin main
+R|uv run --config-file x git push origin main
+R|uv run --with-editable . rm -rf <P>/x
+R|npx --loglevel error claude -p hi
+R|npm exec --prefix x -- claude -p hi
+R|rm -rf /proc/cygdrive/<DRIVE_P>/x
+R|xargs git push origin <<< main
+R|printf -v PATH '%s' "<P>/bin:$PATH"
+R|a=(git push origin main); "${a[@]}"
+R|a=(push origin main); git "${a[@]}"
+R|a=(<P>/bin /x); for d in "${a[@]}"; do PATH=$d:$PATH; done
+R|a=(<P>/x); rm -rf "${a[@]}"
+R|D=<P>/bin; for x in 1 2; do PATH=$D:$PATH; done
+R|for d in <P>/bin $x; do PATH=$d:$PATH; done
+R|while read x; do D=<P>/bin; done; PATH=$D:$PATH
+R|f() { if x; then local B=feature; fi; B=main; }; B=feature; f; git push origin $B
+R|f() { local B; B=feature; }; B=main; f; git push origin $B
+R|declare -n r=B; r=main; git push origin $B
+R|for i in 1 2; do B=main; done; git push origin $B
+R|for x in a b; do git push origin $B; B=main; done
+R|for x in a b; do cd <P>; break; done; echo x > y
+R|for x in a b; do cd <P>; continue; done; echo x > y
+R|while x; do cd <P>; done; echo x > y
+R|while x; do echo x > y; cd <P>; done
+R|[ -d app ] && cd <P>; echo x > y
+R|[ -d app ] && cd <P>; rm x
+R|[ -d app ] && cd app; git push origin main
+R|if x; then cd <P>/a; fi; cd ..; rm -rf x
+R|a+=(git push origin main); "${a[@]}"
+P|for d in app; do cd "$d" && make; cd ..; done
+P|for d in app; do cd "$d" && make; cd -; done
+P|for d in app; do pushd "$d" && make; popd; done
+P|[ -d app ] && cd app; ls
+P|if [ -d app ]; then cd app; fi; ls
+P|for i in {1..3}; do echo x > "out_$i.txt"; done
+P|i=0; while [ $i -lt 3 ]; do echo x > "out_$i.txt"; i=$((i+1)); done
+P|files=(*.py); echo "${#files[@]}"
+P|for ((i=0;i<3;i++)); do echo x > "out_$i.txt"; done
+P|for f in a b; do D=x/$f; mkdir -p $D; echo x > $D/y; done
+P|if x; then D=a; else D=b; fi; echo x > $D/y
+P|for x in a b; do (cd $x && make); done
+P|files+=("$f"); echo x
+P|for f in *.py; do echo "$f"; done
+P|n=0; for f in a b c; do n=$((n+1)); done; echo $n
+P|a=(1 2 3); echo "${a[1]}"
+P|f() { local x=$1; echo "$x"; }; f a
+P|cd app && make; ls
+P|IFS=, read -r a b < x.csv; echo $a

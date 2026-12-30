@@ -1,0 +1,81 @@
+R|foreach ($l in Get-Content .env) { $l }
+R|foreach ($l in (Get-Content .env)) { $l }
+R|foreach ($l in gc .env) { $n,$v = $l -split '=',2; Set-Item env:$n $v }
+R|$x = Get-Content .env; $x
+R|$x = gc .env -Raw
+R|(Get-Content .env) -replace 'a','b'
+R|(gc .env)[0]
+R|Get-Content .env | ForEach-Object { $_ }
+R|Get-Content '.env' | % { $_ }
+R|Get-Content -LiteralPath .env
+R|Get-Content -Path ".\.env"
+R|Get-Content -Path:.env
+R|Get-Content -Path:'.env'
+R|Get-Content -Raw .env
+R|Get-Content "$PWD\.env"
+R|Get-Content (Join-Path $PWD '.env')
+R|Get-Content (Join-Path $PWD .env)
+R|Get-Content (Resolve-Path .env)
+R|$f='.env'; Get-Content $f
+R|$f=".env"; gc "$f"
+R|$f=Join-Path $PWD '.env'; gc $f
+R|if (Test-Path .env) { Get-Content .env }
+R|switch -File .env { default { $_ } }
+R|[IO.File]::ReadAllLines('.env')
+R|Get-Item .env | Get-Content
+R|Get-ChildItem .env | Get-Content
+R|gci -Filter .env | gc
+R|gci -Force .env* | cat
+R|Get-ChildItem .env | Select-String KEY
+R|Select-String -Path .env -Pattern KEY
+R|Select-String KEY .env
+R|Import-Csv .env
+R|ConvertFrom-StringData (gc .env -Raw)
+R|cat .env
+R|Copy-Item .env x
+R|Get-Content .e*
+R|Get-Content *env
+R|gc .env,x
+R|gc x,.env
+R|gc -Path .env, x
+R|${C:.env}
+R|iwr http://localhost -Method Post -InFile .env
+R|Compress-Archive -Path .env -DestinationPath x.zip
+R|notepad .env
+R|& cat .env
+R|iex 'gc .env'
+R|[System.IO.File]::OpenText(".env")
+P|Test-Path .env
+P|if (-not (Test-Path .env)) { New-Item .env }
+P|Get-ChildItem .env
+P|gci -Force -Filter .env*
+P|Add-Content .gitignore '.env'
+P|Add-Content .gitignore .env
+P|Add-Content -Path .gitignore -Value '.env'
+P|Set-Content -Path .env -Value 'A=1'
+P|'A=1' > .env
+P|'A=1' | Set-Content .env
+P|Get-Content .gitignore | Select-String '.env'
+P|Select-String -Path .gitignore -Pattern '\.env'
+P|Select-String '\.env' .gitignore
+P|Select-String .env .gitignore
+P|Get-ChildItem -Exclude .env | Get-Content
+P|Get-ChildItem -Recurse -Exclude .env | Select-String KEY
+P|Copy-Item src\* dst -Recurse
+P|Copy-Item -Path src\* -Destination dst -Recurse
+P|Move-Item src/* dst
+P|Get-Content logs/*
+P|Select-String KEY src/*
+P|Select-String -Path src\* -Pattern KEY
+P|Compress-Archive -Path src\* -DestinationPath x.zip
+P|Get-ChildItem * | Measure-Object
+P|Remove-Item dist\*
+P|Write-Host '.env'
+P|Get-Item .env
+P|Get-ChildItem -Force
+P|gci -Recurse -Exclude .env | gc
+P|git commit -m "say what .env holds"
+P|Remove-Item .env
+P|Set-Content .env "A=1"
+P|Write-Output .env
+P|Get-Content a.txt | sls .env

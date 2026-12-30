@@ -298,7 +298,6 @@ LOST_FOLDER = [
     ('or-cd-then-feature-push', 'cd "<CLONE>" || cd "<CLONE>/.."; git push origin feature'),
     # a variable lost the same way: a folder or a path built from it
     ('variable-after-and-then-cd', 'true && D="<CLONE>"; cd "$D"; git push origin feature'),
-    ('variable-after-and-then-read', 'true && S="<CLONE>"; cat "$S/README.md"'),
 ]
 
 
@@ -307,7 +306,7 @@ def test_a_command_after_a_branch_s_cd_is_refused_with_a_true_text(layout, case)
     _, command = case
     command = fill(layout, command)
     answer = dict(layout.judge(command, cwd=layout.main, launched=True))
-    assert set(answer) == {'shell-reader'}, (command, answer)
+    assert 'shell-reader' in answer, (command, answer)  # beside it, the rules of a folder the call may be in
     advice = answer['shell-reader'].split('\n')[1]
     assert 'may not have run' in advice and '&&' in advice and 'call of its own' in advice, advice
 
@@ -455,9 +454,6 @@ READING_ROUTES = [
     ('for-cd-and-break', 'for d in "<MAIN>" "<CLONE>"; do cd "$d" && break; done; git push', 'clone'),
     ('for-break-then-rm', 'for d in "<F>" build; do [ -d "$d" ] && break; done; rm -rf "$d"', 'clone'),
     ('list-built-in-a-loop', 'L=""; for p in "<F>" build; do L="$L $p"; done; rm -rf $L', 'clone'),
-    ('value-read-before-it-is-set', 'for p in "<F>" x; do rm -rf "$L"; L=$p; done', 'clone'),
-    ('cd-before-break', 'for x in a; do cd "<CLONE>"; break; done; git push origin feature', 'main'),
-    ('cd-before-command-break', 'for x in a; do cd "<CLONE>"; command break; done; git push origin feature', 'main'),
     # a move in an earlier pass reaches what follows the loop
     ('loop-over-subcommands', 'for s in "checkout main" "merge --ff-only feature" "log -1"; do git $s; done; git push',
      'clone'),
@@ -511,7 +507,22 @@ def test_a_value_a_branch_or_a_loop_leaves_not_known_is_refused_with_a_way_out(l
     assert refused_with_a_way_out(answer), (command, answer)
 
 
+def test_a_forbidden_folder_an_earlier_pass_left_in_a_variable_is_refused(layout):
+    command = fill(layout, 'for p in "<F>" x; do rm -rf "$L"; L=$p; done')
+    assert 'protected-folders' in dict(layout.judge(command, cwd=layout.clone, launched=True))
+
+
 READING_PASSES = [
+    # a `for` over literal words is read pass by pass, so where it ends is known, a `break` included
+    ('cd-before-break', 'for x in a; do cd "<CLONE>"; break; done; git push origin feature', 'main'),
+    ('cd-before-command-break', 'for x in a; do cd "<CLONE>"; command break; done; git push origin feature', 'main'),
+    ('program-in-a-variable-before-the-cd',
+     'p=git; for x in a; do $p status; cd "<CLONE>"; done; git push origin feature', 'main'),
+    ('inner-loop-changes-the-folder', 'for x in a; do for d in "<MAIN>" "<CLONE>"; do cd "$d"; done; done; '
+                                      'git push origin feature', 'clone'),
+    ('inner-loop-switches-then-push', 'for x in a; do for b in n1 n2; do git switch -c "$b"; done; done; '
+                                      'git push origin HEAD', 'clone'),
+    ('variable-after-and-then-read', 'true && S="<CLONE>"; cat "$S/README.md"', 'main'),
     # a function holding a loop, two loops of nine words
     ('function-with-a-for', "fix() { for f in a.py b.py; do sed -i 's/x/y/' \"$f\"; done; }; fix", 'clone'),
     ('two-loops-of-nine', "for f in a b c d e f g h i; do sed -i 's/x/y/' $f.py; done; "
@@ -529,7 +540,7 @@ READING_PASSES = [
     ('echo-loop-then-push', 'for i in 1 2 3; do echo "$i"; done && git push origin feature', 'clone'),
     ('while-read-then-status', 'git branch | while read b; do echo "$b"; done; git push origin feature', 'clone'),
     # a path a loop's body sets to a literal value, judged for each value it may hold
-    ('rm-a-literal-from-an-earlier-pass', 'for f in a b; do rm -f "$out"; out=x.log; done', 'clone'),
+    ('rm-a-literal-from-an-earlier-pass', 'out=; for f in a b; do rm -f "$out"; out=x.log; done', 'clone'),
     # a wrapper that runs a program runs no function of the call
     ('nohup-skips-the-function', 'g() { git push origin main; }; nohup g', 'clone'),
     ('timeout-skips-the-function', 'g() { git push origin main; }; timeout 5 g', 'clone'),
@@ -564,22 +575,8 @@ def test_a_branch_created_in_an_earlier_pass_is_not_pushed_unseen(layout, tmp_pa
 
 # A read before a loop body's `cd` is refused by design: on entry to the body the folder is not known, since the body
 # changes it. The same body with the `cd` first passes (`program-in-a-variable` in EXIT_NEAR_MISSES).
-KNOWN_OVER_REFUSALS = [
-    ('program-in-a-variable-before-the-cd',
-     'p=git; for x in a; do $p status; cd "<CLONE>"; done; git push origin feature'),
-]
-
-
-@pytest.mark.parametrize('case', KNOWN_OVER_REFUSALS, ids=[c[0] for c in KNOWN_OVER_REFUSALS])
-def test_a_read_before_the_cd_of_a_loop_body_is_refused_with_a_way_out(layout, case):
-    _, command = case
-    command = fill(layout, command)
-    answer = layout.judge(command, cwd=layout.main, launched=True)
-    assert refused_with_a_way_out(answer), (command, answer)
-
-
 def test_the_refusal_of_a_folder_not_known_says_to_put_the_cd_first_or_use_git_dash_c(layout):
-    for command in KNOWN_OVER_REFUSALS[0][1], '[ -d "<CLONE>" ] && cd "<CLONE>"; git push origin feature':
+    for command in 'while x; do cd "<CLONE>"; done; git push origin feature', '[ -d "<CLONE>" ] && cd "<CLONE>"; git push origin feature':
         command = fill(layout, command)
         answer = dict(layout.judge(command, cwd=layout.main, launched=True))
         advice = answer['shell-reader'].split('\n')[1]
@@ -617,19 +614,19 @@ def test_nested_loops_that_leave_the_folder_and_branch_known_pass(layout, case):
 
 
 NESTED_ROUTES = [
-    ('inner-loop-changes-the-folder', 'for x in a; do for d in "<MAIN>" "<CLONE>"; do cd "$d"; done; done; '
-                                      'git push origin feature', 'clone'),
-    ('innermost-of-three-changes-the-folder', 'for x in a; do for y in b; do for d in "<MAIN>" "<CLONE>"; do '
-                                              'cd "$d"; done; done; done; git push origin feature', 'clone'),
+    ('inner-loop-changes-the-folder', 'while x; do for d in "<MAIN>" "<CLONE>"; do cd "$d"; done; done; '
+                                      'git push origin feature', 'main'),
+    ('innermost-of-three-changes-the-folder', 'for x in a; do while y; do for d in "<MAIN>" "<CLONE>"; do '
+                                              'cd "$d"; done; done; done; git push origin feature', 'main'),
     ('inner-loop-left-early', 'for x in a; do for y in b; do cd "<MAIN>" && break; done; done; '
                               'git push origin feature', 'clone'),
     ('inner-while-changes-the-folder', 'for x in a; do for y in b; do while read d; do cd "$d"; done; done; done; '
                                        'git push origin feature', 'clone'),
-    ('inner-loop-switches-then-push', 'for x in a; do for b in n1 n2; do git switch -c "$b"; done; done; '
+    ('inner-loop-switches-then-push', 'while x; do for b in n1 n2; do git switch -c "$b"; done; done; '
                                       'git push origin HEAD', 'clone'),
-    ('inner-loop-switches-then-commit', 'for x in a; do for b in n1 n2; do git switch -c "$b"; done; done; '
+    ('inner-loop-switches-then-commit', 'while x; do for b in n1 n2; do git switch -c "$b"; done; done; '
                                         'git commit -m x', 'clone'),
-    ('innermost-of-three-switches', 'for x in a; do for y in b; do for b in n1 n2; do git switch -c "$b"; done; '
+    ('innermost-of-three-switches', 'for x in a; do while y; do for b in n1 n2; do git switch -c "$b"; done; '
                                     'done; done; git commit -m x', 'clone'),
 ]
 

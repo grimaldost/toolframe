@@ -1,0 +1,32 @@
+R|set PATH=<P>/bin;%PATH%
+R|set "PATH=<P>\bin;%PATH%"
+R|set "PATH=%PATH%;<P>\bin"
+R|set PATH=%PATH%;<P>/bin
+R|set path=%PATH%;<P>/bin& dir
+R|path <P>/bin;%PATH%
+R|path=<P>/bin
+R|path ;<P>/bin
+R|set P^ATH=<P>/bin
+R|set PATH=%SystemRoot%;"<P>/bin"
+R|set D=<P>&& set PATH=%D%/bin;%PATH%
+R|set D=<P>&& call set PATH=%%D%%/bin
+R|cmd /v:on /c "set D=<P>&set PATH=!D!/bin;!PATH!&dir"
+R|for /f %d in ('echo <P>/bin') do set PATH=%d;%PATH%
+R|if exist x set PATH=<P>/bin;%PATH%
+R|if exist x (set PATH=<P>/bin;%PATH%) else dir
+R|setx PATH "<P>/bin"
+R|@set PATH=<P>/bin
+R|set PATH=.;<P>/bin
+R|set PATH=<P>/bin
+R|set "PATH=<P>\bin" & dir
+R|set /p PATH=<<P>/x
+R|set   PATH=<P>/bin
+R|set;PATH=<P>/bin
+R|set PATH=C:\Program Files\x;<P>/bin
+R|set PATH=C:\Program Files (x86)\x;<P>/bin
+R|set PATH=%PATH:;=;%;<P>/bin
+R|set PYTHONPATH=<P>/lib
+P|set PATH=<S>;%PATH%
+P|set PATH
+P|set PYTHONPATH=src&& python -m x
+P|path

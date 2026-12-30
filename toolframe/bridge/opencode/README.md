@@ -315,11 +315,14 @@ own text:
   between branches, and a value built from more than 512 pieces. A command that names a `.env` or `.env.*` file to
   read it is refused in any folder, as `read` is, whatever roots are set, with the text `[toolframe bridge] <path> is a
   `.env` file, which holds secrets: ...`: an operand, a redirect, `source`, a path in an option (`--env-file=.env`,
-  curl's `@.env`) or in a git revision (`HEAD:.env`), a pattern the shell expands to the name, `find -name .env` that
-  hands it on (`-exec`, `xargs`), and a string in the code an interpreter runs. A template (`.env.example`) is refused
-  too, since the name matches. Listing, testing, staging, writing or removing the file passes. Not seen: a program that
-  goes through a folder (`grep -r`, `rg --hidden`, `tar`), one that opens `.env` by itself, and a name put together
-  while a program runs. The file tools' arm refuses a path under a protected path or outside the allowed
+  curl's `@.env`) or in a git revision (`HEAD:.env`), a pattern the shell expands to the name, a
+  name that `find`, `ls` or a search hands on (`-exec`, `xargs`), and a string in the code an interpreter runs, when
+  the statement that holds it opens a file. A template (`.env.example`) is refused too, since the name matches.
+  Listing, testing, staging, writing or removing the file passes, and so does a name to leave out (`--exclude .env`),
+  a text to look for (`grep .env .gitignore`) and a URL. Not seen: a program that goes through a folder (`grep -r`,
+  `rg --hidden`, `tar`), one that opens `.env` by itself (`dotenv`, `docker compose`), a name put together while a
+  program runs or handed on by a PowerShell text (`'.env' | Get-Content`), and git's own record of the file
+  (`git stash show -p`, `git log -p` with no path). The file tools' arm refuses a path under a protected path or outside the allowed
   roots. Through the runner, a file call's path with no drive letter is first joined to the agent folder, so a
   PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the agent folder it
   then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root whatever the drive
@@ -507,8 +510,14 @@ always runs. Where paths meet (the end of an `if` or a `case`, an `&&` or `||` l
 value stays known only when every path that goes on leaves it the same; a path ended by `exit` or `return` does not
 count. So `cd A || cd B; git push` and `[ -d app ] && cd app; git push` leave the folder not known, while
 `cd "$D" || exit 1; git push origin feature` and, along one chain, `git fetch && cd "$D" && git push` keep it. On
-entry to a loop's body, what the body may change is not known; a `for` over literal words is read once per word, each
-time from that same entry state, and any other loop is read once, with the path where its body runs no times. A body
+entry to a loop's body, what the body may change is not known; a `for` over literal words (braces and `{1..3}`
+expanded) is read pass by pass, each from the state the one before it left, and any other loop is read once, with the
+path where its body runs no times. Beside "not known", the reader keeps the values a variable was given on each path
+and up to four folders the call may be in. A write, a delete or a list such as `PATH` is judged for each of them, so
+`[ -d app ] && cd app; rm x` passes and is refused when one of the folders is protected; a publish or a commit still
+needs the one folder and branch. `local` and `declare` in a function give the caller's value back at its end, `unset`
+takes a value away, an arithmetic assignment (`i=$((i+1))`) is read as a number, and an array's words are read, not
+run. A body
 left early by `break` or `continue` leaves what it changes not known after the loop, and the loop's variable is not
 known after it. So `for x in a; do cd "$CLONE"; done; git push origin feature` and `f() { cd "$CLONE"; }; f; git push
 origin feature` read the push in the clone, while `for d in "$MAIN" .; do cd "$d"; done; git push` and
@@ -529,17 +538,23 @@ its folder, its branch and the variables it reads are known; elsewhere it is ref
 saying to put the `cd` first, use `git -C "<folder>"`, or run it in a call of its own, with the folder and the branch
 written out. A path a write or a delete names, built from a variable a loop
 sets, is judged for each value the variable may hold there (the loop's literal words and the literal values its body
-assigns), each from the state before its command: `for f in a b; do rm -f "$out"; out=x.log; done` passes, and a
+assigns), each from the state before its command: `out=; for f in a b; do rm -f "$out"; out=x.log; done` passes, and a
 value that cannot be listed leaves the path not known and the write refused. So
 `for x in a b; do echo "$x"; done; git push origin feature` passes, and a change before a loop
 (`git read-tree other; for d in . X; do git -C $d commit -m x; done`) counts for the commits in it.
+
+Written losses of this reading: `set -- <folder>; PATH=$1:$PATH`, `read` and `mapfile` into `PATH`, `${PATH:=...}`,
+`export {PATH,X}=...`, a cut or a replacement (`${D%/x}`, `${D/a/b}`), `${!NAME}` and a pattern in an entry
+(`PATH=<folder>/*/bin:$PATH`). In PowerShell, `$env:PATH` is judged by the texts written in its value, so one that a
+variable set by an expression holds (`$p = '<folder>;' + $env:PATH; $env:PATH = $p`) is not seen, nor is
+`Start-Process -Environment`; in cmd, nor is a list a `for` variable is put in.
 
 The guard refuses these without need, by the rule above:
 - a `while read` loop over paths, such as a line count per tracked file
   (`git ls-files | while read f; do wc -l < "$f"; done`): the path holds a value the reader cannot know, so the read
   is refused, as the same read written straight (`F=$(git ls-files | head -1); cat "$F"`) already was;
-- a read before the `cd` of a loop body (`for x in a; do git status; cd "$CLONE"; done`): on entry to the body the
-  folder is not known, since the body changes it; put the `cd` first, or use `git -C "<folder>"`.
+- a publish or a commit before the `cd` of a `while` body, or of a `for` over words not known: on entry to the body
+  the folder is not known, since the body changes it; put the `cd` first, or use `git -C "<folder>"`.
 A text run by a wrapper that starts another process (`bash -c`, `env -S`, `npx -c`, `trap`, `cmd /c`, `pwsh -c`)
 keeps its folder and variables to itself; only `eval` and `Invoke-Expression` share the call's. `bash -c` reads its
 options after `-c` too (`bash -c -e '...'`), quoted or not. `env -C` and `--chdir` move the folder the command runs

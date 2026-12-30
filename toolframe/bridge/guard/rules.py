@@ -21,7 +21,7 @@ import re
 
 import paths
 
-from . import code, gitread
+from . import code, env_files, gitread
 from .gitread import unread
 from .shell import (
     ASSIGNED,
@@ -41,7 +41,6 @@ from .shell import (
     lost_in,
     msys_convert,
     program_name,
-    braced_words,
     slash_token,
     traced,
     word_shown,
@@ -110,15 +109,6 @@ CLIENT_PACKAGES = {'claude-code', 'opencode-ai', 'mantis-research'}
 HELP_FLAGS = {'--version', '--help', '-h'}
 ENV_FILE = (TAG + ' {} is a `.env` file, which holds secrets: the session does not read it (its name may be listed, '
             'tested, staged or written)')
-# what tells a `.env` file by its name only, or removes it: a call of one of these reads no secret
-NAME_ONLY = {'ls', 'dir', 'gci', 'get-childitem', 'get-item', 'gi', 'test', '[', '[[', 'test-path', 'stat', 'touch', 'rm',
-             'del', 'erase', 'ri', 'remove-item', 'find', 'fd', 'basename', 'dirname', 'realpath', 'chmod', 'cd', 'echo',
-             'printf'}
-GIT_NAME_ONLY = {'add', 'rm', 'check-ignore', 'check-attr', 'ls-files', 'ls-tree', 'status', 'commit', 'checkout',
-                 'restore', 'update-index'}
-GLOB = re.compile(r'[*?\[]')
-QUOTED = re.compile(r'''"[^"]*"|'[^']*\'''')
-ENV_IN_CODE = re.compile(r"""(?:^|['"`=\s]|[\w.:]\\{1,2}|/)(\.env(?:\.[\w-]+)*)(?=['"`])""", re.IGNORECASE)
 READERS = {'cat', 'type', 'gc', 'get-content', 'ls', 'dir', 'gci', 'get-childitem', 'grep', 'rg', 'head', 'tail',
            'wc', 'diff', 'select-string', 'sls', 'test-path'}
 FILTERS = {'grep', 'rg', 'head', 'tail', 'sort', 'wc', 'select-string', 'sls', 'select-object', 'select',
@@ -225,6 +215,11 @@ class Judge:
     def call(self, text: str, readers) -> None:
         if SET_ENV.search(text):
             self.refuse('owner-credential')
+        if (any(reader.reading == 'powershell' for reader in readers) or re.search(r'pwsh|powershell', text, re.I)) and \
+                env_files.PS_FORMS.search(text) or (
+                    any(reader.reading == 'cmd' for reader in readers) or re.search(r'\bcmd\b', text, re.I)) and \
+                env_files.CMD_FORMS.search(text):
+            self.refuse('protected-folders', ENV_FILE.format('.env'))
         for reader in readers:
             if reader.problems:
                 # a problem that says what to do instead becomes the reason's second line
@@ -244,8 +239,8 @@ class Judge:
                     stages, moves = loops.get(inv.loop, (False, False))
                     loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
             for inv in reader.invs:
-                if inv.alt:
-                    self.paths(inv, reader)  # a reading for a value a loop may leave: its paths only
+                if inv.alt and not inv.placed:
+                    self.paths(inv, reader)  # a reading for a value a variable may hold: its paths only
                     continue
                 stages, moves = loops.get(inv.loop, (False, False))
                 self.staging = self.staging or stages
@@ -327,8 +322,8 @@ class Judge:
         if found is None:
             return
         for text, mode in found.texts:
-            if mode != 'sed' and (named := ENV_IN_CODE.search(text)):
-                self.refuse('protected-folders', ENV_FILE.format(named.group(1)))
+            if mode != 'sed' and (named := env_files.named_in_code(text)):
+                self.refuse('protected-folders', ENV_FILE.format(named))
         for reason in code.refusals(self.ctx, inv, found, TAG, qualifies):
             self.refuse_naming('protected-folders', reason)
 
@@ -463,6 +458,8 @@ class Judge:
     def working_folder(self, inv: Inv) -> None:
         if not self.ctx.real_guard:
             return
+        if inv.cwd is None and inv.placed:
+            return  # read again in each folder it may run in
         if inv.cwd is None:
             # a command that reads no folder, or a `cd` to a folder written out from its root
             quiet = not inv.redirs and (inv.name in ('echo', 'printf', 'true', ':', 'exit', 'break', 'continue',
@@ -1297,7 +1294,7 @@ class Judge:
     def paths(self, inv: Inv, reader) -> None:
         ctx = self.ctx
         found = path_args(inv, ctx)
-        named = read_env_file(inv, found)
+        named = env_files.read_env_file(inv, found)
         if named is not None:
             self.refuse('protected-folders', ENV_FILE.format(named))
         for arg, role, provider in found:
@@ -2246,46 +2243,6 @@ def standalone_exported(name: str, inv: Inv, ctx) -> bool:
     if name.lower().startswith('env:') or inv.dialect == 'cmd':
         return True
     return any(key.upper() == name.upper() for key in ctx.environ)
-
-
-def env_file(text: str, ps: bool = False, pattern: bool = True) -> bool:
-    """Whether a path, or a pattern the shell expands to one, names a `.env` or `.env.*` file, as the `read` tool's
-    permission has it. Bash matches a leading dot by a written one only, and a quoted word is no `pattern` to it."""
-    last = re.split(r'[\\/:=@<]', re.sub(r'::(?:\$\w+)?$', '', text.lower()))[-1]
-    if last == '.env' or last.startswith('.env.'):
-        return True
-    return pattern and GLOB.search(last) is not None and (ps or last[0] in '.[') and any(
-        fnmatch.fnmatchcase(name, last) for name in ('.env', '.env.local'))
-
-
-def read_env_file(inv: Inv, found: list) -> str | None:
-    """The `.env` file an invocation reads, as it is written: a path argument, an operand of `source`, an option's or
-    a git revision's path; None for a command that uses the name alone, unless it hands the names to another one."""
-    ps = inv.dialect == 'powershell'
-    args = [arg for arg, role, _ in found if role not in ('write', 'redirect', 'cd', 'assign', 'list-element')]
-    name = inv.name
-    if name in ('source', '.') or inv.wrapper == '.':
-        args += inv.args[:1]
-    if name in ('mv', 'move', 'mi', 'move-item', 'ren', 'rni', 'rename', 'rename-item'):
-        args += inv.args  # under another name it could be read
-    if name == 'git':
-        args += [a for a in inv.args if not re.search(r'\s', a.value or '')]
-        g = gitread.global_options([a.value for a in inv.args])
-        only = g is not None and g.sub in GIT_NAME_ONLY
-    else:
-        only = name in NAME_ONLY
-    if only:
-        hands = any(a.value in ('-exec', '-execdir', '-ok', '-okdir', '-x', '-X') for a in inv.args) or \
-            any(later.name == 'xargs' for later in inv.later)
-        if not hands:
-            return None
-        args = inv.args
-    for arg in args:
-        text = arg.value if arg.value is not None else joined_text(arg.origins)
-        for word in braced_words(text) if arg.braced else [text]:
-            if env_file(word, ps, ps or only or GLOB.search(QUOTED.sub('', arg.raw)) is not None):
-                return arg.raw if arg.value is None else word
-    return None
 
 
 def assignment_paths(name: str, arg: Arg, posix: bool, environ: dict) -> list[tuple[Arg, str, bool]]:

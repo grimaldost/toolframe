@@ -1661,8 +1661,9 @@ def test_cmd_takes_the_rest_of_a_cd_line_as_one_folder(layout):
 
 CD_ROUTES = [
     'cd <SIDE> extra; rm -rf y',
-    'cd <SIDE>/missing; rm -rf y',
-    'Set-Location <SIDE>/missing; Remove-Item y',
+    # from the folder the call stays in when the `cd` fails, the path is the forbidden folder's
+    'cd <SIDE>/a/missing; rm -rf ../../side-secret/x',
+    'Set-Location <SIDE>/a/missing; Remove-Item ../../side-secret/x',
 ]
 
 
@@ -1679,8 +1680,12 @@ def test_what_follows_a_failed_cd_by_and_never_runs_and_passes(layout, command):
 
 
 def test_a_cd_that_fails_leaves_what_follows_its_chain_unknown(layout):
-    assert 'protected-folders' in dict(layout.judge('cd sub-missing && git status; rm -rf y', launched=True))
-    assert 'protected-folders' in dict(layout.judge('cd sub-missing || rm -rf y', launched=True))
+    # judged from the folder the call stays in and from the one it may have reached
+    assert layout.judge('cd sub-missing && git status; rm -rf y', launched=True) == []
+    outside = 'cd <SIDE>/a/missing && git status; rm -rf ../../side-secret/x'
+    assert 'protected-folders' in dict(layout.judge(layout.fill(outside), launched=True))
+    assert layout.judge('cd sub-missing || rm -rf y', launched=True) == []
+    assert 'protected-folders' in dict(layout.judge('cd sub-missing || rm -rf ../../side-secret/x', launched=True))
 
 
 def test_a_push_whose_own_config_option_breaks_git_names_only_its_rule(layout):
@@ -1845,7 +1850,8 @@ def test_a_config_value_that_echoes_git_s_words_reads_as_a_failure(layout, tmp_p
 
 
 def test_a_cd_after_a_mkdir_that_may_not_run_leaves_the_folder_unknown(layout):
-    assert 'protected-folders' in dict(layout.judge('false && mkdir x-new; cd x-new; rm -rf ../keep', launched=True))
+    command = 'false && mkdir x-new; cd x-new; rm -rf ../../side-secret/x'
+    assert 'protected-folders' in dict(layout.judge(command, launched=True))
 
 
 @pytest.fixture

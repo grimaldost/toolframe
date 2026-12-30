@@ -36,6 +36,9 @@ FUNCTION_PLAIN = ('a function is defined where the reader cannot tell whether or
 EXIT_WORDS = ('break', 'continue', 'return')
 NESTED = 'the command nests its groups too deeply to be read'
 GLOB_CHARS = re.compile(r'[*?\[{]')  # a glob, or a brace bash may expand to no word
+RANGE = re.compile(r'([^{}]*)\{(?:(-?\d{1,9})\.\.(-?\d{1,9})|([A-Za-z])\.\.([A-Za-z]))(?:\.\.-?\d+)?\}([^{}]*)')
+ARITH_NAMES = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)|'
+                         r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)')  # the names an arithmetic text assigns
 # PowerShell reads the typographic quotes as it reads ' and "
 PS_SINGLE = "'\u2018\u2019\u201a\u201b"
 PS_DOUBLE = '"\u201c\u201d\u201e'
@@ -98,6 +101,8 @@ class Simple:
     in_loop: int = 0  # cmd: the loop it sits in (numbered from 1), or 0
     loop_body: int = 0  # PowerShell: the loop statement or `ForEach-Object` stage it sits in (from 1), or 0
     starts: list[int] = field(default_factory=list)  # PowerShell and cmd: where each word starts in the text read
+    integers: list[str] = field(default_factory=list)  # bash: names this statement gives the result of arithmetic
+    arrays: list[tuple[str, str, list[Word]]] = field(default_factory=list)  # bash: `NAME=(...)`, its operator, words
     extra: list[Word] = field(default_factory=list)  # bash: words not run whose substitutions run (`[[ ]]`, a list)
 
 
@@ -606,11 +611,44 @@ class Node:
     last), a `case`'s arms, a loop's condition (`while`, `until`) and body, a definition's body."""
     kind: str  # 'list', 'andor', 'pipe', 'group', 'sub', 'if', 'case', 'loop', 'def'
     items: list = field(default_factory=list)
-    ops: list = field(default_factory=list)  # 'list': each part run in the background; 'andor': each operator
+    # 'list': each part run in the background; 'andor': each operator; 'case': how each arm ends (`;;`, `;&`, `;;&`)
+    ops: list = field(default_factory=list)
     head: Simple | None = None  # the command whose substitutions run first: a `for` list's, a `case` word's
-    loop: tuple | None = None  # 'loop': its keyword, its variable, and its words when each is literal (else None)
+    # 'loop': its variable, its words when each is literal (else None), and the words as written
+    loop: tuple | None = None
     name: str | None = None  # 'def': the function's name
     full: bool = False  # 'case': an arm's pattern is `*`, so some arm always runs
+
+
+def arithmetic_names(text: str) -> list[str]:
+    return [one or other for one, other in ARITH_NAMES.findall(text)]
+
+
+def loop_words(word: Word) -> list[str] | None:
+    """The words a word of a `for` list becomes, its braces and ranges expanded, or None when they are not known (an
+    expansion, a glob). Of a long range of integers, the first and the last stand for all."""
+    out = []
+    for each in braces(word) or [word]:
+        text = each.literal()
+        open_text = ''.join(part.text for part in each.parts if part.kind == 'lit' and not part.quoted)
+        if text is None:
+            return None
+        if not GLOB_CHARS.search(open_text):
+            if text or any(part.quoted for part in each.parts):  # `{,}` makes empty words, which bash drops
+                out.append(text)
+            continue
+        m = RANGE.fullmatch(text) if text == open_text else None
+        if m is None or GLOB_CHARS.search(m.group(1) + m.group(6)):
+            return None
+        if m.group(2) is not None:
+            first, last = int(m.group(2)), int(m.group(3))
+            made = [m.group(2), m.group(3)] if abs(last - first) > 8 else [
+                str(k) for k in range(first, last + (1 if last >= first else -1), 1 if last >= first else -1)]
+        else:
+            first, last = ord(m.group(4)), ord(m.group(5))
+            made = [chr(k) for k in range(first, last + (1 if last >= first else -1), 1 if last >= first else -1)]
+        out += [m.group(1) + part + m.group(6) for part in made]
+    return out
 
 
 def has_sub(word: Word) -> bool:
@@ -734,9 +772,7 @@ class BashParser:
             return Node('sub', [body])
         if kind == 'arith':
             self.k += 1
-            names = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]?=(?!=)|\+\+|--)', value) + \
-                re.findall(r'(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)', value)
-            return self.leaf(arith=value, nonliteral=names)
+            return self.leaf(arith=value, integers=arithmetic_names(value))
         reserved = self.word('{', 'if', 'while', 'until', 'for', 'select', 'case', 'function', 'coproc', '[[')
         if reserved is None:
             return None
@@ -762,7 +798,7 @@ class BashParser:
             self.take('do')
             body = self.parse_list(('done',))
             self.take('done')
-            return Node('loop', [cond, body], loop=(reserved, None, None))
+            return Node('loop', [cond, body], loop=(None, None, []))
         if reserved in ('for', 'select'):
             return self.for_loop(reserved)
         if reserved == 'case':
@@ -789,33 +825,43 @@ class BashParser:
         return self.leaf(extra=words if any(has_sub(w) for w in words) else [], dropped=True)
 
     def for_loop(self, keyword: str) -> Node:
-        """`for NAME in WORDS`: the words are read by value when each is literal and holds no glob or brace, so the
-        loop surely runs once per word; `select`, a list with any other word, and `for NAME` (the parameters) may
-        run their body no times."""
+        """`for NAME in WORDS`: the words are read by value when each is literal and holds no glob, so the loop surely
+        runs once per word; `select`, a list with any other word, `for NAME` (the parameters) and `for ((...))` may run
+        their body no times. A body may stand in `{ ...; }` in place of `do ...; done`."""
         kind, value = self.peek()
         name, words, head = (value.raw if kind == 'word' else None), None, None
+        found: list[Word] = []
         if kind == 'word':
             self.k += 1
             if self.take('in'):
-                found = []
                 while self.peek()[0] == 'word':
                     found.append(self.peek()[1])
                     self.k += 1
                 subs = [w for w in found if has_sub(w)]
                 head = self.leaf(extra=subs) if subs else None  # the list's substitutions run once, before the loop
-                literal = [w.literal() for w in found]
-                if keyword == 'for' and None not in literal and not any(
-                        not part.quoted and GLOB_CHARS.search(part.text) for w in found for part in w.parts):
-                    words = literal
+                literal = [loop_words(w) for w in found]
+                if keyword == 'for' and None not in literal:
+                    words = [word for made in literal for word in made]  # type: ignore[union-attr]
         else:
-            while self.k < len(self.tokens) and self.word('do') is None:
-                self.k += 1  # `for (( ...; ...; ... ))`
+            # `for (( ...; ...; ... ))`: its words and redirections are an arithmetic text
+            header, depth = [], 0
+            while self.k < len(self.tokens):
+                kind, value = self.peek()
+                depth += ((kind, value) == ('op', '(')) - ((kind, value) == ('op', ')'))
+                header += [value] if kind == 'word' else [value.target] if kind == 'redir' and value.target else []
+                self.k += 1
+                if depth <= 0:
+                    break
+            head = self.leaf(extra=[w for w in header if has_sub(w)],
+                             integers=arithmetic_names(' ; '.join(w.raw for w in header)))
         self.skip(';', '\n')
-        self.take('do')
-        body = self.parse_list(('done',))
-        self.take('done')
+        end = '}' if self.take('{') else 'done'
+        if end == 'done':
+            self.take('do')
+        body = self.parse_list((end,))
+        self.take(end)
         variable = name if name is not None and NAME.fullmatch(name) else None
-        return Node('loop', [body], head=head, loop=(keyword, variable, words))
+        return Node('loop', [body], head=head, loop=(variable, words, found))
 
     def case(self) -> Node:
         found = []
@@ -832,7 +878,8 @@ class BashParser:
                 self.k += 1
             self.k += 1
             node.items.append(self.parse_list(('esac',)))
-            self.take(';;', ';;&', ';&')
+            ending = self.peek()
+            node.ops.append(ending[1] if self.take(';;', ';;&', ';&') else ';;')
             self.skip('\n')
         return node
 
@@ -855,8 +902,13 @@ class BashParser:
                 node.arith = value
                 continue
             else:
-                value = self.first_element(value)
                 bare = not node.words and value.parts and not value.parts[0].quoted
+                if bare and (elements := self.array(value)) is not None:
+                    m = ASSIGNMENT.match(value.raw)
+                    node.arrays.append((m.group(1), m.group(2), elements))  # type: ignore[union-attr]
+                    node.extra = [*node.extra, *elements]
+                    continue
+                value = self.first_element(value)
                 item = ARRAY_ITEM.match(value.raw) if bare else None
                 if bare and (m := ASSIGNMENT.match(value.raw)):
                     node.assigns.append((m.group(1), m.group(2), strip_prefix(value, len(m.group(0)))))
@@ -873,6 +925,22 @@ class BashParser:
             return self.definition(node.words[0].literal())
         return node
 
+
+    def array(self, word: Word) -> list[Word] | None:
+        """The elements of `NAME=(a b)` or `NAME+=(a b)`, read past; None when the word opens no list of words."""
+        if not ASSIGNMENT.fullmatch(word.raw) or self.peek() != ('op', '('):
+            return None
+        at, elements = self.k + 1, []
+        while at < len(self.tokens) and (self.tokens[at][0] == 'word' or self.tokens[at] == ('op', '\n')):
+            if self.tokens[at][0] == 'word':
+                element = self.tokens[at][1]
+                key = re.match(r'\[[^\]]*\]\+?=', element.raw)
+                elements.append(strip_prefix(element, len(key.group(0))) if key else element)
+            at += 1
+        if at >= len(self.tokens) or self.tokens[at] != ('op', ')'):
+            return None
+        self.k = at + 1
+        return elements
 
     def first_element(self, word: Word) -> Word:
         """For `NAME=(a b)`, the word with the first element's text, which is what `$NAME` reads. The list itself is
@@ -1154,6 +1222,9 @@ class PsLexer:
 
 
 # the statements and the pipeline stage whose script blocks PowerShell runs once per pass
+# one statement, and the texts between quotes in it, up to a variable each
+PS_STATEMENT = re.compile(r'''(?:"(?:[^"`]|`.)*"|'[^']*'|(?<=\+)\s*\n|[^;\n"'])*''')
+PS_TEXTS = re.compile(r'''"([^"$]*)[^"]*"|'([^']*)\'''')
 PS_LOOPS = {'foreach', 'for', 'while', 'do', 'foreach-object', '%'}
 PS_LABEL = re.compile(r':[A-Za-z_][A-Za-z0-9_]*')
 # `foreach(` and `for(`: a loop keyword written with no space before its parenthesis
@@ -1339,7 +1410,7 @@ def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
             k = lexer.i
             while k < n and t[k] in ' \t':
                 k += 1
-            am = re.match(r'([-+*/%]?=)(?!=)', t[k:])
+            am = re.match(r'([-+*/%]?=|\?\?=)(?!=)', t[k:])
             if am:
                 name = word.parts[0].text
                 lexer.i = k + am.end()
@@ -1356,7 +1427,7 @@ def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
                     more = rest.word()
                     value = Word(value.parts + (more.parts or [Part('expr')]), t[lexer.i:rest.i])
                     after = blanks(t, rest.i)
-                simple_value = (after >= n or t[after] in '\n;|}') and value.raw and (
+                simple_value = (after >= n or t[after] in '\n;|}#') and value.raw and (
                     am.group(1) == '=' or am.group(1) == '+=' and environment)
                 if simple_value and all(p.kind in ('lit', 'var') or (p.kind == 'sub' and p.op != 'paren')
                                         for p in value.parts) and not value.raw.startswith(('[', '(')):
@@ -1365,6 +1436,12 @@ def _parse_powershell(lexer: PsLexer, depth: int = 0) -> Script:
                     # a variable or a substitution's value may still be read; anything else is not literal
                     finish(True)
                     continue
+                if name.lower() == 'env:path':
+                    # an expression whose value is not computed here: each text written in it may stand in the list
+                    held = [a or b for a, b in PS_TEXTS.findall(PS_STATEMENT.match(t, save).group(0))]
+                    if held:
+                        script.commands.append(Simple(pipeline=pipeline, stage=stage, assigns=[
+                            (name, '=', Word([Part('lit', ';'.join(held), True)], ';'.join(held)))]))
                 current.assigned = name
                 current.nonliteral.append(name)
                 lexer.i = save
@@ -1510,8 +1587,15 @@ def parse_cmd(text: str) -> Script:
             continue
         word_start = i
         setting = [w.raw.lower() for w in current.words] == ['set']
-        # `set NAME=value`: a `;` belongs to the value (measured)
-        word, i = cmd_word(text, i, CMD_STOP - {';'}) if setting else cmd_word(text, i)
+        # `set NAME=value`: the value runs to the end of the command, its `;` and blanks included, unless it is quoted;
+        # `path value` sets PATH the same way
+        whole = CMD_STOP - set(' \t;,=(') - (set() if depth else {')'})
+        m = None if current.words else re.match(r'path(?:[ \t]*=|[ \t])[ \t]*(?=[^\s&|<>;=])', text[i:], re.IGNORECASE)
+        if m:
+            word, i = cmd_word(text, i + m.end(), whole)
+            current.assigns.append(('PATH', '=', word))
+            continue
+        word, i = cmd_word(text, i, CMD_STOP - {';'} if text[i] in '"/' else whole) if setting else cmd_word(text, i)
         if not word.raw:
             i += 1
             continue
