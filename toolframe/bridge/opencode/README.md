@@ -317,22 +317,25 @@ own text:
   `.env` file, which holds secrets: ...`: an operand, a redirect, `source`, a path in an option (`--env-file=.env`,
   curl's `@.env`) or in a git revision (`HEAD:.env`), a pattern the shell expands to the name, a
   name that `find`, `ls` or a search hands on (`-exec`, `xargs`), and a string in the code an interpreter runs, when
-  the statement that holds it opens a file. A template (`.env.example`) is refused too, since the name matches.
-  Listing, testing, staging, writing or removing the file passes, and so does a name to leave out (`--exclude .env`),
-  a text to look for (`grep .env .gitignore`) and a URL. Not seen: a program that goes through a folder (`grep -r`,
+  the statement that holds it opens or copies a file. A path of git's is read as git expands it, quoted or not
+  (`git log -p --all -- '*.env'`), and every `-exec` of a `find` is looked at. A template (`.env.example`) is refused
+  too, since the name matches. Listing, testing, staging, writing or removing the file passes, and so does a name to
+  leave out (`--exclude .env`, `':!.env'`, a `-prune`), a text to look for (`grep .env .gitignore`,
+  `git grep -l 'process\.env' | xargs wc -l`), the filter of `jq`, `yq` or `gh --jq`, a string that code only compares,
+  replaces or prints, and a URL. Not seen: a program that goes through a folder (`grep -r`,
   `rg --hidden`, `tar`), one that opens `.env` by itself (`dotenv`, `docker compose`), a name put together while a
-  program runs or handed on by a PowerShell text (`'.env' | Get-Content`), and git's own record of the file
-  (`git stash show -p`, `git log -p` with no path). The file tools' arm refuses a path under a protected path or outside the allowed
-  roots. Through the runner, a file call's path with no drive letter is first joined to the agent folder, so a
-  PowerShell drive form (`Temp:\x.txt`, `Env:\x`, `HKCU:\Software\x`) is judged as the path under the agent folder it
-  then names (`<agent folder>\Temp:\x.txt`), never as the drive: it passes inside an allowed root whatever the drive
-  names, and is refused as a relative path when the agent folder is unknown. A provider form (`FileSystem::C:\x`) is
-  refused even once joined. The arm itself refuses the drive forms as written, but through the runner none reaches it
-  unjoined. curl's file forms are path arguments too, under any spelling of the option (bundled short letters such as
-  `-sd`, the `--expand-` variants): `@file` after `-d`, `--data*`, `--json`, `-H`, `--proxy-header` and `-w`,
-  `name@file` after `--data-urlencode`, `--url-query` and `--variable`, `name=@file`, `name=<file` and `headers=@file`
-  in a `-F` part (a quoted file name too), and a file a bundled letter names in its attached value (`-sK<file>`,
-  `-so<file>`).
+  program runs, handed to a function of the code (`load('.env')`) or handed on by a PowerShell text
+  (`'.env' | Get-Content`), and git's own record of the file (`git stash show -p`, `git log -p` with no path). The file
+  tools' arm refuses a path under a protected path or outside the allowed roots. Through the runner, a file call's path
+  with no drive letter is first joined to the agent folder, so a PowerShell drive form (`Temp:\x.txt`, `Env:\x`,
+  `HKCU:\Software\x`) is judged as the path under the agent folder it then names (`<agent folder>\Temp:\x.txt`), never
+  as the drive: it passes inside an allowed root whatever the drive names, and is refused as a relative path when the
+  agent folder is unknown. A provider form (`FileSystem::C:\x`) is refused even once joined. The arm itself refuses the
+  drive forms as written, but through the runner none reaches it unjoined. curl's file forms are path arguments too,
+  under any spelling of the option (bundled short letters such as `-sd`, the `--expand-` variants): `@file` after `-d`,
+  `--data*`, `--json`, `-H`, `--proxy-header` and `-w`, `name@file` after `--data-urlencode`, `--url-query` and
+  `--variable`, `name=@file`, `name=<file` and `headers=@file` in a `-F` part (a quoted file name too), and a file a
+  bundled letter names in its attached value (`-sK<file>`, `-so<file>`).
   A publish whose folder does not resolve is refused here and under `owner-merge`: a `git -C` folder that does not
   exist (`find . -exec git -C {} push \;`, where the guard reads `{}` as written), with the text `[toolframe bridge]
   the folder git runs in, <folder>, does not exist, so where the push lands cannot be read: run git in a folder that
@@ -402,7 +405,8 @@ own text:
   handed to `.` or `source` on stdin (`/dev/stdin`, a here-doc or a here-string); a command name that holds a brace
   or a glob (`{git,} push origin main`, `/mingw64/bin/gi?.exe`, `{g,}`), which the shell expands; a word before
   git's subcommand whose value cannot be read and that the shell may drop or split (`git -C $d status` in a loop, or
-  after `d=$(...)`; one that nothing in the call sets is judged as dropped and as kept, so `git -C $W log` passes and
+  after `d=$(...)` or a `source`; one that nothing in the call sets is judged as dropped and as kept, so
+  `git -C $W log` passes and
   `git $OPTS push origin main` is refused as a push); a brace
   expansion among a push's words (`git push origin HEAD:{dev,main}`, which the shell makes two refspecs); a function
   body written as anything but `{ }` or `( )` (`f() for x in a; do ...; done`); a function definition the reader
@@ -478,21 +482,24 @@ later command but a plain `echo` is refused; after a `cd` into a folder that is 
 judged in that folder (it never runs) and what follows the chain is refused the same way. A `cd` to a variable
 known to be unset (`cd "$X"`) stays where it is, as bash's `cd ""` does, and later paths, in operands and in code,
 are judged from there; a variable whose value cannot be known (set by `$( )`, `read` or a loop over a substitution)
-leaves the `cd` unreadable. Written loss: bash's unquoted `cd $X` and PowerShell 7's `cd "$X"` go to the home, which
-the guard does not judge yet. A git fact a rule needs
-(the remotes, the remote's default branch, the branch, the push configuration, what a push changes, the hooks
-folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as Git Bash maps them:
-`/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under `$TMPDIR`), any
-other `/X` is under Git's install folder. In PowerShell and cmd a `/c/...` token is read both ways: as `C:\...`, as
-an MSYS program converts it, and as `C:\c\...` on the working folder's drive, as PowerShell's own commands resolve
-it; either reading under a forbidden root or a protected path refuses, and the allowed roots are judged by the first.
+leaves the `cd` unreadable, and a `cd` to one that may hold any of a few literal values is judged in each folder.
+Written loss: bash's unquoted `cd $X` and PowerShell 7's `cd "$X"` go to the home, which the guard does not judge yet. A
+git fact a rule needs (the remotes, the remote's default branch, the branch, the push configuration, what a push
+changes, the hooks folder, the staged files) that git cannot give in time refuses the act. Git Bash's mounts are read as
+Git Bash maps them: `/c/...` is `C:/...`, `/tmp` is the owner's own temporary folder (outside the roots: write under
+`$TMPDIR`), any other `/X` is under Git's install folder. In PowerShell and cmd a `/c/...` token is read both ways: as
+`C:\...`, as an MSYS program converts it, and as `C:\c\...` on the working folder's drive, as PowerShell's own commands
+resolve it; either reading under a forbidden root or a protected path refuses, and the allowed roots are judged by the
+first.
 
 The bash reader follows the shell's own grammar where a command hides in it. The end of a `$( )` or `<( )` is found
 as bash finds it, so a heredoc body inside it is text whose quotes do not count (`git commit -m "$(cat <<'EOF' ...
 don't ... EOF)" && git push origin main` is read whole), and so are comments and case patterns. A newline after `|`,
 `|&`, `&&` or `||` continues the line. The command inside `$( )` is read wherever it stands: in a `[[ ]]` test, a
 case word, a `for` list, a parameter's default (`${X:-$(...)}`), and after a `$((` that is no arithmetic
-(`$((git push) 2>&1)`); a case pattern, its `|` alternatives included, is no command, and a `(` in a `[[ =~ ]]`
+(`$((git push) 2>&1)`), and a `((` that is none is two subshells; inside arithmetic, an array's index
+(`${a[$(...)]}`) and a case pattern, whose own words, its `|` alternatives included, are no command, and a `(` in a
+`[[ =~ ]]`
 pattern is part of the pattern, so `(#[0-9]+)` starts no comment. `time -p` is the reserved word's option. A test,
 `if`, `case`, function definition or `coproc` makes the command after it not sure to have run wherever it stands, as
 `!` does, so a switch inside one never stands for the branch a later push sends. A function is read where it is
@@ -520,10 +527,24 @@ entry to a loop's body, what the body may change is not known; a `for` over lite
 expanded) is read pass by pass, each from the state the one before it left, and any other loop is read once, with the
 path where its body runs no times. Beside "not known", the reader keeps the values a variable was given on each path
 and up to four folders the call may be in. A write, a delete or a list such as `PATH` is judged for each of them, so
-`[ -d app ] && cd app; rm x` passes and is refused when one of the folders is protected; a publish or a commit still
-needs the one folder and branch. `local` and `declare` in a function give the caller's value back at its end, `unset`
-takes a value away, an arithmetic assignment (`i=$((i+1))`) is read as a number, and an array's words are read, not
-run. A body
+`[ -d app ] && cd app; rm x` passes and is refused when one of the folders is protected, and so is a
+commit; a publish still needs the one folder and branch. `local` and `declare` in a function give the caller's value
+back at its end, `unset` takes a value away, an arithmetic assignment (`i=$((i+1))`) is read as a number, and an array's
+words are read, not run.
+
+`source` and `.` run a file the guard does not read, in the call's own shell. After one, wherever it stands (a function
+or the right of `&&` too), no variable is known, neither one the call set before nor one it never wrote, since the
+file may set it; nor is the folder for a publish, since the file may hold a `cd`. So `BRANCH=feature; . ./vars.sh; git
+push origin "$BRANCH"`, `. ./env.sh; git -C "$W" log` and `. ./env.sh; git push origin feature` are refused: after the
+`source`, `cd` to a folder written out, and write the values out. Any other command is judged from the folder the call
+was in, so `. ./env.sh; make` passes (a written loss: an `rm x` or a commit after a file that moves the folder is judged
+in the wrong one). A virtual environment's `bin/activate` is the exception, since what it sets is known. The same holds
+after a command that sets a variable whose name cannot be read (`printf -v "$k"`, `declare "$k=..."`, `read "$k"`), and
+`REPLY`, `MAPFILE`, `OPTARG`, `OPTIND` and `BASH_REMATCH` are never known. A `trap`'s command is read with the state of
+each place the shell may end. An extended pattern (`+([0-9])`, `!(keep)`) is read as `*`, whether or not `extglob` is
+on.
+
+A body
 left early by `break` or `continue` leaves what it changes not known after the loop, and the loop's variable is not
 known after it. So `for x in a; do cd "$CLONE"; done; git push origin feature` and `f() { cd "$CLONE"; }; f; git push
 origin feature` read the push in the clone, while `for d in "$MAIN" .; do cd "$d"; done; git push` and
@@ -549,11 +570,16 @@ value that cannot be listed leaves the path not known and the write refused. So
 `for x in a b; do echo "$x"; done; git push origin feature` passes, and a change before a loop
 (`git read-tree other; for d in . X; do git -C $d commit -m x; done`) counts for the commits in it.
 
-Written losses of this reading: `set -- <folder>; PATH=$1:$PATH`, `read` and `mapfile` into `PATH`, `${PATH:=...}`,
-`export {PATH,X}=...`, a cut or a replacement (`${D%/x}`, `${D/a/b}`), `${!NAME}` and a pattern in an entry
-(`PATH=<folder>/*/bin:$PATH`). In PowerShell, `$env:PATH` is judged by the texts written in its value, so one that a
-variable set by an expression holds (`$p = '<folder>;' + $env:PATH; $env:PATH = $p`) is not seen, nor is
-`Start-Process -Environment`; in cmd, nor is a list a `for` variable is put in.
+Written losses of this reading: a push in
+the background is judged on the branch the call was on, though a `git checkout` after it may win the race; a block's
+redirection (`{ cd x; ...; } > file`) is judged from the folder the block ends in; a name bash reads in another case
+than an exported one (`$path` for `PATH`) is taken as the same; a root path of Git Bash with one part (`rm -rf /name`)
+is judged as a folder of Git's install; a text a PowerShell command redirects is not read as its input; and a default
+inside a default some twenty deep (`${x:-${x:-...}}`) takes seconds to read. `set -- <folder>; PATH=$1:$PATH`, `read`
+and `mapfile` into `PATH`, `${PATH:=...}`, `export {PATH,X}=...`, a cut or a replacement (`${D%/x}`, `${D/a/b}`),
+`${!NAME}` and a pattern in an entry (`PATH=<folder>/*/bin:$PATH`). In PowerShell, `$env:PATH` is judged by the texts
+written in its value, so one that a variable set by an expression holds (`$p = '<folder>;' + $env:PATH; $env:PATH = $p`)
+is not seen, nor is `Start-Process -Environment`; in cmd, nor is a list a `for` variable is put in.
 
 The guard refuses these without need, by the rule above:
 - a `while read` loop over paths, such as a line count per tracked file
