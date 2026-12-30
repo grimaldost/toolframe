@@ -112,7 +112,7 @@ class _Recorder:
     def starting(self, env: dict) -> None:
         return None
 
-    def replay_call(self, corpus, key, data, env, code, stdout, stderr, cwd=None) -> None:
+    def replay_call(self, corpus, key, data, env, code, stdout, stderr, cwd=None, left=None) -> None:
         self.keys.append(key)
 
 

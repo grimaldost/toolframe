@@ -704,7 +704,7 @@ def _run_with(entry_id: str, matcher: str):
     run.targets = {entry_id: object()}
     run.recorded, run.skips, run.problems = {}, {}, {}
     run.replayed = []
-    run.replay_payload = lambda corpus, key, payload, env, directs: run.replayed.append(payload)
+    run.replay_payload = lambda corpus, key, payload, env, directs, left=None: run.replayed.append(payload)
     return run
 
 

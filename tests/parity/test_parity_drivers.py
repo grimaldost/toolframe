@@ -35,7 +35,7 @@ class Recorder:
                 found[name] = tempfile.mkdtemp(prefix=side)
         return found
 
-    def replay_call(self, corpus, key, data, env, code, stdout, stderr, cwd=None):
+    def replay_call(self, corpus, key, data, env, code, stdout, stderr, cwd=None, left=None):
         self.calls.append({'code': code, 'bytes': len(data or b'')})
 
 corpus = next(c for c in drivers.CORPORA if c.name == sys.argv[1])

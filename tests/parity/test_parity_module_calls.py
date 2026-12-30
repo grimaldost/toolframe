@@ -99,7 +99,7 @@ class Recorder:
     def twins_for(self, env: dict, side: str = 'opencode') -> dict:
         return dict(env)
 
-    def replay_call(self, corpus, key, data, env, code, stdout, stderr, *, cwd=None) -> None:
+    def replay_call(self, corpus, key, data, env, code, stdout, stderr, *, cwd=None, left=None) -> None:
         self.on_call()
         self.calls.append((data, code, stdout))
 
