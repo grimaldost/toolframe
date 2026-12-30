@@ -5,7 +5,7 @@
   "hooks_digest": "a6649632cd23dbf16878d497f3a262dc5d441eaa3ccb164a8bb30b917e20b28e",
   "opencode_version": "2.2.5",
   "table_row": "2.2.5",
-  "adapter_digest": "1240b275707c1106ee9ec762b05895218d152e45e41ccc36c4d4fc4062382d02",
+  "adapter_digest": "d07cc6646d514596256102280581e74aeb3b478966a3dfa42d7424a3f6c0add8",
   "counts": {
     "calls": 25,
     "equal": 25,
@@ -20,15 +20,10 @@
     "skip_unreadable_path": 0
   },
   "listed_rows": [],
-  "elapsed_s": 0.0,
+  "elapsed_s": 73.6,
   "parity_classes": [
     "output"
   ],
-  "run_id": "20261230T020054Z-af1329cb",
-  "verdict": "pass",
-  "cached_from": {
-    "record": "session-workflow--governance_notice-prompt.json",
-    "run": "20261230T000345Z-fee9e1c4",
-    "cache_file": "parity-cache/d041fb0c83ec044b71ffd1be88267f9383019752c4c8276a37c676764cbb9194.json"
-  }
+  "run_id": "20261230T072740Z-8d025fda",
+  "verdict": "pass"
 }
