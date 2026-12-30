@@ -1,0 +1,31 @@
+R|shopt -s extglob\ncase 5 in +([0-9])) git push origin main;; esac
+R|shopt -s extglob\ncase 5 in +([0-9])) rm -rf <P>/x ;; *) echo uso ;; esac
+R|shopt -s extglob\ncase 5 in\n  +([0-9]))\n    rm -rf <P>/x\n    ;;\nesac
+R|shopt -s extglob\ncase a in @(a|b)|!(c)) rm -rf <P>/x ;; esac
+R|shopt -s extglob\ncase a in x) ;; ?(a)*(b)) rm -rf <P>/x ;; esac
+R|shopt -s extglob\ncase a in (+(a)) rm -rf <P>/x ;; esac
+R|shopt -s extglob\ncase a in +(a|@(b|c))) rm -rf <P>/x ;; esac
+R|shopt -s extglob\nfor f in app/!(keep); do git push origin main; done
+R|shopt -s extglob\nfor f in app/!(keep); do rm -rf <P>/x; done
+R|shopt -s extglob\nfor f in app/*.@(txt|md); do claude -p hi; done
+R|shopt -s extglob\nfor f in app/*.@(txt|md)\ndo\n  claude -p hi\ndone
+R|shopt -s extglob\nrm -rf <P>/!(keep)
+R|shopt -s extglob\nls !(keep); rm -rf <P>/x
+P|shopt -s extglob\ncase 5 in +([0-9])) echo n ;; *) echo uso ;; esac
+P|shopt -s extglob\nfor f in app/*.@(txt|md); do echo "$f"; done
+P|shopt -s extglob\nls app/!(keep)
+R|((cd app && make) && git push origin main)
+R|((cd app && make) && rm -rf <P>/x)
+R|((cd app && make); rm -rf <P>/x)
+R|if ((cd app && make) && rm -rf <P>/x); then :; fi
+R|n=$(( $(rm -rf <P>/x; echo 1) + 1 ))
+R|(( n = $(rm -rf <P>/x; echo 1) + 1 ))
+R|(( n > $(rm -rf <P>/x; echo 1) )) && echo y
+R|a=(1 2); echo "${a[$(rm -rf <P>/x; echo 1)]}"
+R|case x in $(rm -rf <P>/x; echo x)) echo y ;; esac
+R|for ((i=0; i<$(rm -rf <P>/x; echo 1); i++)); do :; done
+R|n=$(( `rm -rf <P>/x; echo 1` + 1 ))
+P|n=$(( $(wc -l < app/x.txt) + 1 )); echo $n
+P|(( n = 1 + 2 )); echo $n
+P|if (( $(ls app | wc -l) > 2 )); then echo many; fi
+P|((cd app && make) && echo ok)

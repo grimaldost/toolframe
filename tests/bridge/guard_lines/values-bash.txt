@@ -1,0 +1,68 @@
+R|BRANCH=feature; source vars.sh; git push origin "$BRANCH"
+R|. ./vars.sh; git push origin "${BRANCH:-feature}"
+R|BRANCH=feature; [ -f vars.sh ] && . ./vars.sh; git push origin "$BRANCH"
+R|f() { . ./vars.sh; }; BRANCH=feature; f; git push origin "$BRANCH"
+R|f() { . ./vars.sh; }; BRANCH=feature; f && git push origin "$BRANCH"
+R|OUT=build; . vars.sh; rm -rf "$OUT"
+R|OUT=build; builtin source vars.sh; rm -rf "$OUT"
+R|OUT=build; command . vars.sh; rm -rf "$OUT"
+R|source vars.sh; rm -rf "${OUT:-build}"
+R|source vars.sh; $X push origin main
+R|source vars.sh && $X push origin main
+R|if true; then source vars.sh; fi; git push origin "${BRANCH:-feature}"
+R|source vars.sh; rm -rf x/../../y
+R|source vars.sh; BRANCH=feature; git push origin "$BRANCH"
+P|source vars.sh; cd <W> && BRANCH=feature && git push origin "$BRANCH"
+P|source vars.sh; make
+P|source .venv/bin/activate && python -m pytest -q
+P|source .venv/bin/activate; pytest tests
+P|source vars.sh; git -C <W> status
+P|source vars.sh; git status
+P|source vars.sh; cat app/x.txt
+P|source vars.sh; cd <W> && rm -f x
+P|(source vars.sh); BRANCH=feature; git push origin "$BRANCH"
+P|BRANCH=feature; (source vars.sh); git push origin "$BRANCH"
+R|read <<< main; b="${REPLY:-feature}"; git push origin "$b"
+R|b=feature; read; git push origin "${REPLY:-feature}"
+R|getopts b: o -b main; b=$OPTARG; git push origin "HEAD:$b"
+R|getopts b: o -b main; git push origin "${OPTARG:-feature}"
+R|mapfile <<< main; b=$MAPFILE; git push origin $b
+R|readarray < f; git push origin "${MAPFILE:-feature}"
+R|while IFS='=' read -r k v; do printf -v "$k" %s "$v"; done < vars.sh; git push origin "${BRANCH:-feature}"
+R|while IFS='=' read -r k v; do declare "$k=$v"; done < vars.sh; git push origin "${BRANCH:-feature}"
+R|while IFS='=' read -r k v; do export "$k=$v"; done < vars.sh; git push origin "${BRANCH:-feature}"
+R|BRANCH=feature; read -r k; read -r "$k"; git push origin "$BRANCH"
+R|BRANCH=feature; k=$(cat f); printf -v "$k" main; git push origin "$BRANCH"
+R|b=main; local b=feature; git push origin $b
+R|readonly b=main; b=feature; git push origin $b
+R|readonly b=main\nfor b in feature; do :; done\ngit push origin $b
+R|declare -r b=main; b=feature; git push origin $b
+R|declare -l b=MAIN; git push origin $b
+R|typeset -l b; b=MAIN; git push origin $b
+P|f() { local b=feature; git push origin $b; }; f
+P|readonly b=feature; git push origin $b
+P|declare -r R=app; rm -rf "$R/x"
+R|if [ -d app ]; then D=app; else D=<P>; fi; cd "$D" && rm -f x
+P|if [ -d app ]; then D=app; else D=src; fi; cd "$D" && rm -f x
+P|if [ -d app ]; then D=app; else D=src; fi; cd "$D"; rm -f x
+R|if [ -d app ]; then D=app; else D=src; fi; cd "$D" && rm -f ../../x
+R|trap 'git push origin $B' EXIT; B=main
+R|B=feature; trap 'git push origin $B' EXIT; B=main
+R|D=app; trap 'rm -rf "$D"' EXIT; D=<P>/x
+P|D=app; trap 'rm -rf "$D"' EXIT; make
+P|mkdir -p app/new && cd "$_" && touch count.txt
+P|mkdir -p app/new && git push origin "HEAD:$_"
+R|mkdir main && git push origin "$_"
+R|mkdir feature && echo main && git push origin "$_"
+R|f() { echo; }; mkdir feature; f main; git push origin "$_"
+R|mkdir <P>/x && rm -rf "$_"
+R|. ./env.sh; git push origin feature
+P|. ./env.sh; rm -f x
+R|f() { . ./env.sh; }; f; git push origin feature
+P|. ./env.sh; cd <W> && rm -f x
+P|. ./env.sh; echo done
+P|. .venv/bin/activate; rm -f x
+R|[ -d app ] && cd app; git push origin feature
+R|source env.sh; git -C $W log --oneline -1
+R|source env.sh; git -C $S/work status -sb
+P|git -C $W log --oneline -1

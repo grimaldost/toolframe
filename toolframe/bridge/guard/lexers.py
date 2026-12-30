@@ -246,6 +246,18 @@ class BashLexer:
                 self.i = end
                 first = False
                 continue
+            if c == '(' and buf and buf[-1] in '?*+@!' and (
+                    len(buf) > 1 or parts or buf[-1] != '!' or self.cases[-1:] == ['pattern'] or
+                    not self.command_start()):
+                # an extended pattern's group (`+([0-9])`, `!(keep)`), read as the pattern `*`; at the start of a
+                # command `!(` negates a subshell
+                end, closed = matching_closed(text, self.i, '(', ')', 'bash')
+                if closed:
+                    buf[-1] = '*'
+                    flush()
+                    parts += expansions(text[self.i + 1:end - 1])
+                    self.i = end
+                    continue
             if c in stop:
                 break
             if c == '\\':
@@ -417,7 +429,7 @@ class BashLexer:
         if not rest:
             return Part('var', name, quoted)
         if rest.startswith('['):
-            return Part('var', name, quoted, op='other')
+            return Part('var', name, quoted, op='other', arg=held(rest))
         for op in (':-', ':=', ':+', ':?', '-', '=', '+', '?'):
             if rest.startswith(op):
                 sub = BashLexer(rest[len(op):])
@@ -426,7 +438,7 @@ class BashLexer:
                     for p in arg.parts:
                         p.quoted = True
                 return Part('var', name, quoted, op=op, arg=arg)
-        return Part('var', name, quoted, op='other')
+        return Part('var', name, quoted, op='other', arg=held(rest))
 
     # tokens --------------------------------------------------------
 
@@ -474,10 +486,12 @@ class BashLexer:
                 continue
             if c in ';|&()':
                 if c == '(' and text.startswith('((', self.i) and self.command_start():
-                    end = matching(text, self.i, '(', ')', 'bash')
-                    self.tokens.append(('arith', text[self.i + 2:end - 2]))
-                    self.i = end
-                    continue
+                    end, closed = matching_closed(text, self.i, '(', ')', 'bash')
+                    if closed and text[end - 2:end] == '))' and balanced(text[self.i + 2:end - 2]):
+                        self.tokens.append(('arith', text[self.i + 2:end - 2]))
+                        self.i = end
+                        continue
+                    # `((` that is no arithmetic (`((cd app && make) && ls)`): a subshell that starts with another
                 if pattern and c in '|()':
                     # a case pattern's alternatives and its closing `)`: no pipe, no subshell
                     self.tokens.append(('op', 'pat' + c))
@@ -590,6 +604,20 @@ class BashLexer:
         self.pending = []
 
 
+def expansions(text: str) -> list[Part]:
+    """The parts of a text the shell expands and the reader does not read by value: an arithmetic text, an array's
+    index, an extended pattern."""
+    if '$' not in text and '`' not in text:
+        return []
+    return [part for part in BashLexer(text).word(stop=set()).parts if part.kind != 'lit']
+
+
+def held(text: str) -> Word | None:
+    """The command substitutions inside such a text, as a word, or None."""
+    word = Word(expansions(text), text)
+    return word if has_sub(word) else None
+
+
 def balanced(text: str) -> bool:
     """Whether every `)` in an arithmetic text closes a `(` before it, and every `(` is closed."""
     depth = 0
@@ -654,7 +682,8 @@ def loop_words(word: Word) -> list[str] | None:
 def has_sub(word: Word) -> bool:
     """Whether a word holds a command substitution, in its own parts or in a parameter expansion's default, or a
     default the expansion assigns (`${X:=y}`)."""
-    return any(part.kind == 'sub' or part.kind == 'var' and part.arg is not None and
+    return any(part.kind == 'sub' or part.kind == 'arith' and held(part.text) is not None or
+               part.kind == 'var' and part.arg is not None and
                (part.op in ('=', ':=') or has_sub(part.arg))
                for part in word.parts)
 
@@ -772,7 +801,8 @@ class BashParser:
             return Node('sub', [body])
         if kind == 'arith':
             self.k += 1
-            return self.leaf(arith=value, integers=arithmetic_names(value))
+            within = held(value)
+            return self.leaf(arith=value, integers=arithmetic_names(value), extra=[within] if within else [])
         reserved = self.word('{', 'if', 'while', 'until', 'for', 'select', 'case', 'function', 'coproc', '[[')
         if reserved is None:
             return None
@@ -872,9 +902,13 @@ class BashParser:
         node = Node('case', head=self.leaf(extra=found) if any(has_sub(w) for w in found) else None)
         self.skip('\n')
         while self.k < len(self.tokens) and not self.take('esac'):
-            # a pattern's words are no command: the lexer marks its `(`, `|` and `)`
+            # a pattern's words are no command: the lexer marks its `(`, `|` and `)`; their substitutions are read
+            # before any arm, though bash runs those of a later pattern only when no earlier one matched
             while self.k < len(self.tokens) and self.peek() != ('op', 'pat)'):
                 node.full = node.full or self.word('*') is not None
+                if self.peek()[0] == 'word' and has_sub(self.peek()[1]):
+                    node.head = node.head or self.leaf()
+                    node.head.extra = [*node.head.extra, self.peek()[1]]
                 self.k += 1
             self.k += 1
             node.items.append(self.parse_list(('esac',)))

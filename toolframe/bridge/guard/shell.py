@@ -283,6 +283,11 @@ def arg_words(arg: Arg) -> list[Arg]:
 ASSIGNED = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=')
 ALIASES = ('bash expands aliases in this call (`expand_aliases`), so a word may run another program: run the program '
            'by its name')
+# what the shell itself sets, to a text the call may not write out
+AUTOMATIC = {'REPLY', 'MAPFILE', 'OPTARG', 'OPTIND', 'BASH_REMATCH', 'BASH_COMMAND', '_'}
+VALUED = {'read': 'adiNnptu', 'mapfile': 'CcdnOsu', 'readarray': 'CcdnOsu'}  # their options that take a value
+ACTIVATE = re.compile(r'(?:^|[\\/])(?:bin|scripts)[\\/]activate$', re.IGNORECASE)  # a virtual environment's script
+EVERY = '*'  # in `State.written`: any variable, set by a file or under a name that cannot be read
 INTEGERS = frozenset(('0', '1'))  # what stands in a path for an integer the call computes
 MAX_PLACES = 4  # the folders a call may be in, kept where the paths of a branch meet
 MAX_ARM_STARTS = 4  # the states a `case` arm is read from one by one, before they are joined
@@ -384,6 +389,8 @@ class State:
         self.removed: set[str] = set()  # the session's variables that `unset` took away
         self.arrays: dict[str, tuple] = {}  # a bash array -> the origins of each element the call gave it
         self.locals: dict[str, tuple] = {}  # in a function: its own variables -> (what the caller's held, surely so)
+        self.open = False  # something out of sight may have set any variable: only what the call writes later is known
+        self.fixed: set[str] = set()  # variables an assignment may not leave as written: `readonly`, `declare -l`
 
     def copy(self, share: bool = False) -> State:
         """A state for what runs apart (a subshell, another shell), or with `share` for a path of a branch here."""
@@ -437,14 +444,31 @@ class State:
         self.failing, self.lost = self.failing and other.failing, self.lost or other.lost
         self.cdable, self.lastpipe = self.cdable or other.cdable, self.lastpipe or other.lastpipe
         self.allexport = self.allexport or other.allexport
+        self.open, self.fixed = self.open or other.open, self.fixed | other.fixed
 
     def standing(self) -> frozenset:
         return frozenset((self.cwd,)) if self.cwd is not None else self.places
 
     def may_hold(self, name: str) -> frozenset:
         """The values a bash variable may hold, with None among them when they are not known."""
-        value = self.lookup(name, 'bash')[1]
+        value = self.reference(name)[1]
         return frozenset((value,)) if value is not None else self.cands.get(name, frozenset((None,)))
+
+    def reference(self, name: str) -> tuple[bool, str | None]:
+        """What `$NAME` reads in bash: `lookup`, but not known where something out of sight may have set it. What a
+        program or the shell reads by itself (`GIT_DIR`, `CDPATH`) stays as the call and the session leave it."""
+        if name not in self.shell and (self.open or name in AUTOMATIC) and name not in ('PWD', 'OLDPWD', 'IFS'):
+            return True, None
+        return self.lookup(name, 'bash')
+
+    def unread(self) -> None:
+        """Something out of sight ran in this shell, or set a variable whose name cannot be read."""
+        for name in [name for name in self.shell if name != BRANCH]:
+            self.set_shell(name, None, 'bash', exported=name.upper() in self.exported,
+                           origins=either(self.held('shell', name)))
+        self.written.setdefault(EVERY, set()).add(None)
+        self.removed.clear()
+        self.open = True
 
     def integer(self, name: str) -> None:
         """A variable an arithmetic expression sets: an integer, which two of them stand for in a path."""
@@ -507,7 +531,11 @@ class State:
 
     def unknown(self, written: dict, brought: dict) -> None:
         """What a loop's body may write is not known: on entry to its passes, and after a body that may leave early."""
+        if EVERY in written:
+            self.unread()
         for name in written:
+            if name == EVERY:
+                continue
             if name:
                 origins = either(self.held('shell', name), *sorted(brought.get(name, ()), key=str))
                 self.set_shell(name, None, 'bash', exported=name.upper() in self.exported, origins=origins)
@@ -565,6 +593,8 @@ class State:
 
     def set_shell(self, name: str, value: str | None, dialect: str, exported: bool = False,
                   literal: bool = False, origins: tuple = ()) -> None:
+        if name in self.fixed and dialect == 'bash':
+            origins, value, literal = either(self.held('shell', name), traced(value, origins)), None, False
         self.lost_names.discard(name)
         self.cands.pop(name, None)
         self.written.setdefault(name, set()).add(value if literal else None)
@@ -589,7 +619,7 @@ class State:
 
     def fall_back(self) -> None:
         """After the chain of a `cd` into a folder that is not there: in that folder, or where the `cd` ran."""
-        places = [self.cwd, self.oldcwd]
+        places = [*(self.standing() or [None]), self.oldcwd]
         self.move(None)
         self.lost, self.places = True, frozenset(places) if None not in places else frozenset()
 
@@ -677,6 +707,7 @@ class Reader:
         self.loops: list[int] = []  # the loops around the command being read, outermost first
         self.readings = 0  # the passes over loop bodies read so far, against MAX_LOOP_READINGS
         self.dry = 0  # reading a loop's body on a scratch state for what it writes (`changes`)
+        self.traps: list[tuple] = []  # each `trap` whose text the shell being read runs when it ends
         self.unplain = 0  # in a branch, a loop, a list's later part, a pipe, apart or a body: a definition may not hold
 
     # ---- expansion
@@ -798,7 +829,7 @@ class Reader:
         if dialect == 'bash':
             if part.op is not None or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) or name in st.shell:
                 return False
-            return not st.lookup(name, 'bash')[0]
+            return not st.reference(name)[0]
         if dialect == 'powershell':
             lower = name.lower()
             if lower.startswith('env:'):
@@ -836,6 +867,8 @@ class Reader:
             subs.append((part.text, 'powershell'))
             return None
         if part.kind == 'arith':
+            for each in lexers.expansions(part.text):
+                self.part_value(each, st, 'bash', subs)
             names = lexers.arithmetic_names(part.text)
             for name in names:
                 st.integer(name)
@@ -887,7 +920,7 @@ class Reader:
             return '0', ()
         if name in ('@', '*') or name.isdigit():
             return None, ()
-        found, value = st.lookup(name, 'bash')
+        found, value = st.reference(name)
         origins = st.origin(name, 'bash')
         op = part.op
         if op is None:
@@ -1018,15 +1051,29 @@ class Reader:
             # a text run apart keeps what it defines, and an exit in it leaves no loop or function outside it
             self.functions = dict(saved)
             self.frames.append(['apart', [], False, []])
+        mark, end = len(self.traps), None
         try:
-            st.become(self.run_text(tree, st, (dialect, depth, via, wrapped, script, hidden), stdin))
+            end = self.run_text(tree, st, (dialect, depth, via, wrapped, script, hidden), stdin)
         except Ended:
             if share:
                 raise
         finally:
             if not share:
-                self.frames.pop()
+                self.end_traps(mark, end, st)
                 self.functions = saved
+        if end is not None:
+            st.become(end)
+
+    def end_traps(self, mark: int, end: State | None, st: State) -> None:
+        """The end of what runs in a shell of its own: the texts its `trap`s hold run now, in the state it ends in."""
+        frame = self.frames.pop()
+        due = self.traps[mark:]
+        del self.traps[mark:]
+        ends = join(end, *frame[1]) or st
+        for inv, text, depth, via, wrapped, args in due:
+            sure, self.sure = self.sure, False
+            self.body(inv, text, 'bash', ends.copy(), depth, via, wrapped, args)
+            self.sure = sure
 
     def run_text(self, tree, st: State, ctxt: tuple, feed: tuple | None) -> State:
         saved = self.ctxt, self.feed, self.sure
@@ -1154,12 +1201,13 @@ class Reader:
         self.functions = dict(saved)
         self.frames.append(['apart', [], False, []])
         self.unplain += 1
+        mark, end, inner = len(self.traps), None, st.copy()
         try:
-            end = self.run(node, inner := st.copy(), line, key, feed)
+            end = self.run(node, inner, line, key, feed)
         except Ended:
-            end = None
+            pass
         finally:
-            self.frames.pop()
+            self.end_traps(mark, end, inner)
             self.functions = saved
             self.unplain -= 1
         if BRANCH in inner.written:  # a branch moved apart stays moved: as it ended there, or not known
@@ -1210,7 +1258,7 @@ class Reader:
             for made in self.invs[first:subs_end]:
                 made.loop = made.loop or (id(script), 'body', simple.loop_body)
         if before is not None:
-            self.alternatives(simple, before, key, feed, first, noted, earlier)
+            self.alternatives(simple, before, key, feed, first, noted, earlier, st)
         found = lexers.exit_of(simple.words) if dialect == 'bash' else None
         if found is not None:
             self.leave(*found, st)
@@ -1220,6 +1268,8 @@ class Reader:
         """An exit ends its path; a `break` or `continue` (`count` loops out, the outermost when None) is recorded at
         the loop it leaves, a `return` at its function. With no such loop or function in this shell, bash goes on."""
         targets = []
+        if word == 'exit' and self.traps and not self.dry:
+            next(frame for frame in reversed(self.frames) if frame[0] == 'apart')[1].append(st.copy())
         for frame in reversed(self.frames):
             if frame[0] == 'apart' or frame[0] == 'function' and word != 'return':
                 break
@@ -1249,7 +1299,7 @@ class Reader:
             return self.unrolled(node, st, var, words, listed)
         written, brought = ({}, {}) if self.dry else self.changes(node, st, var, listed)
         entry = st.copy(share=True)
-        names = [name for name in written if name not in ('', var, BRANCH)]
+        names = [name for name in written if name not in ('', var, BRANCH, EVERY)]
         # the values a variable may hold in a pass, for paths (`alternatives`): the entry's and those the body writes
         pools = {name: entry.may_hold(name) | set(written[name]) for name in names}
         entry.unknown(written, brought)
@@ -1312,6 +1362,7 @@ class Reader:
         whose invocations and problems are dropped. A body that ends in the folder it starts in, whatever its variables hold,
         does not change the folder."""
         mark = len(self.invs), len(self.problems), self.function_reads, dict(self.defined), self.functions
+        trapped = len(self.traps)
 
         def reading(start: State) -> tuple[list, bool]:
             ends = []
@@ -1327,7 +1378,7 @@ class Reader:
             finally:
                 self.dry -= 1
                 self.frames.pop()
-                del self.invs[mark[0]:], self.problems[mark[1]:]
+                del self.invs[mark[0]:], self.problems[mark[1]:], self.traps[trapped:]
                 self.function_reads, self.defined, self.functions = mark[2], dict(mark[3]), mark[4]
             return ends, frame[2]
 
@@ -1351,10 +1402,12 @@ class Reader:
         unread += [{u.strip('${}') for u in inv.stdin_unread}, {inv.lead.strip('"${}')} if inv.lead else set()]
         return all(each <= set(names) for each in unread)
 
-    def alternatives(self, simple: lexers.Simple, st: State, key, feed, first: int, noted: int, line: list) -> None:
+    def alternatives(self, simple: lexers.Simple, st: State, key, feed, first: int, noted: int, line: list,
+                     after: State) -> None:
         """A command that reads a variable holding one of a few values, or runs in one of a few folders, is read again
         with each, from the state before it. Where those values are all that is unread in it, outside a loop, the
-        readings are judged in its place; otherwise it is judged too, and they for the paths they name only."""
+        readings are judged in its place; otherwise it is judged too, and they for the paths they name only. `after`,
+        the state it leaves, takes the folders a `cd` to such a variable may leave the call in."""
         words = simple.words + [r.target for r in simple.redirs if r.target is not None]
         names = sorted({p.text for w in words for p in w.parts if p.kind == 'var' and p.text in st.cands})
         places = sorted(st.places) if st.cwd is None else []
@@ -1373,6 +1426,8 @@ class Reader:
             del self.problems[noted:]  # each reading gives its own
         mark, problems = len(self.invs), len(self.problems)
         later = self.invs[first].later if whole and first < mark else []
+        moves = bool(names) and first < mark and self.invs[mark - 1].name in ('cd', 'pushd')
+        ends = []
         for place, *values in itertools.product(places or [st.cwd], *(sorted(st.cands[n]) for n in names)):
             other = st.copy()
             other.cands = {}  # so no command it reads is read again
@@ -1383,7 +1438,14 @@ class Reader:
                 self.simple(simple, self.ctxt[0], other, self.ctxt[1], self.ctxt[2], self.ctxt[3],
                             list(line) if whole else [], key, feed)
             except Ended:
-                pass
+                continue
+            ends.append(other)
+        if moves and ends:
+            folders = [place for end in ends for place in end.standing() or [None]]
+            if None not in folders and len(set(folders)) <= MAX_PLACES:
+                after.cwd = folders[0] if len(set(folders)) == 1 else None
+                after.lost, after.places = after.cwd is None, frozenset(folders)
+                after.failing = any(end.failing for end in ends)
         if not whole:
             del self.problems[problems:]
         for made in self.invs[mark:]:
@@ -1455,6 +1517,8 @@ class Reader:
         argv = [field_ for word in simple.words for w in self.argument_words(word, dialect)
                 for field_ in ([self.expand(w, st, dialect, subs)] if declares and plain_assignment(w)
                                else self.fields(w, st, dialect, subs))]
+        if argv and '_' in st.shell:
+            st.forget('_')
         redirs: list[tuple[str, Arg | None]] = []
         heredoc = None
         for redir in simple.redirs:
@@ -1713,7 +1777,10 @@ class Reader:
             operands = [a for a in args if a.value not in ('--', '-p', '-l', '-lp', '-pl')]
             if operands and operands[0].value != '-':
                 inv.wrapper = 'trap'
-                self.body(inv, operands[0].text(), 'bash', st, depth, nested_via, wrapped, operands[:1])
+                held = (inv, operands[0].text(), depth, nested_via, wrapped, operands[:1])
+                self.traps.append(held)
+                if not all(a.value in ('EXIT', '0') for a in operands[1:]):  # a signal, `ERR` or `DEBUG` comes any time
+                    self.body(*held[:2], 'bash', st, *held[2:])
             return
         if name == 'eval':
             inv.wrapper = 'eval'
@@ -1858,12 +1925,13 @@ class Reader:
             return
         if not rest:
             return
-        if name == 'xargs' and (xargs_unreadable or inv.stdin == 'file' or inv.feeders or inv.stage > 0):
-            # `-a f` and `< f` feed it from a file the rules cannot read; with no earlier stage and no file, it adds
+        fed = xargs_unreadable or inv.stdin not in (None, 'pipe') and not inv.feeders
+        if name == 'xargs' and (fed or inv.feeders or inv.stage > 0):
+            # `-a f`, `< f` and `<<< text` feed it what the rules do not read; with none and no earlier stage, it adds
             # nothing a rule could read, so its command is judged as written
-            unreadable = xargs_unreadable or inv.stdin == 'file'
             self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
-                        stage=inv.stage, xargs=inv, xargs_unreadable=unreadable, lead=handed(inv, args, rest))
+                        stage=inv.stage, xargs=inv,
+                        xargs_unreadable=fed or inv.stdin == 'file', lead=handed(inv, args, rest))
             return
         self.invoke(rest, dialect, st, depth + 1, via, wrapped, line, key, simple, [], [], None, outer,
                     stage=inv.stage, lead=handed(inv, args, rest))
@@ -2288,8 +2356,21 @@ class Reader:
             if 'lastpipe' in values:
                 st.lastpipe = '-s' in values or st.lastpipe and '-u' not in values
             return
+        if name in ('source', '.') and dialect == 'bash' and args:
+            if not ACTIVATE.search(args[0].value or ''):  # which sets `PATH`, `VIRTUAL_ENV` and the prompt
+                st.unread()
+                stood = st.standing()
+                st.move(None)  # the file may hold a `cd`, so nor is the folder, which a publish needs
+                st.lost, st.places = True, stood
+            return
+        if name == 'mkdir' and dialect == 'bash' and args:  # `mkdir -p x && cd "$_"`
+            st.set_shell('_', args[-1].value, 'bash', origins=args[-1].origins)
+            return
         if name in LITERAL_DECLARERS and dialect == 'bash':
+            if name == 'local' and not any(frame[0] == 'function' for frame in self.frames):
+                return  # outside a function `local` fails and changes nothing
             flags = ''.join(v for v in values if v and re.fullmatch(r'-[A-Za-z]+', v))
+            cased = name != 'export' and any(flag in flags for flag in 'luc')
             own = name in ('local', 'declare', 'typeset') and 'g' not in flags and any(
                 frame[0] == 'function' for frame in self.frames)
             # a word an expansion may split is read whole and as its words: `$X` may hold `a PATH=<folder>`
@@ -2299,12 +2380,16 @@ class Reader:
                     continue
                 m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)?(.*)$', v, re.DOTALL)
                 if not m or arg.value is None and not m.group(3):
+                    if arg.value is None and name != 'local':
+                        st.unread()  # the name itself is not known
                     continue
                 var = m.group(1)
                 if own and var not in st.locals:
                     st.locals[var] = (st.saved(var), True)
                     if not m.group(3):
                         st.forget(var)
+                        if cased:
+                            st.fixed.add(var)
                         continue
                 if 'n' in flags and name in ('local', 'declare', 'typeset'):
                     # a reference: what is assigned to it goes to the variable it names
@@ -2332,6 +2417,12 @@ class Reader:
                         st.env[var.upper()] = st.shell[var]
                         st.origins['env', var.upper()] = st.origins.get(('shell', var), ())
                         inv.assigns.append((var, Arg(arg.raw, value, origins=st.origin(var, 'bash')), name))
+                if cased:
+                    st.fixed.add(var)
+                    if var in st.shell:
+                        st.set_shell(var, None, 'bash')
+                elif not own and (name == 'readonly' or 'r' in flags and name != 'export'):
+                    st.fixed.add(var)
             return
         if name == 'set' and dialect == 'bash':
             # `set -a` or `set -o allexport` exports every later assignment; `set +a` or `set +o allexport` stops it
@@ -2348,8 +2439,16 @@ class Reader:
         if name == 'set' and dialect == 'cmd':
             return
         if name in NONLITERAL_ASSIGNERS and dialect == 'bash':
+            for own_name in {'read': ('REPLY',), 'mapfile': ('MAPFILE',), 'readarray': ('MAPFILE',),
+                             'getopts': ('OPTARG', 'OPTIND')}.get(name, ()):
+                st.set_shell(own_name, None, 'bash')
             for k, arg in enumerate(args):
                 v = arg.value or ''
+                before = (values[k - 1] or '') if k else ''
+                valued = before[:1] == '-' and before[1:] and before[-1] in VALUED.get(name, '')
+                if arg.value is None and not valued and (name != 'getopts' or k == 1):
+                    st.unread()  # the name it sets is not known
+                    continue
                 if v.startswith('-'):
                     continue
                 if name == 'let':
@@ -2363,6 +2462,8 @@ class Reader:
             return
         if name == 'printf' and dialect == 'bash':
             for k, v in enumerate(values):
+                if v == '-v' and k + 1 < len(values) and values[k + 1] is None:
+                    st.unread()
                 if v == '-v' and k + 1 < len(values) and values[k + 1]:
                     rest = args[k + 2:]
                     known = rest and all(arg.value is not None for arg in rest)
@@ -2374,6 +2475,8 @@ class Reader:
         if name == 'unset' and dialect == 'bash':
             for v in values:
                 m = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)(\[.*\])?', v or '')
+                if v is None and '-f' not in values:
+                    st.unread()
                 if '-f' in values or not m:
                     continue
                 if m.group(2):

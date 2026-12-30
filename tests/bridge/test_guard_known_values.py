@@ -1,5 +1,5 @@
 """The shell arm and a variable that may hold one of a few values, or none: a command is judged with each value, so that
-common lines (`mkdir -p a && PY=...; "$PY" x.py`, `source env.sh; git -C $W log`) pass and none of them hides a
+common lines (`mkdir -p a && PY=...; "$PY" x.py`, `git -C $W log`) pass and none of them hides a
 publish, a client or a protected folder."""
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ PASSES = [
     # the call's first `cd`, into a folder that is there
     'cd <SIDE> && W=.; grep -rn x $W/skills/', 'cd <SIDE> && W=<SIDE>; git -C $W log --oneline -1',
     # a word before git's subcommand that nothing in the call sets
-    'source env.sh; git -C $W log --oneline -1', 'source env.sh; git -C $S/work status -sb', 'git -C $W diff --stat',
+    'git -C $W log --oneline -1', 'git -C $W diff --stat',
     # a folder a variable names, and a file whose name is read
     'T=<SIDE>; ls | while read f; do wc -l < "$T/$f"; done', 'T=<SIDE>; read f; cat "$T/$f"',
 ]

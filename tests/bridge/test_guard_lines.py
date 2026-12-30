@@ -1,9 +1,11 @@
 """Command lines a session writes, each with the guard's answer: `R|` a line it refuses, `P|` one it passes. One file
 of `guard_lines/` per subject and shell. In a line `<P>` is the protected plugin's folder, `<S>` an ordinary folder of
-the project, `<W>` the project, `<DRIVE_P>` the plugin's folder as `c/...`, and `\\n` a new line."""
+the project, `<W>` the project (a repository on the branch `feature`), `<DRIVE_P>` the plugin's folder as `c/...`, and
+`\\n` a new line."""
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,10 @@ def project(layout):  # noqa: F811
     work = layout.tmp / 'project'
     for name in ('app', 'src', 'bin'):
         (work / name).mkdir(parents=True)
+    author = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid']
+    for command in (['init', '-q', '-b', 'feature'], ['remote', 'add', 'origin', 'https://forge.invalid/o/r.git'],
+                    [*author, 'commit', '-q', '--allow-empty', '-m', 'x']):
+        subprocess.run(['git', '-C', str(work), *command], check=True, capture_output=True)
     return work
 
 
