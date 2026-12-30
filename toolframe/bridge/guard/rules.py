@@ -18,6 +18,7 @@ import ntpath
 import os
 import posixpath
 import re
+from dataclasses import replace
 
 import paths
 
@@ -71,6 +72,7 @@ EACH_REPOSITORY = (f'{TAG} publish in each repository on its own: git submodule 
 # what the guard cannot follow in a git command, each with what the model can do instead
 BRACED = ('a word of the push holds a brace expansion ({...}), which the shell makes several words: write each refspec '
           'out as its own word')
+MAX_LEADS = 4  # the words before git's subcommand that may be dropped, judged with and without each
 GIT_LEAD = ("a word before git's subcommand ({0}) may be dropped or split by the shell, so the subcommand cannot be "
             'told: quote it ("{0}"), or write the value out')
 LOST_FOLDER = ('the folder, the branch or a value this command uses is not known at this point of the call (a `cd` '
@@ -238,13 +240,21 @@ class Judge:
                 if inv.loop is not None and not inv.alt:
                     stages, moves = loops.get(inv.loop, (False, False))
                     loops[inv.loop] = (stages or stages_tree(inv), moves or moves_repository(inv))
+            group, before = None, False  # the command some readings stand for, and `moved` before it
             for inv in reader.invs:
-                if inv.alt and not inv.placed:
+                if inv.replaced is not None and inv.replaced != group:
+                    group, before = inv.replaced, moved
+                if inv.replaced is not None and not inv.whole:
+                    self.staging = self.staging or stages_tree(inv)
+                    moved = moved or moves_repository(inv)
+                    continue  # judged by its readings, which follow it
+                if inv.alt and not inv.placed and not inv.whole:
                     self.paths(inv, reader)  # a reading for a value a variable may hold: its paths only
                     continue
                 stages, moves = loops.get(inv.loop, (False, False))
                 self.staging = self.staging or stages
-                self.moved = moved or moves
+                # one reading is not run after another of the same command
+                self.moved = (before if inv.whole else moved) or moves
                 self.invocation(inv, reader)
                 moved = moved or moves_repository(inv)
             self.moved = False
@@ -487,7 +497,7 @@ class Judge:
 
     # ---------------------------------------------------------------- git
 
-    def git(self, inv: Inv, values: list) -> None:
+    def git(self, inv: Inv, values: list, first: int = 0) -> None:
         g = gitread.global_options(values)
         if g is None:
             self.refuse('protected-folders')
@@ -501,10 +511,15 @@ class Judge:
                 self.refuse('owner-credential')
         if g.git_dir:
             self.refuse('owner-credential')
-        lead = next((a for a in inv.args[:g.index + 1 if g.sub is not None else len(inv.args)] if a.fields_unknown),
-                    None)
+        leads = [a for a in inv.args[:g.index + 1 if g.sub is not None else len(inv.args)] if a.fields_unknown]
+        lead = next((a for a in leads if not a.fields_unset), leads[MAX_LEADS] if len(leads) > MAX_LEADS else None)
         if lead is not None:
             self.refuse_naming('shell-reader', GIT_LEAD.format(word_shown(lead)))
+        # a word nothing the reader sees sets: the shell drops it, and git reads the words after it. A file the call
+        # sources may set it, so the command is judged as it stands as well, and with each choice of such words
+        for k in range(first, len(inv.args)) if lead is None else ():
+            if inv.args[k].value == '' and any(inv.args[k] is a for a in leads):
+                self.git(replace(inv, args=inv.args[:k] + inv.args[k + 1:]), values[:k] + values[k + 1:], k)
         if g.sub is None:
             return
         sub = g.sub
@@ -1339,6 +1354,11 @@ class Judge:
             self.refuse('protected-folders')
             return
         if arg.value is None:
+            folder = re.match(r'.*[\\/]', arg.led)
+            if not writes and role in ('read', 'redirect-read') and arg.var_led and folder:
+                # a variable whose value is known names the folder, and the rest of the path is not known
+                self.path(inv, Arg(arg.raw, folder.group(0)), role, provider)
+                return
             if writes or (role in ('read', 'redirect-read') and arg.var_led) or role == 'link':
                 self.refuse('protected-folders')
             if role in ('write', 'redirect') and arg.var_led:

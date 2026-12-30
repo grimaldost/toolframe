@@ -66,7 +66,7 @@ ROUTES = [
      'shell-reader'),
     ('A5-variable-or', 'D="<MAIN>"; [ -d "$D" ] || D="<CLONE>"; cd "$D"; git push', 'clone', 'shell-reader'),
     # a variable that is not set, between git and its subcommand
-    ('C5-unset-before-subcommand', 'git $GIT_OPTS push origin main', 'clone', 'shell-reader'),
+    ('C5-unset-before-subcommand', 'git $GIT_OPTS push origin main', 'clone', 'owner-merge'),
     # a brace expansion in a refspec
     ('C7-brace-in-refspec', 'git push origin HEAD:{dev,main}', 'clone', 'shell-reader'),
     # git for-each-repo runs git with its own arguments in other repositories

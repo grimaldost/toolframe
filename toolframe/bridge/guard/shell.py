@@ -186,6 +186,8 @@ class Arg:
     unread: tuple = ()  # the parts it holds that cannot be resolved: a substitution, an unset variable
     # an unquoted expansion in it whose value is not known: the shell may drop the word or split it into several
     fields_unknown: bool = False
+    fields_unset: bool = False  # so only because nothing, in the call or in the session, sets a variable of it
+    led: str = ''  # the text it starts with, up to the first part whose value is not known
     piped: bool = False  # a process substitution: its value names a pipe, whose text is not known
     # where the value's text came from, in order: (text, the session variable whose inherited value brought it, or
     # None for what the call writes and for what cannot be traced). A part that cannot be read stands as `HOLE`, so a
@@ -341,6 +343,8 @@ class Inv:
     cwd_lost: bool = False  # the folder is not known because paths that left it differently met
     lost_names: frozenset = frozenset()  # the variables not known the same way
     alt: bool = False  # a reading with a value a loop's body may leave in a variable: judged for its paths only
+    whole: bool = False  # one of the readings that together stand for a command (`Reader.settled`): judged in full
+    replaced: object = None  # the command those readings stand for, on it and on each of them
     cands: frozenset = frozenset()  # the variables whose values those readings judge in this one's place
     # a word whose value is not known and that the shell may drop or split, standing before the program: in the
     # program position or among the words of a wrapper it runs inside
@@ -711,10 +715,11 @@ class Reader:
                     unset = True
             pieces.append((part, value, unset, brought))
         var_led = first in ('var', 'sub', 'arith', 'expr', 'block', 'tilde')
+        led = ''.join(value for _, value, _, _ in itertools.takewhile(lambda p: p[1] is not None and not p[2], pieces))
         unset_led = first == 'var' and self.unset(word.parts[0], st, dialect)
         piped = any(process_substitution(part) for part in word.parts)
         return Arg(word.raw, ''.join(out) if readable else None, var_led, word.quoted, literal, unset_led,
-                   tuple(unread), piped=piped, origins=tuple(origins)), pieces
+                   tuple(unread), piped=piped, origins=tuple(origins), led=led), pieces
 
     def fields(self, word: Word, st: State, dialect: str, subs: list) -> list[Arg]:
         """The words a command word becomes. Bash splits an unquoted expansion's value on blanks (the default IFS)
@@ -743,7 +748,8 @@ class Reader:
             return [arg]
         found, ifs = st.lookup('IFS', 'bash')
         if unknown or found and ifs != ' \t\n':
-            return [replace(arg, fields_unknown=True)]
+            unset = not many and ifs == ' \t\n' and all(value is not None for _, value, _ in splits)
+            return [replace(arg, fields_unknown=True, fields_unset=unset)]
         split_ids = {id(part) for part, _, _ in splits}
         words: list[tuple[str, tuple]] = []
         current = ''
@@ -1067,13 +1073,19 @@ class Reader:
         if kind == 'pipe':
             return self.pipe(node, st)
         if kind == 'andor':
+            first = not self.invs
             succ = fail = self.run(node.items[0], st)
+            if first and node.ops[:1] == ['&&'] and self.arrived(node.items[0], succ):
+                fail = None  # type: ignore[assignment]
             self.unplain += 1
             try:
                 for op, item in zip(node.ops, node.items[1:]):
                     self.sure = self.sure and op == '&&'
                     start = succ if op == '&&' else failed(fail)
                     out = None if start is None else self.attempt(item, start.copy(share=True))
+                    if fail is None and out is not None and not (isinstance(
+                            item, lexers.Simple) and item.assigns and not item.words and not item.redirs):
+                        fail = start  # the first command that may fail, which may have changed nothing
                     succ, fail = (out, join(out, fail)) if op == '&&' else (join(succ, out), out)
             finally:
                 self.unplain -= 1
@@ -1097,6 +1109,16 @@ class Reader:
             return self.joined(ends + [self.attempt(node.items[-1], st) if len(node.items) % 2 else st])
         finally:
             self.unplain -= 1
+
+    def arrived(self, node, st: State) -> bool:
+        """Whether a command, the call's first, is a `cd` to one folder that is there: nothing ran before it that
+        could take the folder away, so it does not fail."""
+        if not isinstance(node, lexers.Simple) or len(self.invs) != 1 or node.redirs or self.ctxt[0] != 'bash':
+            return False
+        made = self.invs[0]
+        return made.name == 'cd' and len(made.args) == 1 and not made.args[0].fields_unknown and \
+            bool(made.args[0].value) and not made.args[0].value.startswith('-') and \
+            not st.failing and st.cwd is not None and os.path.isdir(st.cwd)
 
     def arms(self, node, st: State) -> State:
         """A `case`: one arm runs, or none. After `;&` the next arm runs too, and after `;;&` any later one may."""
@@ -1170,7 +1192,7 @@ class Reader:
         dialect, depth, via, wrapped, script, hidden = self.ctxt
         if simple.dropped or simple.paren or simple.in_loop or simple.loop_body or simple.background:
             self.sure = False
-        first = len(self.invs)
+        first, noted, earlier = len(self.invs), len(self.problems), list(line)
         before = st.copy() if st.cands or st.places else None
         subs_end = self.simple(simple, dialect, st, depth, via, wrapped, line, key, feed)
         # a wrapper's text (`cmd /c "..."`, `pwsh -c '...'`) is read in its own dialect, with this rule there
@@ -1188,7 +1210,7 @@ class Reader:
             for made in self.invs[first:subs_end]:
                 made.loop = made.loop or (id(script), 'body', simple.loop_body)
         if before is not None:
-            self.alternatives(simple, before, key, feed, first)
+            self.alternatives(simple, before, key, feed, first, noted, earlier)
         found = lexers.exit_of(simple.words) if dialect == 'bash' else None
         if found is not None:
             self.leave(*found, st)
@@ -1320,19 +1342,37 @@ class Reader:
                 del written['']
         return written, brought
 
-    def alternatives(self, simple: lexers.Simple, st: State, key, feed, first: int) -> None:
+    def settled(self, inv: Inv, names: list[str]) -> bool:
+        """Whether what a command leaves unread is only the variables `names`, whose every possible value is known."""
+        unread = [{u.strip('${}') for u in arg.unread} or {''}
+                  for arg in [inv.program, *inv.args, *(target for _, target in inv.redirs if target is not None),
+                              *(arg for _, arg, _ in inv.assigns)]
+                  if arg.value is None or arg.fields_unknown and not arg.fields_unset]
+        unread += [{u.strip('${}') for u in inv.stdin_unread}, {inv.lead.strip('"${}')} if inv.lead else set()]
+        return all(each <= set(names) for each in unread)
+
+    def alternatives(self, simple: lexers.Simple, st: State, key, feed, first: int, noted: int, line: list) -> None:
         """A command that reads a variable holding one of a few values, or runs in one of a few folders, is read again
-        with each, from the state before it; those readings are judged for the paths they name only."""
+        with each, from the state before it. Where those values are all that is unread in it, outside a loop, the
+        readings are judged in its place; otherwise it is judged too, and they for the paths they name only."""
         words = simple.words + [r.target for r in simple.redirs if r.target is not None]
         names = sorted({p.text for w in words for p in w.parts if p.kind == 'var' and p.text in st.cands})
         places = sorted(st.places) if st.cwd is None else []
         if not names and not places or \
                 math.prod(len(st.cands[n]) for n in names) * max(len(places), 1) > MAX_LOOP_READINGS:
             return
+        # an integer's two values stand for it in a path alone
+        whole = bool(names) and not places and not self.loops and not simple.in_loop and not simple.loop_body and \
+            not any(st.cands[n] & INTEGERS for n in names) and \
+            all(self.settled(inv, names) for inv in self.invs[first:])
         for made in self.invs[first:]:
             made.cands = made.cands | frozenset(names)
             made.placed = made.placed or bool(places)
+            made.replaced = id(simple) if whole else None
+        if whole:
+            del self.problems[noted:]  # each reading gives its own
         mark, problems = len(self.invs), len(self.problems)
+        later = self.invs[first].later if whole and first < mark else []
         for place, *values in itertools.product(places or [st.cwd], *(sorted(st.cands[n]) for n in names)):
             other = st.copy()
             other.cands = {}  # so no command it reads is read again
@@ -1340,12 +1380,18 @@ class Reader:
             if places:
                 other.cwd, other.lost, other.places = place, False, frozenset()
             try:
-                self.simple(simple, self.ctxt[0], other, self.ctxt[1], self.ctxt[2], self.ctxt[3], [], key, feed)
+                self.simple(simple, self.ctxt[0], other, self.ctxt[1], self.ctxt[2], self.ctxt[3],
+                            list(line) if whole else [], key, feed)
             except Ended:
                 pass
-        del self.problems[problems:]
+        if not whole:
+            del self.problems[problems:]
         for made in self.invs[mark:]:
             made.alt, made.placed = True, bool(places)
+            if whole:
+                made.whole, made.replaced = True, id(simple)
+                if made.depth == self.ctxt[1]:
+                    made.later = later  # the stages after it, which the reader adds to the command itself
 
     def define(self, node) -> None:
         """A definition is followed only when it runs plainly in the caller's shell, is the call's only definition of
@@ -1549,6 +1595,9 @@ class Reader:
                         stage=stage, xargs=xargs, xargs_unreadable=xargs_unreadable, package=package,
                         lead=lead or word_shown(program))
             return
+        if dialect == 'bash' and program.fields_unknown and program.value == '' and len(argv) > 1 and \
+                argv[1].value is None:
+            self.problems.append(f'the program {argv[1].raw} cannot be read')  # which the dropped word leaves first
         name = program_name(program.value, self.ctx.environ)
         inv = Inv(self.reading, dialect, name, program, argv[1:], list(redirs), list(assigns), cwd=st.cwd,
                   stage=simple.stage if stage is None else stage, pipeline=key, depth=depth, via=list(via),

@@ -401,7 +401,9 @@ own text:
   a value and so hide which word is the command; a script handed to a shell or to `source` by `<( )`, and one
   handed to `.` or `source` on stdin (`/dev/stdin`, a here-doc or a here-string); a command name that holds a brace
   or a glob (`{git,} push origin main`, `/mingw64/bin/gi?.exe`, `{g,}`), which the shell expands; a word before
-  git's subcommand that the shell may drop or split (`git $OPTS push`, `git -C $d status` in a loop); a brace
+  git's subcommand whose value cannot be read and that the shell may drop or split (`git -C $d status` in a loop, or
+  after `d=$(...)`; one that nothing in the call sets is judged as dropped and as kept, so `git -C $W log` passes and
+  `git $OPTS push origin main` is refused as a push); a brace
   expansion among a push's words (`git push origin HEAD:{dev,main}`, which the shell makes two refspecs); a function
   body written as anything but `{ }` or `( )` (`f() for x in a; do ...; done`); a function definition the reader
   does not follow (below); function calls that read more than 100 bodies in one call (`f() { f; f; }; f`), or loop
@@ -459,9 +461,13 @@ code the guard cannot read; a script fed on stdin to
 or ends in a pipe, `&&` or `||`; any other such script is refused. PowerShell's `--%` hands the rest of the line to
 the native program as cmd-style arguments. Variables are read by value, from the session's environment or a literal assignment
 earlier in the same command; a value it cannot read is refused where it names a write target, a reading program's
-operand or a refspec. A refspec and a `gh` word are read by their value; a variable set in a branch or a loop is
-not known after it (below), so `BRANCH=feature; git push -u origin "$BRANCH"` passes and
-`B=main; [ -n "$X" ] || B=feature; git push origin "$B"` is refused; a refspec, a comment body or a `gh api`
+operand or a refspec. A refspec and a `gh` word are read by their value, so `BRANCH=feature; git push -u origin
+"$BRANCH"` passes. A variable that a branch, or the right side of `&&` or `||`, may have set is judged with each value
+it may hold, the empty one among them, when every one of them is written in the call: `mkdir -p d && PY=...; "$PY" x.py`
+passes, and `B=main; [ -n "$X" ] || B=feature; git push origin "$B"` is refused. The empty value of `mkdir -p d &&
+W=...; cat $W/x` reads `/x`, outside the roots, so it is refused: set the variable in a statement of its own. A `cd` that
+opens the call, into a folder that is there, is taken to succeed (`cd <folder> && W=...; cat $W/x` passes). A path that
+a known variable starts and an unread one ends (`"$T/$f"`) is read in the known folder. A refspec, a comment body or a `gh api`
 endpoint that cannot be read is refused with a line saying what to write instead. `Push-Location` and `pushd` keep
 the folder they leave for `Pop-Location` and `popd`. `cd` moves the working folder it judges against (cmd takes the rest of the line as one folder,
 and stays put when it is not there); a command run apart (in an and-or list or group ended by `&`, or a stage of a
