@@ -23,6 +23,7 @@ the configuration a session would get without starting opencode.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -154,7 +155,7 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
         if not any(tree.within(workdir, r) for r in pol.test_roots):
             raise Refused(f'the working folder {workdir} is outside the test roots')
         # The test roots bound working folders and roots; the rendered home may lie outside them, never inside one.
-        for root in pol.test_roots:
+        for root in pol.written_roots:
             if tree.within(home_dir, root):
                 raise Refused(f'the home {home_dir} lies inside the root {root}, where the session could change it')
         return
@@ -163,7 +164,7 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
             raise Refused(f'the working folder {workdir} is under the forbidden root {root}')
     if not any(tree.within(workdir, r) for r in pol.roots):
         raise Refused(f'the working folder {workdir} is outside the roots')
-    for root in pol.roots:
+    for root in pol.written_roots:
         if tree.within(home_dir, root):
             raise Refused(f'the home {home_dir} lies inside the root {root}, where the session could change it')
     protected = render.protected_paths(pol)
@@ -176,13 +177,13 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
 def check_real_layout(pol: Policy, facts: render.Facts) -> None:
     protected = render.protected_paths(pol)
     for path in protected:
-        for root in pol.roots:
+        for root in pol.written_roots:
             if tree.within(path, root):
                 raise Refused(f'the protected path {path} lies inside the root {root}')
             if tree.within(root, path):
                 raise Refused(f'the root {root} lies under the protected path {path}')
     closed = render.closed_owner_paths(facts)
-    for root in pol.roots:
+    for root in pol.written_roots:
         # A policy-listed owner secret may lie inside a root (a .env file); a forbidden root, a default owner secret
         # and a second Claude home may not: inside a root grep and glob are not denied by folder.
         for path in closed:
@@ -248,7 +249,7 @@ def check_ripgrep(pol: Policy, home_dir: Path) -> None:
     """The policy's ripgrep: the copy whose SHA-256 the policy records, outside every root and outside the home."""
     if pol.ripgrep is None:
         return
-    refusal = ripgrep_refusal(pol.ripgrep, pol.ripgrep_sha256, pol.start_roots, home_dir)
+    refusal = ripgrep_refusal(pol.ripgrep, pol.ripgrep_sha256, pol.written_roots, home_dir)
     if refusal:
         raise Refused(refusal)
 
@@ -272,7 +273,7 @@ def clear_session_ripgrep(home: render.Home) -> list[Path]:
 def check_python_plugins(pol: Policy, environ: dict, session: dict) -> None:
     """Each Python plugin's environment synced, checked with the launcher's PATH and the session's uv variables."""
     for root in pol.plugin_roots:
-        pyenv.check_synced(Path(root), pyenv.check_environment(environ, session), roots=pol.start_roots)
+        pyenv.check_synced(Path(root), pyenv.check_environment(environ, session), roots=pol.written_roots)
 
 
 def read_content(pol: Policy) -> list[dict]:
@@ -664,14 +665,18 @@ def _start(found: Plan) -> int:
 
 def _pass_output(source, result) -> None:
     """Write each line opencode prints on as it came, and show it to `result`."""
-    out = getattr(sys.stdout, 'buffer', None)
+    try:
+        sys.stdout.flush()
+        out = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        out = None
     for line in iter(source.readline, b''):
         result.event(line)
-        if out is not None:
+        while line and out is not None:
             try:
-                out.write(line)
-                out.flush()
-            except (OSError, ValueError):  # nobody reads it any more; the session goes on
+                # Not by `sys.stdout`: its lock, held while nobody reads, would end the launcher with an error.
+                line = line[os.write(out, line):]
+            except OSError:  # nobody reads it any more; the session goes on
                 out = None
 
 
@@ -685,15 +690,34 @@ def last_look(watch: Watch) -> str | None:
         return f'the watch failed: {type(error).__name__}: {error}'
 
 
+def _at_end(result, step: Callable, *given):
+    """One step of the end of a call. A step that fails is said, and keeps no other from running: the session was paid
+    for, and its result must still be closed."""
+    try:
+        return step(*given)
+    except Exception as error:  # noqa: BLE001 - see above
+        line = f'loss: a step of the end failed: {getattr(step, "__name__", "step")}: {type(error).__name__}: {error}'
+        if result is not None:
+            result.loss(line)
+        with contextlib.suppress(Exception):
+            print(policy_mod.shown(f'launcher: {line}'), file=sys.stderr, flush=True)
+        return None
+
+
 def _run_call(found: Plan, call: call_mod.Call, watch: Watch, log: Path, since: int) -> int:
     """opencode for a call: the task is its standard input, and nothing it started outlives it."""
     result, bridge_log = call.result, found.home.data / BRIDGE_LOG
     bridge_since, change, reader, family, code = log_size(bridge_log), None, None, None, None
     try:
-        with open(call.task, 'rb') as task:
+        try:
+            task = open(call.task, 'rb')
+        except OSError as error:
+            raise Refused(f'the task {call.task} cannot be read any more: {type(error).__name__}') from None
+        with task:
             family = Family(found.argv, cwd=str(found.workdir), env=found.env, stdin=task,
                             stdout=subprocess.PIPE if result is not None else None)
         if result is not None:
+            result.opened = True
             reader = threading.Thread(target=_pass_output, args=(family.child.stdout, result), daemon=True)
             reader.start()
         while code is None:
@@ -708,22 +732,24 @@ def _run_call(found: Plan, call: call_mod.Call, watch: Watch, log: Path, since: 
             reader.join(OUTPUT_S)
     finally:
         if family is not None:
-            family.end()
+            _at_end(result, family.end)
         if reader is not None:
             reader.join(OUTPUT_S)
-        watch.stop()
+        _at_end(result, watch.stop)
         if found.relay is not None:
-            found.relay.stop()
-        warn_unconnected(found, log, since)
+            _at_end(result, found.relay.stop)
+        _at_end(result, warn_unconnected, found, log, since)
         if result is not None and family is not None:
             late = None if change is not None else last_look(watch)
             if late is not None:
                 result.loss(f'loss: a watched file changed as the session ended: {late}')
-            result.end(code, guard=change, refused=denied_since(bridge_log, bridge_since),
-                       confined=found.policy.real and late is None)
+            refused = _at_end(result, denied_since, bridge_log, bridge_since) or []
+            if not result.end(code, guard=change, refused=refused, confined=found.policy.real and late is None):
+                print(policy_mod.shown(f'launcher: loss: the result {result.path} could not be written at the end: it '
+                                       'says less than what happened and was spent'), file=sys.stderr, flush=True)
     if change is not None:
-        evidence(found, stopped=change)
+        _at_end(None, functools.partial(evidence, found, stopped=change))
         say_stopped(change)
         return EXIT_STOPPED
-    evidence(found, exit_code=code)
+    _at_end(None, functools.partial(evidence, found, exit_code=code))
     return code

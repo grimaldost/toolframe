@@ -5,9 +5,9 @@ A field that is not known is absent, never null or 0 in its place, but for `exit
 when it never opened) and `usage_limit.reset_at`. A result that cannot be written ends no session.
 
 - `started`: a model answered at least once. It may be false with something spent.
-- `stopped_by`: absent when opencode never opened. `guard`: the watch ended the session; `finished`: opencode exited
-  with 0; else what left the last request unserved, when no later one was served: `spend_limit`, `usage_limit` or
-  `provider_error`.
+- `stopped_by`: absent when opencode never opened, and when it ended with an error of its own. `guard`: the watch ended
+  the session; `finished`: opencode exited with 0; else what left the last request unserved, when no later one was
+  served: `spend_limit`, `usage_limit` or `provider_error`.
 - `confined`: `tools`: the folder protections held from the start to the end, so the file tools and the commands the
   guard reads were kept to the working folder. Not a sandbox: a program the session ran had the account's own reach.
   `none`: they did not, or it is not known: until the session ends, and in the `test` profile. No other value is
@@ -19,6 +19,7 @@ when it never opened) and `usage_limit.reset_at`. A result that cannot be writte
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -31,6 +32,7 @@ from toolframe.launcher.relay import Notes
 
 VERSION = 1
 REPLACE_S = 2.0  # how long a replace is tried while another program has the file open
+LAST_S = 30.0  # the same, for the one at the end, which nothing waits for and no later one mends
 # What may follow a model's id in the name an answer gives it: a date or a version.
 DATED = re.compile(r'[-:@][0-9][0-9.\-]*')
 
@@ -47,7 +49,7 @@ class Result(Notes):
         self.data: dict = {'version': VERSION, 'started': False, 'exit_code': None, 'confined': 'none'}
         self.relay = None
         self.wanted, self.providers = None, ()
-        self.opened = self.guarded = False
+        self.opened = False  # opencode was started
         self.last: tuple[str, str] | None = None  # what left the last request unserved, and the words for it
         self.main: str | None = None  # the session of the first event, the main agent's
         first = self.path.with_name(f'{self.path.name}.{os.getpid()}.new')
@@ -65,27 +67,29 @@ class Result(Notes):
                 'complete': complete}
         return json.dumps({**self.data, 'cost': cost}, ensure_ascii=False, indent=1) + '\n'
 
-    def write(self) -> None:
+    def write(self, for_s: float = REPLACE_S) -> bool:
+        """Replace the file with what is known now; whether it was. It raises nothing: the session goes on."""
         with self.lock:
             beside = self.path.with_name(f'{self.path.name}.{os.getpid()}.tmp')
-            until = time.monotonic() + REPLACE_S
-            try:
-                beside.write_text(self._text(), encoding='utf-8', errors='backslashreplace', newline='\n')
-                while True:
-                    try:
-                        return os.replace(beside, self.path)
-                    except PermissionError:
-                        if time.monotonic() > until:
-                            raise
-                        time.sleep(0.02)
-            except OSError:
-                beside.unlink(missing_ok=True)
+            until = time.monotonic() + for_s
+            while True:
+                try:
+                    beside.write_text(self._text(), encoding='utf-8', errors='backslashreplace', newline='\n')
+                    os.replace(beside, self.path)
+                    return True
+                except OSError as error:
+                    if not isinstance(error, PermissionError) or time.monotonic() > until:
+                        with contextlib.suppress(OSError):
+                            beside.unlink(missing_ok=True)
+                        return False
+                    time.sleep(0.02)
 
     def refuse(self, reason: str) -> None:
-        """The call was refused before opencode opened."""
+        """The call was refused, or the launcher failed, before opencode opened; later, `end` says how it went."""
         with self.lock:
-            self.data['reason'] = reason
-            self.write()
+            if not self.opened:
+                self.data['reason'] = reason
+                self.write(LAST_S)
 
     def loss(self, line: str) -> None:
         """A line the launcher printed, kept when it says what the session goes without."""
@@ -171,10 +175,12 @@ class Result(Notes):
     # ---- the end
 
     def end(self, exit_code: int | None, *, guard: str | None = None, refused: list[str] = (),
-            confined: bool = False) -> None:
-        """opencode ended, or the watch ended it for what `guard` says."""
+            confined: bool = False) -> bool:
+        """opencode ended, or the watch ended it for what `guard` says; whether the file says so. With no exit code the
+        launcher itself was stopped, and nobody looked to the end."""
         with self.lock:
-            self.data['exit_code'], self.data['confined'] = exit_code, 'tools' if confined and guard is None else 'none'
+            held = confined and guard is None and exit_code is not None
+            self.data['exit_code'], self.data['confined'] = exit_code, 'tools' if held else 'none'
             for text in refused:
                 self._add('refused', text)
             if guard is not None:
@@ -187,7 +193,7 @@ class Result(Notes):
                     self._add('losses', 'loss: opencode gave no text this launcher could read')
             elif self.last is not None:
                 self.data['stopped_by'], self.data['reason'] = self.last
-            self.write()
+            return self.write(LAST_S)
 
 
 # What opencode writes of a call its own permissions denied.
@@ -209,8 +215,10 @@ def denied_since(log: Path, since: int) -> list[str]:
         except (ValueError, RecursionError):
             continue
         if isinstance(line, dict) and line.get('command') == 'pre' and line.get('decision') == 'deny':
-            entries = [e for e in line.get('entries') or [] if isinstance(e, dict) and e.get('ending') == 'deny']
+            entries, names = (held if isinstance(held, list) else []
+                              for held in (line.get('entries'), line.get('refusals')))
+            entries = [e for e in entries if isinstance(e, dict) and e.get('ending') == 'deny']
             why = [str(e.get('reason') or e.get('entry')) for e in entries]
-            why = why or [str(name) for name in line.get('refusals') or []]
+            why = why or [str(name) for name in names]
             found.append(f'{line.get("tool")}: {"; ".join(why)}')
     return found

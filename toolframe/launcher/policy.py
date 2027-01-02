@@ -124,6 +124,8 @@ class Policy:
     state_dir: Path | None
     test_roots: tuple[Path, ...] = ()
     roots: tuple[Path, ...] = ()
+    # The policy's own roots, where a call narrowed them to its one folder.
+    wide_roots: tuple[Path, ...] = ()
     forbidden_roots: tuple[Path, ...] = ()
     boundary: str | None = None
     owner_secrets: tuple[Path, ...] = ()
@@ -154,6 +156,12 @@ class Policy:
     def start_roots(self) -> tuple[Path, ...]:
         """The folders a session may start in: the test roots or the roots."""
         return self.roots if self.real else self.test_roots
+
+    @property
+    def written_roots(self) -> tuple[Path, ...]:
+        """Every folder some session of this policy may write in, an earlier call's too: nothing the launcher runs,
+        reads or trusts may lie there."""
+        return self.wide_roots or self.start_roots
 
 
 def is_loopback_host(host: str | None) -> bool:

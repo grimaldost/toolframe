@@ -46,6 +46,12 @@ class Call:
         return {'only': relay.model, 'effort': self.effort, 'patience_s': PATIENCE_S, 'notes': self.result}
 
 
+def no_person(diff: str) -> None:
+    """The confirmation of a changed policy in a call: refused, whatever terminal the caller was started from."""
+    raise Refused('the policy differs from the one the owner confirmed, and a call has nobody to ask: confirm it with '
+                  'toolframe record-policy')
+
+
 def policy_path(value: str, folder: Path) -> Path:
     """The policy file `--policy` names: with a slash or ending in `.toml`, a path; else the name of one in `folder`."""
     if any(mark in value for mark in ('/', '\\')) or value.lower().endswith('.toml'):
@@ -75,6 +81,9 @@ def result_places(pol: Policy | None, home: Path, workdir: Path, policies: Path)
 def check_result(path: Path, pol: Policy | None, home: Path, workdir: Path, policies: Path) -> Path:
     """Where the result goes, links resolved; Refused when a file is there, or when the session or the launcher uses the
     place."""
+    if os.name == 'nt' and not tree.DRIVE.match(str(path)):
+        raise Refused(f'the result {path} does not start with a drive letter: in another form its place cannot be '
+                      'checked')
     if os.path.lexists(path):
         raise Refused(f'the result {path} exists already')
     folder = Path(os.path.realpath(path.parent))
@@ -117,15 +126,16 @@ def least_usd(relay: policy_mod.Relay, model: str, task: bytes) -> float:
 
 def one_root(pol: Policy, workdir: Path) -> Policy:
     """The policy with the working folder as its only root: the session reaches no other folder of the owner's, and what
-    another task left in its own clone refuses nothing here."""
+    another task left in its own clone refuses nothing here. What the launcher itself runs and trusts still may not lie
+    in any of the policy's roots (`written_roots`): that other task could have left it."""
     if not any(tree.within(workdir, root) for root in pol.start_roots):
         raise Refused(f'the working folder {workdir} is outside the {"roots" if pol.real else "test roots"}')
     if not pol.real:
-        return replace(pol, test_roots=(workdir,))
+        return replace(pol, test_roots=(workdir,), wide_roots=pol.start_roots)
     targets = pol.feedback_targets_file
     if targets is not None and not tree.within(targets, workdir):
         targets = None  # a file of another folder
-    return replace(pol, roots=(workdir,), feedback_targets_file=targets)
+    return replace(pol, roots=(workdir,), wide_roots=pol.start_roots, feedback_targets_file=targets)
 
 
 def apply(pol: Policy, call: Call, workdir: Path) -> Policy:

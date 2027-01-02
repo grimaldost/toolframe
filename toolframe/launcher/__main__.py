@@ -214,10 +214,14 @@ def run_call(args: argparse.Namespace) -> int:
             raise unread
         if args.opencode_args:
             raise policy.Refused("--task writes opencode's arguments itself: nothing goes after it")
-        return run.start(run.plan(policy_file, home, workdir, [], dict(os.environ), call=asked))
+        return run.start(run.plan(policy_file, home, workdir, [], dict(os.environ), call=asked, confirm=call.no_person))
     except policy.Refused as refusal:
         if asked.result is not None:
             asked.result.refuse(policy.shown(str(refusal)))
+        raise
+    except BaseException as error:
+        if asked.result is not None:
+            asked.result.refuse(policy.shown(f'the launcher failed: {type(error).__name__}: {error}'))
         raise
 
 

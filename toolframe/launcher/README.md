@@ -36,14 +36,16 @@ files").
 `--task` starts a session with no person in front: opencode runs the task, UTF-8 text given as its standard input, and
 ends. Nothing goes after `--`. The other options go with it, and each may be left out.
 
-- `--policy` takes a path, or the name of a file in the `policy` folder beside the home, without `.toml`. So do `status`
-  and `record-policy`. `./work` is the file of the current folder.
+- `--policy` takes a path, or the name of a file in `~/opencode-daily/policy`, the folder `setup` makes, without `.toml`,
+  whatever `--home` says. So do `status` and `record-policy`. A policy changed since it was confirmed is refused, and
+  nobody is asked. `./work` is the file of the current folder.
 - `--model` is one of the models the policy has a table for, and the session can ask for no other.
 - `--effort` is one of that table's `efforts`, a list the owner writes. A router quietly uses the nearest effort a model
   has when it lacks the one asked for, so an effort that is not in the list is refused.
 - `--run-usd` only lowers the policy's `run_usd`.
 - `--workdir` must lie in a root of the policy, and is the session's only root: what another task left in its own clone
-  neither shows nor refuses. Every repository under it is checked as at any start, so clone over HTTPS or remove the
+  neither shows nor refuses. The programs on PATH, the home and the key may still lie in none of the policy's roots, where
+  that other task could have put its own. Every repository under it is checked as at any start, so clone over HTTPS or remove the
   remote, without links, and throw a clone away once used: a start by hand in the wide root still checks them all.
 - `--result` is a new file, outside every folder the session, the policy, the key and the ledger use.
 
@@ -66,7 +68,7 @@ is absent.
 |---|---|
 | `version` | 1 |
 | `started` | a model answered at least once; something may have been spent without it |
-| `stopped_by` | absent when opencode never opened. `finished`: it ended with 0. `guard`: the watch ended it. Else what left the last request without an answer: `spend_limit`, `usage_limit` or `provider_error` |
+| `stopped_by` | absent when opencode never opened, and when it ended with an error of its own. `finished`: it ended with 0. `guard`: the watch ended it. Else what left the last request without an answer: `spend_limit`, `usage_limit` or `provider_error` |
 | `reason`, `exit_code` | the refusal or the error, in words; opencode's exit code, null until it ends |
 | `cost` | `amount`, `currency`, `estimated` and `complete` |
 | `model`, `model_reported`, `provider` | who answered, as the policy names it, and the model as the answer did |
@@ -85,7 +87,10 @@ Three cases to get right:
   provider's record, an estimate.
 - **No file at all** means the result's own path was refused, or an option is not known: the reason is on standard error.
 
-The launcher exits with opencode's code, 3 when it refused, 4 when the watch ended the session. Nothing opencode started
+Nobody should keep the file open for long: the last write is tried for 30 seconds, and one that fails is a `loss:` line on
+standard error, with the file as it was before.
+
+The launcher exits with opencode's code, 3 when it refused before opening it, 4 when the watch ended the session. Nothing opencode started
 outlives it. One session runs in a home at a time, and one on a policy's ledger.
 
 ## ripgrep

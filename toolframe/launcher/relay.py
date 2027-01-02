@@ -321,7 +321,7 @@ class Notes:
     """What a relay tells whoever started it, as it happens, from the threads that serve; this one keeps nothing."""
 
     def changed(self) -> None:
-        """A request was sent, or what was spent is known better."""
+        """A request is about to be sent, its worst cost reserved, or what was spent is known better."""
 
     def answered(self, said: stream.Said) -> None:
         """A model began to answer."""
@@ -637,6 +637,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       f'is {most:.2f}')
             self.server.notes.unserved('spend_limit', reason)
             return self._error(402, reason)
+        self.server.notes.changed()  # before it is sent: whoever is killed then has still said it
         upstream = self.server.upstream
         connection = self.server.connect(UPSTREAM_TIMEOUT_S)
         try:
@@ -665,7 +666,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'Authorization': f'Bearer {self.server.key}',
                 'Content-Type': self.headers.get('Content-Type', 'application/json'),
             })
-            self.server.notes.changed()
             answer = connection.getresponse()
             ctype = answer.getheader('Content-Type', 'application/json')
             said.id = answer.getheader('X-Generation-Id')
@@ -707,9 +707,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         failed = not 200 <= status < 300
         if odd or failed:
             self._tell_unserved(502 if odd else status, said.error, answer)
-        else:
+        elif said.answered:
             self.server.notes.answered(said)
             self.server.notes.served(said)
+        else:
+            self.server.notes.unserved('provider_error', 'the provider answered with no text and no end')
         if odd:
             return self._error(502, 'the upstream answered with something else than the stream it was asked for; it '
                                     'may have been billed and is not sent again', final=True)
