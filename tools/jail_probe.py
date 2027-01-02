@@ -45,16 +45,18 @@ sys.exit(subprocess.run(sys.argv[3:]).returncode)
 
 
 def seccomp() -> bytes:
-    """A filter that refuses AF_VSOCK sockets, the kernel's keyring and the x32 calls, and allows the rest (x86_64)."""
+    """A filter that refuses AF_VSOCK sockets, the kernel's keyring and the x32 calls, answers that there is no io_uring, and
+    allows the rest (x86_64)."""
     def op(code: int, k: int, jt: int = 0, jf: int = 0) -> bytes:
         return struct.pack('HBBI', code, jt, jf, k)
     load, equal, above, give = 0x20, 0x15, 0x35, 0x06
-    allow, refuse = 0x7FFF0000, 0x00050001
+    allow, refuse, absent = 0x7FFF0000, 0x00050001, 0x00050026
     return b''.join([op(load, 4), op(equal, 0xC000003E, 1, 0), op(give, refuse),
-                     op(load, 0), op(above, 0x40000000, 6, 0),
-                     op(equal, 248, 5, 0), op(equal, 249, 4, 0), op(equal, 250, 3, 0),
-                     op(equal, 41, 0, 3), op(load, 16), op(equal, 40, 0, 1),
-                     op(give, refuse), op(give, allow)])
+                     op(load, 0), op(above, 0x40000000, 9, 0),
+                     op(equal, 248, 8, 0), op(equal, 249, 7, 0), op(equal, 250, 6, 0),
+                     op(equal, 425, 6, 0), op(equal, 426, 5, 0), op(equal, 427, 4, 0),
+                     op(equal, 41, 0, 4), op(load, 16), op(equal, 40, 0, 2),
+                     op(give, refuse), op(give, absent), op(give, allow)])
 
 
 def jail(rw: list[Path], ro: list[Path], env: dict[str, str], cwd: Path, command: list[str], stdin: bytes = b'',
@@ -142,6 +144,8 @@ def main() -> int:
         'vsock': 'import socket; socket.socket(40, 1)',
         'keyring': 'import ctypes; c = ctypes.CDLL(None, use_errno=True); assert c.syscall(250, 0, -3, 0) >= 0, '
                    'ctypes.get_errno()',
+        'io_uring': 'import ctypes; c = ctypes.CDLL(None, use_errno=True); p = ctypes.create_string_buffer(120); '
+                    'assert c.syscall(425, 4, p) >= 0, ctypes.get_errno()',
         'another user namespace': 'import ctypes; c = ctypes.CDLL(None, use_errno=True); '
                                   'assert c.unshare(0x10000000) == 0, ctypes.get_errno()',
         'a folder of the caller': f'import os; print(os.listdir({str(REPO)!r}))',
@@ -169,7 +173,7 @@ def main() -> int:
     interpreter = (venv / 'bin' / 'python').resolve().parents[1]
     say('venv', f'{linked} files with a second name; its interpreter is {interpreter}')
     (work / 'test_one.py').write_text('def test_one():\n    assert True\n')
-    done = jail([work], [interpreter], path, work, [str(venv / 'bin' / 'python'), '-m', 'pytest', '-q', 'test_one.py'])
+    done = jail([work], [interpreter.parent], path, work, [str(venv / 'bin' / 'python'), '-m', 'pytest', '-q', 'test_one.py'])
     say('venv inside', shown(done))
 
     # opencode, with the fake model outside behind a Unix socket.
@@ -194,6 +198,18 @@ def main() -> int:
             threading.Thread(target=pump, args=(far, near), daemon=True).start()
 
     threading.Thread(target=serve, daemon=True).start()
+    heard: list[bytes] = []
+    take = stub.RequestHandlerClass.do_POST
+
+    def do_POST(handler) -> None:
+        import io
+        raw = handler.rfile.read(int(handler.headers.get('Content-Length') or 0))
+        heard.append(raw)
+        handler.rfile = io.BytesIO(raw)
+        handler.close_connection = True
+        take(handler)
+
+    stub.RequestHandlerClass.do_POST = do_POST
     config = home / 'config' / 'opencode'
     config.mkdir(parents=True)
     (config / 'opencode.json').write_text(json.dumps({
@@ -227,6 +243,12 @@ def main() -> int:
         kind = json.loads(line).get('type')
         kinds[kind] = kinds.get(kind, 0) + 1
     say('KINDS', kinds)
+    for raw in heard:
+        body = json.loads(raw)
+        say('BODY', {key: value if not isinstance(value, (list, dict, str)) else type(value).__name__ for key, value in
+                     sorted(body.items())})
+        say('BODY tools', sorted({(tool.get('type'), *sorted(tool)) for tool in body.get('tools', [])}))
+        say('BODY messages', sorted({(m['role'], type(m.get('content')).__name__, *sorted(m)) for m in body['messages']}))
     say('the tool wrote', (work / 'by-the-model.txt').exists())
     return 0
 
