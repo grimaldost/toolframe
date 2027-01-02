@@ -92,6 +92,10 @@ REFUSED = {
     'a-document-as-an-image': (
         asking({'type': 'image_url', 'image_url': {'url': 'data:application/pdf;base64,AA'}}), 'content'),
     'a-sound': (asking({'type': 'input_audio', 'input_audio': {'data': 'AAAA', 'format': 'wav'}}), 'content'),
+    'a-whole-image-inside-an-address': (
+        asking({'type': 'image_url', 'image_url': {'url': f'https://x.invalid/?{DATA}'}}), 'content'),
+    'an-image-under-another-label': (asking(
+        {'type': 'image_url', 'image_url': {'url': DATA.replace('image/png', 'image/svg+xml')}}), 'content'),
     'data-inside-an-address': (
         asking({'type': 'image_url', 'image_url': {'url': 'https://x.invalid/?data:image/'}}), 'content'),
     'a-key-beside-an-image': (asking({'type': 'image_url', 'image_url': {'url': DATA}, 'file': {}}), 'content'),
