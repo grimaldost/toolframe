@@ -17,7 +17,7 @@ defaults:
   run:
     shell: bash
 env:
-  CRAFT_COLLECTION_SHA: af19e1cd8ddf534253142fd3780c7d9a6b7c83c4
+  CRAFT_COLLECTION_SHA: fce53f092fe47eb388e4e41c550274a73e94860d
   # The date the test dependencies resolve as of: the repository has no lock file.
   UV_EXCLUDE_NEWER: '2026-12-15T00:00:00Z'
 jobs:
