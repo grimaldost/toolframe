@@ -53,12 +53,17 @@ jobs:
         with:
           version: '0.12.19'
           enable-cache: false
-      - name: The interpreter and pytest
+      # What the suite takes from the network is fetched here; the suite itself runs with uv offline. The
+      # interpreter is named by its own file, links followed, since tests compare it with a process's image.
+      - name: The interpreter, pytest and the tool a hook runs
         working-directory: toolframe
         run: |
           uv python install "$UV_PYTHON"
           uv run --no-project --with 'pytest>=8' -- python -m pytest --version
+          uvx ruff --version
           node --version
+          python=$(uv run --no-project -- python -c 'import os, sys; print(os.path.realpath(sys._base_executable))')
+          echo "TOOLFRAME_PYTHON=$python" | tee -a "$GITHUB_ENV"
       - name: The suite's ${{ matrix.part }} part
         working-directory: toolframe
         env:
@@ -74,7 +79,7 @@ jobs:
           esac
           TOOLFRAME_CRAFT_COLLECTION="$(cd ../craft-collection && { pwd -W 2>/dev/null || pwd; })"
           export TOOLFRAME_CRAFT_COLLECTION
-          uv run --no-project --with 'pytest>=8' -- python -B -m pytest -q -rs --tb=short \
+          uv run --no-project --with 'pytest>=8' -- python -B -m pytest -q -rfEs --tb=short \
             -m 'not committed_list' "${paths[@]}"
 
   gate:
