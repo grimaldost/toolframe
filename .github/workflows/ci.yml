@@ -1,8 +1,7 @@
 # The suite on GitHub: every test that needs no coding-agent harness, no live record and no network.
 #
-# The hook scripts the tests run come from a clone of craft-collection at the commit the committed list
-# (`toolframe/bridge/allowed/opencode.toml`) was recorded on, so a change of the list and a change of the pin
-# arrive together. What does not run here, and where it runs, is in docs/suite.md.
+# The hook scripts the tests run come from a clone of craft-collection at the commit the committed list's parity
+# records name, so a change of the list and a change of the pin arrive together. What does not run here, and where it runs, is in docs/suite.md.
 name: ci
 on:
   push:

@@ -69,6 +69,9 @@ uv run python probes/refusal.py --harness <claude|opencode> --path <adapter> [--
 uv run python probes/refusal.py --table-check <probe id>
 ```
 
+GitHub runs the part of the suite that needs no harness; which part runs where, and what does not run there, is in
+[docs/suite.md](docs/suite.md).
+
 The smoke and the refusal runner exit 0 when no record they wrote fails, 1 when one fails (for the runner, when
 its run record's verdict is `fail`), and 2 on a setup error.
 
