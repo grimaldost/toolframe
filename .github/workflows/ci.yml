@@ -35,6 +35,7 @@ jobs:
           - {part: parity, os: windows-latest, python: '3.14'}
           - {part: probes, os: windows-latest, python: '3.14'}
           - {part: replay, os: windows-latest, python: '3.14'}
+          - {part: replay-partial, os: windows-latest, python: '3.14'}
     name: ${{ matrix.part }} (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -85,7 +86,8 @@ jobs:
             bridge) paths=(tests/bridge --ignore-glob='*/test_guard_*.py') ;;
             launcher) paths=(tests/launcher) ;;
             parity) paths=(tests/parity) ;;
-            replay) paths=(tests) marked=committed_list ;;
+            replay) paths=(tests/parity/test_parity_run.py) marked=committed_list ;;
+            replay-partial) paths=(tests --ignore=tests/parity/test_parity_run.py) marked=committed_list ;;
             probes) paths=(tests --ignore=tests/bridge --ignore=tests/launcher --ignore=tests/parity) ;;
           esac
           TOOLFRAME_CRAFT_COLLECTION="$(cd ../craft-collection && { pwd -W 2>/dev/null || pwd; })"

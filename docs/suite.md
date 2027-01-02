@@ -8,7 +8,8 @@ ruff, the build backend and a clone of craft-collection at the commit the commit
 |---|---|---|---|
 | `bridge` | yes | yes | The opencode adapter: its runner, its plugin under Node, payloads, session events |
 | `parity` | yes | yes | The parity replay's own parts, and its controls |
-| `replay` | no | yes | The committed list against a whole replay without cache, and the tests marked `committed_list` |
+| `replay` | no | yes | The committed list against a whole replay without cache: every row's calls, run both ways |
+| `replay-partial` | no | yes | The other tests marked `committed_list`: replays of one entry, and runs that must fail |
 | `guard` | no | yes | The shell guard |
 | `launcher` | no | yes | The launcher: policy, rendered home, refusals, relay |
 | `probes` | no | yes | The probes, their records and the checkers |
@@ -22,7 +23,9 @@ skipped on Linux.
 - **Live sessions.** The cells of `probes/guard_cells.py`, `probes/e2e_session.py` and the tests that open opencode or
   Claude Code need the harness binaries (`TOOLFRAME_OPENCODE_BIN`, `TOOLFRAME_CLAUDE_BIN`).
 - **Tests that compare with the removed harness-kit** (`TOOLFRAME_KIT_REFERENCE`), which is in no public branch.
-- **The check of the live records** beside the list (`TOOLFRAME_RECORDS`), which never enter this repository.
+- **The check of the live records** beside the list (`TOOLFRAME_RECORDS`), which never enter this repository. One row,
+  `ruff_format`, is accepted only beside one: on GitHub its calls are compared like every other row's, and the replay
+  must refuse the row for the missing record and for nothing else.
 
 Each of these tests skips and says which variable it needs; the job's log lists them. Before a release, run the whole
 suite on a machine that has them:
