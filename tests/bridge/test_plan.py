@@ -11,6 +11,7 @@ import pytest
 
 from tests.bridge.helpers import (BRIDGE, REPO, Bridge, envelope, hooks_digest, make_plugin, recording, rows_for,
                                   shell_event, standin)
+from toolframe.bridge.entries import script_of
 
 TAG = '[toolframe bridge]'
 PAYLOADS = REPO / 'probes' / 'payloads' / 'opencode-2.2.5-facts'
@@ -197,6 +198,14 @@ def test_the_committed_list_has_its_schema_and_each_row_its_fields_and_parity_re
         assert set(row) - {'acceptance_check'} == fields, row
         assert row['parity_record'] == row['entry'].replace('/', '--') + '.json'
         assert (BRIDGE / 'allowed' / 'parity' / row['parity_record']).is_file(), row['parity_record']
+
+
+def test_every_row_of_the_committed_list_is_written_in_a_form_the_bridge_runs_without_uv():
+    """A plugin that changes how it writes its hooks shows here, when its new version enters the list: run through uv,
+    an entry would take its interpreter from the open folder."""
+    root = '${CLAUDE_PLUGIN_ROOT}'
+    for row in tomllib.loads((BRIDGE / 'allowed' / 'opencode.toml').read_text(encoding='utf-8')).get('row', []):
+        assert script_of(row['command'], row['args'], root), row['entry']
 
 
 def test_the_type_table_has_one_row_for_2_2_5_with_every_offered_tool_and_shell_and_the_file_tools_typed():

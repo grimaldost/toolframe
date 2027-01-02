@@ -15,10 +15,12 @@
   `${CLAUDE_PLUGIN_DATA}` expanded and nothing else, in the runner's environment plus those two variables, the
   payload on stdin. The listed entries of one call run at once. The command is found as an absolute file, or in an
   absolute folder of PATH, never in the current folder; an entry with no `args` is a start failure, since it would
-  run through a shell. One form is not run as written: `uv run --no-project -- python <script>` starts the script with
-  the runner's own Python, without uv (`script_of`). uv takes its interpreter from a `.venv` or a `.python-version`,
-  and its cache, which names interpreters too, from a `uv.toml` or a `pyproject.toml`, in the folder it runs in or
-  above it: a repository or the agent can leave one there, and another Python would answer in place of the entry.
+  run through a shell. The published hooks' form is not run as written: of `uv run --no-project -- python <script>`,
+  with or without `--no-config` and `--directory` naming the plugin's root, the runner starts the script with its own
+  Python, without uv, and in that root when it is named (`script_of`). uv takes its interpreter from a `.venv` or a
+  `.python-version`, and its cache, which names interpreters too, from a `uv.toml` or a `pyproject.toml`, in the
+  folder it runs in or above it: a repository or the agent can leave one there, and another Python would answer in
+  place of the entry.
 - An entry's ending: exit 2 is a deny with its stderr as the reason; exit 0 with stdout JSON whose
   `hookSpecificOutput.permissionDecision` is `deny`, or whose `decision` is `block`, is a deny with its reason;
   `ask` is reported as `ask`; `allow`, no decision, empty or non-JSON stdout is no opinion; any other exit code, a
@@ -643,15 +645,23 @@ def find_command(command: str, path_value: str | None) -> str | None:
     return None
 
 
-def script_of(command: str, args: list[str]) -> list[str] | None:
-    """The script and its arguments of an entry written `uv run --no-project [--no-config] -- python <script> ...`,
-    the published hooks' form, or None for any other."""
+def script_of(command: str, args: list[str], root: str) -> tuple[list[str], str | None] | None:
+    """Of an entry written in one of the published hooks' forms, `uv run [--directory <root>] --no-project [--no-config]
+    -- python <script> ...` with its options in any order: the script with its arguments, and the folder `--directory`
+    runs it in, which is the plugin's own `root`. None for any other form, another folder included."""
     if Path(command).stem.lower() != 'uv' or '--' not in args:
         return None
     options, rest = args[:args.index('--')], args[args.index('--') + 1:]
-    if options not in (['run', '--no-project'], ['run', '--no-project', '--no-config']):
+    folder = None
+    if options[1:] and '--directory' in options[:-1]:
+        at = options.index('--directory')
+        folder = options[at + 1]
+        options = options[:at] + options[at + 2:]
+        if os.path.normcase(os.path.normpath(folder)) != os.path.normcase(os.path.normpath(root)):
+            return None
+    if options[:1] != ['run'] or sorted(options[1:]) not in (['--no-project'], ['--no-config', '--no-project']):
         return None
-    return rest[1:] if rest[:1] == ['python'] and len(rest) > 1 else None
+    return (rest[1:], folder) if rest[:1] == ['python'] and len(rest) > 1 else None
 
 
 def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict, cwd: str | None,
@@ -672,14 +682,14 @@ def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict
                                                      'bridge does not do', 'ms': 0}, timeout_s, entry.event)
     command = expand(entry.command, root_text, data_text)
     args = [expand(arg, root_text, data_text) for arg in entry.args]
-    script = script_of(command, args)
+    script, folder = script_of(command, args, root_text) or (None, None)
     path_value = next((value for key, value in entry_env.items() if key.upper() == 'PATH'), os.defpath)
     found = sys.executable if script else find_command(command, path_value)
     if found is None:
         result = {'start_error': f'{command} was not found in an absolute folder of PATH', 'ms': 0}
     else:
         argv = [found, *(script or args)]
-        result = run_one(argv, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s)
+        result = run_one(argv, payload, env=entry_env, cwd=folder or cwd, timeout_s=timeout_s)
     return read_ending(entry.id, result, timeout_s, entry.event)
 
 
