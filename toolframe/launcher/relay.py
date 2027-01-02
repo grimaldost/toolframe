@@ -26,7 +26,9 @@ key, and the session's proxy.
 - A client that closes its connection, as opencode does when the owner stops an answer, closes the provider's too, at
   any moment of the answer: with the providers whose cancellation OpenRouter supports, Anthropic and OpenAI among them,
   that ends the generation and its billing. Unless the answer had already said what the whole of it cost, it settles at
-  the reservation.
+  the reservation, and the relay then asks the provider for the record of that generation (`GET /v1/generation`,
+  documented by OpenRouter), a few times over a minute and once at each later start of the same month. A record that
+  says the provider did stop (`record_cost`) corrects the settlement; nothing else does.
 - The ledger: reservations and settlements are appended to `<state>/ledger.ndjson`, which the next start replays,
   so the day and month ceilings hold across runs. A ledger that exists and cannot be read, or holds a line that is
   not a ledger entry, refuses the start; the relay holds an exclusive lock on `<state>/relay.lock` for its life.
@@ -65,6 +67,16 @@ LOG = 'relay-log.ndjson'
 LOCK = 'relay.lock'
 UPSTREAM_TIMEOUT_S = 600
 TAIL_S = 2  # how long an answer that ended in an error may still say what it cost
+RECORD_TIMEOUT_S = 30
+MAX_RECORD = 1024 * 1024
+RECORD_WAITS_S = (1, 4, 15, 40)  # before each question for a stopped answer's record, which may not exist at first
+LEAVING_S = 1  # how long a stop waits for the answers the session left open to be settled
+CACHE_WRITE = 1.25  # the input price's factor for what goes into a five-minute cache, what opencode asks for by default
+# An assumption, above what the model of `pins.toml` is known to write; a policy that names a faster one needs more.
+# What replaces it: the tokens a second of a whole answer of that model, and, in the record of a second one stopped
+# while it reasoned, whether the reasoning by then is counted.
+UNSEEN_TOKENS_PER_S = 300
+GENERATION_ID = re.compile(r'[A-Za-z0-9_-]{1,200}')
 # The provider's statuses that refuse a request before any generation. 502 is not one: OpenRouter also answers it when
 # the provider's answer was invalid or empty, and what it does not charge for then, the owner's own provider key may
 # be.
@@ -117,6 +129,13 @@ def _requests(ledger: Path) -> dict[str, tuple[str, float, bool]]:
             known = settled and not item.get('estimate')
             requests[item['request']] = (item['time'], float(item['usd']), known)
     return requests
+
+
+def unknown_costs(ledger: Path) -> list[dict]:
+    """The settlements still at a reservation whose real cost the provider can be asked for."""
+    last = {item['request']: item for item in read_ledger(ledger) if item['kind'] == 'settle'}
+    return [item for item in last.values() if item.get('estimate') and isinstance(item.get('model'), str)
+            and isinstance(item.get('generation'), str) and GENERATION_ID.fullmatch(item['generation'])]
 
 
 def spend_by_day(ledger: Path) -> dict[str, tuple[float, int]]:
@@ -203,6 +222,37 @@ def usage_cost(usage: dict | None, price: tuple[float, float]) -> float | None:
     return max(found) if found else None
 
 
+def _record(raw: bytes, generation: str) -> dict:
+    """The record of `generation` in `raw`; {} when it holds none."""
+    try:
+        found = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    found = found.get('data') if isinstance(found, dict) else None
+    return found if isinstance(found, dict) and found.get('id') == generation else {}
+
+
+def record_cost(found: dict, price: tuple[float, float], seconds: object) -> float | None:
+    """What the record `found` says a stopped answer cost, in USD; None when it does not settle the question.
+
+    Only `cancelled` true says that the provider stopped: otherwise it may have gone on, and bill more than the record
+    holds. It never counts less than its tokens at `price`. On the owner's own provider key the provider bills by
+    itself, beside the router's fee, and the record holds an estimate of that bill. It has no cache counts, so the
+    prompt is taken for a cache write; and it may miss reasoning that was never shown, so the output is at least what a
+    fast model writes in the `seconds` the answer lasted."""
+    byok = found.get('is_byok')
+    fee, bill = _number(found.get('total_cost')), _number(found.get('upstream_inference_cost')) if byok else 0.0
+    prompt, completion = _number(found.get('native_tokens_prompt')), _number(found.get('native_tokens_completion'))
+    if found.get('cancelled') is not True or not isinstance(byok, bool) or None in (fee, bill) or not prompt:
+        return None
+    unseen = _number(seconds) if byok else 0.0
+    if completion is None or unseen is None:
+        return None
+    completion = max(completion, unseen * UNSEEN_TOKENS_PER_S)
+    least = (prompt * (CACHE_WRITE if byok else 1) * price[0] + completion * price[1]) / 1e6
+    return _number(fee + max(bill, least) if byok else max(fee, least))
+
+
 def capped(body: dict, cap: int) -> tuple[dict, int]:
     """`body` with its output limit at most `cap`, and that limit."""
     out = dict(body)
@@ -277,6 +327,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.reserved: dict[str, float] = {}
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.thread: threading.Thread | None = None
+        self.stopping = threading.Event()
 
     def handle_error(self, request, client_address) -> None:
         """A client that drops its connection is not an error worth printing."""
@@ -286,13 +337,23 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         return f'http://127.0.0.1:{self.server_address[1]}'
 
     def start(self) -> Relay:
+        month = _now().strftime('%Y-%m')  # an older month counts for no ceiling
+        left = [item for item in unknown_costs(self.ledger)
+                if item['model'] in self.prices and item['time'][:7] == month]
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
+        if left:
+            threading.Thread(target=self._ask_all, args=(left[::-1],), daemon=True).start()  # the newest first
         return self
 
     def stop(self) -> None:
         if self.thread is not None:
             self.shutdown()
+        until = time.monotonic() + LEAVING_S
+        while self.reserved and time.monotonic() < until:
+            time.sleep(0.02)
+        with self.lock:
+            self.stopping.set()  # nothing more is written to the ledger: what is still open stays at its reservation
         self.server_close()
         _unlock(self.state_lock)
 
@@ -311,8 +372,10 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         return body_bytes * price_in / 1e6 + output_limit * price_out / 1e6
 
     def reserve(self, amount: float) -> tuple[str | None, str | None]:
-        """(request id, None) when the reservation fits every ceiling, else (None, the ceiling's name)."""
+        """(request id, None) when the reservation fits every ceiling, else (None, the ceiling's name, or `stopped`)."""
         with self.lock:
+            if self.stopping.is_set():
+                return None, 'stopped'
             now = _now()
             day, month = totals(self.ledger, now)
             for name, spent in (('run', self.run_total), ('day', day), ('month', month)):
@@ -325,17 +388,21 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._append({'kind': 'reserve', 'request': request, 'time': now.isoformat(), 'usd': amount})
             return request, None
 
-    def settle(self, request: str, usd: float | None, **log) -> None:
+    def settle(self, request: str, usd: float | None, *, stopped: dict | None = None, **log) -> None:
         """Settle `request` at `usd`, or at its reservation when its cost is not known (None), and log it with `log`. A
         local write that fails loses only its line, so the answer already paid for still reaches the client: the ledger
-        then holds the reservation, which is never less."""
+        then holds the reservation, which is never less. Of a `stopped` answer whose `generation` is known, with its
+        `model` and the `seconds` it lasted, the real cost is then asked for."""
         with self.lock:
             reserved = self.reserved.pop(request, 0.0)
             item = {'kind': 'settle', 'request': request, 'time': _now().isoformat(),
                     'usd': reserved if usd is None else usd}
             if usd is None:
                 item['estimate'] = True
+                item.update(stopped or {})
             self.run_total += item['usd'] - reserved
+            if self.stopping.is_set():
+                return
             try:
                 self._append(item)
             except OSError:
@@ -344,6 +411,70 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self.log(**log, request=request)
         except OSError:
             pass
+        if 'generation' in item:
+            threading.Thread(target=self._ask, args=(item, RECORD_WAITS_S, True), daemon=True).start()
+
+    def _ask_all(self, items: list[dict]) -> None:
+        for item in items:
+            self._ask(item, (0,), False)
+
+    def _ask(self, item: dict, waits: tuple[float, ...], this_run: bool) -> None:
+        """Ask the provider what the stopped answer that `item` settled cost, after each of `waits`, and correct it."""
+        for wait in waits:
+            if self.stopping.wait(wait):
+                return
+            raw, said = self._question(item['generation'])
+            found = _record(raw, item['generation'])
+            cost = record_cost(found, self.prices[item['model']], item.get('seconds'))
+            try:
+                self.log(kind='generation', request=item['request'], used=cost is not None, **said)
+            except OSError:
+                pass
+            if cost is not None:
+                return self._correct(item, this_run, usd=min(cost, item['usd']))
+            if not this_run and found.get('cancelled') is False:  # the provider went on: no later answer changes that
+                return self._correct(item, this_run, usd=item['usd'], estimate=True)
+
+    def _question(self, generation: str) -> tuple[bytes, dict]:
+        """The provider's answer about `generation`, empty when it gives none, and what to log of the question."""
+        connection, late = self.connect(RECORD_TIMEOUT_S), threading.Event()
+        timer = threading.Timer(RECORD_TIMEOUT_S, lambda: (late.set(), connection.sock and stream.end(connection.sock)))
+        timer.daemon = True
+        timer.start()
+        try:
+            connection.request('GET', f'{self.upstream.path.rstrip("/")}/v1/generation?id={generation}',
+                               headers={'Authorization': f'Bearer {self.key}'})
+            answer, raw = connection.getresponse(), b''
+            while piece := answer.read1(65536):
+                raw += piece
+                if len(raw) > MAX_RECORD:
+                    return b'', {'status': answer.status, 'error': 'TooLong'}
+            # `read1` says nothing of a body that was cut.
+            whole = answer.status == 200 and not answer.length and not late.is_set()
+            return raw if whole else b'', {'status': answer.status}
+        except (OSError, http.client.HTTPException) as error:
+            return b'', {'error': type(error).__name__}
+        finally:
+            timer.cancel()
+            connection.close()
+
+    def _correct(self, item: dict, this_run: bool, **to) -> None:
+        """Settle again, `to` another amount or state, what `item` settled at a reservation, on the day it was spent."""
+        with self.lock:
+            if self.stopping.is_set():
+                return
+            try:
+                self._append({'kind': 'settle', 'request': item['request'], 'time': item['time'], **to})
+            except OSError:
+                return
+            if this_run:
+                self.run_total += to['usd'] - item['usd']
+
+    def connect(self, timeout: float) -> http.client.HTTPConnection:
+        """A connection to the upstream, not open yet."""
+        https = self.upstream.scheme == 'https'
+        return (http.client.HTTPSConnection if https else http.client.HTTPConnection)(
+            self.upstream.hostname, self.upstream.port, timeout=timeout)
 
 
 class ClientLeft(Exception):
@@ -435,12 +566,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.dumps(parsed).encode('utf-8')
         worst = self.server.worst_cost(model, len(body), limit)
         request, ceiling = self.server.reserve(worst)
+        if ceiling == 'stopped':
+            return self._error(503, 'the relay has stopped', final=True)
         if request is None:
             self.server.log(kind='POST', path=route, status=402, decision=f'refused-{ceiling}-ceiling')
             return self._error(402, f'the {ceiling} spend ceiling is reached')
         upstream = self.server.upstream
-        connection_class = http.client.HTTPSConnection if upstream.scheme == 'https' else http.client.HTTPConnection
-        connection = connection_class(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S)
+        connection = self.server.connect(UPSTREAM_TIMEOUT_S)
         try:
             connection.connect()
         except OSError as error:
@@ -449,12 +581,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                error=type(error).__name__)
             return self._error(502, 'the upstream cannot be reached; nothing was sent')
         price = self.server.prices[model]
-        said, log = stream.Said(), {'kind': 'POST', 'path': route}
+        said, log, began = stream.Said(), {'kind': 'POST', 'path': route}, time.monotonic()
 
         def gone() -> None:
             self.close_connection = True
             cost = self._known_cost(said, price)
-            self.server.settle(request, cost, **log, decision='client-left',
+            known = isinstance(said.id, str) and GENERATION_ID.fullmatch(said.id) and self.server.key not in said.id
+            stopped = {'generation': said.id, 'model': model, 'seconds': round(time.monotonic() - began, 3)}
+            self.server.settle(request, cost, stopped=stopped if known else None, **log, decision='client-left',
                                settled_from='reservation' if cost is None else 'usage')
 
         watch = stream.Watch(self.connection, connection.sock, gone)
@@ -465,6 +599,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             answer = connection.getresponse()
             ctype = answer.getheader('Content-Type', 'application/json')
+            said.id = answer.getheader('X-Generation-Id')
             events = ctype.split(';')[0].strip().lower() == 'text/event-stream'
             streams = events and 200 <= answer.status < 300 and answer.status not in (204, 205)
             if streams and self.request_version == 'HTTP/1.1':
@@ -531,7 +666,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if watch.stop():
             return
         code = stream.error_code(said.error)
-        refused = said.error is not None and not said.generated and said.usage is None and code in REFUSALS
+        silent = not said.spoke and not said.generated and said.usage is None
+        refused = said.error is not None and silent and code in REFUSALS
         bad = said.error is not None or not said.finished
         cost = 0.0 if refused else self._known_cost(said, price)
         if refused:

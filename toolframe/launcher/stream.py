@@ -66,6 +66,8 @@ class Said:
     def __init__(self) -> None:
         self.usage: dict | None = None
         self.settled = False  # `usage` came with the end of the answer or after it, so it counts the whole of it
+        self.id: object = None  # the provider's id of the answer: its header's, else its first event's
+        self.spoke = False  # an event with data came before any error: with a model that reasons unseen, it may cost
         self.generated = False  # some text, reasoning or tool call came
         self.finished = False  # the answer gave a `finish_reason` opencode takes for an end
         self.done = False  # `data: [DONE]`
@@ -81,9 +83,11 @@ class Said:
             unknown = isinstance(reason, str) and reason and reason not in FINISHES
             if unknown and not self.finished and self.error is None:  # opencode keeps the first finish it knows
                 self.error = {}
+        self.spoke |= self.error is None and not self.done and b'data:' in event
 
     def take(self, value: dict) -> object:
         """Take in a JSON object of the answer; the `finish_reason` of its first choice, the only one opencode reads."""
+        self.id = self.id or value.get('id')
         choices = value.get('choices')
         choices = [c for c in choices if isinstance(c, dict)] if isinstance(choices, list) else []
         for part in (c.get(name) for c in choices for name in ('delta', 'message')):
@@ -128,6 +132,17 @@ def failure(code: int | None) -> bytes:
     return b'data: ' + json.dumps({'error': error}).encode() + b'\n\n'
 
 
+def end(sock: socket.socket) -> None:
+    """End a connection from another thread than the one that may be reading it, which then stops waiting."""
+    try:
+        # The plain socket's shutdown also under TLS, where the wrapper's own would race the reading thread.
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        if os.name == 'nt' and not isinstance(sock, ssl.SSLSocket):
+            socket.close(sock.detach())  # there, what wakes a read of a plain socket
+    except OSError:
+        pass
+
+
 class Watch:
     """Ends the provider's connection as soon as the client closes its own, even while neither says anything, and calls
     `gone`, once, without waiting for the thread that reads the provider."""
@@ -165,13 +180,7 @@ class Watch:
                 return
             self.left = True
             self.stopped.set()
-            try:
-                # The plain socket's shutdown also under TLS, where the wrapper's own would race the reading thread.
-                socket.socket.shutdown(self.provider, socket.SHUT_RDWR)
-                if os.name == 'nt' and not isinstance(self.provider, ssl.SSLSocket):
-                    socket.close(self.provider.detach())  # there, what wakes a read of a plain socket
-            except OSError:
-                pass
+            end(self.provider)
             self.gone()
 
     def stop(self) -> bool:
