@@ -51,6 +51,12 @@ session's PATH ahead of System32 (a shared folder such as Git's `usr/bin` puts e
 compared by text (a path through a link into a root passes, and the session can then write the copy), the folder is
 not watched (a change made during a session is caught at the next start), and no `--version` check is made.
 
+engineering-discipline's `ruff_format` hook formats a Python file a session writes by running `uvx ruff`, in a project
+that declares ruff. With no `uvx` on the session's PATH the hook does nothing and says nothing, so the start says it in
+one line, `launcher: loss: no uvx on the session's PATH, ...`. uv's installer puts `uvx` beside `uv`; a folder that holds
+a copy of `uv` alone lacks it. The start does not look whether ruff itself can be fetched: with no package index within
+reach and nothing in uv's cache the file is left as written, with no notice.
+
 Plugin names, versions, hook entries, MCP server names, the list's entries and the paths of a repository's rules files
 come from files the launcher did not write. A refusal, a start's notices, `status` and the `launcher: stopped:` line,
 which names a file the session may have made, show their control and format characters and line breaks escaped (`\x1b`,

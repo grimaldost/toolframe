@@ -18,7 +18,7 @@ from tests.launcher.helpers import repo
 from tests.launcher.planted import plant, ran
 from tests.launcher.test_plan import GIT_BASH, Scratch
 from tests.launcher.test_session_additions import python_plugin
-from toolframe.launcher import pyenv, setup
+from toolframe.launcher import programs, pyenv, run, setup
 from toolframe.launcher.policy import Refused
 
 pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
@@ -216,3 +216,38 @@ def test_a_file_named_like_a_program_appearing_in_a_session_folder_stops_the_ses
     assert watch.check() is None
     (work / 'rg.exe').write_text('stand-in\n', encoding='utf-8')
     assert 'rg.exe' in (watch.check() or '') and 'appeared' in watch.check()
+
+
+# ---- uvx, which engineering-discipline's formatter runs and whose absence the hook keeps to itself
+
+
+def formatting_session(s, *, uvx: bool):
+    """A planned session whose PATH holds uv (copied from the one folder that has it), with uvx beside it or not, and a
+    plugin root that carries the formatter."""
+    tools = s.tmp / 'uv-folder'
+    tools.mkdir()
+    for name in ('uv.exe', *(['uvx.exe'] if uvx else [])):
+        (tools / name).write_bytes(b'')
+    kept = [p for p in s.environ['PATH'].split(os.pathsep) if p and not (Path(p) / 'uv.exe').is_file()]
+    s.environ['PATH'] = os.pathsep.join([str(tools), *kept])
+    found = s.plan(s.test_policy())
+    assert programs.resolve('uv', found.env)
+    hook = Path(found.policy.plugin_roots[0]) / 'hooks' / 'ruff_format.py'
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text('', encoding='utf-8')
+    return found, hook
+
+
+def test_a_start_with_no_uvx_says_that_no_python_file_will_be_formatted(s):
+    found, _ = formatting_session(s, uvx=False)
+    assert [line for line in run.notices(found) if 'uvx' in line] == [
+        "launcher: loss: no uvx on the session's PATH, so no Python file a session writes is formatted: the hook "
+        'ruff_format runs `uvx ruff` and says nothing when it is absent (uv\'s installer puts uvx beside uv)']
+
+
+def test_a_start_with_uvx_or_with_no_formatter_says_nothing_about_it(s):
+    found, hook = formatting_session(s, uvx=True)
+    assert [line for line in run.notices(found) if 'uvx' in line] == []
+    hook.unlink()
+    found.env = {**found.env, 'PATH': ''}
+    assert [line for line in run.notices(found) if 'uvx' in line] == []
