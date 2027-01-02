@@ -180,7 +180,7 @@ def test_the_effort_of_the_run_is_the_only_one_sent(tmp_path, upstream):  # noqa
 @pytest.mark.parametrize('raw', [
     b'{"model":"stub-model","messages":[],"top_p":NaN}', b'{"model":"stub-model","messages":[],"top_p":1e999}',
     b'{"model":"stub-model","messages":[],"user":' + b'[' * 200_000 + b']' * 200_000 + b'}',
-    b'{"model":"stub-model","messages":[],"tools":[{"type":"function","function":{"parameters":'
+    b'{"model":"stub-model","messages":[],"tools":[{"type":"function","function":{"name":"x","parameters":'
     + b'{"a":' * 3000 + b'1' + b'}' * 3000 + b'}}]}'], ids=['no-number', 'endless', 'too-deep', 'a-deep-schema'])
 def test_what_cannot_be_read_gets_an_answer_and_goes_nowhere(tmp_path, upstream, raw):  # noqa: F811
     found = relay(tmp_path, upstream)

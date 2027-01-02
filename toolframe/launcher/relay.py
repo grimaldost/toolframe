@@ -256,10 +256,6 @@ def record_cost(found: dict, price: tuple[float, float], seconds: object) -> flo
     return _number(fee + max(bill, least) if byok else max(fee, least))
 
 
-def _no_number(name: str) -> None:
-    raise ValueError(f'{name} is not JSON')
-
-
 def encoded(body: dict) -> bytes:
     """`body` as JSON with its letters as they are: written as `\\uXXXX`, one of two bytes would count as six tokens."""
     try:
@@ -614,7 +610,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.log(kind='POST', path=route, status=400, decision='refused-body')
             return self._error(400, 'the request cannot be forwarded')
         try:
-            parsed = json.loads(body.decode('utf-8'), parse_constant=_no_number)
+            parsed = json.loads(body.decode('utf-8'))
         except (UnicodeDecodeError, ValueError, RecursionError):
             parsed = None
         if not isinstance(parsed, dict):
