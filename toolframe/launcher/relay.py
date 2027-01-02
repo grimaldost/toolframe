@@ -54,7 +54,8 @@ import secrets
 import socketserver
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -252,6 +253,25 @@ def record_cost(found: dict, price: tuple[float, float], seconds: object) -> flo
     return _number(fee + max(bill, least) if byok else max(fee, least))
 
 
+def encoded(body: dict) -> bytes:
+    """`body` as JSON with its letters as they are: written as `\\uXXXX`, one of two bytes would count as six tokens."""
+    try:
+        return json.dumps(body, ensure_ascii=False).encode('utf-8')
+    except UnicodeEncodeError:  # half of a surrogate pair, which only an escape can hold
+        return json.dumps(body).encode('utf-8')
+
+
+def retry_time(value: str | None) -> datetime | None:
+    """The moment a `Retry-After` names, in seconds from now or as a date; None when it names none."""
+    value = (value or '').strip()
+    try:
+        seconds = re.fullmatch(r'[0-9.]+', value)
+        found = _now() + timedelta(seconds=float(value)) if seconds else parsedate_to_datetime(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return found if found.tzinfo else found.replace(tzinfo=UTC)
+
+
 def capped(body: dict, cap: int) -> tuple[dict, int]:
     """`body` with its output limit at most `cap`, and that limit."""
     out = dict(body)
@@ -297,12 +317,34 @@ def _unlock(handle) -> None:
     handle.close()
 
 
+class Notes:
+    """What a relay tells whoever started it, as it happens, from the threads that serve; this one keeps nothing."""
+
+    def changed(self) -> None:
+        """A request is about to be sent, its worst cost reserved, or what was spent is known better."""
+
+    def answered(self, said: stream.Said) -> None:
+        """A model began to answer."""
+
+    def served(self, said: stream.Said) -> None:
+        """An answer came whole."""
+
+    def unserved(self, kind: str, reason: str, reset_at: datetime | None = None) -> None:
+        """A request got no whole answer: `spend_limit`, a ceiling of this relay; `usage_limit`, the provider's own
+        limit, over at `reset_at`; `provider_error`, anything else of the provider's."""
+
+
 class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
     def __init__(self, *, upstream: str, key: str, ceilings: dict[str, float], prices: dict[str, tuple[float, float]],
-                 max_output_tokens: int, state: Path, run: Path, run_id: str, providers: dict | None = None) -> None:
+                 max_output_tokens: int, state: Path, run: Path, run_id: str, providers: dict | None = None,
+                 output_caps: dict[str, int] | None = None,
+                 only: str | None = None, effort: str | None = None, patience_s: float | None = None,
+                 notes: Notes | None = None) -> None:
+        """`only`, the one model this run may ask for; `effort`, the reasoning effort of its every request;
+        `patience_s`, the longest wait a provider's 429 may ask and still be tried again by the client."""
         self.ledger = Path(state) / LEDGER
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self.state_lock = _lock(Path(state) / LOCK)
@@ -317,7 +359,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.capability = secrets.token_hex(32)
         self.ceilings = ceilings
         self.prices = dict(prices)
-        self.max_output_tokens = max_output_tokens
+        self.max_output_tokens, self.output_caps = max_output_tokens, dict(output_caps or {})
         self.providers = dict(providers or {})  # model -> the companies a router may send it to
         self.log_path = Path(run) / LOG
         self.run_id = run_id
@@ -325,6 +367,11 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.lock = threading.Lock()
         self.count = 0
         self.reserved: dict[str, float] = {}
+        self.only, self.effort, self.patience_s, self.notes = only, effort, patience_s, notes or Notes()
+        self.notes.relay = self
+        # Of this run: the requests settled at a reservation, or corrected from a record, and whether any was corrected.
+        self.estimates: dict[str, float] = {}
+        self.corrected = False
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.thread: threading.Thread | None = None
         self.stopping = threading.Event()
@@ -371,6 +418,11 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         price_in, price_out = self.prices[model]
         return body_bytes * price_in / 1e6 + output_limit * price_out / 1e6
 
+    def spent(self) -> tuple[float, float, bool]:
+        """What this run cost, how much of it is an estimate, and whether it surely cost no more than that."""
+        with self.lock:
+            return self.run_total, sum(self.estimates.values()) + sum(self.reserved.values()), not self.corrected
+
     def reserve(self, amount: float) -> tuple[str | None, str | None]:
         """(request id, None) when the reservation fits every ceiling, else (None, the ceiling's name, or `stopped`)."""
         with self.lock:
@@ -398,6 +450,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
             item = {'kind': 'settle', 'request': request, 'time': _now().isoformat(),
                     'usd': reserved if usd is None else usd}
             if usd is None:
+                self.estimates[request] = reserved
                 item['estimate'] = True
                 item.update(stopped or {})
             self.run_total += item['usd'] - reserved
@@ -469,6 +522,8 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 return
             if this_run:
                 self.run_total += to['usd'] - item['usd']
+                self.estimates[item['request']], self.corrected = to['usd'], True
+        self.notes.changed()
 
     def connect(self, timeout: float) -> http.client.HTTPConnection:
         """A connection to the upstream, not open yet."""
@@ -559,20 +614,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.log(kind='POST', path=route, status=400, decision='refused-body')
             return self._error(400, 'the request body is not a JSON object')
         model = parsed.get('model')
+        if self.server.only not in (None, model):
+            self.server.log(kind='POST', path=route, status=400, decision='refused-other-model')
+            return self._error(400, f'this session runs on {self.server.only} alone', final=True)
         if not isinstance(model, str) or model not in self.server.prices:
             self.server.log(kind='POST', path=route, status=400, decision='refused-unpriced-model')
             return self._error(400, 'the model has no price in the policy; the relay refuses unpriced models')
-        parsed, limit = capped(parsed, self.server.max_output_tokens)
+        parsed, limit = capped(parsed, self.server.output_caps.get(model, self.server.max_output_tokens))
+        if self.server.effort:
+            parsed['reasoning'] = {'effort': self.server.effort}
         if model in self.server.providers:  # whatever the client asked for
             parsed['provider'] = {'only': list(self.server.providers[model]), 'allow_fallbacks': False}
-        body = json.dumps(parsed).encode('utf-8')
+        body = encoded(parsed)
         worst = self.server.worst_cost(model, len(body), limit)
         request, ceiling = self.server.reserve(worst)
         if ceiling == 'stopped':
             return self._error(503, 'the relay has stopped', final=True)
         if request is None:
             self.server.log(kind='POST', path=route, status=402, decision=f'refused-{ceiling}-ceiling')
-            return self._error(402, f'the {ceiling} spend ceiling is reached')
+            most = self.server.ceilings[ceiling]
+            reason = (f'the {ceiling} spend ceiling is reached: this request may cost {worst:.2f} USD, and the ceiling '
+                      f'is {most:.2f}')
+            self.server.notes.unserved('spend_limit', reason)
+            return self._error(402, reason)
+        self.server.notes.changed()  # before it is sent: whoever is killed then has still said it
         upstream = self.server.upstream
         connection = self.server.connect(UPSTREAM_TIMEOUT_S)
         try:
@@ -581,6 +646,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             connection.close()
             self.server.settle(request, 0.0, kind='POST', path=route, status=502, decision='upstream-unreachable',
                                error=type(error).__name__)
+            self.server.notes.unserved('provider_error', 'the provider cannot be reached')
             return self._error(502, 'the upstream cannot be reached; nothing was sent')
         price = self.server.prices[model]
         said, log, began = stream.Said(), {'kind': 'POST', 'path': route}, time.monotonic()
@@ -592,6 +658,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stopped = {'generation': said.id, 'model': model, 'seconds': round(time.monotonic() - began, 3)}
             self.server.settle(request, cost, stopped=stopped if known else None, **log, decision='client-left',
                                settled_from='reservation' if cost is None else 'usage')
+            self.server.notes.changed()
 
         watch = stream.Watch(self.connection, connection.sock, gone)
         try:
@@ -613,6 +680,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self.server.settle(request, None, **{**log, 'status': 502}, decision='upstream-failed',
                                error=type(error).__name__)
+            self.server.notes.unserved('provider_error', 'the provider stopped answering')
             return self._error(502, 'the upstream stopped answering a request it may have billed; it is not sent again',
                                final=True)
         finally:
@@ -636,21 +704,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cost = 0.0
         self.server.settle(request, cost, **log, status=502 if odd else status, decision='forwarded',
                            settled_from=source)
+        failed = not 200 <= status < 300
+        if odd or failed:
+            self._tell_unserved(502 if odd else status, said.error, answer)
+        elif (told := said if said.answered else stream.heard_events(raw)).answered:
+            self.server.notes.answered(told)
+            self.server.notes.served(told)
+        else:
+            self.server.notes.unserved('provider_error', 'the provider answered with no text and no end')
         if odd:
             return self._error(502, 'the upstream answered with something else than the stream it was asked for; it '
                                     'may have been billed and is not sent again', final=True)
-        failed = not 200 <= status < 300
-        self._reply(status, raw, ctype, final=failed and cost != 0,
+        self._reply(status, raw, ctype, final=failed and (cost != 0 or self._too_long(status, answer)),
                     retry_after=answer.getheader('Retry-After', '') if failed else '')
 
     def _pass_on(self, request: str, price: tuple[float, float], answer: http.client.HTTPResponse, ctype: str,
                  said: stream.Said, watch: stream.Watch, log: dict) -> None:
         """Send on a streamed answer event by event, and settle it before the client can know that it ended."""
-        last, decision, broken, until = stream.DONE, 'forwarded', {}, None
+        last, decision, broken, until, told = stream.DONE, 'forwarded', {}, None, False
         try:
             self._start_stream(answer.status, ctype)
             for event in stream.events(answer, lambda: until is not None and time.monotonic() > until):
                 said.hear(event)
+                if said.answered and not told:
+                    told = True
+                    self.server.notes.answered(said)
                 if said.error is not None and until is None:  # a `usage` may still follow: wait for it, but not long
                     last, until = event, time.monotonic() + TAIL_S
                     with contextlib.suppress(OSError):  # closed already, with the rest of the answer read
@@ -678,11 +756,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             last, decision = stream.failure(code) + stream.DONE, 'stream-failed'
         source = 'refusal' if refused else 'reservation' if cost is None else 'usage'
         self.server.settle(request, cost, **log, decision=decision, **broken, settled_from=source)
+        if refused or bad:
+            self._tell_unserved(code, said.error, answer)
+            if refused and self._too_long(code, answer):  # opencode would wait, and ask again
+                last = stream.failure(code) + stream.DONE
+        else:
+            self.server.notes.served(said)
         try:
             self._send_piece(last)
             self._send_piece(b'')
         except ClientLeft:
             self.close_connection = True
+
+    def _too_long(self, status: int | None, answer: http.client.HTTPResponse) -> bool:
+        """Whether the provider's limit is over later than this run may wait for."""
+        reset = retry_time(answer.getheader('Retry-After')) if status == 429 else None
+        patience = self.server.patience_s
+        return reset is not None and patience is not None and (reset - _now()).total_seconds() > patience
+
+    def _tell_unserved(self, status: int | None, error: dict | None, answer: http.client.HTTPResponse) -> None:
+        text = error.get('message') if isinstance(error, dict) else None
+        reason = f'the provider answered {status}' if status else 'the provider stopped the answer before its end'
+        reason += f': {text[:500]}' if isinstance(text, str) and text else ''
+        kind = 'usage_limit' if status == 429 else 'provider_error'
+        self.server.notes.unserved(kind, reason, retry_time(answer.getheader('Retry-After')) if status == 429 else None)
 
     @staticmethod
     def _known_cost(said: stream.Said, price: tuple[float, float]) -> float | None:

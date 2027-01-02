@@ -55,12 +55,20 @@ def parser(prog: str = 'python -m toolframe.launcher') -> argparse.ArgumentParse
     base = default_base()
     policy_file, home = base / 'policy' / 'policy.toml', base / 'home'
     run = commands.add_parser('run', help='render the home and start opencode with the adapter')
-    run.add_argument('--policy', default=str(policy_file), help=f'the policy file (default: {policy_file})')
+    run.add_argument('--policy', default=str(policy_file),
+                     help=f'the policy file, or the name of one in {policy_file.parent} (default: {policy_file})')
     run.add_argument('--home', default=str(home), help=f'the home folder (default: {home})')
+    call = run.add_argument_group('a start another program asks for, with no person in front')
+    call.add_argument('--task', metavar='FILE', help='run this task, UTF-8 text, and end; the options below go with it')
+    call.add_argument('--model', help="one of the policy's models (default: relay.model)")
+    call.add_argument('--effort', help="the reasoning effort, one of the model's efforts in the policy")
+    call.add_argument('--run-usd', help="a lower run ceiling than the policy's, in USD")
+    call.add_argument('--workdir', help='the folder to work in (default: the current one)')
+    call.add_argument('--result', metavar='FILE', help='a new file for what happened and what it cost, as JSON')
     run.add_argument('opencode_args', nargs=argparse.REMAINDER)
     record = commands.add_parser('record-policy', help="show the policy and record its SHA-256 after a typed "
                                  'confirmation')
-    record.add_argument('--policy', required=True)
+    record.add_argument('--policy', required=True, help='the policy file, or its name')
     status = commands.add_parser('status', help="show the adapter's entries, losses and last decisions")
     where = status.add_mutually_exclusive_group()
     where.add_argument('--home', default=str(home),
@@ -141,14 +149,21 @@ def shown_data(value: object, depth: int = SHOWN_DEPTH) -> object:
 
 
 def status(args: argparse.Namespace) -> int:
+    from toolframe.launcher import policy
+
     options = args.options or str(Path(args.home) / OPTIONS_FILE)
+    try:
+        policy_file = named_policy(args.policy)
+    except policy.Refused as refusal:
+        print(f'launcher: refused: {refusal}', file=sys.stderr, flush=True)
+        return 3
     # The home a start rendered: the one named, or the one holding the options file (`<home>/data/...`).
     home = Path(args.home) if args.options is None else Path(os.path.abspath(args.options)).parent.parent
-    line = search_status(Path(os.path.abspath(args.policy)), home)
+    line = search_status(policy_file, home)
     # Imported only now: bytecode writing is already off.
     from toolframe.launcher import render, rules
 
-    for text in [*([line] if line else []), *spending_lines(Path(os.path.abspath(args.policy))),
+    for text in [*([line] if line else []), *spending_lines(policy_file),
                  *rules.rendered_lines(render.Home(home, ''))]:
         # A path may hold a character the terminal's code page lacks.
         coding = sys.stdout.encoding or 'utf-8'
@@ -163,6 +178,51 @@ def status(args: argparse.Namespace) -> int:
         return runner.main(['status', '--options', options])
     finally:
         runner.status.render = report
+
+
+def named_policy(value: str) -> Path:
+    from toolframe.launcher import call
+
+    return call.policy_path(value, default_base() / 'policy')
+
+
+CALL_OPTIONS = ('model', 'effort', 'run_usd', 'workdir', 'result')
+
+
+def run_call(args: argparse.Namespace) -> int:
+    """A start another program asked for. The result's file is made before anything else is checked, and every refusal
+    after that is written in it."""
+    from toolframe.launcher import call, policy, result, run
+
+    home, workdir = Path(args.home), Path(args.workdir or os.getcwd())
+    pol, unread, policies = None, None, default_base() / 'policy'
+    try:
+        policy_file = named_policy(args.policy)
+        policies = policy_file.parent
+        pol = policy.load(policy_file, dict(os.environ))
+    except policy.Refused as refusal:
+        unread = refusal
+    asked = call.Call(task=Path(os.path.abspath(args.task)), model=args.model, effort=args.effort, run_usd=args.run_usd)
+    if args.result:
+        place = call.check_result(Path(os.path.abspath(args.result)), pol, home, workdir, policies)
+        try:
+            asked.result = result.Result(place)
+        except OSError as error:
+            raise policy.Refused(f'the result {place} cannot be made: {type(error).__name__}') from None
+    try:
+        if unread is not None:
+            raise unread
+        if args.opencode_args:
+            raise policy.Refused("--task writes opencode's arguments itself: nothing goes after it")
+        return run.start(run.plan(policy_file, home, workdir, [], dict(os.environ), call=asked, confirm=call.no_person))
+    except policy.Refused as refusal:
+        if asked.result is not None:
+            asked.result.refuse(policy.shown(str(refusal)))
+        raise
+    except BaseException as error:
+        if asked.result is not None:
+            asked.result.refuse(policy.shown(f'the launcher failed: {type(error).__name__}: {error}'))
+        raise
 
 
 def setup(args: argparse.Namespace) -> int:
@@ -209,13 +269,18 @@ def main(argv: list[str] | None = None, *, prog: str = 'python -m toolframe.laun
 
     try:
         if args.command == 'record-policy':
-            written = record_policy(Path(args.policy))
+            written = record_policy(named_policy(args.policy))
             print(f'launcher: recorded {written}' if written else f'launcher: {args.policy} is recorded as it is')
             return 0
+        if args.task is not None:
+            return run_call(args)
+        alone = [name for name in CALL_OPTIONS if getattr(args, name) is not None]
+        if alone:
+            raise policy.Refused(f'--{alone[0].replace("_", "-")} goes with --task')
         rest = list(args.opencode_args)
         if rest[:1] == ['--']:
             rest = rest[1:]
-        found = run.plan(Path(args.policy), Path(args.home), Path(os.getcwd()), rest, dict(os.environ))
+        found = run.plan(named_policy(args.policy), Path(args.home), Path(os.getcwd()), rest, dict(os.environ))
         return run.start(found)
     except policy.Refused as refusal:
         # Escaped before the spaces are folded, so a line break in a quoted name shows as one.

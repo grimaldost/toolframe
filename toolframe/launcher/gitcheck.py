@@ -250,14 +250,17 @@ def effective_values(top: Path, env: dict, pattern: str, plain: str) -> list[str
 def check(policy, start: Path, env: dict) -> list[dict]:
     """Every repository check of `policy` for a start in `start`; Refused naming the repository. The repositories
     checked, with their remotes' push capability."""
-    programs.resolve('git', env, policy.start_roots)
+    programs.resolve('git', env, policy.written_roots)
     top = work_tree_top(start, env)
     # The real profile walks every repository under its roots; the test profile checks the start's work tree only
     # (everything else under the test roots is scratch a test session holds no credential for).
     checked = repositories(list(policy.start_roots) if policy.real else [], top)
     seen = []
     for repo, gitdir in checked:
-        problems = local_problems(repo, gitdir, env)
+        try:
+            problems = local_problems(repo, gitdir, env)
+        except Refused as refusal:
+            raise Refused(f'the repository {repo}: {refusal}') from None
         if problems:
             raise Refused(f'the repository {repo}: {problems[0]}')
         urls = effective_urls(repo, env)
