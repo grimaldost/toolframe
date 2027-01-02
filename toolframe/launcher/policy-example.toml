@@ -38,9 +38,10 @@ plugin_roots = [
 upstream = "https://provider.example.invalid"   # the relay calls <upstream>/v1/chat/completions
 key_file = "~/opencode-daily/secrets/provider-key.txt"
 model = "example-model"
-run_usd = 1
-day_usd = 3
-month_usd = 30
+max_output_tokens = 32000   # the longest answer, in tokens
+run_usd = 8                 # leave room for a request's reservation: every byte a token, plus the longest answer
+day_usd = 10
+month_usd = 25
 
 [relay.prices.example-model]
 input_usd_per_mtok = 1.0

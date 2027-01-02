@@ -11,9 +11,10 @@ project gets its environment synced. Then it writes `policy/policy.toml` with wh
 (`Documents` forbidden), the opencode binary, the Python interpreter the table names, the plugin roots, the global git
 file (`~/.gitconfig`, else `~/.config/git/config`), the model clients the guard refuses (`fathom`, `ant`), and the
 secrets: the whole `~/.config` folder and the secret files that exist, by path only (none is opened), and the ripgrep
-copy with its SHA-256. An existing policy is never overwritten, and only the text setup has just written is recorded, so
-the first start shows the owner's edits as a diff and asks for the typed confirmation. It ends by listing what is left
-to the owner: the provider, the model, the price, and the key in its file.
+copy with its SHA-256. It also writes the provider, the model, its prices and the spending ceilings `pins.toml`
+proposes, but records the text without them, so the first start shows those lines, and any edit of the owner's, as a diff
+and asks for the typed confirmation: nothing is spent on a value the owner has not been shown. An existing policy is never
+overwritten. It ends by listing what is left to the owner: checking those values, and the key in its file.
 
 git, uv and opencode are found on PATH by absolute entries only, never in the current folder, and never inside the
 `daily/` folder (`programs`). A plugins clone with local changes, at the pinned commit or not, is left as it is and
@@ -368,12 +369,37 @@ def _list(values: list) -> str:
     return '[\n' + ''.join(f'  {_q(v)},\n' for v in values) + ']'
 
 
+def _relay_lines(key_file: Path, relay: dict | None) -> list[str]:
+    """The `[relay]` table's lines and its price table: the values of `relay`, or places to fill in."""
+    relay = relay or {'upstream': FILL_IN, 'model': FILL_IN, 'run_usd': 1, 'day_usd': 3, 'month_usd': 30,
+                      'input_usd_per_mtok': -1, 'output_usd_per_mtok': -1}
+    table = FILL_IN if relay['model'] == FILL_IN else _q(relay['model'])
+    return [
+        f'upstream = {_q(relay["upstream"])}   # the provider\'s base URL; the relay calls <upstream>/v1/chat/completions',
+        f'key_file = {_q(key_file)}   # a file holding only the provider key',
+        f'model = {_q(relay["model"])}      # the model id',
+        *([f'max_output_tokens = {relay["max_output_tokens"]}   # the longest answer, in tokens']
+          if 'max_output_tokens' in relay else []),
+        *(f'{name} = {relay[name]}' for name in ('run_usd', 'day_usd', 'month_usd')),
+        '',
+        '# The model\'s price in USD per million tokens, from the provider\'s price page; name the table after the',
+        '# model id.',
+        f'[relay.prices.{table}]',
+        *(f'{name} = {relay[name]}' for name in ('input_usd_per_mtok', 'output_usd_per_mtok')),
+    ]
+
+
 def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[Path], python: Path | None,
-                opencode: Path | None, ripgrep: Ripgrep | None = None) -> str:
+                opencode: Path | None, ripgrep: Ripgrep | None = None, relay: dict | None = None,
+                filled: bool = True) -> str:
+    """The policy setup writes. `relay` is the table of `pins.toml` with the values it proposes; `filled=False` gives
+    the same text with those values left to fill in, which is what setup records."""
     gitconfig = git_global_config(profile)
+    first = ('# Check the [relay] values below; the first start shows them and asks you to type "record".' if relay else
+             '# Fill in the [relay] table below; the first start shows your changes and asks you to type "record".')
     lines = [
         '# The launcher\'s policy for daily use (profile "real"), written by toolframe setup.',
-        '# Fill in the [relay] table below; the first start shows your changes and asks you to type "record".',
+        first,
         '# Every later change is shown and confirmed the same way.',
         '',
         'profile = "real"',
@@ -424,18 +450,7 @@ def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[
         '',
         '# The relay keeps the provider key and stops spending at the ceilings below (USD; day and month in UTC).',
         '[relay]',
-        f'upstream = "{FILL_IN}"   # the provider\'s base URL; the relay calls <upstream>/v1/chat/completions',
-        f'key_file = {_q(base / "secrets" / KEY_FILE)}   # a file holding only the provider key',
-        f'model = "{FILL_IN}"      # the model id',
-        'run_usd = 1',
-        'day_usd = 3',
-        'month_usd = 30',
-        '',
-        '# The model\'s price in USD per million tokens, from the provider\'s price page; name the table after the',
-        '# model id.',
-        f'[relay.prices.{FILL_IN}]',
-        'input_usd_per_mtok = -1',
-        'output_usd_per_mtok = -1',
+        *_relay_lines(base / 'secrets' / KEY_FILE, relay if filled else None),
         '',
     ]
     return '\n'.join(lines)
@@ -483,23 +498,29 @@ def run(base: Path | None = None, *, source: str | None = None, environ: dict | 
             for line in ripgrep_lines(rg.path, rg.sha256, rg.note):
                 out.write(f'  {line}\n')
         return result
-    text = policy_text(base=base, profile=profile, environ=environ, plugin_roots=roots, python=python,
-                       opencode=opencode, ripgrep=rg)
-    data = text.encode('utf-8')
+    relay = pins.get('relay')
+    text, blank = (policy_text(base=base, profile=profile, environ=environ, plugin_roots=roots, python=python,
+                               opencode=opencode, ripgrep=rg, relay=relay, filled=filled) for filled in (True, False))
     with open(policy_file, 'xb') as handle:  # never over a file that appeared meanwhile
-        handle.write(data)
-    policy_mod.record_bytes(policy_file, data)
+        handle.write(text.encode('utf-8'))
+    policy_mod.record_bytes(policy_file, blank.encode('utf-8'))
     result.policy_written = True
-    out.write(f'setup: wrote and recorded the policy {posix(policy_file)}\n')
+    out.write(f'setup: wrote the policy {posix(policy_file)}\n' if relay else
+              f'setup: wrote and recorded the policy {posix(policy_file)}\n')
     command = ('toolframe run' if base == Path(os.path.abspath(profile / DEFAULT_BASE))
                else f'toolframe run --policy "{posix(policy_file)}" --home "{posix(home)}"')
     out.write(f'setup: start a session from a clone: cd into it under {posix(base / "daily")}, then\n'
               f'  {command}\n'
-              '  (the first start shows your changes to the policy and asks you to type "record")\n')
+              + ('  (the first start shows the provider, the model, the prices and the ceilings, and asks you to type '
+                 '"record")\n' if relay else
+                 '  (the first start shows your changes to the policy and asks you to type "record")\n'))
     left = [
-        'the provider: relay.upstream, the provider\'s base URL',
-        'the model: relay.model, and the same id as the name of the relay.prices table',
-        'the price: input_usd_per_mtok and output_usd_per_mtok, from the provider\'s price page',
+        *([f'the values: check {relay["model"]} at {relay["upstream"]}, its prices on the provider\'s page, and the '
+           f'ceilings of {relay["run_usd"]} USD a run, {relay["day_usd"]} a day and {relay["month_usd"]} a month; '
+           f'change any of them in {posix(policy_file)}'] if relay else
+          ['the provider: relay.upstream, the provider\'s base URL',
+           'the model: relay.model, and the same id as the name of the relay.prices table',
+           'the price: input_usd_per_mtok and output_usd_per_mtok, from the provider\'s price page']),
         (f'the key: the provider key alone in {posix(base / "secrets" / KEY_FILE)} (give the key a credit limit at '
          'the provider)'),
     ]

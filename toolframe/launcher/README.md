@@ -22,7 +22,8 @@ builds the test homes.
 a daily start is `cd` into a clone under `~/opencode-daily/daily`, then `toolframe run`. `status` prints the adapter's
 entries, losses, unknown tools, MCP servers left out and the last decision of each entry, from the options file of a
 rendered home (`<home>/data/bridge-options.json`), and writes no bytecode. Before them it says what the policy's ripgrep
-is (see "ripgrep" below) and which of the repository's rules files the last start named (see "The repository's rules
+is (see "ripgrep" below), what the relay recorded as spent (each of the last seven days that have any, this month and today
+against the ceilings, in UTC) and which of the repository's rules files the last start named (see "The repository's rules
 files").
 
 ## ripgrep
@@ -354,7 +355,12 @@ capability), forwards chat requests to the upstream, and refuses a request when 
 spend would pass its ceiling. A request for a model without a price in `[relay].prices` is refused; a `real` policy whose relay model has no price is refused at start, and in `test`, whose only upstream is the loopback stub, an unpriced relay model is charged a fixed stub price (USD 0.01 per million tokens), so a ceiling of 0 still refuses. The relay writes
 the output cap (`max_output_tokens`) into each request and reserves its worst cost before forwarding it: the
 forwarded body's bytes counted as input tokens plus the capped output, at the model's prices. The answer settles the
-request at the larger of its reported cost and its token counts at the model's prices, else at the reservation. The
+request. On the owner's own provider key (`usage.is_byok` true, which OpenRouter calls BYOK) it is what the answer says
+was charged: the router's fee (`usage.cost`) plus what the provider bills (`usage.cost_details.upstream_inference_cost`).
+Any other answer settles at the larger of its reported cost and its token counts at the model's prices, which counts
+tokens read from the provider's cache at the full input price, else at the reservation. An error the provider answers
+before generating anything (a wrong key, a rate limit, an overload) costs nothing; any other error without a cost stays
+at the reservation and is marked so that opencode, which repeats failed requests by itself, does not pay for it twice. The
 ledger (`<state_dir>/ledger.ndjson`, `state_dir` by default `<policy name>.relay-state` beside the policy file, never
 inside a root) carries the day and month totals across starts; a ledger that cannot be read or holds a bad line
 refuses the start, and the relay holds an exclusive lock on the state folder while it runs. The relay is also the session's proxy: a proxied request or a `CONNECT` to a host the policy does not
@@ -511,13 +517,18 @@ Work in a real repository with a push credential waits for the separate-user wav
    loopback-only test path, needs one. git, uv and opencode are found on PATH by absolute entries only. It never
    overwrites an existing policy, it records only the text it has just written, and it stops at a plugins clone with
    local changes.
-4. Owner act: fill in the `[relay]` table setup leaves: the provider (`upstream`), the model, and its price per
-   million tokens; the spend ceilings in USD, `run_usd`, `day_usd` and `month_usd` (setup writes 1, 3 and 30), may be
-   lowered. The policy also says where the provider key is kept (`[relay].key_file`, a file under `secrets/`,
+4. Owner act: check the `[relay]` table setup wrote from `pins.toml`: the provider (`upstream`), the model, its price per
+   million tokens (the input price is a cache write's, the dearest, since the reservation uses it), the longest answer
+   (`max_output_tokens`), and the spend ceilings in USD, `run_usd`, `day_usd` and `month_usd` (8, 10 and 25). A request is
+   refused when its reservation, every byte of it counted as a token plus the longest answer, would pass a ceiling, so a
+   ceiling close to what a session really costs cuts it in the middle: of 20 recorded tasks, one
+   needed a run ceiling over four times its cost. setup records the policy without these values, so the first start shows them and asks for
+   the typed confirmation. The policy also says where the provider key is kept (`[relay].key_file`, a file under `secrets/`,
    outside the roots). Read the first item of "What the launcher does not hold" before listing more secrets: `grep`
    and `glob` reach any owner secret the policy lists inside a root.
 5. Owner act: give the provider key a credit limit at the provider, and put it alone in the key file. The limit caps
-   spend through that key only.
+   spend through that key only. On OpenRouter with the owner's own provider key, turn on "Include BYOK usage in limit": it
+   is off by default, and the limit then never counts that spending (read in OpenRouter's documentation, 2027-01-02).
 6. Owner act: clone the tool repositories for daily use by HTTPS URL into `daily/`
    (`git clone https://github.com/<owner>/<repository>.git`), with no push credential. Update those clones outside
    the session (`git pull` from a normal terminal); a private repository does not fetch inside a session, since

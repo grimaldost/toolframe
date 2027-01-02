@@ -9,8 +9,19 @@ key, and the session's proxy.
   (`max_tokens`, and `max_completion_tokens` when present, at most `max_output_tokens`) and reserves the worst cost:
   the forwarded body's bytes as input tokens (a token is at least one byte) plus the capped output, at the model's
   prices. When the run's total, the day's or the month's (UTC) would pass its ceiling with that reservation, the
-  request is refused with 402 and the ceiling's name, and nothing is forwarded. The answer settles the request at the
-  larger of its reported `usage.cost` and its `usage` tokens at the model's prices, else at the reservation.
+  request is refused with 402 and the ceiling's name, and nothing is forwarded. The answer settles the request
+  (`settled_cost`). On the owner's own provider key (`usage.is_byok` true) it is what the answer says was charged: the
+  router's fee, `usage.cost`, plus what the provider bills, `usage.cost_details.upstream_inference_cost`. Otherwise it
+  is the larger of `usage.cost` and the `usage` tokens at the model's prices, which counts tokens read from the
+  provider's cache at the full input price, and with neither the reservation.
+- A failed request that may have been billed is not sent again. opencode repeats 408, 409, 429 and every status of 500
+  and over by itself, and the owner would pay for both, so such an answer carries `x-should-retry: false`, which
+  opencode obeys (read in its 2.2.5 binary), and settles at the reservation: an upstream that failed once the request
+  went out, and an error status without `usage`. What was refused before any generation (`REFUSALS`) and an upstream
+  that could not be reached settle at 0, and the client may try again. Not covered: a 200 answer that holds an error,
+  or a stream that ends without its end, which opencode also repeats and no header stops. The one wait for an answer is
+  this relay's, `UPSTREAM_TIMEOUT_S` of silence; the rendered configuration turns opencode's own off
+  (`render.provider`).
 - The ledger: reservations and settlements are appended to `<state>/ledger.ndjson`, which the next start replays,
   so the day and month ceilings hold across runs. A ledger that exists and cannot be read, or holds a line that is
   not a ledger entry, refuses the start; the relay holds an exclusive lock on `<state>/relay.lock` for its life.
@@ -28,7 +39,9 @@ import hmac
 import http.client
 import http.server
 import json
+import math
 import os
+import re
 import secrets
 import socketserver
 import threading
@@ -43,6 +56,11 @@ LEDGER = 'ledger.ndjson'
 LOG = 'relay-log.ndjson'
 LOCK = 'relay.lock'
 UPSTREAM_TIMEOUT_S = 600
+# The provider's statuses that refuse a request before any generation. 502 is not one: OpenRouter also answers it when
+# the provider's answer was invalid or empty, and what it does not charge for then, the owner's own provider key may
+# be.
+REFUSALS = frozenset({400, 401, 402, 403, 404, 413, 422, 429, 503, 529})
+RETRY_AFTER = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ,:.+-]{0,63}')
 
 
 def _now() -> datetime:
@@ -71,8 +89,8 @@ def read_ledger(ledger: Path) -> list[dict]:
             item = json.loads(line)
             ok = (isinstance(item, dict) and item.get('kind') in ('reserve', 'settle')
                   and isinstance(item.get('request'), str) and isinstance(item.get('time'), str)
-                  and isinstance(item.get('usd'), (int, float)) and not isinstance(item.get('usd'), bool))
-        except ValueError:
+                  and _number(item.get('usd')) is not None)
+        except (ValueError, RecursionError):
             ok = False
         if not ok:
             raise _refused(f'the relay ledger {ledger} holds a line that is not a ledger entry (line {number})')
@@ -80,15 +98,32 @@ def read_ledger(ledger: Path) -> list[dict]:
     return items
 
 
+def _requests(ledger: Path) -> dict[str, tuple[str, float, bool]]:
+    """Each request of the ledger once, its settlement when it has one, else its reservation: the time, the USD and
+    whether that is its real cost (a settlement marked `estimate` repeats the reservation)."""
+    requests: dict[str, tuple[str, float, bool]] = {}
+    for item in read_ledger(ledger):
+        settled = item['kind'] == 'settle'
+        if settled or item['request'] not in requests:
+            known = settled and not item.get('estimate')
+            requests[item['request']] = (item['time'], float(item['usd']), known)
+    return requests
+
+
+def spend_by_day(ledger: Path) -> dict[str, tuple[float, int]]:
+    """For each UTC day of the ledger, oldest first: the USD spent and how many of its requests have no known cost and
+    count at their reservation. {} when the ledger does not exist."""
+    days: dict[str, tuple[float, int]] = {}
+    for stamp, usd, settled in _requests(ledger).values():
+        spent, unsettled = days.get(stamp[:10], (0.0, 0))
+        days[stamp[:10]] = (spent + usd, unsettled + (not settled))
+    return dict(sorted(days.items()))
+
+
 def totals(ledger: Path, now: datetime) -> tuple[float, float]:
     """The day's and the month's spend (UTC) in the ledger: each request at its settlement, else its reservation."""
-    requests: dict[str, tuple[str, float]] = {}
-    for item in read_ledger(ledger):
-        key, stamp, usd = item['request'], item['time'], float(item['usd'])
-        if item.get('kind') == 'settle' or key not in requests:
-            requests[key] = (stamp, usd)
     day = month = 0.0
-    for stamp, usd in requests.values():
+    for stamp, usd, _ in _requests(ledger).values():
         if stamp[:7] == now.strftime('%Y-%m'):
             month += usd
             if stamp[:10] == now.strftime('%Y-%m-%d'):
@@ -99,12 +134,13 @@ def totals(ledger: Path, now: datetime) -> tuple[float, float]:
 def usage_of(raw: bytes) -> dict | None:
     """`usage` of a JSON answer or of the last SSE chunk that carries one."""
     text = raw.decode('utf-8', errors='replace')
-    candidates = [text] + [line[5:].strip() for line in text.splitlines() if line.startswith('data:')]
+    lines = re.split(r'\r\n|\n|\r', text)  # the line ends of an event stream, and no others
+    candidates = [text] + [line[5:].strip() for line in lines if line.startswith('data:')]
     found = None
     for item in candidates:
         try:
-            value = json.loads(item)
-        except ValueError:
+            value = json.loads(item, strict=False)  # a control character raw in the text hides no cost
+        except (ValueError, RecursionError):
             continue
         usage = value.get('usage') if isinstance(value, dict) else None
         if isinstance(usage, dict):
@@ -113,9 +149,14 @@ def usage_of(raw: bytes) -> dict | None:
 
 
 def _number(value: object) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
-        return float(value)
-    return None
+    """`value` as an amount: a finite number of at least 0, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 def cost_of(raw: bytes) -> float | None:
@@ -125,15 +166,26 @@ def cost_of(raw: bytes) -> float | None:
 
 
 def settled_cost(raw: bytes, price: tuple[float, float]) -> float | None:
-    """The larger of the reported `usage.cost` and the `usage` tokens at `price`; None when the answer has neither."""
+    """What the answer `raw` cost, in USD; None when it does not say.
+
+    On the owner's own provider key (`is_byok` true) `usage.cost` is the router's fee alone and the provider bills
+    `cost_details.upstream_inference_cost`: the two are added, cache prices included. A provider's bill of 0 for an
+    answer that counted tokens is not believed. Every other answer costs the larger of the reported `usage.cost` and
+    the `usage` tokens at `price`; without that key `cost` holds the whole price and the upstream cost may repeat it,
+    so the two are not added."""
     usage = usage_of(raw)
     if not usage:
         return None
     reported = _number(usage.get('cost'))
     prompt, completion = _number(usage.get('prompt_tokens')), _number(usage.get('completion_tokens'))
+    details = usage.get('cost_details')
+    billed = _number(details.get('upstream_inference_cost')) if isinstance(details, dict) else None
+    if usage.get('is_byok') is True and reported is not None and billed is not None:
+        if billed > 0 or not (prompt or completion):
+            return _number(reported + billed)
     priced = None
     if prompt is not None or completion is not None:
-        priced = (prompt or 0.0) * price[0] / 1e6 + (completion or 0.0) * price[1] / 1e6
+        priced = _number((prompt or 0.0) * price[0] / 1e6 + (completion or 0.0) * price[1] / 1e6)
     found = [v for v in (reported, priced) if v is not None]
     return max(found) if found else None
 
@@ -260,10 +312,25 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._append({'kind': 'reserve', 'request': request, 'time': now.isoformat(), 'usd': amount})
             return request, None
 
-    def settle(self, request: str, usd: float) -> None:
+    def settle(self, request: str, usd: float | None, **log) -> None:
+        """Settle `request` at `usd`, or at its reservation when its cost is not known (None), and log it with `log`. A
+        local write that fails loses only its line, so the answer already paid for still reaches the client: the ledger
+        then holds the reservation, which is never less."""
         with self.lock:
-            self.run_total += usd - self.reserved.pop(request, 0.0)
-            self._append({'kind': 'settle', 'request': request, 'time': _now().isoformat(), 'usd': usd})
+            reserved = self.reserved.pop(request, 0.0)
+            item = {'kind': 'settle', 'request': request, 'time': _now().isoformat(),
+                    'usd': reserved if usd is None else usd}
+            if usd is None:
+                item['estimate'] = True
+            self.run_total += item['usd'] - reserved
+            try:
+                self._append(item)
+            except OSError:
+                pass
+        try:
+            self.log(**log, request=request)
+        except OSError:
+            pass
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -273,15 +340,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
-    def _reply(self, code: int, body: bytes, ctype: str = 'application/json') -> None:
+    def _reply(self, code: int, body: bytes, ctype: str = 'application/json', *, final: bool = False,
+               retry_after: str = '') -> None:
         self.send_response(code)
         self.send_header('Content-Type', ctype)
+        if final:
+            self.send_header('x-should-retry', 'false')
+        if RETRY_AFTER.fullmatch(retry_after):
+            self.send_header('Retry-After', retry_after)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def _error(self, code: int, reason: str) -> None:
-        self._reply(code, json.dumps({'error': {'message': f'toolframe relay: {reason}', 'type': 'relay'}}).encode())
+    def _error(self, code: int, reason: str, *, final: bool = False) -> None:
+        """An error of the relay's own; `final` asks the client not to send the request again."""
+        body = json.dumps({'error': {'message': f'toolframe relay: {reason}', 'type': 'relay'}}).encode()
+        self._reply(code, body, final=final)
 
     def _body(self) -> bytes | None:
         length = self.headers.get('Content-Length')
@@ -348,8 +422,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error(402, f'the {ceiling} spend ceiling is reached')
         upstream = self.server.upstream
         connection_class = http.client.HTTPSConnection if upstream.scheme == 'https' else http.client.HTTPConnection
+        connection = connection_class(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S)
         try:
-            connection = connection_class(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S)
+            connection.connect()
+        except OSError as error:
+            connection.close()
+            self.server.settle(request, 0.0, kind='POST', path=route, status=502, decision='upstream-unreachable',
+                               error=type(error).__name__)
+            return self._error(502, 'the upstream cannot be reached; nothing was sent')
+        try:
             connection.request('POST', upstream.path.rstrip('/') + ROUTE, body=body, headers={
                 'Authorization': f'Bearer {self.server.key}',
                 'Content-Type': self.headers.get('Content-Type', 'application/json'),
@@ -358,16 +439,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raw = answer.read()
             status = answer.status
             ctype = answer.getheader('Content-Type', 'application/json')
+            retry_after = answer.getheader('Retry-After', '')
             connection.close()
         except (OSError, http.client.HTTPException) as error:
-            self.server.settle(request, worst)
-            self.server.log(kind='POST', path=route, status=502, decision='upstream-failed', error=type(error).__name__)
-            return self._error(502, 'the upstream did not answer')
+            connection.close()
+            self.server.settle(request, None, kind='POST', path=route, status=502, decision='upstream-failed',
+                               error=type(error).__name__)
+            return self._error(502, 'the upstream stopped answering a request it may have billed; it is not sent again',
+                               final=True)
         cost = settled_cost(raw, self.server.prices[model])
-        self.server.settle(request, cost if cost is not None else worst)
-        self.server.log(kind='POST', path=route, status=status, decision='forwarded', request=request,
-                        settled_from='usage' if cost is not None else 'reservation')
-        self._reply(status, raw, ctype)
+        source = 'usage' if cost is not None else 'refusal' if status in REFUSALS else 'reservation'
+        if source == 'refusal':
+            cost = 0.0
+        self.server.settle(request, cost, kind='POST', path=route, status=status, decision='forwarded',
+                           settled_from=source)
+        failed = not 200 <= status < 300
+        self._reply(status, raw, ctype, final=failed and cost != 0, retry_after=retry_after if failed else '')
 
     def handle_other(self) -> None:
         if self._proxied():

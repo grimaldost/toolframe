@@ -435,14 +435,16 @@ def plugin_options(policy: Policy, home: Home, facts: Facts, digest: str, *, all
 
 
 def provider(policy: Policy, url: str) -> tuple[str, dict]:
-    """The provider opencode reaches: the relay (its capability as the key) or, with no relay, the endpoint."""
+    """The provider opencode reaches: the relay (its capability as the key) or, with no relay, the endpoint. opencode gives
+    up on a silent answer by itself (300 s for the headers, 900 s between pieces) and sends the same request again while
+    the first still runs, so both are paid: measured on 2.2.5 through the relay. Its limits are off; the relay keeps one."""
     name = 'stub' if policy.relay.upstream is None else 'relay'
     env = STUB_KEY_ENV if policy.relay.upstream is None else CAPABILITY_ENV
     return name, {
         'name': name.capitalize(),
         'env': [env],
         'package': PROVIDER_PACKAGE,
-        'settings': {'baseURL': url.rstrip('/') + '/v1'},
+        'settings': {'baseURL': url.rstrip('/') + '/v1', 'headerTimeout': False, 'chunkTimeout': False},
         'models': {policy.relay.model: {'name': policy.relay.model}},
     }
 

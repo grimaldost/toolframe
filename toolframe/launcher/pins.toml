@@ -12,6 +12,21 @@ opencode = "2.2.5"
 ripgrep_version = "15.1.0"
 ripgrep_sha256 = "decdd4992f3f1b9a5ef9898f1b40ab16886d579d6516b4efd3d5eaa19364e408"
 
+# The provider, the model and the spending limits `setup` proposes in the policy it writes; the owner confirms them before
+# the first session. Prices in USD per million tokens, read on the provider's page on 2026-12-29: the input price is the
+# one of a cache write, the dearest, since a request's reservation uses it. The ceilings leave room for the reservation,
+# which counts every byte of a request as a token: in 20 recorded tasks a request reserved almost eight times what
+# the dearest request cost. The limit that holds is the one set on the key at the provider.
+[relay]
+upstream = "https://openrouter.ai/api"
+model = "anthropic/claude-opus-5.6"
+input_usd_per_mtok = 5.0
+output_usd_per_mtok = 20.0
+max_output_tokens = 32000
+run_usd = 8
+day_usd = 10
+month_usd = 25
+
 [plugins]
 engineering-discipline = "0.7.1"
 experiment-discipline = "0.3.9"
