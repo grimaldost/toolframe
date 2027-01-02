@@ -5,6 +5,7 @@ the one the plugin's plan reports."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.parity.conftest import BRIDGE, run_parity, run_parity_patched
+from toolframe.bridge.parity import engine
 
 pytestmark = pytest.mark.committed_list
 
@@ -75,7 +77,9 @@ def clone_of_the_plugins(craft: Path, folder: Path) -> Path:
 WRITES = '''
 def replay_module(self, *args):
     if {write}:
-        (self.craft / 'plugins' / 'engineering-discipline' / 'hooks' / '__pycache__' / 'during.pyc').write_bytes(b'')
+        folder = {folder} / 'plugins' / 'engineering-discipline' / 'hooks' / '__pycache__'
+        folder.mkdir(exist_ok=True)
+        (folder / 'during.pyc').write_bytes(b'')
 parity.Run.replay_module = replay_module
 '''
 CHANGED = 'changed during the run'
@@ -83,7 +87,7 @@ CHANGED = 'changed during the run'
 
 def test_a_file_written_under_an_ignored_path_of_a_plugin_folder_during_a_replay_fails_the_run(craft, tmp_path):
     repo = clone_of_the_plugins(craft, tmp_path)
-    result = run_parity_patched(WRITES.format(write=True), repo, BRIDGE, tmp_path / 'out',
+    result = run_parity_patched(WRITES.format(write=True, folder='self.craft'), repo, BRIDGE, tmp_path / 'out',
                                 '--entry', 'session-workflow/series_guard-pre')
     assert result['code'] != 0, (result['stdout'][-3000:], result['stderr'][-3000:])
     pre = result['records']['session-workflow--series_guard-pre.json']
@@ -93,10 +97,40 @@ def test_a_file_written_under_an_ignored_path_of_a_plugin_folder_during_a_replay
 
 def test_a_file_already_under_an_ignored_path_before_the_replay_is_not_a_change(craft, tmp_path):
     repo = clone_of_the_plugins(craft, tmp_path)
-    result = run_parity_patched(WRITES.format(write=False), repo, BRIDGE, tmp_path / 'out',
+    result = run_parity_patched(WRITES.format(write=False, folder='self.craft'), repo, BRIDGE, tmp_path / 'out',
                                 '--entry', 'session-workflow/series_guard-pre')
     pre = result['records']['session-workflow--series_guard-pre.json']
     assert not any(CHANGED in problem for problem in pre['problems']), pre['problems']
+
+
+def test_what_another_program_writes_in_the_clone_during_a_replay_is_not_a_change(craft, tmp_path):
+    """Tests run beside a replay leave Python's caches in the clone they share with it: the replay reads a copy."""
+    repo = clone_of_the_plugins(craft, tmp_path)
+    folder = f'__import__("pathlib").Path({str(repo)!r})'
+    result = run_parity_patched(WRITES.format(write=True, folder=folder), repo, BRIDGE, tmp_path / 'out',
+                                '--entry', 'session-workflow/series_guard-pre')
+    assert (repo / 'plugins/engineering-discipline/hooks/__pycache__/during.pyc').is_file(), result['stderr'][-3000:]
+    pre = result['records']['session-workflow--series_guard-pre.json']
+    assert not any(CHANGED in problem for problem in pre['problems']), pre['problems']
+
+
+def test_a_clone_git_for_windows_wrote_with_crlf_has_no_changes_whatever_git_config_the_replay_gets(
+        craft, tmp_path, monkeypatch):
+    repo = clone_of_the_plugins(craft, tmp_path)
+    script = repo / 'plugins' / 'engineering-discipline' / 'hooks' / 'line_ends.py'
+    script.write_bytes(b'a = 1\nb = 2\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-q', '-m', 'one more file')
+    script.unlink()
+    git(repo, '-c', 'core.autocrlf=true', 'checkout', '--', script.relative_to(repo).as_posix())
+    assert b'\r\n' in script.read_bytes()
+    os.utime(script, (1, 1))  # so git compares the content, not the recorded time
+    empty = tmp_path / 'gitconfig'
+    empty.write_text('', encoding='utf-8')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(empty))
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    assert engine.craft_status(repo, list(PLUGINS)) == [
+        '!! plugins/engineering-discipline/hooks/__pycache__/before.pyc']
 
 
 # The stand-in context opencode hands the plugin gives a version other than the one the replay drives.

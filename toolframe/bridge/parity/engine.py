@@ -741,13 +741,26 @@ def craft_commit(craft: Path) -> str:
 
 def craft_status(craft: Path, folders: list[str]) -> list[str]:
     """`git status` of the plugins' folders of the clone, one line per path, ignored files included and each
-    untracked or ignored file named on its own (so a new file in a folder that was already ignored shows)."""
-    done = subprocess.run(['git', '-C', str(craft), 'status', '--porcelain', '--ignored', '--untracked-files=all',
-                           '--', *[f'plugins/{name}' for name in folders]],
+    untracked or ignored file named on its own (so a new file in a folder that was already ignored shows). Line
+    endings alone are not a change: a clone made under core.autocrlf=true holds CRLF files, and the replay may run with
+    git's system configuration off."""
+    done = subprocess.run(['git', '-C', str(craft), '-c', 'core.autocrlf=true', 'status', '--porcelain', '--ignored',
+                           '--untracked-files=all', '--', *[f'plugins/{name}' for name in folders]],
                           capture_output=True, text=True, check=False)
     if done.returncode != 0:
         raise RunError(f'git status failed in the clone: {done.stderr.strip()}')
     return [line for line in done.stdout.splitlines() if line.strip()]
+
+
+def own_copy(craft: Path, sha: str, folder: Path) -> Path:
+    """The clone at its commit `sha`, history included, in `folder`, for one replay alone: what other programs write in
+    the clone meanwhile (Python's caches, left by tests that read the same plugins) does not reach the run."""
+    for args in (['clone', '-q', '--shared', '--no-checkout', str(craft), str(folder)],
+                 ['-C', str(folder), '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', sha]):
+        done = subprocess.run(['git', *args], capture_output=True, text=True, check=False)
+        if done.returncode != 0:
+            raise RunError(f'the clone cannot be copied for the run: {done.stderr.strip()}')
+    return folder
 
 
 def previous_counts(adapter: Path, name: str, plugin) -> dict | None:
@@ -857,8 +870,15 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
     writer = cache_module.Cache(cache_module.records_folder() if part is None else None)
     base = Path(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix='parity-', dir=base, ignore_cleanup_errors=True) as folder:
-        work = Path(folder)
-        scrub = _Scrub([(work, '<run>'), (craft, '<craft>'), (Path.home(), '<home>'), (base, '<tmp>')])
+        work = Path(folder) / 'run'
+        work.mkdir()
+        scrubbed = [(craft, '<craft>')]
+        if not setting['fixture']:
+            craft = own_copy(craft, sha, Path(folder) / 'craft')
+            setting = _setting(craft, adapter, entries_module)
+            before = craft_status(craft, folders)
+            scrubbed.append((craft, '<craft>'))
+        scrub = _Scrub([(work, '<run>'), *scrubbed, (Path.home(), '<home>'), (base, '<tmp>')])
         # The adapter's wave is read from its plan given a list of every target, so a run that names entries and
         # caps the wave starts from every target and narrows to the named entries once the wave is read.
         every = selected is None or wave is not None

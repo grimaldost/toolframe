@@ -14,7 +14,9 @@ types the adapter's type table does not type is left out too. Each left-out entr
 
 The same calls run two ways:
 
-- directly, with the payload Claude Code sends, as the script's own tests run it, from the clone given in `--craft`;
+- directly, with the payload Claude Code sends, as the script's own tests run it, from a copy of the
+  clone given in `--craft`, which the run makes for itself: what other programs leave in the clone meanwhile does not
+  reach it;
 - as opencode events driven through the plugin `<adapter>/opencode/index.js` under Node, with a stand-in of the plugin
   context opencode hands a plugin (`node.py`), so that the typing by the type table, the envelope, the root lookup,
   every hook the contract uses and the routes that deliver context are all on the path, with the adapter's runner and
