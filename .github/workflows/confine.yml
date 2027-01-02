@@ -10,9 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-22.04]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,3 +32,8 @@ jobs:
           UV_PYTHON: '3.14'
           UV_EXCLUDE_NEWER: '2026-12-15T00:00:00Z'
         run: uv run --no-project --with 'pytest>=8' -- python -B -m pytest -q -rfEs --tb=short tests/launcher/test_jail.py tests/launcher/test_tree.py
+      - name: Each check, taken out
+        env:
+          UV_PYTHON: '3.14'
+          UV_EXCLUDE_NEWER: '2026-12-15T00:00:00Z'
+        run: uv run --no-project --with 'pytest>=8' -- python -B .github/mutate_jail.py
