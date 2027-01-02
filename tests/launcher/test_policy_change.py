@@ -89,7 +89,9 @@ def test_the_diff_is_taken_against_the_copy_record_policy_keeps(tmp_path):
 def test_no_option_of_run_skips_the_confirmation():
     run = parser()._subparsers._group_actions[0].choices['run']
     options = {opt for action in run._actions for opt in action.option_strings}
-    assert options == {'-h', '--help', '--policy', '--home'}
+    # A call asks nobody: with its options a changed policy is refused, at a terminal too (`test_call_edges`).
+    of_a_call = {'--task', '--model', '--effort', '--run-usd', '--workdir', '--result'}
+    assert options == {'-h', '--help', '--policy', '--home'} | of_a_call
 
 
 def test_a_launcher_run_with_a_changed_policy_and_stdin_from_nul_refuses(s):
