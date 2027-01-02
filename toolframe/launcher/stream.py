@@ -124,6 +124,15 @@ def heard(raw: bytes) -> Said:
     return said
 
 
+def heard_events(raw: bytes) -> Said:
+    """What a streamed answer says, read to its end: an older client gets it whole."""
+    said, seen = Said(), 0
+    for end in EVENT_END.finditer(raw):
+        said.hear(raw[seen:end.end()])
+        seen = end.end()
+    return said
+
+
 def error_code(error: object) -> int | None:
     """The HTTP status an error object carries as its `code`, or None."""
     code = error.get('code') if isinstance(error, dict) else None

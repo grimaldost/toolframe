@@ -81,14 +81,15 @@ def result_places(pol: Policy | None, home: Path, workdir: Path, policies: Path)
 def check_result(path: Path, pol: Policy | None, home: Path, workdir: Path, policies: Path) -> Path:
     """Where the result goes, links resolved; Refused when a file is there, or when the session or the launcher uses the
     place."""
-    if os.name == 'nt' and not tree.DRIVE.match(str(path)):
-        raise Refused(f'the result {path} does not start with a drive letter: in another form its place cannot be '
-                      'checked')
+    tree.check_form(path, 'the result')
+    tree.check_form(home, 'the home')
+    tree.check_form(policies, "the policy's folder")
     if os.path.lexists(path):
         raise Refused(f'the result {path} exists already')
     folder = Path(os.path.realpath(path.parent))
     if not folder.is_dir():
         raise Refused(f'the folder of the result {path} does not exist')
+    tree.check_form(folder, 'the folder of the result')
     for place, what in result_places(pol, home, workdir, policies):
         if tree.within(folder, Path(os.path.realpath(place))):
             raise Refused(f'the result {path} lies in {what} ({place})')
@@ -136,6 +137,21 @@ def one_root(pol: Policy, workdir: Path) -> Policy:
     if targets is not None and not tree.within(targets, workdir):
         targets = None  # a file of another folder
     return replace(pol, roots=(workdir,), wide_roots=pol.start_roots, feedback_targets_file=targets)
+
+
+def without_written(environ: dict, roots: tuple[Path, ...]) -> tuple[dict, list[str]]:
+    """`environ` with no folder on its PATH that some session could write in, and the folders left out. What the
+    launcher, opencode or a plugin's hook starts by name is then nothing an earlier task left. An entry that is no
+    absolute path is left out too: it names another folder in each place a program is started from."""
+    name = next((name for name in environ if name.upper() == 'PATH'), None)
+    if name is None:
+        return environ, []
+    kept, left = [], []
+    for entry in environ[name].split(os.pathsep):
+        folder = entry.strip().strip('"')
+        written = any(tree.within(path, tree.real(root)) for path in (folder, tree.real(folder)) for root in roots)
+        (left if written or not os.path.isabs(folder) else kept).append(entry)
+    return {**environ, name: os.pathsep.join(kept)}, [entry for entry in left if entry.strip()]
 
 
 def apply(pol: Policy, call: Call, workdir: Path) -> Policy:

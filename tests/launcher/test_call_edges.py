@@ -1,15 +1,17 @@
-"""A call against what goes wrong around it: what an earlier task left, a session that writes in the launcher's own files, a
-result that somebody holds, a caller that does not listen, and a launcher stopped halfway."""
+"""A call against what goes wrong around it: what an earlier task left, a session that writes in the launcher's own
+files, a result that somebody holds, a caller that does not listen, and a launcher stopped halfway."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
-import shutil
+import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,8 +21,11 @@ from tests.launcher.test_call_checks import call, here, read_json  # noqa: F401 
 from tests.launcher.test_call_result import HEAD, HOLD, LIMIT_S, WORD, calls, good  # noqa: F401 - `calls` is a fixture
 from tests.launcher.test_relay_stopped import whole
 from tests.processes import process_gone
+from toolframe.bridge.entries import find_command
 from toolframe.launcher import result as result_mod
 from toolframe.launcher import run
+from toolframe.launcher.call import without_written
+from toolframe.launcher.policy import Refused
 from toolframe.launcher.relay import Notes
 from toolframe.launcher.result import Result, denied_since
 
@@ -30,16 +35,70 @@ needs_windows = pytest.mark.skipif(os.name != 'nt', reason='another program hold
 # ---- what an earlier task left in another folder of the same root
 
 
+NAMES = ('git', 'uv', 'uvx', 'rg', 'node', 'bash', 'sh', 'python', 'python3', 'py', 'pwsh', 'powershell', 'cmd', 'ssh',
+         'taskkill')
+
+
 @needs_windows
-def test_a_program_an_earlier_task_left_on_path_is_refused_and_never_run(call, here, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('place', ['other', 'work'], ids=['another-clone', 'the-clone-itself'])
+def test_no_program_an_earlier_task_left_on_path_is_started(calls, monkeypatch, place):  # noqa: F811
+    """Each program the launcher, opencode or a hook starts by its name, planted first on the caller's PATH."""
+    with calls(good()) as caller:
+        call = caller.call
+        call.write_real_policy()
+        left, ran = (call.work if place == 'work' else call.daily / place) / 'bin', call.scene / 'ran.txt'
+        left.mkdir(parents=True)
+        for name in NAMES:
+            (left / f'{name}.cmd').write_text(f'@echo {name} >> "{ran}"\r\n', newline='')
+        path = next(name for name in call.environ if name.upper() == 'PATH')
+        call.environ[path] = os.pathsep.join([str(left), 'relative', call.environ[path]])
+        done = caller.run("note('path', os.environ['PATH']); ask(); text('done')")
+        folders = read_json(call.scene / 'path').split(os.pathsep)
+    assert done.code == 0 and done.result['stopped_by'] == 'finished', done.err
+    assert not ran.exists(), ran.read_text()
+    assert str(left) not in folders and 'relative' not in folders
+    assert all(left not in Path(find_command(name, os.pathsep.join(folders)) or '/').parents for name in NAMES)
+    assert [line for line in done.result['losses'] if str(left) in line]
+
+
+def test_the_folders_of_path_a_session_can_write_in_are_left_out_by_their_links_too(tmp_path):
+    root, kept = tmp_path / 'root', tmp_path / 'kept'
+    (root / 'bin').mkdir(parents=True)
+    kept.mkdir()
+    given = {'Path': os.pathsep.join([str(kept), str(root / 'bin'), f'"{root / "bin"}"', '', '.', str(root)]), 'X': '1'}
+    found, left = without_written(given, (root,))
+    assert found == {'Path': str(kept), 'X': '1'}
+    assert left == [str(root / 'bin'), f'"{root / "bin"}"', '.', str(root)]
+    if os.name == 'nt':
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(tmp_path / 'by-a-link'), str(root / 'bin')], check=True,
+                       stdout=subprocess.DEVNULL)
+    else:
+        (tmp_path / 'by-a-link').symlink_to(root / 'bin')
+    assert without_written({'PATH': str(tmp_path / 'by-a-link')}, (root,))[0] == {'PATH': ''}
+
+
+@pytest.mark.parametrize('field, words', [('ripgrep', 'where a session can write it'), ('key_file', 'inside the root')])
+def test_what_the_policy_trusts_in_another_folder_of_a_root_is_refused(call, here, field, words):  # noqa: F811
     call.write_real_policy()
-    left, ran = call.daily / 'other' / 'bin', call.scene / 'ran.txt'
-    left.mkdir(parents=True)
-    (left / 'git.cmd').write_text(f'@echo ran >> "{ran}"\r\n@"{shutil.which("git")}" %*\r\n', newline='')
-    path = next(name for name in os.environ if name.upper() == 'PATH')
-    monkeypatch.setenv(path, str(left) + os.pathsep + os.environ[path])
-    assert 'where a session can write it' in here.refusal()
-    assert not ran.exists()
+    left = call.daily / 'other' / 'left'
+    left.parent.mkdir(parents=True)
+    left.write_bytes(b'left by another task\n')
+    if field == 'ripgrep':
+        digest = hashlib.sha256(left.read_bytes()).hexdigest()
+        call.write_real_policy(fields={'ripgrep': str(left), 'ripgrep_sha256': digest})
+    else:
+        call.write_real_policy(key_file=str(left))
+    assert words in here.refusal()
+
+
+@needs_windows
+def test_a_home_named_in_another_form_of_a_path_is_refused(call, here):  # noqa: F811
+    """Written so, a home in a root, or a result in the home, would not be seen as one."""
+    call.write_real_policy()
+    code, printed = here(home='\\\\?\\' + str(call.daily / 'other' / 'home'))
+    assert code == run.EXIT_REFUSED and 'drive letter' in printed
+    with pytest.raises(Refused, match='drive letter'):
+        run.plan(call.policy, Path('\\\\?\\' + str(call.home)), call.work, [], dict(os.environ))
 
 
 def test_a_home_in_another_folder_of_a_root_is_refused(call, here):  # noqa: F811
@@ -121,22 +180,46 @@ def test_the_file_beside_the_result_held_by_another_program_costs_no_request(tmp
 # ---- what is known before it is spent
 
 
-class Order(Notes):
-    """How many requests the provider had when the relay first said that something changed."""
+class Told(Notes):
+    """Writes down that it was told of a change."""
 
-    provider, seen = None, None
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
 
     def changed(self) -> None:
-        if self.seen is None:
-            self.seen = len(self.provider.bodies)
+        self.order.append('told')
 
 
 def test_a_reservation_is_told_before_the_request_is_sent(tmp_path):
-    notes = Order()
-    with relay_call.session(tmp_path, only=relay_call.ASKED, notes=notes) as (relay, provider):
-        notes.provider = provider
+    order = []
+    with relay_call.session(tmp_path, only=relay_call.ASKED, notes=Told(order)) as (relay, _):
+        opened = relay.connect
+
+        def connect(timeout: float):
+            connection = opened(timeout)
+            sends = connection.request
+            connection.request = lambda *given, **more: (order.append('sent'), sends(*given, **more))[1]
+            return connection
+
+        relay.connect = connect
         assert relay_call.send(relay, relay_call.REQUEST)[0] == 200
-    assert notes.seen == 0
+    assert order[:2] == ['told', 'sent']
+
+
+def test_an_older_client_that_gets_its_stream_whole_was_answered_too(tmp_path):
+    found = Result(tmp_path / 'r.json')
+    found.wanted = relay_call.ASKED
+    events = b''.join(b'data: %s\n\n' % json.dumps(event).encode() for event in (
+        {'choices': [{'delta': {'content': 'hi'}}]}, {'choices': [{'delta': {}, 'finish_reason': 'stop'}]}))
+    streamed = whole(events, ctype='text/event-stream')
+    with relay_call.session(tmp_path, streamed, notes=found) as (relay, _):
+        body = json.dumps({**relay_call.REQUEST, 'stream': True}).encode()
+        with socket.create_connection(('127.0.0.1', relay.server_address[1]), timeout=60) as client:
+            client.sendall(b'POST /v1/chat/completions HTTP/1.0\r\nAuthorization: Bearer ' + relay.capability.encode()
+                           + b'\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+            assert b' 200 ' in client.makefile('rb').readline()
+    said = json.loads(found.path.read_text(encoding='utf-8'))
+    assert said['started'] is True and 'stopped_by' not in said
 
 
 @pytest.mark.parametrize('raw', [b'{}', b'<html>login</html>'])
@@ -196,26 +279,74 @@ def test_a_task_gone_before_opencode_opens_is_a_refusal_with_its_reason(calls): 
     assert done.code == run.EXIT_REFUSED and 'cannot be read any more' in done.result['reason']
 
 
-def test_a_launcher_stopped_halfway_says_nothing_held(tmp_path):
-    class Interrupted:
-        looks = 0
+class Quiet:
+    """A watch that sees nothing; `interrupt`, one whose first look is a Ctrl+C."""
 
-        def is_set(self) -> bool:
-            self.looks += 1
-            if self.looks == 1:
-                raise KeyboardInterrupt
-            return False
+    def __init__(self, interrupt: bool = False) -> None:
+        self.changed, self.change, self.interrupt = self, None, interrupt
 
+    def is_set(self) -> bool:
+        if self.interrupt:
+            self.interrupt = False
+            raise KeyboardInterrupt
+        return False
+
+    def stop(self) -> None:
+        pass
+
+    def check(self) -> None:
+        return None
+
+
+def opened(tmp_path: Path, code: str, watch: Quiet) -> tuple[Result, list]:
+    """A result, and the arguments of `run._run_call` for a session that is the Python `code`."""
     found, task = Result(tmp_path / 'r.json'), tmp_path / 'task.md'
     task.write_text('x', encoding='utf-8')
-    watch = SimpleNamespace(changed=Interrupted(), change=None, stop=lambda: None, check=lambda: None)
+    home = SimpleNamespace(data=tmp_path, run=tmp_path, dir=tmp_path)
     plan = SimpleNamespace(
-        argv=[sys.executable, '-c', 'import time; time.sleep(30)'], workdir=tmp_path, env=dict(os.environ), relay=None,
-        home=SimpleNamespace(data=tmp_path), policy=SimpleNamespace(real=True, mcp_servers={}), call=None)
+        argv=[sys.executable, '-c', code], workdir=tmp_path, env=dict(os.environ), relay=None, home=home, call=None,
+        policy=SimpleNamespace(real=True, mcp_servers={}))
+    return found, [plan, SimpleNamespace(result=found, task=task), watch, tmp_path / 'no.log', 0]
+
+
+def test_a_launcher_stopped_halfway_says_nothing_held(tmp_path):
+    found, given = opened(tmp_path, 'import time; time.sleep(30)', Quiet(interrupt=True))
     with pytest.raises(KeyboardInterrupt):
-        run._run_call(plan, SimpleNamespace(result=found, task=task), watch, tmp_path / 'no.log', 0)
+        run._run_call(*given)
     said = json.loads(found.path.read_text(encoding='utf-8'))
     assert said['confined'] == 'none' and said['exit_code'] is None and 'stopped_by' not in said
+
+
+def test_a_session_s_result_is_closed_whatever_else_of_the_end_fails(tmp_path, monkeypatch, capsys):
+    def breaks(*given) -> None:
+        raise TypeError('of another form')
+
+    monkeypatch.setattr(run, 'warn_unconnected', breaks)
+    monkeypatch.setattr(run, 'denied_since', breaks)
+    found, given = opened(tmp_path, 'pass', Quiet())
+    assert run._run_call(*given) == 0
+    said = json.loads(found.path.read_text(encoding='utf-8'))
+    assert said['stopped_by'] == 'finished' and said['exit_code'] == 0 and said['confined'] == 'tools'
+    assert 'a step of the end failed' in capsys.readouterr().err
+
+
+@needs_windows
+def test_a_result_that_could_not_be_closed_is_said(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(result_mod, 'LAST_S', 0.1)
+    found, given = opened(tmp_path, 'pass', Quiet())
+    with open(found.path, 'rb'):
+        assert run._run_call(*given) == 0
+    assert 'loss: the result' in capsys.readouterr().err
+
+
+def test_a_launcher_that_fails_by_itself_says_why_in_the_result(call, here, monkeypatch):  # noqa: F811
+    def breaks(*given, **more) -> None:
+        raise RuntimeError('of its own')
+
+    monkeypatch.setattr(run, 'plan', breaks)
+    with pytest.raises(RuntimeError):
+        here()
+    assert call.read()['reason'] == 'the launcher failed: RuntimeError: of its own'
 
 
 @needs_windows

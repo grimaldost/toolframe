@@ -44,8 +44,9 @@ ends. Nothing goes after `--`. The other options go with it, and each may be lef
   has when it lacks the one asked for, so an effort that is not in the list is refused.
 - `--run-usd` only lowers the policy's `run_usd`.
 - `--workdir` must lie in a root of the policy, and is the session's only root: what another task left in its own clone
-  neither shows nor refuses. The programs on PATH, the home and the key may still lie in none of the policy's roots, where
-  that other task could have put its own. Every repository under it is checked as at any start, so clone over HTTPS or remove the
+  neither shows nor refuses. That other task could have left a program there too, so a folder of PATH inside any root of
+  the policy is left out, with a `loss:` line, and the home, the key and the policy's own programs may lie in none. Every
+  repository under it is checked as at any start, so clone over HTTPS or remove the
   remote, without links, and throw a clone away once used: a start by hand in the wide root still checks them all.
 - `--result` is a new file, outside every folder the session, the policy, the key and the ledger use.
 

@@ -104,6 +104,8 @@ class Plan:
     rules: rules.Rules = field(default_factory=rules.Rules)
     # What another program asked for, when one started the session.
     call: call_mod.Call | None = None
+    # The folders of the caller's PATH no program of a call is started from (`call.without_written`).
+    path_left_out: list[str] = field(default_factory=list)
     # The home's lock, held from the plan until the start ends.
     lock: object = field(default=None, repr=False)
 
@@ -367,13 +369,16 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
          call: call_mod.Call | None = None) -> Plan:
     pol = policy_mod.load(policy_file, environ)
     check_policy_record(pol, confirm)
+    path_left_out: list[str] = []
     if call is not None:
         pol = call_mod.apply(pol, call, Path(os.path.realpath(workdir)))
         args = call_mod.arguments(pol.relay.model)
+        environ, path_left_out = call_mod.without_written(environ, pol.written_roots)
     check_bash(git_bash)
     facts = render.owner_facts(environ, git_bash)
     check_system_folder(facts)
     home_dir = Path(os.path.abspath(home_dir))
+    tree.check_form(home_dir, 'the home')
     workdir = Path(os.path.realpath(workdir))
     check_folders(pol, home_dir, workdir, facts)
     check_ripgrep(pol, home_dir)
@@ -447,7 +452,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
                 mcp_left_out=mcp_left_out, plugin_losses=plugin_losses, session_folders=where, rules=repository_rules,
-                call=call, lock=lock)
+                call=call, path_left_out=path_left_out, lock=lock)
 
 
 def env_file_notices(pol: Policy) -> list[str]:
@@ -487,6 +492,8 @@ def notices(found: Plan) -> list[str]:
     formatter = programs.formatter_notice(found.policy.plugin_roots, found.env)
     if formatter:
         lines.append(formatter)
+    lines += [f'launcher: loss: {folder} is left out of PATH: a session can write there, so its programs are not run'
+              for folder in found.path_left_out]
     lines += env_file_notices(found.policy)
     return [policy_mod.shown(line) for line in lines]
 

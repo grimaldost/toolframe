@@ -707,9 +707,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         failed = not 200 <= status < 300
         if odd or failed:
             self._tell_unserved(502 if odd else status, said.error, answer)
-        elif said.answered:
-            self.server.notes.answered(said)
-            self.server.notes.served(said)
+        elif (told := said if said.answered else stream.heard_events(raw)).answered:
+            self.server.notes.answered(told)
+            self.server.notes.served(told)
         else:
             self.server.notes.unserved('provider_error', 'the provider answered with no text and no end')
         if odd:
