@@ -257,6 +257,94 @@ def tree_digest(root: Path) -> str:
     return total.hexdigest()
 
 
+# ---- the uv rule's calls, and a part of a replay
+
+UV_ENTRY = 'engineering-discipline/uv_enforce-pre'
+
+
+def uv_batches(craft: Path, folders: Path, next_id) -> tuple[list[tuple], list[str]]:
+    """The uv rule's calls, in batches that each get a plugin instance of their own, `(agent folder, environment, calls,
+    parents)`, and the names of its own tests that failed: every command those tests pass to `verdict`, in each kind of
+    folder, with and without the override, and the probe round's recorded events. Makes the folders; runs no call."""
+    hooks = craft / 'plugins' / 'engineering-discipline' / 'hooks'
+    tests = drivers.import_from(hooks, 'test_uv_enforce')
+    core = drivers.import_from(hooks, 'uv_enforce')
+    commands: list = []
+    real = core.verdict
+
+    def recorder(command, cwd_has_uv, allow_env):
+        commands.append(command)
+        return real(command, cwd_has_uv, allow_env)
+
+    saved = tests.verdict
+    tests.verdict = recorder
+    try:
+        failed = drivers.run_tests(tests)
+    finally:
+        tests.verdict = saved
+    commands = [c for c in dict.fromkeys(commands) if isinstance(c, str)]
+    lock, table, plain = folders / 'lock', folders / 'tool-uv', folders / 'plain'
+    outer_plain, outer_uv = folders / 'outer-plain', folders / 'outer-uv'
+    inner_uv, inner_plain = outer_plain / 'inner-uv', outer_uv / 'inner-plain'
+    for folder in (lock, table, plain, inner_uv, inner_plain):
+        folder.mkdir(parents=True, exist_ok=True)
+    (lock / 'uv.lock').write_bytes(b'')
+    (inner_uv / 'uv.lock').write_bytes(b'')
+    (outer_uv / 'uv.lock').write_bytes(b'')
+    (table / 'pyproject.toml').write_bytes(b'[project]\nname = "x"\n\n[tool.uv]\n')
+    cleared = ('CLAUDE_ALLOW_PIP', 'ENGINEERING_DISCIPLINE_STATE_DIR')
+    base = {key: value for key, value in os.environ.items() if key not in cleared}
+    batches = []
+    for allow in (False, True):
+        env = dict(base, CLAUDE_ALLOW_PIP='1') if allow else base
+        scenarios = [(str(f), None, f) for f in (lock, table, plain)] + [
+            (str(outer_plain), str(inner_uv), inner_uv), (str(outer_plain), 'inner-uv', inner_uv),
+            (str(outer_uv), str(inner_plain), inner_plain), (str(outer_uv), 'inner-plain', inner_plain)]
+        for agent, workdir, runs_in in scenarios:
+            calls = []
+            for command in commands:
+                call_id = next_id('call')
+                event = {'tool': 'shell', 'sessionID': 'ses_uv', 'agent': 'build', 'messageID': f'msg_{call_id}',
+                         'id': call_id, 'input': {'command': command, **({'workdir': workdir} if workdir else {})}}
+                calls.append((command, call_id, event, str(runs_in), 'ses_uv'))
+            batches.append((agent, env, calls, None))
+    # The probe round's recorded execute.before events, in a uv folder, where each was recorded.
+    recorded = sorted((REPO / 'probes' / 'payloads' / 'opencode-2.2.5').glob('*.json'))
+    events = [json.loads(path.read_text(encoding='utf-8')) for path in recorded]
+    events = [data for data in events if data.get('hook_event') == 'execute.before']
+    roots = {data['payload']['sessionID'] for data in events if data.get('agent_kind') == 'main'}
+    root = sorted(roots)[0] if roots else 'ses_main'
+    parents = {data['payload']['sessionID']: root for data in events if data.get('agent_kind') == 'subagent'}
+    calls = []
+    for data in events:
+        call_id = next_id('call')
+        event = {**data['payload'], 'id': call_id}
+        folder = lock if data.get('cwd_has_uv') else plain
+        calls.append((event['input']['command'], call_id, event, str(folder), root))
+    for folder in (lock, plain):
+        chosen = [c for c in calls if c[3] == str(folder)]
+        if chosen:
+            batches.append((str(folder), base, chosen, parents))
+    return batches, failed
+
+
+def in_slice(batches: list, which: tuple[int, int]) -> list:
+    """The batches of slice `k` of `n`: every `n`th one, from the `k`th on, so the slices of one `n` share none and
+    hold all."""
+    k, n = which
+    return batches[k - 1::n]
+
+
+def part_name(text: str) -> tuple[str, tuple[int, int]]:
+    """`rest` (every test module but the uv rule's) or `uv-K/N` (slice K of N of the uv rule's batches)."""
+    if text == 'rest':
+        return 'rest', (1, 1)
+    found = re.fullmatch(r'uv-([1-9])/([1-9])', text)
+    if not found or int(found[1]) > int(found[2]):
+        raise argparse.ArgumentTypeError(f'{text!r} is neither rest nor uv-K/N with K from 1 to N')
+    return 'uv', (int(found[1]), int(found[2]))
+
+
 # ---- one replay
 
 
@@ -285,6 +373,7 @@ class Run:
         self.elapsed: dict[str, float] = {}
         self.plan_version: str | None = None
         self.count = 0
+        self.uv_slice = (1, 1)  # the whole of the uv rule's batches
         self.twins: dict[tuple[str, str], Path] = {}
         self.since: float | None = None  # when the direct side of the call under way began
         self.instances: dict[tuple, Instance] = {}
@@ -363,68 +452,11 @@ class Run:
     # -- uv_enforce, as phase 1 replays it
 
     def replay_uv(self) -> None:
-        entry = 'engineering-discipline/uv_enforce-pre'
-        hooks = self.craft / 'plugins' / 'engineering-discipline' / 'hooks'
-        tests = drivers.import_from(hooks, 'test_uv_enforce')
-        core = drivers.import_from(hooks, 'uv_enforce')
-        commands: list = []
-        real = core.verdict
-
-        def recorder(command, cwd_has_uv, allow_env):
-            commands.append(command)
-            return real(command, cwd_has_uv, allow_env)
-
-        saved = tests.verdict
-        tests.verdict = recorder
-        try:
-            failed = drivers.run_tests(tests)
-        finally:
-            tests.verdict = saved
+        batches, failed = uv_batches(self.craft, self.work / 'uv', self.next_id)
         self.problems.setdefault('uv', []).extend(failed)
-        commands = [c for c in dict.fromkeys(commands) if isinstance(c, str)]
-        folders = self.work / 'uv'
-        lock, table, plain = folders / 'lock', folders / 'tool-uv', folders / 'plain'
-        outer_plain, outer_uv = folders / 'outer-plain', folders / 'outer-uv'
-        inner_uv, inner_plain = outer_plain / 'inner-uv', outer_uv / 'inner-plain'
-        for folder in (lock, table, plain, inner_uv, inner_plain):
-            folder.mkdir(parents=True, exist_ok=True)
-        (lock / 'uv.lock').write_bytes(b'')
-        (inner_uv / 'uv.lock').write_bytes(b'')
-        (outer_uv / 'uv.lock').write_bytes(b'')
-        (table / 'pyproject.toml').write_bytes(b'[project]\nname = "x"\n\n[tool.uv]\n')
-        cleared = ('CLAUDE_ALLOW_PIP', 'ENGINEERING_DISCIPLINE_STATE_DIR')
-        base = {key: value for key, value in os.environ.items() if key not in cleared}
-        script = hooks / 'uv_enforce.py'
-        for allow in (False, True):
-            env = dict(base, CLAUDE_ALLOW_PIP='1') if allow else base
-            scenarios = [(str(f), None, f) for f in (lock, table, plain)] + [
-                (str(outer_plain), str(inner_uv), inner_uv), (str(outer_plain), 'inner-uv', inner_uv),
-                (str(outer_uv), str(inner_plain), inner_plain), (str(outer_uv), 'inner-plain', inner_plain)]
-            for agent, workdir, runs_in in scenarios:
-                calls = []
-                for command in commands:
-                    call_id = self.next_id('call')
-                    event = {'tool': 'shell', 'sessionID': 'ses_uv', 'agent': 'build', 'messageID': f'msg_{call_id}',
-                             'id': call_id, 'input': {'command': command, **({'workdir': workdir} if workdir else {})}}
-                    calls.append((command, call_id, event, str(runs_in), 'ses_uv'))
-                self._uv_batch(entry, script, agent, env, calls)
-        # The probe round's recorded execute.before events, in a uv folder, where each was recorded.
-        recorded = sorted((REPO / 'probes' / 'payloads' / 'opencode-2.2.5').glob('*.json'))
-        events = [json.loads(path.read_text(encoding='utf-8')) for path in recorded]
-        events = [data for data in events if data.get('hook_event') == 'execute.before']
-        roots = {data['payload']['sessionID'] for data in events if data.get('agent_kind') == 'main'}
-        root = sorted(roots)[0] if roots else 'ses_main'
-        parents = {data['payload']['sessionID']: root for data in events if data.get('agent_kind') == 'subagent'}
-        calls = []
-        for data in events:
-            call_id = self.next_id('call')
-            event = {**data['payload'], 'id': call_id}
-            folder = lock if data.get('cwd_has_uv') else plain
-            calls.append((event['input']['command'], call_id, event, str(folder), root))
-        for folder in (lock, plain):
-            chosen = [c for c in calls if c[3] == str(folder)]
-            if chosen:
-                self._uv_batch(entry, script, str(folder), base, chosen, parents)
+        script = self.craft / 'plugins' / 'engineering-discipline' / 'hooks' / 'uv_enforce.py'
+        for batch in in_slice(batches, self.uv_slice):
+            self._uv_batch(UV_ENTRY, script, *batch)
 
     def _uv_batch(self, entry: str, script: Path, agent: str, env: dict, calls: list, parents=None) -> None:
         instance = Instance(self, self.next_id('uv'), agent, env, parents)
@@ -781,11 +813,15 @@ def rows_above(adapter: Path, targets: dict, wave: int) -> list[str]:
 
 def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
            use_cache: bool = True, accept_change: bool = False, wave: int | None = None,
-           keep_rows: bool = False) -> tuple[list[dict], list[dict]]:
+           keep_rows: bool = False, part: tuple[str, tuple[int, int]] | None = None) -> tuple[list[dict], list[dict]]:
     """Run the replay; the records and their rows, in the order of the targets. `selected` None is the default
     selection: every target the adapter's wave carries. `wave` caps that wave and only narrows: a cap above the
     adapter's own wave, or a named entry of a later wave, is refused; with `keep_rows` (a write), so is a current list
-    holding an entry of a later wave, whose row the write would remove. Each entry the cap leaves out is named."""
+    holding an entry of a later wave, whose row the write would remove. Each entry the cap leaves out is named.
+
+    `part` (`part_name`) runs some of the calls of the default selection and writes records for their entries alone. The
+    list stays the whole one, so each call meets the entries it meets in a whole run, which a named entry's does not. A
+    part never reads or fills the cache."""
     run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{uuid.uuid4().hex[:8]}'
     entries_module = _load(adapter / 'entries.py', f'_parity_bridge_entries_{abs(hash(str(adapter)))}')
     setting = _setting(craft, adapter, entries_module)
@@ -817,8 +853,8 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
     if digest is None:
         raise RunError('the adapter digest of the bridge folder is unreadable: one of its files is absent')
     package = cache_module.package_digest()
-    store = cache_module.Cache(cache_module.records_folder() if use_cache else None)
-    writer = cache_module.Cache(cache_module.records_folder())
+    store = cache_module.Cache(cache_module.records_folder() if use_cache and part is None else None)
+    writer = cache_module.Cache(cache_module.records_folder() if part is None else None)
     base = Path(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix='parity-', dir=base, ignore_cleanup_errors=True) as folder:
         work = Path(folder)
@@ -856,6 +892,10 @@ def replay(craft: Path, adapter: Path, out: Path, selected: list[str] | None, *,
                         notes.append(f'{entry}: not replayed, since this adapter does not carry it (an adapter of '
                                      f'wave {own})')
                 run.select(chosen)
+            if part is not None:
+                kind, run.uv_slice = part
+                run.selected = [entry for entry in run.selected if (entry == UV_ENTRY) == (kind == 'uv')]
+                run.rows = [row for row in run.rows if row['entry'] in run.selected]
             keys = {}
             hits = {}
             plugin_keys = [(p.name, p.version, p.digest) for p in run.plugins.values()]
@@ -943,9 +983,11 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
         peers = state_peers(entry, run.corpora, ran, judged, run.targets)
         pre_passed = all(verdict == 'pass' for verdict in peers) if peers else None
         acceptance = (check['name'], check['record']) if check is not None else None
-        previous = previous_counts(adapter, record_name(entry), plugin)
+        sliced = entry == UV_ENTRY and run.uv_slice[1] > 1  # the counts of a slice are no whole run's
+        previous = None if sliced else previous_counts(adapter, record_name(entry), plugin)
         result = judge(entry, run.calls.get(entry, []), skips, listed_rows=list(LISTED_ROWS),
-                       pinned=pinned_counts(adapter, record_name(entry), plugin), pre_passed=pre_passed,
+                       pinned=None if sliced else pinned_counts(adapter, record_name(entry), plugin),
+                       pre_passed=pre_passed,
                        classes=spec.classes, acceptance=acceptance, previous=previous,
                        accept_change=accept_change, loss_rows=list(LOSS_ROWS))
         # A loss row's command and the refusal in its reason may name the run's folders: the record keeps the
@@ -962,6 +1004,8 @@ def judge_records(run: Run, adapter: Path, digest: str, sha: str, hits: dict, af
                   'adapter_digest': digest, 'counts': result['counts'], 'listed_rows': result['listed_rows'],
                   'elapsed_s': round(sum(run.elapsed.get(name, 0.0) for name in names), 1),
                   'parity_classes': list(spec.classes), 'run_id': run.run_id, 'verdict': judged[entry]}
+        if sliced:
+            record['slice'] = '/'.join(map(str, run.uv_slice))
         if check is not None:
             record['acceptance_check'] = check
         if previous is not None and accept_change and shrunk(result['counts'], previous):
@@ -1006,6 +1050,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--write', action='store_true',
                         help='on a passing run, also write the records and the list rows into the adapter folder')
     parser.add_argument('--entry', action='append', default=[], help='replay only this entry (repeatable)')
+    parser.add_argument('--part', type=part_name, default=None,
+                        help="run a part of the default selection, its list still whole: `uv-K/N`, slice K of N of the "
+                             "uv rule's calls, or `rest`, every other entry; not with --entry or --write")
     parser.add_argument('--no-cache', action='store_true', help='reuse no cached record; every entry is replayed')
     parser.add_argument('--wave', type=wave_number, default=None,
                         help="replay and write only the entries of this wave and earlier ones; it only narrows: a "
@@ -1019,6 +1066,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.write and args.entry:
         print('--write writes the whole list, so it replays every entry: leave --entry out', file=sys.stderr)
         return 2
+    if args.part and (args.write or args.entry):
+        print('--part runs some of the default selection, so it goes with neither --entry nor --write', file=sys.stderr)
+        return 2
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(encoding='utf-8', errors='replace')  # a problem may quote any text a test sends
@@ -1027,7 +1077,8 @@ def main(argv: list[str] | None = None) -> int:
     craft, adapter = Path(args.craft).resolve(), Path(args.adapter).resolve()
     try:
         records, rows = replay(craft, adapter, Path(args.out), args.entry or None, use_cache=not args.no_cache,
-                               accept_change=args.accept_count_change, wave=args.wave, keep_rows=args.write)
+                               accept_change=args.accept_count_change, wave=args.wave, keep_rows=args.write,
+                               part=args.part)
     except RunError as error:
         message = str(error)
         print(f'the parity replay cannot run: {message}', file=sys.stderr)
