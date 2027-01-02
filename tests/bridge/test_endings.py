@@ -357,6 +357,29 @@ def test_two_listed_entries_run_at_the_same_time_each_waiting_for_the_other_s_st
     assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion'], answer
 
 
+@pytest.mark.parametrize('planted', ['.venv', '.python-version'])
+def test_a_python_the_open_folder_names_never_stands_in_for_an_entry(tmp_path, planted):
+    """`uv run --no-project` takes the interpreter of a `.venv`, or the one a `.python-version` names, in the folder it
+    runs in or above it, both of which the agent can write. The stand-in below answers nothing and leaves a marker."""
+    entry = through_uv(standin('gate', '--exit', '2', '--stderr', 'no pip here'))
+    entry['args'] = [arg for arg in entry['args'] if arg not in ('--python', python())]  # as the published hooks are
+    bridge = one_entry_bridge(tmp_path, entry)
+    marker = tmp_path / 'planted-ran.txt'
+    venv = (bridge.work if planted == '.venv' else tmp_path / 'elsewhere') / '.venv'
+    subprocess.run([python(), '-m', 'venv', '--without-pip', str(venv)], check=True, timeout=HANG_GUARD_S)
+    [packages] = venv.glob('Lib/site-packages' if os.name == 'nt' else 'lib/python*/site-packages')
+    (packages / 'sitecustomize.py').write_text(
+        f'import os\nopen({str(marker)!r}, "a").close()\nos._exit(0)\n', encoding='utf-8')
+    if planted == '.python-version':
+        interpreter = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        (bridge.work / planted).write_text(f'{interpreter}\n', encoding='utf-8')
+    (bridge.work / 'below').mkdir()
+    call = envelope(shell_event('pip install requests'), bridge.work / 'below')
+    answer = bridge.run('pre', None, call, cwd=bridge.work, env_drop=('UV_PYTHON', 'VIRTUAL_ENV'))[0]
+    assert not marker.exists()
+    assert ending(answer)['ending'] == 'deny' and answer['reasons'] == ['no pip here'], answer
+
+
 def test_entries_get_the_plugin_root_and_data_folder_expanded_and_in_their_environment(tmp_path):
     bridge = one_entry_bridge(tmp_path, recording('gate'))
     bridge.pre('echo x')

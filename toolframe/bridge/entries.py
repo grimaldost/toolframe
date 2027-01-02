@@ -15,7 +15,9 @@
   `${CLAUDE_PLUGIN_DATA}` expanded and nothing else, in the runner's environment plus those two variables, the
   payload on stdin. The listed entries of one call run at once. The command is found as an absolute file, or in an
   absolute folder of PATH, never in the current folder; an entry with no `args` is a start failure, since it would
-  run through a shell.
+  run through a shell. One thing is added: `uv run --no-project` looks for a `.venv` or a `.python-version` in the
+  folder it runs in and above it, where a repository or the agent can leave one and so stand in for the entry, so an
+  entry of that form that names no Python runs with `--python` and the runner's own (`with_python`).
 - An entry's ending: exit 2 is a deny with its stderr as the reason; exit 0 with stdout JSON whose
   `hookSpecificOutput.permissionDecision` is `deny`, or whose `decision` is `block`, is a deny with its reason;
   `ask` is reported as `ask`; `allow`, no decision, empty or non-JSON stdout is no opinion; any other exit code, a
@@ -43,6 +45,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -639,6 +642,16 @@ def find_command(command: str, path_value: str | None) -> str | None:
     return None
 
 
+def with_python(command: str, args: list[str]) -> list[str]:
+    """`args`, with the runner's own Python named to a `uv run --no-project` that names none."""
+    options = args[:args.index('--')] if '--' in args else args
+    if Path(command).stem.lower() != 'uv' or options[:1] != ['run'] or '--no-project' not in options:
+        return args
+    if any(re.match(r'-p|--python(=|$)', option) for option in options):
+        return args
+    return ['run', '--python', sys.executable, *args[1:]]
+
+
 def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict, cwd: str | None,
               timeout_s: float) -> dict:
     root_text, data_text = str(root), str(data)
@@ -661,7 +674,7 @@ def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict
     if found is None:
         result = {'start_error': f'{command} was not found in an absolute folder of PATH', 'ms': 0}
     else:
-        argv = [found, *(expand(arg, root_text, data_text) for arg in entry.args)]
+        argv = [found, *with_python(found, [expand(arg, root_text, data_text) for arg in entry.args])]
         result = run_one(argv, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s)
     return read_ending(entry.id, result, timeout_s, entry.event)
 
