@@ -94,6 +94,33 @@ def search_status(path: Path, home: Path) -> str | None:
     return f'launcher: ripgrep: {ripgrep} (its SHA-256 is the one the policy records)'
 
 
+def spending_lines(path: Path) -> list[str]:
+    """What `status` prints of the relay's spending under the policy `path`: each of the last seven days that have any,
+    this month and today against the ceilings, in UTC. The ledger is only read. [] when there is no policy file."""
+    from datetime import UTC, datetime
+
+    from toolframe.launcher import policy, relay
+
+    if not (path.exists() or path.is_symlink()):
+        return []
+    try:
+        state, ceilings = policy.spending(path, policy.read_bytes(path))
+        ledger = state / relay.LEDGER
+        days = relay.spend_by_day(ledger)
+        day, month = relay.totals(ledger, datetime.now(UTC))
+    except policy.Refused as error:
+        return [policy.shown(f'launcher: the spending cannot be shown: {error}')]
+    if not days:
+        return [policy.shown(f'launcher: no spending recorded yet ({ledger})')]
+    lines = [policy.shown(f'launcher: spending by day, in UTC, from {ledger}:')]
+    for stamp, (usd, unsettled) in list(days.items())[-7:]:
+        left = ('' if not unsettled else ' (1 request not settled, counted at its reservation)' if unsettled == 1 else
+                f' ({unsettled} requests not settled, counted at their reservations)')
+        lines.append(f'  {policy.shown(stamp)}  {usd:.2f} USD{left}')
+    return [*lines, f'launcher: this month: {month:.2f} of {ceilings["month"]:.2f} USD',
+            f'launcher: today: {day:.2f} of {ceilings["day"]:.2f} USD']
+
+
 # No value the adapter's report reads lies deeper; a session can write one that does in the log.
 SHOWN_DEPTH = 20
 
@@ -121,7 +148,8 @@ def status(args: argparse.Namespace) -> int:
     # Imported only now: bytecode writing is already off.
     from toolframe.launcher import render, rules
 
-    for text in [*([line] if line else []), *rules.rendered_lines(render.Home(home, ''))]:
+    for text in [*([line] if line else []), *spending_lines(Path(os.path.abspath(args.policy))),
+                 *rules.rendered_lines(render.Home(home, ''))]:
         # A path may hold a character the terminal's code page lacks.
         coding = sys.stdout.encoding or 'utf-8'
         print(text.encode(coding, 'backslashreplace').decode(coding), flush=True)

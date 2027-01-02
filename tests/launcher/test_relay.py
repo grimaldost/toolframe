@@ -266,3 +266,52 @@ def test_a_second_relay_on_the_same_state_folder_is_refused_while_the_first_live
     finally:
         first.stop()
     relay(tmp_path, upstream, run_id='c').stop()
+
+
+# ---- a request that may have been billed is never sent again
+
+
+def raw_post(found: Relay) -> tuple[int, dict, bytes]:
+    connection = http.client.HTTPConnection('127.0.0.1', found.server_address[1], timeout=60)
+    connection.request('POST', '/v1/chat/completions', body=json.dumps({'model': 'stub-model', 'messages': []}),
+                       headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {found.capability}'})
+    answer = connection.getresponse()
+    data = answer.read()
+    connection.close()
+    return answer.status, {name.lower(): value for name, value in answer.getheaders()}, data
+
+
+def test_an_upstream_that_drops_a_request_it_received_is_final_and_settles_at_the_reservation(tmp_path):
+    """The provider may have billed it: the client is told not to repeat it, and the worst cost stays counted."""
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        def take_and_drop() -> None:
+            client, _ = listener.accept()
+            client.recv(65536)
+            client.close()
+
+        threading.Thread(target=take_and_drop, daemon=True).start()
+        found = Relay(upstream=f'http://127.0.0.1:{listener.getsockname()[1]}', key=KEY, prices=PRICES,
+                      ceilings={'run': 1.0, 'day': 1.0, 'month': 1.0}, max_output_tokens=CAP, state=tmp_path / 'state',
+                      run=tmp_path / 'runs' / 'r1', run_id='r1').start()
+        try:
+            status, headers, _ = raw_post(found)
+        finally:
+            found.stop()
+    assert status == 502 and headers.get('x-should-retry') == 'false'
+    assert found.run_total == pytest.approx(0.25)
+    assert log(found)[-1]['decision'] == 'upstream-failed'
+
+
+def test_an_upstream_that_cannot_be_reached_costs_nothing_and_may_be_tried_again(tmp_path):
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        closed = listener.getsockname()[1]
+    found = Relay(upstream=f'http://127.0.0.1:{closed}', key=KEY, prices=PRICES,
+                  ceilings={'run': 1.0, 'day': 1.0, 'month': 1.0}, max_output_tokens=CAP, state=tmp_path / 'state',
+                  run=tmp_path / 'runs' / 'r1', run_id='r1').start()
+    try:
+        status, headers, _ = raw_post(found)
+    finally:
+        found.stop()
+    assert status == 502 and 'x-should-retry' not in headers
+    assert found.run_total == 0.0
+    assert log(found)[-1]['decision'] == 'upstream-unreachable'

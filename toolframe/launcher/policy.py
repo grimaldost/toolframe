@@ -287,6 +287,26 @@ def _usd(table: dict, key: str) -> float:
     return float(value)
 
 
+def spending(path: Path, data: bytes) -> tuple[Path, dict[str, float]]:
+    """The folder of the relay's ledger and the ceilings (`run`, `day`, `month`) of the policy text `data` read from
+    `path`, without the rest of its checks; Refused when they cannot be read."""
+    path = Path(os.path.abspath(path))
+    try:
+        raw = tomllib.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise Refused(f'the policy file {path} is not TOML: {error}') from None
+    table = raw.get('relay')
+    if not isinstance(table, dict):
+        raise Refused('the policy has no [relay] table')
+    return _state_dir(raw, path), {name: _usd(table, f'{name}_usd') for name in ('run', 'day', 'month')}
+
+
+def _state_dir(raw: dict, path: Path) -> Path:
+    if 'state_dir' in raw:
+        return _path(raw['state_dir'], 'state_dir', path.parent)
+    return path.parent / f'{path.stem}.relay-state'
+
+
 def _relay(raw: dict, base: Path, profile: str) -> Relay:
     table = raw.get('relay')
     if not isinstance(table, dict):
@@ -408,8 +428,7 @@ def load(path: Path | str, environ: dict | None = None) -> Policy:
         plugin_roots=plugin_roots,
         allowed_list=_path(allowed, 'allowed_list', base) if allowed is not None else COMMITTED_LIST,
         python=_path(str(python), 'python', base),
-        state_dir=(_path(raw['state_dir'], 'state_dir', base) if 'state_dir' in raw
-                   else path.parent / f'{path.stem}.relay-state'),
+        state_dir=_state_dir(raw, path),
         mcp_servers=_mcp_servers(raw.get('mcp_servers')),
         session_env=_session_env(raw.get('session_env')),
         ripgrep=ripgrep,
