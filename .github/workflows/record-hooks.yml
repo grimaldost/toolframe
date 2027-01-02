@@ -1,0 +1,54 @@
+# Records the list of allowed hooks again and prints the change as text. On its own branch, never merged.
+name: record-hooks
+on:
+  push:
+    branches: [ci/record-hooks]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  record:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      UV_PYTHON: '3.14'
+      PYTHONDONTWRITEBYTECODE: '1'
+      UV_EXCLUDE_NEWER: '2026-12-15T00:00:00Z'
+    steps:
+      - name: Long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: toolframe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: grimaldost/craft-collection
+          ref: fce53f092fe47eb388e4e41c550274a73e94860d
+          path: craft-collection
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.12.19'
+          enable-cache: false
+      - name: The interpreter and the tool a hook runs
+        working-directory: toolframe
+        run: |
+          uv python install "$UV_PYTHON"
+          uvx ruff --version
+          python=$(uv run --no-project -- python -c 'import os, sys; print(os.path.realpath(sys._base_executable))')
+          echo "TOOLFRAME_PYTHON=$python" | tee -a "$GITHUB_ENV"
+      - name: The records
+        working-directory: toolframe
+        env:
+          UV_OFFLINE: '1'
+        run: |
+          craft="$(cd ../craft-collection && pwd -W)"
+          "$TOOLFRAME_PYTHON" -X utf8 -B -m toolframe.bridge.parity --craft "$craft" --adapter "$PWD/toolframe/bridge" --out "$RUNNER_TEMP/records" --write --no-cache
+      - name: The change
+        if: always()
+        working-directory: toolframe
+        run: git -c core.safecrlf=false diff --no-color -- toolframe/bridge/allowed
