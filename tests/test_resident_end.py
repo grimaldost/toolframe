@@ -10,6 +10,7 @@ test ends it when the code under test did not.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -305,3 +306,30 @@ def test_a_resident_that_exits_in_its_allowance_is_not_outlived_and_its_signed_e
     assert settled['gone_within_s'] == 0.0
     assert settled['gone_signed_s'] < -0.2
     assert settled['exit_at'] == exit_at.isoformat()
+
+
+# ---- an interpreter reached through a folder link
+
+
+def folder_link(link: Path, target: Path) -> None:
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_venv_whose_home_goes_through_a_folder_link_has_its_base_interpreter_s_image(tmp_path):
+    """uv's managed Python is a folder link: a venv made from it names the link in `home` and has no `executable`,
+    while the system reports the image under the folder the link leads to."""
+    base = tmp_path / 'python-3.14.3'
+    base.mkdir()
+    (base / 'python.exe').write_bytes(b'')
+    folder_link(tmp_path / 'python-3.14', base)
+    scripts = tmp_path / 'venv' / 'Scripts'
+    scripts.mkdir(parents=True)
+    (scripts / 'python.exe').write_bytes(b'')
+    (tmp_path / 'venv' / 'pyvenv.cfg').write_text(f'home = {tmp_path / "python-3.14"}\n', encoding='utf-8')
+    images = paths.interpreter_images(scripts / 'python.exe')
+    assert paths._norm(os.path.realpath(base / 'python.exe')) in images, images
+    assert paths._norm(tmp_path / 'python-3.14' / 'python.exe') in images, images

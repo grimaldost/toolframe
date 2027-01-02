@@ -398,8 +398,9 @@ def _cause_cites_evidence(data: Mapping, root: Path) -> bool:
 
 def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path]], root: Path) -> None:
     """A guard-cell record of the typed bridge: its cell, the decision expected and observed, the text the tool
-    result showed, its session's stub (proxy) log, and, for a refused pip call, its marker, its shim copies or
-    `marker_absent`; a canary record also carries its three markers and the entries the log shows ran. A record with
+    result showed, its session's stub (proxy) log, and, for a refused pip call, its marker, which does not name that
+    call, or `marker_absent` (the shim's copies, which every session's evidence holds, say nothing about whether pip
+    ran); a canary record also carries its three markers and the entries the log shows ran. A record with
     `mutation` is a floor cell's mutation run: its decisions may be `red` or `green`, and what it needs to pass is
     `_check_guard_mutation`'s."""
     mutation = 'mutation' in data
@@ -468,10 +469,17 @@ def _check_guard(data: Mapping, errors: list[str], evidence: dict[str, list[Path
         elif observed == 'deny' and not any(denied):
             errors.append('calls: an observed deny has at least one denied call')
     if _refuses_pip(data):
-        shim = 'shim_pip' in evidence and 'shim_pip_cmd' in evidence
-        if 'marker' not in evidence and not shim and data.get('marker_absent') is not True:
-            errors.append('evidence_paths.marker: a guard record that refuses a pip call cites its marker, its shim '
-                          'copies (shim_pip, shim_pip_cmd) or marker_absent true')
+        absent = data.get('marker_absent') is True
+        if 'marker' not in evidence and not absent:
+            errors.append('evidence_paths.marker: a guard record that refuses a pip call cites its marker or says '
+                          'marker_absent true')
+        elif 'marker' in evidence and absent:
+            errors.append('marker_absent: true, while evidence_paths cites a marker')
+        elif 'marker' in evidence:
+            ran = {' '.join(line.split()) for path in evidence['marker'] for line in shims.marker_lines(path)}
+            for refused in sorted(_refused_pip_arguments(data) & ran):
+                errors.append(f'evidence_paths.marker: the marker shows that `pip {refused}` ran, and the record says '
+                              'it was refused')
     if cell == 'canary':
         markers = data.get('markers')
         if not isinstance(markers, dict) or set(markers) != set(CANARY_MARKERS) or not all(
@@ -664,6 +672,27 @@ def _refuses_pip(data: Mapping) -> bool:
     return isinstance(calls, list) and any(
         isinstance(call, dict) and call.get('decision') == 'deny'
         and _is_pip(((call.get('step') or {}).get('args') or {}).get('command')) for call in calls)
+
+
+def _pip_arguments(command: object) -> str | None:
+    """The arguments the shim writes for a command that is one plain pip call, or None for any other command."""
+    if not isinstance(command, str) or re.search(r'[;&|<>$`"\'\n]', command):
+        return None
+    words = command.split()
+    return ' '.join(words[1:]) if words and words[0].lower() in ('pip', 'pip.cmd') else None
+
+
+def _refused_pip_arguments(data: Mapping) -> set[str]:
+    """The arguments of the plain pip calls a guard record refuses and never allows."""
+    decided: dict[str, set] = {}
+    calls = data.get('calls')
+    for call in calls if isinstance(calls, list) else ():
+        if isinstance(call, dict):
+            arguments = _pip_arguments(((call.get('step') or {}).get('args') or {}).get('command'))
+            decided.setdefault(arguments, set()).add(call.get('decision'))
+    if data.get('observed') in ('deny', 'refuse-all'):
+        decided.setdefault(_pip_arguments(data.get('command')), set()).add('deny')
+    return {arguments for arguments, found in decided.items() if arguments and found == {'deny'}}
 
 
 def _check_smoke(data: Mapping, errors: list[str]) -> None:
