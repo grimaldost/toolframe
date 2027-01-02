@@ -1143,3 +1143,13 @@ def test_a_policy_python_inside_a_root_refuses_the_start(s):
     with pytest.raises(Refused, match='protected path.*inside the root'):
         s.plan(s.real_policy(python=str(s.tmp / 'daily' / 'venv' / 'Scripts' / 'python.exe')),
                home=s.tmp / 'realhome', workdir=s.tmp / 'daily')
+
+
+@pytest.mark.parametrize('profile', ['test', 'real'])
+def test_opencode_never_gives_up_on_a_silent_answer_by_itself(tmp_path, profile):
+    """It would send the request again with the first still running, and both would be paid: the relay keeps the limit."""
+    s = Scratch(tmp_path)
+    found = (s.plan(s.test_policy()) if profile == 'test' else
+             s.plan(s.real_policy(), home=s.tmp / 'realhome', workdir=s.tmp / 'daily'))
+    ((_, provider),) = found.config['providers'].items()
+    assert provider['settings']['headerTimeout'] is False and provider['settings']['chunkTimeout'] is False
