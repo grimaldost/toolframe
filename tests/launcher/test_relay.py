@@ -271,9 +271,9 @@ def test_a_second_relay_on_the_same_state_folder_is_refused_while_the_first_live
 # ---- a request that may have been billed is never sent again
 
 
-def raw_post(found: Relay) -> tuple[int, dict, bytes]:
+def raw_post(found: Relay, body: dict | None = None) -> tuple[int, dict, bytes]:
     connection = http.client.HTTPConnection('127.0.0.1', found.server_address[1], timeout=60)
-    connection.request('POST', '/v1/chat/completions', body=json.dumps({'model': 'stub-model', 'messages': []}),
+    connection.request('POST', '/v1/chat/completions', body=json.dumps(body or {'model': 'stub-model', 'messages': []}),
                        headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {found.capability}'})
     answer = connection.getresponse()
     data = answer.read()
@@ -317,12 +317,10 @@ def test_an_upstream_that_cannot_be_reached_costs_nothing_and_may_be_tried_again
     assert log(found)[-1]['decision'] == 'upstream-unreachable'
 
 
-@pytest.mark.parametrize('asked', [None, {}, {'only': ['other']}, {'order': ['other'], 'allow_fallbacks': True}, 'other'])
-def test_every_request_names_the_providers_of_its_model_whatever_it_asked(tmp_path, upstream, asked):
+def test_every_request_names_the_providers_of_its_model(tmp_path, upstream):
     found = relay(tmp_path, upstream, providers={'stub-model': ('one', 'two')})
     try:
-        body = {'model': 'stub-model', 'messages': [], **({} if asked is None else {'provider': asked})}
-        assert post(found, body=body)[0] == 200
+        assert post(found)[0] == 200
         assert upstream.seen[0]['body']['provider'] == {'only': ['one', 'two'], 'allow_fallbacks': False}
     finally:
         found.stop()

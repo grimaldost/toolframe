@@ -80,10 +80,10 @@ def filled(owner: Owner, pins: dict) -> dict:
     return {'key_file': setup.posix(key_file(owner)), 'model': FILL_IN, **pins, 'prices': TO_FILL}
 
 
-def unfilled(owner: Owner) -> dict:
+def unfilled(owner: Owner, **ceilings) -> dict:
     """The [relay] table of a text whose relay values are not filled in."""
-    return {'upstream': FILL_IN, 'key_file': setup.posix(key_file(owner)), 'model': FILL_IN, 'run_usd': 1,
-            'day_usd': 3, 'month_usd': 30, 'prices': TO_FILL}
+    return {'upstream': FILL_IN, 'key_file': setup.posix(key_file(owner)), 'model': FILL_IN, 'run_usd': FILL_IN,
+            'day_usd': FILL_IN, 'month_usd': FILL_IN, 'prices': TO_FILL, **ceilings}
 
 
 def listed(printed: str) -> list[str]:
@@ -283,7 +283,7 @@ def test_without_pinned_values_the_policy_is_recorded_as_written_with_the_relay_
         owner.pins['relay'] = None
     found, printed = run_setup(owner)
     path = policy_file(owner)
-    assert owner.policy()['relay'] == unfilled(owner)
+    assert owner.policy()['relay'] == unfilled(owner, run_usd=8, day_usd=10, month_usd=25)
     written = path.read_bytes()
     assert files(path) == [written, (hashlib.sha256(written).hexdigest() + '\n').encode(), written]
     with pytest.raises(Refused, match='relay'):

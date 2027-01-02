@@ -28,6 +28,72 @@ is (see "ripgrep" below), what the relay recorded as spent (each of the last sev
 against the ceilings, in UTC) and which of the repository's rules files the last start named (see "The repository's rules
 files").
 
+## Called by another program
+
+    toolframe run --policy work --model maker/model --effort high --run-usd 2 \
+      --task task.md --workdir clone --result result.json
+
+`--task` starts a session with no person in front: opencode runs the task, UTF-8 text given as its standard input, and
+ends. Nothing goes after `--`. The other options go with it, and each may be left out.
+
+- `--policy` takes a path, or the name of a file in `~/opencode-daily/policy`, the folder `setup` makes, without `.toml`,
+  whatever `--home` says. So do `status` and `record-policy`. A policy changed since it was confirmed is refused, and
+  nobody is asked. `./work` is the file of the current folder.
+- `--model` is one of the models the policy has a table for, and the session can ask for no other.
+- `--effort` is one of that table's `efforts`, a list the owner writes. A router quietly uses the nearest effort a model
+  has when it lacks the one asked for, so an effort that is not in the list is refused.
+- `--run-usd` only lowers the policy's `run_usd`.
+- `--workdir` must lie in a root of the policy, and is the session's only root: what another task left in its own clone
+  neither shows nor refuses. That other task could have left a program there too, so a folder of PATH inside any root of
+  the policy is left out, with a `loss:` line, and the home, the key and the policy's own programs may lie in none. Every
+  repository under it is checked as at any start, so clone over HTTPS or remove the
+  remote, without links, and throw a clone away once used: a start by hand in the wide root still checks them all.
+- `--result` is a new file, outside every folder the session, the policy, the key and the ledger use.
+
+**The ceiling must cover the first request at its worst,** not what the task should cost: every byte sent counts as a
+token, with 60,000 bytes for the instructions and tools, and the answer as the longest allowed. For a short task:
+
+| Model's prices, in and out, USD per million | Longest answer | Least `--run-usd` |
+|---|---|---|
+| 5 and 20 | 32,000 tokens | 0.95 |
+| 5 and 20 | 8,000 tokens | 0.47 |
+| 0.3 and 1.2 | 32,000 tokens | 0.06 |
+
+A lower one is refused before anything opens, with both amounts. `max_output_tokens` in a model's own table changes its
+longest answer alone. A model with two prices, one for long requests, takes the dearer in the policy.
+
+**The result** is one JSON object, replaced whole as the session goes, so it is readable at any moment. What is not known
+is absent.
+
+| Field | What it says |
+|---|---|
+| `version` | 1 |
+| `started` | a model answered at least once; something may have been spent without it |
+| `stopped_by` | absent when opencode never opened, and when it ended with an error of its own. `finished`: it ended with 0. `guard`: the watch ended it. Else what left the last request without an answer: `spend_limit`, `usage_limit` or `provider_error` |
+| `reason`, `exit_code` | the refusal or the error, in words; opencode's exit code, null until it ends |
+| `cost` | `amount`, `currency`, `estimated` and `complete` |
+| `model`, `model_reported`, `provider` | who answered, as the policy names it, and the model as the answer did |
+| `tokens`, `usage_limit`, `last_message` | sums of the answers; when a provider's limit is over, null when it did not say; the agent's last text |
+| `refused`, `losses` | what was denied, for information: the session can write to the log it comes from; what the session went without |
+| `confined` | `tools`: the folder protections held to the end. `none`: they did not, or it is not known. Neither is a sandbox: see "What the launcher does not hold" |
+
+Three cases to get right:
+
+- **A limit in the middle of the work.** `started` is true and `stopped_by` is `usage_limit`: the session had changed files
+  when the provider's limit came. Start again in a clean clone, not on that tree. A limit that asks for more than a
+  minute ends the session at once.
+- **A session killed from outside** leaves the result as last written: `exit_code` null, no `stopped_by`, `confined`
+  `none`, and `cost.complete` true. `complete` is about the money alone: what was really spent is no more than `amount`,
+  since a request still open counts at its worst. It is false only when a stopped answer was corrected from the
+  provider's record, an estimate.
+- **No file at all** means the result's own path was refused, or an option is not known: the reason is on standard error.
+
+Nobody should keep the file open for long: the last write is tried for 30 seconds, and one that fails is a `loss:` line on
+standard error, with the file as it was before.
+
+The launcher exits with opencode's code, 3 when it refused before opening it, 4 when the watch ended the session. Nothing opencode started
+outlives it. One session runs in a home at a time, and one on a policy's ledger.
+
 ## ripgrep
 
 opencode's `grep` and `glob` tools run ripgrep. opencode 2.2.5 looks for `rg.exe` on PATH, then in
@@ -358,7 +424,7 @@ Limits:
 
 The relay holds the provider key out of the model's environment and files (the configuration names only a per-run
 capability), forwards chat requests to the upstream, and refuses a request when the run's, the day's or the month's
-spend would pass its ceiling. A request for a model without a price in `[relay].prices` is refused; a `real` policy whose relay model has no price is refused at start, and in `test`, whose only upstream is the loopback stub, an unpriced relay model is charged a fixed stub price (USD 0.01 per million tokens), so a ceiling of 0 still refuses. The relay writes
+spend would pass its ceiling. A request is sent on only with text, images held in it, plain functions and the settings of an answer, at every level of it: a field that asks the provider to open an address, to search or to try another model is refused by its name, since a program the session runs could write one. The log names it (`refused-field`). A request for a model without a price in `[relay].prices` is refused; a `real` policy whose relay model has no price is refused at start, and in `test`, whose only upstream is the loopback stub, an unpriced relay model is charged a fixed stub price (USD 0.01 per million tokens), so a ceiling of 0 still refuses. The relay writes
 the output cap (`max_output_tokens`) into each request and reserves its worst cost before forwarding it: the
 forwarded body's bytes counted as input tokens plus the capped output, at the model's prices. The answer settles the
 request. On the owner's own provider key (`usage.is_byok` true, which OpenRouter calls BYOK) it is what the answer says
@@ -409,7 +475,7 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `model_clients` | model clients the guard rules refuse beyond their built-in list |
 | `feedback_targets_file` | a registry inside a root, named in the session's `FEEDBACK_TARGETS_FILE` |
 | `opencode_bin` | the opencode 2.2.5 binary |
-| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok`, `output_usd_per_mtok` and `providers`, the companies a router may send that model to, written into its every request in place of what the session asked; a price is required for the relay model when an upstream is set, and the providers of every model when it is OpenRouter) |
+| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok`, `output_usd_per_mtok`, `efforts`, its own `max_output_tokens`, and `providers`, the companies a router may send that model to, written into its every request in place of what the session asked; a price is required for the relay model when an upstream is set, and the providers of every model when it is OpenRouter) |
 | `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
 | `python` | required in `real`: the interpreter the adapter's runner uses; its folder comes first on the session's PATH and is a protected path (a file the session wrote there would shadow git, uv or bash), so it may not lie inside a root |
 | `ripgrep`, `ripgrep_sha256` | optional, in both profiles, together: the copy of `rg.exe` opencode's `grep` and `glob` run, and its SHA-256 (64 lowercase hex digits); a start refuses a copy that changed, or lies inside a root or the home; its folder goes on the session's PATH and is a protected path; without them the search does not work (see "ripgrep") |
@@ -636,6 +702,18 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 
 ## What the launcher does not hold
 
+- Documents and sound: the relay refuses a request that holds a PDF, another file, sound or video, and the session goes
+  on without it or ends there. A provider bills a PDF by its pages, and a small file can hold hundreds, so no reservation
+  made from its bytes covers it. An image passes, PNG, JPEG, WebP or GIF, at the detail `high` and no larger, and
+  reserves 5,000 tokens beside its bytes, since a blank one of a thousand bytes is billed by its size. That covers the
+  models of Anthropic, those of OpenAI from GPT-5.4 on and of Google from Gemini 3 on; an older one may bill more, and the
+  ceiling then holds only once the answer settles.
+- The variables stored in the owner's Windows account. In `real` the session inherits a closed list of variables, none of
+  them a secret, so `env` and a script that prints its environment show no key the owner exported. Windows also keeps the
+  account's own variables in the registry (`HKCU\Environment`), where every program of the account reads them: measured,
+  a program started with an empty environment reads one, and the guard passes `reg query` and the PowerShell and Python
+  forms. A key set with `setx` or in the system's dialog is within a session's reach: keep it in a file under an owner
+  secret or a forbidden root instead, which the file tools and the commands the guard reads are refused.
 - `grep` and `glob` inside the roots (measured): inside a folder that passes `external_directory`, a `grep` or a
   `glob` under a folder whose `grep` and `glob` are denied by path was not refused (it reached ripgrep): opencode keys
   their permission by the search, not by the folder. Outside the roots `external_directory` stops them (measured on

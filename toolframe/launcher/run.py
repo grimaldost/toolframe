@@ -23,6 +23,7 @@ the configuration a session would get without starting opencode.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -30,6 +31,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -37,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from toolframe.launcher import (
+    call as call_mod,
     canary,
     gitcheck,
     homewrite,
@@ -50,8 +53,10 @@ from toolframe.launcher import (
 )
 from toolframe.launcher import confirm as confirm_mod
 from toolframe.launcher import policy as policy_mod
+from toolframe.launcher.family import Family
 from toolframe.launcher.policy import INSTALLATION, Policy, Refused
 from toolframe.launcher.relay import Relay, _lock, _unlock, read_key
+from toolframe.launcher.result import denied_since
 from toolframe.launcher.watch import Watch, project_candidates
 
 EXIT_REFUSED = 3
@@ -60,6 +65,9 @@ EXIT_STOPPED = 4
 GIT_BASH = Path(r'C:\Program Files\Git\bin\bash.exe' if os.name == 'nt' else '/bin/bash')
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
 HOME_LOCK = 'launcher.lock'
+BRIDGE_LOG = 'bridge-log.jsonl'
+# How long a call waits, once opencode ended, for the end of its output, which a program it left behind may hold open.
+OUTPUT_S = 5.0
 # The plugin and tool whose searches, paid for, write their runs under the folder `SEARCH_HOME` names, and without it at
 # the root of the plugin's own code.
 SEARCH_PLUGIN, SEARCH_TOOL, SEARCH_HOME = 'mantis-research', 'research', 'MANTIS_HOME'
@@ -95,6 +103,10 @@ class Plan:
     session_folders: list[Path] = field(default_factory=list)
     # The repository's rules files the configuration names, and those left out.
     rules: rules.Rules = field(default_factory=rules.Rules)
+    # What another program asked for, when one started the session.
+    call: call_mod.Call | None = None
+    # The folders of the caller's PATH no program of a call is started from (`call.without_written`).
+    path_left_out: list[str] = field(default_factory=list)
     # The home's lock, held from the plan until the start ends.
     lock: object = field(default=None, repr=False)
 
@@ -150,7 +162,7 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
         if not any(tree.within(workdir, r) for r in pol.test_roots):
             raise Refused(f'the working folder {workdir} is outside the test roots')
         # The test roots bound working folders and roots; the rendered home may lie outside them, never inside one.
-        for root in pol.test_roots:
+        for root in pol.written_roots:
             if tree.within(home_dir, root):
                 raise Refused(f'the home {home_dir} lies inside the root {root}, where the session could change it')
         return
@@ -159,7 +171,7 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
             raise Refused(f'the working folder {workdir} is under the forbidden root {root}')
     if not any(tree.within(workdir, r) for r in pol.roots):
         raise Refused(f'the working folder {workdir} is outside the roots')
-    for root in pol.roots:
+    for root in pol.written_roots:
         if tree.within(home_dir, root):
             raise Refused(f'the home {home_dir} lies inside the root {root}, where the session could change it')
     protected = render.protected_paths(pol)
@@ -172,13 +184,13 @@ def check_folders(pol: Policy, home_dir: Path, workdir: Path, facts: render.Fact
 def check_real_layout(pol: Policy, facts: render.Facts) -> None:
     protected = render.protected_paths(pol)
     for path in protected:
-        for root in pol.roots:
+        for root in pol.written_roots:
             if tree.within(path, root):
                 raise Refused(f'the protected path {path} lies inside the root {root}')
             if tree.within(root, path):
                 raise Refused(f'the root {root} lies under the protected path {path}')
     closed = render.closed_owner_paths(facts)
-    for root in pol.roots:
+    for root in pol.written_roots:
         # A policy-listed owner secret may lie inside a root (a .env file); a forbidden root, a default owner secret
         # and a second Claude home may not: inside a root grep and glob are not denied by folder.
         for path in closed:
@@ -244,7 +256,7 @@ def check_ripgrep(pol: Policy, home_dir: Path) -> None:
     """The policy's ripgrep: the copy whose SHA-256 the policy records, outside every root and outside the home."""
     if pol.ripgrep is None:
         return
-    refusal = ripgrep_refusal(pol.ripgrep, pol.ripgrep_sha256, pol.start_roots, home_dir)
+    refusal = ripgrep_refusal(pol.ripgrep, pol.ripgrep_sha256, pol.written_roots, home_dir)
     if refusal:
         raise Refused(refusal)
 
@@ -268,7 +280,7 @@ def clear_session_ripgrep(home: render.Home) -> list[Path]:
 def check_python_plugins(pol: Policy, environ: dict, session: dict) -> None:
     """Each Python plugin's environment synced, checked with the launcher's PATH and the session's uv variables."""
     for root in pol.plugin_roots:
-        pyenv.check_synced(Path(root), pyenv.check_environment(environ, session), roots=pol.start_roots)
+        pyenv.check_synced(Path(root), pyenv.check_environment(environ, session), roots=pol.written_roots)
 
 
 def read_content(pol: Policy) -> list[dict]:
@@ -358,13 +370,20 @@ def check_policy_record(pol: Policy, confirm: Callable[[str], None] | None = Non
 
 
 def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], environ: dict,
-         *, git_bash: Path = GIT_BASH, start_relay: bool = True, confirm: Callable[[str], None] | None = None) -> Plan:
+         *, git_bash: Path = GIT_BASH, start_relay: bool = True, confirm: Callable[[str], None] | None = None,
+         call: call_mod.Call | None = None) -> Plan:
     pol = policy_mod.load(policy_file, environ)
     check_policy_record(pol, confirm)
+    path_left_out: list[str] = []
+    if call is not None:
+        pol = call_mod.apply(pol, call, Path(os.path.realpath(workdir)))
+        args = call_mod.arguments(pol.relay.model)
+        environ, path_left_out = call_mod.without_written(environ, pol.written_roots)
     check_bash(git_bash)
     facts = render.owner_facts(environ, git_bash)
     check_system_folder(facts)
     home_dir = Path(os.path.abspath(home_dir))
+    tree.check_form(home_dir, 'the home')
     workdir = Path(os.path.realpath(workdir))
     check_folders(pol, home_dir, workdir, facts)
     check_ripgrep(pol, home_dir)
@@ -395,7 +414,9 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
             relay = Relay(upstream=pol.relay.upstream, key=read_key(pol.relay.key_file),
                           ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
                           prices=pol.relay.prices, max_output_tokens=pol.relay.max_output_tokens, state=pol.state_dir,
-                          run=home.run, run_id=home.run_id, providers=pol.relay.providers)
+                          run=home.run, run_id=home.run_id, providers=pol.relay.providers,
+                          output_caps=pol.relay.output_caps,
+                          **(call.relay_options(pol.relay) if call is not None else {}))
             url = relay.url
             key = (render.CAPABILITY_ENV, relay.capability)
         else:
@@ -436,7 +457,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
                 mcp_left_out=mcp_left_out, plugin_losses=plugin_losses, session_folders=where, rules=repository_rules,
-                lock=lock)
+                call=call, path_left_out=path_left_out, lock=lock)
 
 
 def env_file_notices(pol: Policy) -> list[str]:
@@ -476,6 +497,8 @@ def notices(found: Plan) -> list[str]:
     formatter = programs.formatter_notice(found.policy.plugin_roots, found.env)
     if formatter:
         lines.append(formatter)
+    lines += [f'launcher: loss: {folder} is left out of PATH: a session can write there, so its programs are not run'
+              for folder in found.path_left_out]
     lines += env_file_notices(found.policy)
     return [policy_mod.shown(line) for line in lines]
 
@@ -518,12 +541,18 @@ def unconnected_servers(log: Path, since: int, allowed: dict) -> dict[str, str]:
     return said
 
 
+def say_loss(found: Plan, line: str) -> None:
+    """Print a line, and keep it in the result of a call when it says what the session goes without."""
+    print(line, file=sys.stderr, flush=True)
+    if found.call is not None and found.call.result is not None:
+        found.call.result.loss(line)
+
+
 def warn_unconnected(found: Plan, log: Path, since: int) -> None:
     """One line for each allowed MCP server the session did not end connected to, printed when the session has
     ended, since a line printed over the interface is lost."""
     for server, said in unconnected_servers(log, since, found.policy.mcp_servers).items():
-        print(f'launcher: loss: the MCP server {server} {said} (opencode\'s log: {log})', file=sys.stderr,
-              flush=True)
+        say_loss(found, f'launcher: loss: the MCP server {server} {said} (opencode\'s log: {log})')
 
 
 def canary_config(found: Plan) -> dict:
@@ -567,6 +596,8 @@ def _stopped(found: Plan, watch: Watch, change: str | None) -> int:
         found.relay.stop()
     evidence(found, stopped=change)
     say_stopped(change)
+    if found.call is not None and found.call.result is not None:
+        found.call.result.refuse(f'stopped before the session opened: {change}')
     return EXIT_STOPPED
 
 
@@ -593,7 +624,7 @@ def _start(found: Plan) -> int:
              rules=found.rules.instructions, rules_notes=list(found.rules.notes),
              rules_left_out=list(found.rules.left_out))
     for line in notices(found):
-        print(line, file=sys.stderr, flush=True)
+        say_loss(found, line)
     # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
     # runs stops the start as one made during the session does.
     watch = watched(found).start()
@@ -619,6 +650,8 @@ def _start(found: Plan) -> int:
         found.relay.start()
     log = Path(found.env['XDG_DATA_HOME']) / OPENCODE_LOG
     since = log_size(log)
+    if found.call is not None:
+        return _run_call(found, found.call, watch, log, since)
     proc = subprocess.Popen(found.argv, cwd=str(found.workdir), env=found.env)
     try:
         while True:
@@ -639,4 +672,96 @@ def _start(found: Plan) -> int:
             found.relay.stop()
         warn_unconnected(found, log, since)
     evidence(found, exit_code=code)
+    return code
+
+
+def _pass_output(source, result) -> None:
+    """Write each line opencode prints on as it came, and show it to `result`."""
+    try:
+        sys.stdout.flush()
+        out = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        out = None
+    for line in iter(source.readline, b''):
+        result.event(line)
+        while line and out is not None:
+            try:
+                # Not by `sys.stdout`: its lock, held while nobody reads, would end the launcher with an error.
+                line = line[os.write(out, line):]
+            except OSError:  # nobody reads it any more; the session goes on
+                out = None
+
+
+def last_look(watch: Watch) -> str | None:
+    """What changed by the end of a session: what the watch saw, or sees in one more look."""
+    if watch.changed.is_set():
+        return watch.change
+    try:
+        return watch.check()
+    except Exception as error:  # noqa: BLE001 - a look that fails says nothing held
+        return f'the watch failed: {type(error).__name__}: {error}'
+
+
+def _at_end(result, step: Callable, *given):
+    """One step of the end of a call. A step that fails is said, and keeps no other from running: the session was paid
+    for, and its result must still be closed."""
+    try:
+        return step(*given)
+    except Exception as error:  # noqa: BLE001 - see above
+        line = f'loss: a step of the end failed: {getattr(step, "__name__", "step")}: {type(error).__name__}: {error}'
+        if result is not None:
+            result.loss(line)
+        with contextlib.suppress(Exception):
+            print(policy_mod.shown(f'launcher: {line}'), file=sys.stderr, flush=True)
+        return None
+
+
+def _run_call(found: Plan, call: call_mod.Call, watch: Watch, log: Path, since: int) -> int:
+    """opencode for a call: the task is its standard input, and nothing it started outlives it."""
+    result, bridge_log = call.result, found.home.data / BRIDGE_LOG
+    bridge_since, change, reader, family, code = log_size(bridge_log), None, None, None, None
+    try:
+        try:
+            task = open(call.task, 'rb')
+        except OSError as error:
+            raise Refused(f'the task {call.task} cannot be read any more: {type(error).__name__}') from None
+        with task:
+            family = Family(found.argv, cwd=str(found.workdir), env=found.env, stdin=task,
+                            stdout=subprocess.PIPE if result is not None else None)
+        if result is not None:
+            result.opened = True
+            reader = threading.Thread(target=_pass_output, args=(family.child.stdout, result), daemon=True)
+            reader.start()
+        while code is None:
+            try:
+                code = family.child.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                if watch.changed.is_set():
+                    change = watch.change
+                    family.end()
+                    code = family.child.wait(timeout=60)
+        if reader is not None:
+            reader.join(OUTPUT_S)
+    finally:
+        if family is not None:
+            _at_end(result, family.end)
+        if reader is not None:
+            reader.join(OUTPUT_S)
+        _at_end(result, watch.stop)
+        if found.relay is not None:
+            _at_end(result, found.relay.stop)
+        _at_end(result, warn_unconnected, found, log, since)
+        if result is not None and family is not None:
+            late = None if change is not None else last_look(watch)
+            if late is not None:
+                result.loss(f'loss: a watched file changed as the session ended: {late}')
+            refused = _at_end(result, denied_since, bridge_log, bridge_since) or []
+            if not result.end(code, guard=change, refused=refused, confined=found.policy.real and late is None):
+                print(policy_mod.shown(f'launcher: loss: the result {result.path} could not be written at the end: it '
+                                       'says less than what happened and was spent'), file=sys.stderr, flush=True)
+    if change is not None:
+        _at_end(None, functools.partial(evidence, found, stopped=change))
+        say_stopped(change)
+        return EXIT_STOPPED
+    _at_end(None, functools.partial(evidence, found, exit_code=code))
     return code

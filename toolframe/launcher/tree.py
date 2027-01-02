@@ -38,6 +38,14 @@ def within(path: Path | str, base: Path | str) -> bool:
     return p == b or p.startswith(b + '/')
 
 
+def check_form(path: Path | str, what: str) -> None:
+    """Refused unless `path` starts with a drive letter, where there are any: no other form can be compared here."""
+    from toolframe.launcher.policy import Refused
+
+    if os.name == 'nt' and not DRIVE.match(str(path)):
+        raise Refused(f'{what} {path} does not start with a drive letter: in another form its place cannot be checked')
+
+
 def real(path: Path | str) -> Path:
     """The path with every link resolved, as far as it exists."""
     return Path(os.path.realpath(str(path)))
