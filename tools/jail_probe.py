@@ -104,6 +104,24 @@ def pump(a: socket.socket, b: socket.socket) -> None:
             pass
 
 
+# A plugin that writes down what opencode gives each hook the adapter uses.
+PLUGIN = '''
+import { appendFileSync } from "node:fs";
+const shape = (v, d = 0) => v === null || typeof v !== "object" ? typeof v : Array.isArray(v) ? [v.length ? shape(v[0], d + 1) : ""]
+  : d > 3 ? "object" : Object.fromEntries(Object.keys(v).sort().map((k) => [k, shape(v[k], d + 1)]));
+export default { id: "shape-probe", setup: async (ctx) => {
+  const note = (name, value) => appendFileSync(ctx.options.log, JSON.stringify({ name, value }) + "\\n");
+  note("ctx", Object.fromEntries(Object.keys(ctx).sort().map((k) => [k, ctx[k] && typeof ctx[k] === "object" ? Object.keys(ctx[k]).sort() : typeof ctx[k]])));
+  note("version", ctx.app?.version ?? null);
+  for (const [area, hook] of [["tool", "execute.before"], ["tool", "execute.after"], ["session", "prompt"], ["session", "context"],
+    ["session", "experimental.idle"], ["shell", "create.before"]]) {
+    try { await ctx[area].hook(hook, (event) => { note(`${area}:${hook}`, shape(event)); }); }
+    catch (error) { note(`${area}:${hook} refused`, String(error)); }
+  }
+} };
+'''
+
+
 def main() -> int:
     opencode = Path(sys.argv[1]).resolve()
     say('bwrap', subprocess.run(['bwrap', '--version'], capture_output=True, text=True).stdout.strip())
@@ -158,6 +176,11 @@ def main() -> int:
     from toolframe.launcher import canary, render
 
     stub = canary.Stub([{'id': 'call_0', 'command': 'echo written > by-the-model.txt; id -u'}], top / 'stub.jsonl')
+    package = top / 'plugin'
+    package.mkdir()
+    (package / 'index.js').write_text(PLUGIN)
+    (package / 'package.json').write_text(json.dumps({'name': 'shape-probe', 'version': '0.0.1', 'type': 'module',
+                                                      'main': 'index.js', 'exports': './index.js'}))
     threading.Thread(target=stub.serve_forever, daemon=True).start()
     door = socket.socket(socket.AF_UNIX)
     door.bind(str(wire / 'model.sock'))
@@ -174,6 +197,7 @@ def main() -> int:
     config = home / 'config' / 'opencode'
     config.mkdir(parents=True)
     (config / 'opencode.json').write_text(json.dumps({
+        'plugins': [{'package': str(package), 'options': {'log': str(home / 'shapes.jsonl')}}],
         'update': 'disable', 'model': 'relay/stub-model', 'small_model': 'relay/stub-model',
         'providers': {'relay': {'name': 'Relay', 'env': ['PROBE_KEY'], 'package': render.PROVIDER_PACKAGE,
                                 'settings': {'baseURL': 'http://127.0.0.1:4100/v1'},
@@ -190,11 +214,19 @@ def main() -> int:
                '--auto', '--format', 'json', '--title', 'task', '--model', 'relay/stub-model']
     began = time.monotonic()
     try:
-        done = jail([work, home], [wire, inside, opencode], env, work, command, stdin='Do as told: ação.\n'.encode())
+        done = jail([work, home], [wire, inside, opencode, package], env, work, command, stdin='Do as told: ação.\n'.encode())
         say('opencode inside', f'{shown(done)} in {time.monotonic() - began:.1f}s')
     except subprocess.TimeoutExpired as late:
         say('opencode inside', f'timed out; out {(late.stdout or b"")[-800:]!r} err {(late.stderr or b"")[-800:]!r}')
     say('the model was asked', (top / 'stub.jsonl').read_text() if (top / 'stub.jsonl').exists() else 'never')
+    shapes = home / 'shapes.jsonl'
+    for line in shapes.read_text().splitlines() if shapes.exists() else ['no hook was called']:
+        say('SHAPE', line)
+    kinds: dict[str, int] = {}
+    for line in done.stdout.decode().splitlines():
+        kind = json.loads(line).get('type')
+        kinds[kind] = kinds.get(kind, 0) + 1
+    say('KINDS', kinds)
     say('the tool wrote', (work / 'by-the-model.txt').exists())
     return 0
 

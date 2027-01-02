@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        opencode: [2.2.5, 2.7.0]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,7 +24,7 @@ jobs:
       - name: bubblewrap and opencode
         run: |
           sudo apt-get install -y -q bubblewrap >/dev/null
-          curl -sSfL -o /tmp/opencode.tgz https://github.com/anomalyco/opencode/releases/download/v2.2.5/opencode-linux-x64.tar.gz
+          curl -sSfL -o /tmp/opencode.tgz https://github.com/anomalyco/opencode/releases/download/v${{ matrix.opencode }}/opencode-linux-x64.tar.gz
           sha256sum /tmp/opencode.tgz
           mkdir -p "$HOME/opencode" && tar -xzf /tmp/opencode.tgz -C "$HOME/opencode" && ls -l "$HOME/opencode"
       - name: The probe
