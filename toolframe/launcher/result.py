@@ -35,6 +35,11 @@ REPLACE_S = 2.0  # how long a replace is tried while another program has the fil
 DATED = re.compile(r'[-:@][0-9][0-9.\-]*')
 
 
+def plain_name(provider: str) -> str:
+    """A provider's name as its letters and digits: a policy writes `some-host/fp8`, and an answer `Some Host`."""
+    return ''.join(c for c in provider.split('/')[0].casefold() if c.isalnum())
+
+
 class Result(Notes):
     def __init__(self, path: Path) -> None:
         """Make the file, which must not exist, as of a call that opened nothing."""
@@ -135,7 +140,7 @@ class Result(Notes):
                 self._other = self._other or said.model
             self.data['model'] = self._other or self.wanted
         if isinstance(said.provider, str) and said.provider:
-            same = [name for name in self.providers if name.casefold() == said.provider.casefold()]
+            same = [name for name in self.providers if plain_name(name) == plain_name(said.provider)]
             self.data['provider'] = same[0] if same else said.provider
 
     # ---- what opencode prints
