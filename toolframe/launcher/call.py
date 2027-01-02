@@ -36,7 +36,7 @@ class Call:
     task: Path
     model: str | None = None
     effort: str | None = None
-    run_usd: float | None = None
+    run_usd: str | None = None
     result: Result | None = None
 
     def relay_options(self, relay: policy_mod.Relay) -> dict:
@@ -59,21 +59,20 @@ def policy_path(value: str, folder: Path) -> Path:
     return path
 
 
-def result_places(pol: Policy | None, home: Path, workdir: Path) -> list[tuple[Path, str]]:
+def result_places(pol: Policy | None, home: Path, workdir: Path, policies: Path) -> list[tuple[Path, str]]:
     """Each folder no result may lie in, and what it is."""
-    places = [(workdir, 'the working folder'), (home, 'the home')]
+    places = [(workdir, 'the working folder'), (home, 'the home'), (policies, "the policy's folder")]
     if pol is not None:
         roots = pol.roots if pol.real else pol.test_roots
         places += [(root, 'a root, where the session writes') for root in roots]
         places += [(root, 'a plugin root') for root in pol.plugin_roots]
-        places += [(pol.path.parent, "the policy's folder")]
         places += [(policy_mod.INSTALLATION / 'toolframe', 'toolframe itself')]
         places += [(pol.state_dir, "the relay's state folder")] if pol.state_dir else []
         places += [(pol.relay.key_file.parent, "the key's folder")] if pol.relay.key_file else []
     return places
 
 
-def check_result(path: Path, pol: Policy | None, home: Path, workdir: Path) -> Path:
+def check_result(path: Path, pol: Policy | None, home: Path, workdir: Path, policies: Path) -> Path:
     """Where the result goes, links resolved; Refused when a file is there, or when the session or the launcher uses the
     place."""
     if os.path.lexists(path):
@@ -81,7 +80,7 @@ def check_result(path: Path, pol: Policy | None, home: Path, workdir: Path) -> P
     folder = Path(os.path.realpath(path.parent))
     if not folder.is_dir():
         raise Refused(f'the folder of the result {path} does not exist')
-    for place, what in result_places(pol, home, workdir):
+    for place, what in result_places(pol, home, workdir, policies):
         if tree.within(folder, Path(os.path.realpath(place))):
             raise Refused(f'the result {path} lies in {what} ({place})')
     return folder / path.name
@@ -120,7 +119,7 @@ def one_root(pol: Policy, workdir: Path) -> Policy:
     """The policy with the working folder as its only root: the session reaches no other folder of the owner's, and what
     another task left in its own clone refuses nothing here."""
     if not any(tree.within(workdir, root) for root in pol.start_roots):
-        raise Refused(f'the working folder {workdir} is outside the roots')
+        raise Refused(f'the working folder {workdir} is outside the {"roots" if pol.real else "test roots"}')
     if not pol.real:
         return replace(pol, test_roots=(workdir,))
     targets = pol.feedback_targets_file
@@ -147,9 +146,12 @@ def apply(pol: Policy, call: Call, workdir: Path) -> Policy:
                           'its table, with every one it takes')
         if call.effort not in known:
             raise Refused(f'the effort {call.effort!r} is not one the policy gives {model!r}: {", ".join(known)}')
-    most = relay.run_usd if call.run_usd is None else call.run_usd
+    try:
+        most = relay.run_usd if call.run_usd is None else float(call.run_usd)
+    except ValueError:
+        most = math.nan
     if not math.isfinite(most) or most <= 0:
-        raise Refused(f'the run ceiling {most} is not a positive number')
+        raise Refused(f'the run ceiling {call.run_usd or most} is not a positive number')
     if most > relay.run_usd:
         raise Refused(f'the run ceiling {most:g} USD is over the policy\'s, {relay.run_usd:g}; a call only lowers it')
     least = least_usd(relay, model, task)

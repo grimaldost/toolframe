@@ -50,23 +50,27 @@ class Result(Notes):
         self.opened = self.guarded = False
         self.last: tuple[str, str] | None = None  # what left the last request unserved, and the words for it
         self.main: str | None = None  # the session of the first event, the main agent's
-        with open(self.path, 'x', encoding='utf-8'):
-            pass
-        self.write()
+        first = self.path.with_name(f'{self.path.name}.{os.getpid()}.new')
+        first.write_text(self._text(), encoding='utf-8', newline='\n')
+        try:
+            os.link(first, self.path)  # whole from the first moment, and never over a file that is there
+        finally:
+            first.unlink(missing_ok=True)
 
     # ---- writing
 
+    def _text(self) -> str:
+        amount, estimated, complete = self.relay.spent() if self.relay is not None else (0, 0, True)
+        cost = {'amount': round(amount, 6), 'currency': 'USD', 'estimated': round(estimated, 6),
+                'complete': complete}
+        return json.dumps({**self.data, 'cost': cost}, ensure_ascii=False, indent=1) + '\n'
+
     def write(self) -> None:
         with self.lock:
-            amount, estimated, complete = self.relay.spent() if self.relay is not None else (0, 0, True)
-            cost = {'amount': round(amount, 6), 'currency': 'USD', 'estimated': round(estimated, 6),
-                    'complete': complete}
-            whole = {**self.data, 'cost': cost}
             beside = self.path.with_name(f'{self.path.name}.{os.getpid()}.tmp')
             until = time.monotonic() + REPLACE_S
             try:
-                beside.write_text(json.dumps(whole, ensure_ascii=False, indent=1) + '\n', encoding='utf-8',
-                                  errors='backslashreplace', newline='\n')
+                beside.write_text(self._text(), encoding='utf-8', errors='backslashreplace', newline='\n')
                 while True:
                     try:
                         return os.replace(beside, self.path)
@@ -183,8 +187,6 @@ class Result(Notes):
                     self._add('losses', 'loss: opencode gave no text this launcher could read')
             elif self.last is not None:
                 self.data['stopped_by'], self.data['reason'] = self.last
-            else:
-                self.data['reason'] = f'opencode exited with {exit_code}'
             self.write()
 
 

@@ -257,7 +257,10 @@ def check(policy, start: Path, env: dict) -> list[dict]:
     checked = repositories(list(policy.start_roots) if policy.real else [], top)
     seen = []
     for repo, gitdir in checked:
-        problems = local_problems(repo, gitdir, env)
+        try:
+            problems = local_problems(repo, gitdir, env)
+        except Refused as refusal:
+            raise Refused(f'the repository {repo}: {refusal}') from None
         if problems:
             raise Refused(f'the repository {repo}: {problems[0]}')
         urls = effective_urls(repo, env)

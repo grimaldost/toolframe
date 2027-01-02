@@ -716,8 +716,11 @@ def _run_call(found: Plan, call: call_mod.Call, watch: Watch, log: Path, since: 
             found.relay.stop()
         warn_unconnected(found, log, since)
         if result is not None and family is not None:
+            late = None if change is not None else last_look(watch)
+            if late is not None:
+                result.loss(f'loss: a watched file changed as the session ended: {late}')
             result.end(code, guard=change, refused=denied_since(bridge_log, bridge_since),
-                       confined=found.policy.real and last_look(watch) is None)
+                       confined=found.policy.real and late is None)
     if change is not None:
         evidence(found, stopped=change)
         say_stopped(change)

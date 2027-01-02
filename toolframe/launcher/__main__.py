@@ -62,7 +62,7 @@ def parser(prog: str = 'python -m toolframe.launcher') -> argparse.ArgumentParse
     call.add_argument('--task', metavar='FILE', help='run this task, UTF-8 text, and end; the options below go with it')
     call.add_argument('--model', help="one of the policy's models (default: relay.model)")
     call.add_argument('--effort', help="the reasoning effort, one of the model's efforts in the policy")
-    call.add_argument('--run-usd', type=float, help="a lower run ceiling than the policy's, in USD")
+    call.add_argument('--run-usd', help="a lower run ceiling than the policy's, in USD")
     call.add_argument('--workdir', help='the folder to work in (default: the current one)')
     call.add_argument('--result', metavar='FILE', help='a new file for what happened and what it cost, as JSON')
     run.add_argument('opencode_args', nargs=argparse.REMAINDER)
@@ -195,15 +195,16 @@ def run_call(args: argparse.Namespace) -> int:
     from toolframe.launcher import call, policy, result, run
 
     home, workdir = Path(args.home), Path(args.workdir or os.getcwd())
-    pol, unread = None, None
+    pol, unread, policies = None, None, default_base() / 'policy'
     try:
         policy_file = named_policy(args.policy)
+        policies = policy_file.parent
         pol = policy.load(policy_file, dict(os.environ))
     except policy.Refused as refusal:
         unread = refusal
     asked = call.Call(task=Path(os.path.abspath(args.task)), model=args.model, effort=args.effort, run_usd=args.run_usd)
     if args.result:
-        place = call.check_result(Path(os.path.abspath(args.result)), pol, home, workdir)
+        place = call.check_result(Path(os.path.abspath(args.result)), pol, home, workdir, policies)
         try:
             asked.result = result.Result(place)
         except OSError as error:

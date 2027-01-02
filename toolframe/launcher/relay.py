@@ -614,12 +614,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.log(kind='POST', path=route, status=400, decision='refused-body')
             return self._error(400, 'the request body is not a JSON object')
         model = parsed.get('model')
-        if not isinstance(model, str) or model not in self.server.prices:
-            self.server.log(kind='POST', path=route, status=400, decision='refused-unpriced-model')
-            return self._error(400, 'the model has no price in the policy; the relay refuses unpriced models')
         if self.server.only not in (None, model):
             self.server.log(kind='POST', path=route, status=400, decision='refused-other-model')
             return self._error(400, f'this session runs on {self.server.only} alone', final=True)
+        if not isinstance(model, str) or model not in self.server.prices:
+            self.server.log(kind='POST', path=route, status=400, decision='refused-unpriced-model')
+            return self._error(400, 'the model has no price in the policy; the relay refuses unpriced models')
         parsed, limit = capped(parsed, self.server.output_caps.get(model, self.server.max_output_tokens))
         if self.server.effort:
             parsed['reasoning'] = {'effort': self.server.effort}

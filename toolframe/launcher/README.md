@@ -28,6 +28,66 @@ is (see "ripgrep" below), what the relay recorded as spent (each of the last sev
 against the ceilings, in UTC) and which of the repository's rules files the last start named (see "The repository's rules
 files").
 
+## Called by another program
+
+    toolframe run --policy work --model maker/model --effort high --run-usd 2 \
+      --task task.md --workdir clone --result result.json
+
+`--task` starts a session with no person in front: opencode runs the task, UTF-8 text given as its standard input, and
+ends. Nothing goes after `--`. The other options go with it, and each may be left out.
+
+- `--policy` takes a path, or the name of a file in the `policy` folder beside the home, without `.toml`. So do `status`
+  and `record-policy`. `./work` is the file of the current folder.
+- `--model` is one of the models the policy has a table for, and the session can ask for no other.
+- `--effort` is one of that table's `efforts`, a list the owner writes. A router quietly uses the nearest effort a model
+  has when it lacks the one asked for, so an effort that is not in the list is refused.
+- `--run-usd` only lowers the policy's `run_usd`.
+- `--workdir` must lie in a root of the policy, and is the session's only root: what another task left in its own clone
+  neither shows nor refuses. Every repository under it is checked as at any start, so clone over HTTPS or remove the
+  remote, without links, and throw a clone away once used: a start by hand in the wide root still checks them all.
+- `--result` is a new file, outside every folder the session, the policy, the key and the ledger use.
+
+**The ceiling must cover the first request at its worst,** not what the task should cost: every byte sent counts as a
+token, with 60,000 bytes for the instructions and tools, and the answer as the longest allowed. For a short task:
+
+| Model's prices, in and out, USD per million | Longest answer | Least `--run-usd` |
+|---|---|---|
+| 5 and 20 | 32,000 tokens | 0.95 |
+| 5 and 20 | 8,000 tokens | 0.47 |
+| 0.3 and 1.2 | 32,000 tokens | 0.06 |
+
+A lower one is refused before anything opens, with both amounts. `max_output_tokens` in a model's own table changes its
+longest answer alone. A model with two prices, one for long requests, takes the dearer in the policy.
+
+**The result** is one JSON object, replaced whole as the session goes, so it is readable at any moment. What is not known
+is absent.
+
+| Field | What it says |
+|---|---|
+| `version` | 1 |
+| `started` | a model answered at least once; something may have been spent without it |
+| `stopped_by` | absent when opencode never opened. `finished`: it ended with 0. `guard`: the watch ended it. Else what left the last request without an answer: `spend_limit`, `usage_limit` or `provider_error` |
+| `reason`, `exit_code` | the refusal or the error, in words; opencode's exit code, null until it ends |
+| `cost` | `amount`, `currency`, `estimated` and `complete` |
+| `model`, `model_reported`, `provider` | who answered, as the policy names it, and the model as the answer did |
+| `tokens`, `usage_limit`, `last_message` | sums of the answers; when a provider's limit is over, null when it did not say; the agent's last text |
+| `refused`, `losses` | what was denied, for information: the session can write to the log it comes from; what the session went without |
+| `confined` | `tools`: the folder protections held to the end. `none`: they did not, or it is not known. Neither is a sandbox: see "What the launcher does not hold" |
+
+Three cases to get right:
+
+- **A limit in the middle of the work.** `started` is true and `stopped_by` is `usage_limit`: the session had changed files
+  when the provider's limit came. Start again in a clean clone, not on that tree. A limit that asks for more than a
+  minute ends the session at once.
+- **A session killed from outside** leaves the result as last written: `exit_code` null, no `stopped_by`, `confined`
+  `none`, and `cost.complete` true. `complete` is about the money alone: what was really spent is no more than `amount`,
+  since a request still open counts at its worst. It is false only when a stopped answer was corrected from the
+  provider's record, an estimate.
+- **No file at all** means the result's own path was refused, or an option is not known: the reason is on standard error.
+
+The launcher exits with opencode's code, 3 when it refused, 4 when the watch ended the session. Nothing opencode started
+outlives it. One session runs in a home at a time, and one on a policy's ledger.
+
 ## ripgrep
 
 opencode's `grep` and `glob` tools run ripgrep. opencode 2.2.5 looks for `rg.exe` on PATH, then in
@@ -409,7 +469,7 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `model_clients` | model clients the guard rules refuse beyond their built-in list |
 | `feedback_targets_file` | a registry inside a root, named in the session's `FEEDBACK_TARGETS_FILE` |
 | `opencode_bin` | the opencode 2.2.5 binary |
-| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok`, `output_usd_per_mtok` and `providers`, the companies a router may send that model to, written into its every request in place of what the session asked; a price is required for the relay model when an upstream is set, and the providers of every model when it is OpenRouter) |
+| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok`, `output_usd_per_mtok`, `efforts`, its own `max_output_tokens`, and `providers`, the companies a router may send that model to, written into its every request in place of what the session asked; a price is required for the relay model when an upstream is set, and the providers of every model when it is OpenRouter) |
 | `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
 | `python` | required in `real`: the interpreter the adapter's runner uses; its folder comes first on the session's PATH and is a protected path (a file the session wrote there would shadow git, uv or bash), so it may not lie inside a root |
 | `ripgrep`, `ripgrep_sha256` | optional, in both profiles, together: the copy of `rg.exe` opencode's `grep` and `glob` run, and its SHA-256 (64 lowercase hex digits); a start refuses a copy that changed, or lies inside a root or the home; its folder goes on the session's PATH and is a protected path; without them the search does not work (see "ripgrep") |
