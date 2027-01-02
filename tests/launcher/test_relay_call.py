@@ -104,7 +104,7 @@ def test_an_answer_of_another_model_stopped_in_an_earlier_run_is_corrected_at_th
 # ---- the effort
 
 
-CLIENT_S = [None, {'effort': 'low'}, {'effort': 'minimal', 'max_tokens': 5, 'exclude': True}, {'enabled': False}, 'low']
+CLIENT_S = [None, {'effort': 'low'}, {'effort': 'minimal', 'max_tokens': 5, 'exclude': True}, {'enabled': False}]
 
 
 def test_the_chosen_effort_is_in_every_request_in_place_of_the_client_s(tmp_path):

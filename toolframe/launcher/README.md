@@ -424,7 +424,7 @@ Limits:
 
 The relay holds the provider key out of the model's environment and files (the configuration names only a per-run
 capability), forwards chat requests to the upstream, and refuses a request when the run's, the day's or the month's
-spend would pass its ceiling. A request for a model without a price in `[relay].prices` is refused; a `real` policy whose relay model has no price is refused at start, and in `test`, whose only upstream is the loopback stub, an unpriced relay model is charged a fixed stub price (USD 0.01 per million tokens), so a ceiling of 0 still refuses. The relay writes
+spend would pass its ceiling. A request is sent on only with text, images held in it, plain functions and the settings of an answer, at every level of it: a field that asks the provider to open an address, to search or to try another model is refused by its name, since a program the session runs could write one. The log names it (`refused-field`). A request for a model without a price in `[relay].prices` is refused; a `real` policy whose relay model has no price is refused at start, and in `test`, whose only upstream is the loopback stub, an unpriced relay model is charged a fixed stub price (USD 0.01 per million tokens), so a ceiling of 0 still refuses. The relay writes
 the output cap (`max_output_tokens`) into each request and reserves its worst cost before forwarding it: the
 forwarded body's bytes counted as input tokens plus the capped output, at the model's prices. The answer settles the
 request. On the owner's own provider key (`usage.is_byok` true, which OpenRouter calls BYOK) it is what the answer says
@@ -702,6 +702,12 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 
 ## What the launcher does not hold
 
+- Documents and sound: the relay refuses a request that holds a PDF, another file, sound or video, and the session goes
+  on without it or ends there. A provider bills a PDF by its pages, and a small file can hold hundreds, so no reservation
+  made from its bytes covers it. An image passes, PNG, JPEG, WebP or GIF, at the detail `high` and no larger, and
+  reserves 5,000 tokens beside its bytes, since a blank one of a thousand bytes is billed by its size. That covers the
+  models of Anthropic, those of OpenAI from GPT-5.4 on and of Google from Gemini 3 on; an older one may bill more, and the
+  ceiling then holds only once the answer settles.
 - The variables stored in the owner's Windows account. In `real` the session inherits a closed list of variables, none of
   them a secret, so `env` and a script that prints its environment show no key the owner exported. Windows also keeps the
   account's own variables in the registry (`HKCU\Environment`), where every program of the account reads them: measured,

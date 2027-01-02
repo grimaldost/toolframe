@@ -4,16 +4,18 @@ key, and the session's proxy.
 - `POST /v1/chat/completions` with this run's capability as its bearer is forwarded to the upstream
   (`<upstream>/v1/chat/completions`) with `http.client`, which reads no proxy variable, carrying
   `Authorization: Bearer <key>` and none of the incoming headers but the body's type. A request without the
-  capability, or carrying the key itself, is refused.
+  capability, or carrying the key itself, is refused, and so is one that carries anything but text, images held in
+  it, functions and the settings of an answer (`fields`): a router would open an address or search the web for whoever
+  wrote it.
 - Prices: a request whose `model` has no price is refused (400). The relay writes the output cap into the body
-  (`max_tokens`, and `max_completion_tokens` when present, at most `max_output_tokens`) and reserves the worst cost:
-  the forwarded body's bytes as input tokens (a token is at least one byte) plus the capped output, at the model's
-  prices. When the run's total, the day's or the month's (UTC) would pass its ceiling with that reservation, the
-  request is refused with 402 and the ceiling's name, and nothing is forwarded. The answer settles the request
-  (`settled_cost`). On the owner's own provider key (`usage.is_byok` true) it is what the answer says was charged: the
-  router's fee, `usage.cost`, plus what the provider bills, `usage.cost_details.upstream_inference_cost`. Otherwise it
-  is the larger of `usage.cost` and the `usage` tokens at the model's prices, which counts tokens read from the
-  provider's cache at the full input price, and with neither the reservation.
+  (`max_tokens`, and `max_completion_tokens` when present, at most `max_output_tokens`) and reserves the worst cost: the
+  forwarded body's bytes as input tokens (a token is at least one byte), `fields.IMAGE_TOKENS` for an image, plus the
+  capped output, at the model's prices. When the run's total, the day's or the month's (UTC) would pass its ceiling with
+  that reservation, the request is refused with 402 and the ceiling's name, and nothing is forwarded. The answer settles
+  the request (`settled_cost`). On the owner's own provider key (`usage.is_byok` true) it is what the answer says was
+  charged: the router's fee, `usage.cost`, plus what the provider bills, `usage.cost_details.upstream_inference_cost`.
+  Otherwise it is the larger of `usage.cost` and the `usage` tokens at the model's prices, which counts tokens read from
+  the provider's cache at the full input price, and with neither the reservation.
 - A failed request that may have been billed is not sent again. opencode repeats 408, 409, 429 and every status of 500
   and over by itself, and the owner would pay for both, so such an answer carries `x-should-retry: false`, which
   opencode obeys (read in its 2.2.5 binary), and settles at the reservation: an upstream that failed once the request
@@ -35,7 +37,8 @@ key, and the session's proxy.
 - A proxied request (an absolute URL, or `CONNECT`) is refused with 403 and logged with its host, so a client that
   honours the proxy variables reaches only the provider and the hosts the policy puts in `NO_PROXY`.
 
-Every request gets one line in `<run>/relay-log.ndjson`: never a body, a header value, the key or the capability.
+Every request gets one line in `<run>/relay-log.ndjson`: never a body, a header value, the key or the capability;
+a field that is not sent on is named.
 Under `same-user` a program the session runs can still read the key from this process or rewrite the ledger; the
 key's own credit limit at the provider is the hard cap.
 """
@@ -59,7 +62,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from toolframe.launcher import stream
+from toolframe.launcher import fields, stream
 
 ROUTE = '/v1/chat/completions'
 MAX_BODY = 32 * 1024 * 1024
@@ -253,12 +256,16 @@ def record_cost(found: dict, price: tuple[float, float], seconds: object) -> flo
     return _number(fee + max(bill, least) if byok else max(fee, least))
 
 
+def _no_number(name: str) -> None:
+    raise ValueError(f'{name} is not JSON')
+
+
 def encoded(body: dict) -> bytes:
     """`body` as JSON with its letters as they are: written as `\\uXXXX`, one of two bytes would count as six tokens."""
     try:
-        return json.dumps(body, ensure_ascii=False).encode('utf-8')
+        return json.dumps(body, ensure_ascii=False, allow_nan=False).encode('utf-8')
     except UnicodeEncodeError:  # half of a surrogate pair, which only an escape can hold
-        return json.dumps(body).encode('utf-8')
+        return json.dumps(body, allow_nan=False).encode('utf-8')
 
 
 def retry_time(value: str | None) -> datetime | None:
@@ -607,8 +614,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.log(kind='POST', path=route, status=400, decision='refused-body')
             return self._error(400, 'the request cannot be forwarded')
         try:
-            parsed = json.loads(body.decode('utf-8'))
-        except (UnicodeDecodeError, ValueError):
+            parsed = json.loads(body.decode('utf-8'), parse_constant=_no_number)
+        except (UnicodeDecodeError, ValueError, RecursionError):
             parsed = None
         if not isinstance(parsed, dict):
             self.server.log(kind='POST', path=route, status=400, decision='refused-body')
@@ -620,13 +627,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(model, str) or model not in self.server.prices:
             self.server.log(kind='POST', path=route, status=400, decision='refused-unpriced-model')
             return self._error(400, 'the model has no price in the policy; the relay refuses unpriced models')
+        try:
+            what = fields.refused(parsed)
+        except RecursionError:
+            what = 'a request nested this deep'
+        if what is not None:
+            self.server.log(kind='POST', path=route, status=400, decision='refused-field', refused=what[:200])
+            return self._error(400, f'the relay does not send on {what[:200]}', final=True)
         parsed, limit = capped(parsed, self.server.output_caps.get(model, self.server.max_output_tokens))
         if self.server.effort:
             parsed['reasoning'] = {'effort': self.server.effort}
+            for name in ('reasoning_effort', 'verbosity'):  # with some models either one wins over it
+                parsed.pop(name, None)
         if model in self.server.providers:  # whatever the client asked for
             parsed['provider'] = {'only': list(self.server.providers[model]), 'allow_fallbacks': False}
-        body = encoded(parsed)
-        worst = self.server.worst_cost(model, len(body), limit)
+        images = fields.images(parsed)
+        try:
+            body = encoded(parsed)
+        except (ValueError, RecursionError):  # a number without end, or a nesting this deep
+            self.server.log(kind='POST', path=route, status=400, decision='refused-body')
+            return self._error(400, 'the request cannot be forwarded', final=True)
+        worst = self.server.worst_cost(model, len(body) + images * fields.IMAGE_TOKENS, limit)
         request, ceiling = self.server.reserve(worst)
         if ceiling == 'stopped':
             return self._error(503, 'the relay has stopped', final=True)
@@ -664,7 +685,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             connection.request('POST', upstream.path.rstrip('/') + ROUTE, body=body, headers={
                 'Authorization': f'Bearer {self.server.key}',
-                'Content-Type': self.headers.get('Content-Type', 'application/json'),
+                'Content-Type': 'application/json',
             })
             answer = connection.getresponse()
             ctype = answer.getheader('Content-Type', 'application/json')
