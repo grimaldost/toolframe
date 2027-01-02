@@ -83,7 +83,7 @@ class Call(Scratch):
             setattr(self, name, tmp_path / name)
             (tmp_path / name).mkdir()
         self.key = self.keys / 'provider-key.txt'
-        self.key.write_text('scratch-provider-key-not-real\n', encoding='utf-8')
+        self.key.write_text('made-up-7d0f3c9ab25e41f6\n', encoding='utf-8')
         self.task = self.outbox / 'task.md'
         self.task.write_bytes(b'Do one thing.\n')
         self.result = self.outbox / 'result.json'

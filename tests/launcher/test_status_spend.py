@@ -275,7 +275,7 @@ def test_the_status_reads_the_ledger_of_a_running_session_and_writes_nothing(pla
     def look(now: datetime) -> list[str]:
         place.write_ledger(*paid('a-1', day(3), 0.5))
         with Provider(answer) as provider:
-            found = Relay(upstream=provider.url, key='scratch-provider-key-not-real',
+            found = Relay(upstream=provider.url, key='made-up-7d0f3c9ab25e41f6',
                           ceilings={'run': 8.0, 'day': 10.0, 'month': 25.0}, prices={'stub-model': (0.0, 250.0)},
                           max_output_tokens=1000, state=pol.state_dir, run=place.tmp / 'run', run_id='r1').start()
             try:
