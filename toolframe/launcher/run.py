@@ -56,7 +56,8 @@ from toolframe.launcher.watch import Watch, project_candidates
 
 EXIT_REFUSED = 3
 EXIT_STOPPED = 4
-GIT_BASH = Path(r'C:\Program Files\Git\bin\bash.exe')
+# The one shell of a session: Git's on Windows, the system's elsewhere.
+GIT_BASH = Path(r'C:\Program Files\Git\bin\bash.exe' if os.name == 'nt' else '/bin/bash')
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
 HOME_LOCK = 'launcher.lock'
 # The plugin and tool whose searches, paid for, write their runs under the folder `SEARCH_HOME` names, and without it at
@@ -112,9 +113,13 @@ def check_bash(git_bash: Path) -> None:
     try:
         mode = os.stat(git_bash).st_mode
     except OSError:
-        raise Refused(f"Git Bash's bash.exe is absent ({git_bash})") from None
+        raise Refused(f'{the_bash()} is absent ({git_bash})') from None
     if not stat.S_ISREG(mode):
-        raise Refused(f"Git Bash's bash.exe is not a regular file ({git_bash})")
+        raise Refused(f'{the_bash()} is not a regular file ({git_bash})')
+
+
+def the_bash() -> str:
+    return "Git Bash's bash.exe" if os.name == 'nt' else 'bash'
 
 
 def check_system_folder(facts: render.Facts) -> Path:

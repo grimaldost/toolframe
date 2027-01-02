@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.launcher.helpers import ROOT
 from tests.launcher.test_plan import Scratch, effect
 from tests.launcher.test_session_additions import path_entries
 from toolframe.launcher import policy as policy_mod
@@ -53,9 +54,9 @@ def test_the_policy_names_ripgrep_and_its_sha256_in_both_profiles(s, profile):
 
 
 @pytest.mark.parametrize('fields, reason', [
-    ({'ripgrep': 'C:/Users/me/tools/ripgrep/rg.exe'}, 'names ripgrep and no ripgrep_sha256'),
+    ({'ripgrep': ROOT + '/Users/me/tools/ripgrep/rg.exe'}, 'names ripgrep and no ripgrep_sha256'),
     ({'ripgrep_sha256': '0' * 64}, 'names ripgrep_sha256 and no ripgrep'),
-    ({'ripgrep': 'C:/Users/me/tools/ripgrep/rg.exe', 'ripgrep_sha256': 'ABC'}, '64 lowercase hex'),
+    ({'ripgrep': ROOT + '/Users/me/tools/ripgrep/rg.exe', 'ripgrep_sha256': 'ABC'}, '64 lowercase hex'),
     ({'ripgrep': 'tools/rg.exe', 'ripgrep_sha256': '0' * 64}, 'absolute'),
 ])
 def test_ripgrep_without_its_hash_or_with_a_malformed_one_is_refused(s, fields, reason):

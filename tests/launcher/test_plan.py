@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import git, git_env, plugin_root, repo, write_policy
+from tests.launcher.helpers import ROOT, git, git_env, plugin_root, repo, write_policy
 from tests.processes import HANG_GUARD_S, process_gone
 from toolframe.launcher import policy as policy_mod, render, run, token
 from toolframe.launcher.policy import Refused
@@ -41,7 +41,7 @@ class Scratch:
         self.environ = {**git_env(tmp_path), 'USERPROFILE': str(self.profile), 'HOME': str(self.profile),
                         'APPDATA': str(self.profile / 'AppData' / 'Roaming'),
                         'LOCALAPPDATA': str(self.profile / 'AppData' / 'Local'), 'PROGRAMDATA': str(self.program_data),
-                        'TOOLFRAME_OPENCODE_BIN': 'C:/Users/me/opencode.exe'}
+                        'TOOLFRAME_OPENCODE_BIN': ROOT + '/Users/me/opencode.exe'}
         self.environ.pop('CLAUDE_CONFIG_DIR', None)
         self.environ.pop('PYTHONPYCACHEPREFIX', None)
 

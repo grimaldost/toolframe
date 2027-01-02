@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import write_policy
+from tests.launcher.helpers import ROOT, write_policy
 from toolframe.launcher import policy
 from toolframe.launcher.policy import Refused
 
-ENV = {'TOOLFRAME_OPENCODE_BIN': 'C:/Users/me/bin/opencode.exe', 'TOOLFRAME_PYTHON': 'C:/Users/me/python.exe'}
+ENV = {'TOOLFRAME_OPENCODE_BIN': ROOT + '/Users/me/bin/opencode.exe', 'TOOLFRAME_PYTHON': ROOT + '/Users/me/python.exe'}
 
 
 def roots(tmp_path: Path) -> list[str]:
@@ -27,8 +27,8 @@ def make_test_policy(tmp_path: Path, **fields) -> Path:
 
 def real_policy(tmp_path: Path, relay: dict | None = None, **fields) -> Path:
     base = {'profile': 'real', 'roots': [str(tmp_path / 'daily')], 'forbidden_roots': [str(tmp_path / 'docs')],
-            'boundary': 'same-user', 'credential': 'none', 'opencode_bin': 'C:/Users/me/bin/opencode.exe',
-            'plugin_roots': roots(tmp_path), 'python': 'C:/Users/me/python/python.exe'}
+            'boundary': 'same-user', 'credential': 'none', 'opencode_bin': ROOT + '/Users/me/bin/opencode.exe',
+            'plugin_roots': roots(tmp_path), 'python': ROOT + '/Users/me/python/python.exe'}
     return write_policy(tmp_path / 'policy.toml', {**base, **fields}, relay)
 
 
@@ -36,7 +36,7 @@ def test_a_test_policy_loads(tmp_path):
     found = policy.load(make_test_policy(tmp_path), ENV)
     assert found.profile == 'test' and not found.real
     assert found.relay.upstream is None and found.relay.endpoint == 'http://127.0.0.1:9'
-    assert found.opencode_bin == Path('C:/Users/me/bin/opencode.exe')
+    assert found.opencode_bin == Path(ROOT + '/Users/me/bin/opencode.exe')
     assert found.allowed_list == policy.COMMITTED_LIST
 
 
@@ -328,4 +328,4 @@ def test_a_real_policy_without_python_is_refused(tmp_path):
 
 
 def test_a_test_policy_without_python_takes_the_variable(tmp_path):
-    assert policy.load(make_test_policy(tmp_path), ENV).python == Path('C:/Users/me/python.exe')
+    assert policy.load(make_test_policy(tmp_path), ENV).python == Path(ROOT + '/Users/me/python.exe')

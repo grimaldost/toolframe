@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import repo
+from tests.launcher.helpers import ROOT, repo
 from tests.launcher.test_plan import GIT_BASH, Scratch
 from toolframe.launcher import policy as policy_mod
 from toolframe.launcher import pyenv, setup, watch
@@ -49,30 +49,30 @@ def test_the_folder_of_the_policy_s_python_comes_first_on_the_real_session_s_pat
 
 def test_the_rest_of_the_real_session_s_path_is_the_launcher_s(s):
     git = str(Path(shutil.which('git', path=s.environ['PATH'])).parent)
-    s.environ['PATH'] = os.pathsep.join(['C:/one', 'C:/two', git])
+    s.environ['PATH'] = os.pathsep.join([ROOT + '/one', ROOT + '/two', git])
     found = real_plan(s, python=str(s.tmp / 'py' / 'python.exe'))
-    assert path_entries(found.env)[1:] == ['C:/one', 'C:/two', git]
+    assert path_entries(found.env)[1:] == [ROOT + '/one', ROOT + '/two', git]
 
 
 # ---- session_env
 
 
 def test_without_session_env_no_extra_variable_is_copied(s):
-    s.environ['ALPHA_HOME'] = 'C:/Users/me/alpha'
+    s.environ['ALPHA_HOME'] = ROOT + '/Users/me/alpha'
     found = real_plan(s)
     assert 'ALPHA_HOME' not in found.env
 
 
 def test_a_name_session_env_lists_is_copied_from_the_launcher_s_environment(s):
-    s.environ['ALPHA_HOME'] = 'C:/Users/me/alpha'
+    s.environ['ALPHA_HOME'] = ROOT + '/Users/me/alpha'
     found = real_plan(s, session_env=['ALPHA_HOME'])
-    assert found.env['ALPHA_HOME'] == 'C:/Users/me/alpha'
+    assert found.env['ALPHA_HOME'] == ROOT + '/Users/me/alpha'
 
 
 def test_session_env_is_read_in_the_test_profile_too(s):
-    s.environ['ALPHA_HOME'] = 'C:/Users/me/alpha'
+    s.environ['ALPHA_HOME'] = ROOT + '/Users/me/alpha'
     found = s.plan(s.test_policy(session_env=['ALPHA_HOME']))
-    assert found.env['ALPHA_HOME'] == 'C:/Users/me/alpha'
+    assert found.env['ALPHA_HOME'] == ROOT + '/Users/me/alpha'
 
 
 def test_a_listed_name_the_launcher_s_environment_lacks_is_not_set(s):
@@ -90,7 +90,7 @@ def test_a_secret_looking_name_in_session_env_refuses_the_start(s, name):
 @pytest.mark.parametrize('name', ['PATH', 'HOME', 'OPENCODE_DB', 'PYTHONPYCACHEPREFIX', 'GIT_CONFIG_GLOBAL',
                                   'TOOLFRAME_LAUNCH_TOKEN', 'OPENCODE_CONFIG_CONTENT'])
 def test_a_name_the_launcher_sets_or_drops_in_session_env_refuses_the_start(s, name):
-    s.environ[name] = 'C:/Users/me/x'
+    s.environ[name] = ROOT + '/Users/me/x'
     with pytest.raises(Refused, match=f'session_env names {name}'):
         real_plan(s, session_env=[name])
 
@@ -237,14 +237,14 @@ def named_plugins(s: Scratch, *names: str) -> None:
 @pytest.mark.parametrize('name', ['FATHOM_HOME', 'CONVOY_HOME', 'MANTIS_HOME', 'MANTIS_RESEARCH_HOME'])
 def test_the_home_variable_of_a_listed_plugin_is_copied(s, name):
     named_plugins(s, 'fathom', 'convoy', 'mantis-research')
-    s.environ[name] = 'C:/Users/me/x'
-    assert real_plan(s, session_env=[name]).env[name] == 'C:/Users/me/x'
+    s.environ[name] = ROOT + '/Users/me/x'
+    assert real_plan(s, session_env=[name]).env[name] == ROOT + '/Users/me/x'
 
 
 @pytest.mark.parametrize('name', ['FATHOM_HOME', 'RESEARCH_HOME', 'MANTIS_RESEARCH_X_HOME', 'ALPHA_HOMES'])
 def test_a_home_variable_of_no_listed_plugin_refuses_the_start(s, name):
     named_plugins(s, 'alpha', 'mantis-research')
-    s.environ[name] = 'C:/Users/me/x'
+    s.environ[name] = ROOT + '/Users/me/x'
     with pytest.raises(Refused, match=f'session_env names {name}'):
         real_plan(s, session_env=[name])
 
@@ -255,7 +255,7 @@ def test_a_home_variable_of_no_listed_plugin_refuses_the_start(s, name):
                                   'NODE_TLS_REJECT_UNAUTHORIZED', 'SSL_CERT_FILE', 'GIT_SSH'])
 @pytest.mark.parametrize('profile', ['test', 'real'])
 def test_a_name_outside_the_closed_list_refuses_the_start(s, name, profile):
-    s.environ[name] = 'C:/Users/me/x'
+    s.environ[name] = ROOT + '/Users/me/x'
     with pytest.raises(Refused, match=f'session_env names {name}'):
         if profile == 'real':
             real_plan(s, session_env=[name])
@@ -267,7 +267,7 @@ def test_a_plugin_home_name_the_launcher_already_sets_refuses_the_start(s):
     # A plugin named `xdg-config` puts XDG_CONFIG_HOME on the closed list; the owner's value must not replace the
     # isolated home's.
     named_plugins(s, 'xdg-config')
-    s.environ['XDG_CONFIG_HOME'] = 'C:/Users/me/x'
+    s.environ['XDG_CONFIG_HOME'] = ROOT + '/Users/me/x'
     with pytest.raises(Refused, match='session_env names XDG_CONFIG_HOME, which the launcher sets itself'):
         real_plan(s, session_env=['XDG_CONFIG_HOME'])
 

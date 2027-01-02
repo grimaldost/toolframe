@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import git, git_env, plugin_root, repo, write_policy
+from tests.launcher.helpers import ROOT, git, git_env, plugin_root, repo, write_policy
 from toolframe.launcher import gitcheck, policy
 from toolframe.launcher.policy import Refused
 
@@ -18,15 +18,15 @@ HTTPS = 'https://example.invalid/o/r.git'
 
 def load(tmp_path: Path, **fields) -> policy.Policy:
     base = {'profile': 'real', 'roots': [str(tmp_path / 'daily')], 'boundary': 'same-user', 'credential': 'none',
-            'opencode_bin': 'C:/Users/me/opencode.exe', 'plugin_roots': [str(plugin_root(tmp_path / 'plugins'))],
-            'python': 'C:/Users/me/python/python.exe'}
+            'opencode_bin': ROOT + '/Users/me/opencode.exe', 'plugin_roots': [str(plugin_root(tmp_path / 'plugins'))],
+            'python': ROOT + '/Users/me/python/python.exe'}
     return policy.load(write_policy(tmp_path / 'policy.toml', {**base, **fields}), {})
 
 
 def make_test_load(tmp_path: Path) -> policy.Policy:
     return policy.load(write_policy(tmp_path / 'policy.toml', {
         'profile': 'test', 'test_roots': [str(tmp_path / 'daily')],
-        'plugin_roots': [str(plugin_root(tmp_path / 'plugins'))]}), {'TOOLFRAME_OPENCODE_BIN': 'C:/x/o.exe'})
+        'plugin_roots': [str(plugin_root(tmp_path / 'plugins'))]}), {'TOOLFRAME_OPENCODE_BIN': ROOT + '/x/o.exe'})
 
 
 @pytest.fixture
@@ -41,7 +41,7 @@ def test_an_https_remote_passes_in_none(tmp_path, env):
 
 
 @pytest.mark.parametrize('url', ['git@example.invalid:o/r.git', 'ssh://example.invalid/o/r.git',
-                                 'http://example.invalid/o/r.git', 'file:///C:/x/r.git', 'C:/x/bare.git'])
+                                 'http://example.invalid/o/r.git', 'file:///C:/x/r.git', ROOT + '/x/bare.git'])
 def test_none_and_token_refuse_a_remote_neither_https_nor_loopback_http(tmp_path, env, url):
     work = repo(tmp_path / 'daily' / 'r', env, remote=url)
     for mode in ('none', 'token'):
@@ -79,11 +79,11 @@ def test_token_accepts_a_loopback_http_remote(tmp_path, env):
 
 
 @pytest.mark.parametrize('key, value', [('credential.helper', 'store'), ('url.https://x.invalid/.insteadOf', 'y'),
-                                        ('include.path', 'C:/x/cfg'), ('http.extraheader', 'X: y'),
+                                        ('include.path', ROOT + '/x/cfg'), ('http.extraheader', 'X: y'),
                                         ('http.https://x.invalid/.extraheader', 'X: y'), ('core.sshCommand', 'ssh'),
                                         ('core.fsmonitor', 'x'), ('core.pager', 'less'), ('core.editor', 'vi'),
                                         ('core.askPass', 'x'), ('sequence.editor', 'vi'), ('filter.lfs.clean', 'x'),
-                                        ('diff.bin.textconv', 'x'), ('core.hooksPath', 'C:/outside/hooks')])
+                                        ('diff.bin.textconv', 'x'), ('core.hooksPath', ROOT + '/outside/hooks')])
 def test_a_local_key_that_runs_a_program_or_reaches_a_credential_is_refused_in_every_mode(tmp_path, env, key, value):
     work = repo(tmp_path / 'daily' / 'r', env, remote=LOOPBACK)
     git(['config', '--local', key, value], work, env)
@@ -208,7 +208,7 @@ def test_in_the_test_profile_only_the_start_folder_s_repository_is_checked(tmp_p
         gitcheck.check(make_test_load(tmp_path), start, env)
 
 
-@pytest.mark.parametrize('url', ['C:/x/bare.git', '../bare.git', 'file:///C:/x/bare.git'])
+@pytest.mark.parametrize('url', [ROOT + '/x/bare.git', '../bare.git', 'file:///C:/x/bare.git'])
 def test_in_the_test_profile_a_repository_beside_the_start_with_a_local_remote_is_accepted(tmp_path, env, url):
     # Everything under the test roots is scratch a test session holds no credential for; only the start's own work
     # tree is checked.
@@ -218,7 +218,7 @@ def test_in_the_test_profile_a_repository_beside_the_start_with_a_local_remote_i
     assert gitcheck.check(make_test_load(tmp_path), work, env) == []
 
 
-@pytest.mark.parametrize('url', ['C:/x/bare.git', '../bare.git', 'file:///C:/x/bare.git'])
+@pytest.mark.parametrize('url', [ROOT + '/x/bare.git', '../bare.git', 'file:///C:/x/bare.git'])
 def test_in_the_test_profile_a_start_tree_with_a_local_remote_is_refused(tmp_path, env, url):
     start = repo(tmp_path / 'daily' / 'r', env, remote=url)
     with pytest.raises(Refused, match='can push'):

@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 
 STUB = 'http://127.0.0.1:9'
+# What an absolute path of this system begins with, before its first slash.
+ROOT = 'C:' if os.name == 'nt' else ''
 
 
 def toml_value(value) -> str:
