@@ -652,6 +652,10 @@ last three are written losses.
 
 Three hook entries of session-workflow have no counterpart on opencode:
 
+- A hook that refuses with exit 2 is refused here whatever it wrote. Claude Code makes an exception, by its documentation:
+  for `Stop`, `SubagentStop`, `TaskCompleted`, `TeammateIdle` and a plugin's `UserPromptSubmit`, an exit 2 with a blank
+  stdout and `No such file` or `can't open` in its stderr counts as a missing script and blocks nothing. The adapter does
+  not copy that: a hook whose reason quotes such a message would lose its refusal without a word.
 - `feedback_nudge` at a session's start and at a prompt: it reads Claude Code's plugin cache and the skill loads of
   the transcript, which opencode does not keep, so nobody is reminded there of feedback still to be written.
 - `panel.py session-start`: it tells a starting session which report panels cover its folder and what is wrong in the
