@@ -167,6 +167,15 @@ def test_a_continued_session_s_folder_is_the_first_its_transcript_names(tmp_path
     assert [a['directory'] for a in actions if a['op'] == 'session'] == [folder]
 
 
+def test_a_transcript_named_by_a_relative_path_is_read_from_the_payload_s_folder(tmp_path):
+    (tmp_path / 'now').mkdir()
+    (tmp_path / 'started.jsonl').write_text('{"cwd": "C:/started"}\n', encoding='utf-8')
+    payload = {'hook_event_name': 'SessionStart', 'source': 'compact', 'session_id': SESSION,
+               'cwd': str(tmp_path / 'now'), 'transcript_path': '../started.jsonl'}
+    actions = convert.to_actions(payload, call_id='c1', agent_folder=str(tmp_path)).actions
+    assert [a['directory'] for a in actions if a['op'] == 'session'] == ['C:/started']
+
+
 @both_ways
 def test_the_anchor_s_size_warning_reaches_the_model_as_the_script_gives_it(both, tmp_path):
     from probes import e2e_session

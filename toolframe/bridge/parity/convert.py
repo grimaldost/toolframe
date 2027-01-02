@@ -107,12 +107,13 @@ def classify(data: bytes, typed: object = ()) -> str:
 
 def start_folder(payload: dict, cwd: str) -> str:
     """The folder the session of a SessionStart call started in: for a continued session, the first `cwd` its
-    transcript's records name; `cwd` when it has no transcript that can be read or none names one."""
+    transcript's records name; `cwd` when it has no transcript that can be read or none names one. A relative path of a
+    transcript is read from `cwd`, as the hook reads it."""
     path = payload.get('transcript_path')
     if payload.get('source') == 'startup' or not isinstance(path, str) or not path:
         return cwd
     try:
-        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
+        lines = Path(cwd, path).read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         return cwd
     for line in lines:
