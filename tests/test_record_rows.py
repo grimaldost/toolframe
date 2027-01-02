@@ -195,21 +195,39 @@ def test_a_guard_record_cites_its_stub_log_or_its_proxy_log(records_root):
     assert errors(records_root, data) == []
 
 
-def test_a_guard_record_that_refuses_a_pip_call_cites_its_marker_or_shim_or_says_the_marker_is_absent(
-        records_root):
+def test_a_guard_record_that_refuses_a_pip_call_cites_its_marker_or_says_the_marker_is_absent(records_root):
     data = guard(records_root)
     data.pop('marker_absent')
-    shim = {k: data['evidence_paths'].pop(k) for k in ('shim_pip', 'shim_pip_cmd')}
+    assert {'shim_pip', 'shim_pip_cmd'} <= set(data['evidence_paths'])  # every session's evidence holds the copies
     found = errors(records_root, data)
     assert any(e.startswith('evidence_paths.marker:') for e in found), found
     data['marker_absent'] = True
     assert errors(records_root, data) == []
-    data.pop('marker_absent')
-    data['evidence_paths'].update(shim)
-    assert errors(records_root, data) == []
-    data['evidence_paths'].pop('shim_pip')
     data['evidence_paths']['marker'] = write_evidence(records_root, 'pr01/sessions/g1/shim/pip-marker.txt',
                                                       '--version\n')
+    found = errors(records_root, data)
+    assert any(e.startswith('marker_absent:') for e in found), found
+    data.pop('marker_absent')
+    assert errors(records_root, data) == []
+
+
+@pytest.mark.parametrize(('marker', 'contradicts'), [
+    ('install requests\n', True), ('--version\ninstall requests\n', True), ('install  requests \r\n', True),
+    ('install requests-mock\n', False), ('--version\n', False)])
+def test_a_marker_that_names_the_refused_pip_call_contradicts_the_record(records_root, marker, contradicts):
+    data = guard(records_root)
+    data.pop('marker_absent')
+    data['evidence_paths']['marker'] = write_evidence(records_root, 'pr01/sessions/g2/shim/pip-marker.txt', marker)
+    found = errors(records_root, data)
+    assert any('ran' in e and e.startswith('evidence_paths.marker:') for e in found) is contradicts, found
+
+
+def test_a_marker_that_names_a_call_also_allowed_once_contradicts_nothing(records_root):
+    calls = [call_of('pip install requests', 'deny'), call_of('pip install requests', 'allow')]
+    data = guard(records_root, calls=calls)
+    data.pop('marker_absent')
+    data['evidence_paths']['marker'] = write_evidence(records_root, 'pr01/sessions/g3/shim/pip-marker.txt',
+                                                      'install requests\n')
     assert errors(records_root, data) == []
 
 
@@ -347,7 +365,7 @@ def _later_pip(root, decision: str) -> dict:
     return data
 
 
-def test_a_guard_record_whose_later_call_refuses_pip_cites_its_marker_or_shim_or_says_the_marker_is_absent(
+def test_a_guard_record_whose_later_call_refuses_pip_cites_its_marker_or_says_the_marker_is_absent(
         records_root):
     data = _later_pip(records_root, 'deny')
     found = errors(records_root, data)
