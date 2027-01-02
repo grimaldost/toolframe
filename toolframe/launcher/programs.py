@@ -116,6 +116,19 @@ NO_RIPGREP = ("launcher: loss: opencode's grep and glob will not work: the polic
               'copies rg.exe and names it)')
 
 
+def formatter_notice(plugin_roots: Iterable[Path], environ: dict) -> str | None:
+    """The one line a start prints when a plugin carries the `ruff_format` hook and the session's PATH holds no `uvx`,
+    which the hook runs and whose absence it keeps to itself; else None."""
+    if not any((Path(root) / 'hooks' / 'ruff_format.py').is_file() for root in plugin_roots):
+        return None
+    try:
+        resolve('uvx', environ)
+    except Refused:
+        return ("launcher: loss: no uvx on the session's PATH, so no Python file a session writes is formatted: the hook "
+                "ruff_format runs `uvx ruff` and says nothing when it is absent (uv's installer puts uvx beside uv)")
+    return None
+
+
 def ripgrep_notice(ripgrep: Path | None, environ: dict) -> str | None:
     """The one line a start (and `status`) prints when the policy names no ripgrep, given the session's environment:
     search will not work, or it runs an `rg` found on that PATH that no hash checks. None when the policy names one."""

@@ -457,7 +457,8 @@ def env_file_notices(pol: Policy) -> list[str]:
 
 def notices(found: Plan) -> list[str]:
     """The lines a start prints before the canary: the repository's rules files, each MCP server left out, each plugin
-    whose hook entries will not run, opencode's search without ripgrep, and the `.env` files inside the roots. Their
+    whose hook entries will not run, opencode's search without ripgrep, a Python formatter without uvx, and the `.env`
+    files inside the roots. Their
     names come from files a repository, a plugin or the list carries, so each line is shown with its control and format
     characters escaped (`policy.shown`)."""
     lines = rules.lines(found.rules.instructions, found.rules.notes, found.rules.left_out)
@@ -467,6 +468,9 @@ def notices(found: Plan) -> list[str]:
     search = programs.ripgrep_notice(found.policy.ripgrep, found.env)
     if search:
         lines.append(search)
+    formatter = programs.formatter_notice(found.policy.plugin_roots, found.env)
+    if formatter:
+        lines.append(formatter)
     lines += env_file_notices(found.policy)
     return [policy_mod.shown(line) for line in lines]
 
