@@ -879,7 +879,7 @@ def test_a_replay_at_a_new_release_judges_its_counts_against_the_committed_recor
     run = SimpleNamespace(corpora=[SimpleNamespace(name='uv', entries=(entry,))], elapsed={'uv': 1.0}, judged=set(),
                           targets={entry: parity.ENTRIES[entry]}, selected=[entry],
                           plugins={plugin.name: plugin}, skips={}, calls={entry: calls}, problems={}, enforcement={},
-                          plan_version='2.2.5', run_id='r')
+                          plan_version='2.2.5', run_id='r', uv_slice=(1, 1))
     records = engine.judge_records(run, tmp_path, 'digest', 'sha', {}, '', lambda text: text)
     assert records[entry]['verdict'] == 'fail', records
     assert any('136' in problem and 'previous record' in problem for problem in records[entry]['problems'])
