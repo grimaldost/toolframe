@@ -203,6 +203,23 @@ def test_a_plugin_server_started_by_uv_run_leaves_the_prepared_environment_as_it
     pyenv.check_synced(root, env)
 
 
+def test_an_environment_prepared_without_the_dev_group_refuses_the_start(s):
+    """`uv sync --no-dev` leaves what `uv run --project` would complete at the session's first start, writing into the
+    plugin's folder: the start refuses it and shows the command that prepares it whole."""
+    needs_uv()
+    root = plugin_with_a_dev_group(s.roots[0], hand_built_wheel(s.tmp / 'wheels', 'devonly'))
+    env = {**s.environ, 'UV_PYTHON_DOWNLOADS': 'never', 'UV_OFFLINE': '1'}
+    uv = shutil.which('uv', path=env['PATH'])
+    subprocess.run([uv, 'sync', '--no-dev', '--project', root.as_posix()], env=env, capture_output=True, timeout=300,
+                   check=True, stdin=subprocess.DEVNULL)
+    assert (root / '.venv' / 'pyvenv.cfg').is_file() and (root / 'uv.lock').is_file()
+    with pytest.raises(Refused, match='not synced') as caught:
+        pyenv.check_synced(root, env)
+    assert pyenv.shown_command(root) in str(caught.value)
+    assert setup.sync([root], env, io.StringIO()) == [root]
+    pyenv.check_synced(root, env)
+
+
 def test_a_plugin_without_a_pyproject_needs_no_environment(s):
     s.plan(s.test_policy())
     assert not (s.roots[0] / '.venv').exists()
