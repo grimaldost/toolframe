@@ -42,8 +42,9 @@ def test_an_error_that_shows_the_key_goes_on_without_it(tmp_path, said, how):
     with relay_call.session(tmp_path, answer, notes=found) as (relay, _):
         body = {**relay_call.REQUEST, 'stream': how == 'in-a-stream'}
         passed = relay_call.send(relay, body)[2].decode()
+        found.end(1)
         kept = [path.read_text(encoding='utf-8') for path in (found.path, relay.ledger, relay.log_path)]
-    assert 'the key' in passed
+    assert 'the key' in passed and 'the key' in json.loads(kept[0])['reason']
     for text in (passed, json.dumps(json.loads(passed)) if passed.startswith('{') else passed, *kept):
         assert not telling(text), text
 
