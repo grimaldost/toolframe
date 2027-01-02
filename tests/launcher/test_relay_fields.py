@@ -84,6 +84,8 @@ REFUSED = {
         saying(reasoning_details=[{'type': 'reasoning.server_tool_call'}]), 'reasoning_details'),
     'an-address-in-a-thought': (
         saying(reasoning_details=[{'type': 'reasoning.text', 'x': BY_ADDRESS}]), 'reasoning_details'),
+    'a-field-of-the-reasoning-nobody-knows': (
+        saying(reasoning_details=[{'type': 'reasoning.text', 'text': 'x', 'url': 'y'}]), 'reasoning_details'),
     'a-call-of-no-function': (saying(tool_calls=[{**CALL, 'type': 'openrouter:web_search'}]), 'tool_calls'),
     'an-address-in-a-call': (saying(tool_calls=[{**CALL, 'extra_content': {'x': BY_ADDRESS}}]), 'tool_calls'),
     'an-address-in-a-name': (saying(name=BY_ADDRESS), 'name'),

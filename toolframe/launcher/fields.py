@@ -128,8 +128,12 @@ def _call(call: object) -> bool:
         call.get('extra_content'), {'google': {'thought_signature': TEXT}})
 
 
+# What a part of a model's reasoning may hold, as the router gives it and opencode gives it back.
+THOUGHT = frozenset({'type', 'text', 'summary', 'data', 'signature', 'id', 'format', 'index'})
+
+
 def _thought(thought: object) -> bool:
-    return (isinstance(thought, dict) and thought.get('type') in THOUGHTS
+    return (isinstance(thought, dict) and thought.get('type') in THOUGHTS and THOUGHT.issuperset(thought)
             and all(isinstance(value, (str, int, type(None))) for value in thought.values()))
 
 
