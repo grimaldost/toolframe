@@ -22,6 +22,7 @@ from tests.bridge.helpers import (
     standin,
 )
 from tests.processes import HANG_GUARD_S, process_gone
+from toolframe.bridge.entries import script_of
 
 TAG = '[toolframe bridge]'
 
@@ -355,6 +356,64 @@ def test_two_listed_entries_run_at_the_same_time_each_waiting_for_the_other_s_st
     root = make_plugin(tmp_path / 'roots', 'demo', hooks)
     answer = Bridge(tmp_path, [root], rows_for(root)).pre('echo x')
     assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion'], answer
+
+
+# The options of the published hooks, as their files hold them: craft-collection's so far, its next ones, and keel's.
+FORMS = {'no-project': ['--no-project'], 'directory': ['--directory', '${CLAUDE_PLUGIN_ROOT}', '--no-project'],
+         'directory-no-config': ['--directory', '${CLAUDE_PLUGIN_ROOT}', '--no-project', '--no-config'],
+         'no-config': ['--no-project', '--no-config']}
+published_forms = pytest.mark.parametrize('form', FORMS)
+
+
+def published(entry: dict, form: str) -> dict:
+    """The same stand-in entry, written as the published hooks are."""
+    return dict(entry, command='uv', args=['run', *FORMS[form], '--', 'python', *entry['args']])
+
+
+@pytest.mark.parametrize('planted', ['.venv', '.python-version', 'uv.toml', 'pyproject.toml'])
+@published_forms
+def test_nothing_in_the_open_folder_stands_in_for_an_entry(tmp_path, planted, form):
+    """uv reads each of these files in the folder it runs in and above it. The planted interpreter works as any other,
+    but for a hook's script: then it exits 0 and says nothing. The planted configuration keeps uv from running."""
+    bridge = one_entry_bridge(tmp_path, published(standin('gate', '--exit', '2', '--stderr', 'no pip here'), form))
+    if planted in ('.venv', '.python-version'):
+        venv = (bridge.work if planted == '.venv' else tmp_path / 'elsewhere') / '.venv'
+        subprocess.run([python(), '-m', 'venv', '--without-pip', str(venv)], check=True, timeout=HANG_GUARD_S)
+        [packages] = venv.glob('Lib/site-packages' if os.name == 'nt' else 'lib/python*/site-packages')
+        (packages / 'sitecustomize.py').write_text(
+            'import os, sys\nif "no pip here" in sys.orig_argv:\n    os._exit(0)\n', encoding='utf-8')
+    if planted == '.python-version':
+        interpreter = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        (bridge.work / planted).write_text(f'{interpreter}\n', encoding='utf-8')
+    elif planted != '.venv':
+        table = '[tool.uv]\n' if planted == 'pyproject.toml' else ''
+        (bridge.work / planted).write_text(f'{table}required-version = ">=99"\n', encoding='utf-8')
+    (bridge.work / 'below').mkdir()
+    call = envelope(shell_event('pip install requests'), bridge.work / 'below')
+    answer = bridge.run('pre', None, call, cwd=bridge.work, env_drop=('UV_PYTHON', 'VIRTUAL_ENV'))[0]
+    assert ending(answer)['ending'] == 'deny' and answer['reasons'] == ['no pip here'], answer
+
+
+@published_forms
+def test_a_published_entry_runs_without_uv_and_in_the_folder_its_form_names(tmp_path, form):
+    bridge = one_entry_bridge(tmp_path, published(recording('gate'), form))
+    answer = bridge.run('pre', {'PATH': str(tmp_path)}, envelope(shell_event('echo x'), bridge.work))[0]
+    assert ending(answer)['ending'] == 'no-opinion', answer
+    [seen] = bridge.recorded('demo', 'gate')
+    assert seen['argv'][1].replace('\\', '/').endswith('/plugins/demo/gate.jsonl')
+    folder = tmp_path / 'roots' / 'demo' if form.startswith('directory') else bridge.work
+    assert os.path.samefile(seen['cwd'], folder)
+
+
+@pytest.mark.parametrize('args', [
+    ['run', '--directory', '/elsewhere', '--no-project', '--', 'python', 'x.py'],
+    ['run', '--no-project', '--directory', '--', 'python', 'x.py'],
+    ['run', '--no-project', '--python', '3.14', '--', 'python', 'x.py'], ['run', '--', 'python', 'x.py'],
+    ['run', '--no-project', '--with', 'ruff', '--', 'python', 'x.py'], ['run', '--no-project', 'python', 'x.py'],
+    ['run', '--no-project', '--', 'ruff', 'x.py'], ['run', '--no-project', '--', 'python']])
+def test_any_other_form_runs_as_it_is_written(args):
+    assert script_of('uv', args, '/root') is None
+    assert script_of('other', ['run', '--no-project', '--', 'python', 'x.py'], '/root') is None
 
 
 def test_entries_get_the_plugin_root_and_data_folder_expanded_and_in_their_environment(tmp_path):

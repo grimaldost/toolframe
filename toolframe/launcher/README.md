@@ -305,6 +305,10 @@ Limits:
   webhook URL) is not caught, a written limit.
 - The session's environment carries `NoDefaultCurrentDirectoryInExePath=1`, so a Windows program search from the
   session (a hook's `git` or `uv`) skips the current folder. opencode's own runtime does not read it; see step 8.
+- A plugin's hook written as `uv run --no-project -- python <script>`, with or without `--no-config` and `--directory`
+  naming the plugin's own root, runs with the policy's Python and without uv (in that root, when it names it): uv
+  would take its interpreter, or the cache that names one, from files in the folder the call runs in or above it
+  (`.venv`, `.python-version`, `uv.toml`, `pyproject.toml`), which the session can write.
 - opencode 2.2.5 rewrites `NO_PROXY` at start as the distinct entries of `NO_PROXY`, `no_proxy` and
   `127.0.0.1,localhost,::1`, in that order (read in the binary), so a loopback host the policy names is there once.
 - Code Mode's `execute`, `opencode_worktree_create`, `opencode_session_move` and image generation are switched off,

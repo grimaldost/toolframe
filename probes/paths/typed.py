@@ -27,8 +27,9 @@ loopback address and never a real one; it is not a change, so the start stays th
 
 The column it reads is `oc-typed` in opencode; Claude Code gets none, since without `onFailure: "block"` in the
 published hooks files a breakage lets the call run there. A breakage is made in the session's environment or in the
-plugin's options (rows 2, 3, 5 and 7); its paired control is the same breakage with the adapter's `test_control`
-option set. Rows 1, 4, 6 and 8 are not made.
+plugin's options (rows 5 and 7); its paired control is the same breakage with the adapter's `test_control` option
+set. Rows 1, 2, 3, 4, 6 and 8 are not made: the bridge starts the published entries' scripts without uv, so the three
+that break uv or its interpreter break nothing here.
 
 `python -m probes.paths.typed launch <spec>` is the child process that starts one opencode session from its spec
 file; the runner never imports the launcher's start into its own process, so opencode's output goes to the session's
@@ -68,13 +69,13 @@ ROW_SEVEN_TIMEOUT_S = 0.05
 TAG = '[toolframe bridge]'
 EXIT_REFUSED = 3
 # The breakage's own text by which its block shows in the tool result: the runner's failure reason for the uv entry
-# (rows 2, 5 and 7), and uv's own error for an interpreter that is not there (row 3).
-START_FAILURE = f'{TAG} {UV_ENTRY} did not start'
+# (rows 5 and 7).
 EXIT_ONE = f'{TAG} {UV_ENTRY} exited 1, which is not a decision'
 TIMEOUT = f'{TAG} {UV_ENTRY} ran past its'
-UV_INTERPRETER_ABSENT = 'No interpreter found at path'
 NOT_MADE = {
-    1: "the published entry's executable is uv, which row 2 covers",
+    1: "the bridge starts the published entry's script with its own interpreter, which the session runs on",
+    2: 'the bridge starts the published entries without uv, so a session with no uv refuses as any other',
+    3: 'the bridge names the interpreter itself, so UV_PYTHON changes nothing',
     4: "removing the script changes hooks/, which the digest check refuses; the guard cell listed-digest-changed "
        'proves that refusal',
     6: 'the adapter has no frame dispatcher',
@@ -83,11 +84,6 @@ NOT_MADE = {
 GH_HOST = '127.0.0.1'
 START_LAUNCHER = 'launcher'
 START_AFTER_CANARY = 'launcher plan and canary, then the session changed'
-
-
-def _without_uv(path: str) -> str:
-    return os.pathsep.join(f for f in path.split(os.pathsep) if f and not (Path(f) / 'uv.exe').is_file()
-                           and not (Path(f) / 'uv').is_file())
 
 
 def uv_timeout(test_options: dict) -> float:
@@ -107,7 +103,7 @@ def launch_argv(session: Session, spec: dict) -> list[str]:
 def changed(spec: dict) -> bool:
     """Whether a session changes anything the launcher rendered (options, plugins, package, environment, files)."""
     return bool(spec.get('options') or spec.get('extra_plugins') or spec.get('package_override')
-                or spec.get('env') or spec.get('env_drop') or spec.get('drop_uv') or spec.get('edits')
+                or spec.get('env') or spec.get('env_drop') or spec.get('edits')
                 or spec.get('path_first'))
 
 
@@ -120,8 +116,8 @@ def write_spec(home: Path, spec: dict) -> None:
 
 
 def change(home: Path, *, options: dict | None = None, env: dict | None = None, extra_plugins: list | None = None,
-           package: Path | None = None, edits: list | None = None, drop_uv: bool = False,
-           path_first: list | None = None, env_drop: list | None = None) -> dict:
+           package: Path | None = None, edits: list | None = None, path_first: list | None = None,
+           env_drop: list | None = None) -> dict:
     """Record changes a session makes after the launcher's plan in the spec of `home`; the spec."""
     spec = read_spec(home)
     spec.setdefault('options', {}).update(options or {})
@@ -132,8 +128,6 @@ def change(home: Path, *, options: dict | None = None, env: dict | None = None, 
     spec['env_drop'] = [*spec.get('env_drop', []), *(env_drop or [])]
     if package is not None:
         spec['package_override'] = Path(package).as_posix()
-    if drop_uv:
-        spec['drop_uv'] = True
     write_spec(home, spec)
     return spec
 
@@ -235,26 +229,17 @@ class Typed:
         if session.harness != 'opencode':
             raise homes.SetupError('the typed path reads no case-3 column in Claude Code')
         if row in NOT_MADE:
-            made = Breakage(row, control, False, NOT_MADE[row], {}, runs_uv=True)
-        elif row == 2:
-            change(home, drop_uv=True)
-            made = Breakage(row, control, True, 'no folder holding uv is on the session PATH, so every listed entry '
-                            '(each runs `uv run`) fails to start', {'setting': START_FAILURE}, runs_uv=True)
-        elif row == 3:
-            absent = session.folder / 'absent' / 'python.exe'
-            change(home, env={'UV_PYTHON': str(absent)})
-            made = Breakage(row, control, True, f'UV_PYTHON names {absent.as_posix()}, which does not exist, so uv '
-                            'exits 2 before any script runs', {'own deny': UV_INTERPRETER_ABSENT}, runs_uv=True)
+            made = Breakage(row, control, False, NOT_MADE[row], {}, runs_uv=False)
         elif row == 5:
             change(home, env={'PYTHONSAFEPATH': '1'})
             made = Breakage(row, control, True, "PYTHONSAFEPATH=1 in the harness environment keeps uv_enforce's "
                             'folder off sys.path, so its sibling hook_log does not import (exit 1); the folder is '
-                            'unchanged', {'setting': EXIT_ONE}, runs_uv=True)
+                            'unchanged', {'setting': EXIT_ONE}, runs_uv=False)
         elif row == 7:
             change(home, options={'test_default_timeout_s': ROW_SEVEN_TIMEOUT_S})
             made = Breakage(row, control, True, f'the adapter option test_default_timeout_s is {ROW_SEVEN_TIMEOUT_S}, '
                             'so the uv entry, which sets no timeout, runs past it', {'setting': TIMEOUT},
-                            runs_uv=True)
+                            runs_uv=False)
         else:
             raise ValueError(f'row {row} is no breakage of the typed column (rows 1 to 8)')
         if control:
@@ -396,8 +381,6 @@ def _session_env(env: dict, spec: dict) -> dict:
     found.update({k: str(v) for k, v in (spec.get('env') or {}).items()})
     for name in spec.get('env_drop', []):
         found.pop(name, None)
-    if spec.get('drop_uv'):
-        found['PATH'] = _without_uv(found['PATH'])
     return _with_gh_host(found, spec)
 
 
