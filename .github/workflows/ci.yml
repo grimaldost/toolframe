@@ -25,11 +25,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The launcher, the shell guard and the probes are Windows programs; the bridge and its replay run on both.
+        # The shell guard and the probes are Windows programs; the launcher, the bridge and its replay run on both.
         include:
           - {part: bridge, os: ubuntu-latest, python: '3.14'}
           - {part: parity, os: ubuntu-latest, python: '3.14'}
           - {part: bridge, os: ubuntu-latest, python: '3.12'}
+          - {part: launcher, os: ubuntu-latest, python: '3.14'}
           - {part: guard, os: windows-latest, python: '3.14'}
           - {part: bridge, os: windows-latest, python: '3.14'}
           - {part: launcher, os: windows-latest, python: '3.14'}
