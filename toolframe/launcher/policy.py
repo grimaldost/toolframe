@@ -6,9 +6,9 @@ spend ceilings, positive numbers), `endpoint` (the model endpoint opencode reach
 only; required unless `upstream` is `"none"`); optionally `model` (the model id, `stub-model` by default),
 `max_output_tokens` (the output cap the relay writes into every forwarded request, 4096 by default) and `prices`: per
 model, `input_usd_per_mtok`, `output_usd_per_mtok`, `providers` (the companies a router may send that model to) and
-`efforts` (the reasoning efforts it takes, which a call chooses from). With an upstream, the relay model must be priced,
-and with OpenRouter as the upstream every model names its providers. Any other key, in the profile's fields or the relay
-table, is refused. `state_dir` (the relay's ledger) defaults to
+`efforts` (the reasoning efforts it takes, which a call chooses from) and its own `max_output_tokens`. With an
+upstream, the relay model must be priced, and with OpenRouter as the upstream every model names its providers. Any other
+key, in the profile's fields or the relay table, is refused. `state_dir` (the relay's ledger) defaults to
 `<policy name>.relay-state` beside the policy file.
 
 - `profile = "test"`: `test_roots`, the folders a session may start in; its relay's upstream and endpoint must be the
@@ -81,6 +81,7 @@ RELAY_KEYS = ('upstream', 'endpoint', 'key_file', 'run_usd', 'day_usd', 'month_u
 ROUTER = 'openrouter.ai'
 # The optional lists of a model's table, and what each holds.
 MODEL_LISTS = {'providers': 'company names', 'efforts': 'reasoning efforts'}
+CAP = 'max_output_tokens'
 PRICE_KEYS = ('input_usd_per_mtok', 'output_usd_per_mtok')
 INSTALLATION = Path(__file__).resolve().parents[2]
 COMMITTED_LIST = INSTALLATION / 'toolframe' / 'bridge' / 'allowed' / 'opencode.toml'
@@ -102,6 +103,8 @@ class Relay:
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     # model id -> (USD per million input tokens, USD per million output tokens)
     prices: dict = field(default_factory=dict)
+    # model id -> its own output cap, for a model whose table has one
+    output_caps: dict = field(default_factory=dict)
     # model id -> the companies a router may send it to
     providers: dict = field(default_factory=dict)
     # model id -> the reasoning efforts it takes
@@ -350,9 +353,7 @@ def _relay(raw: dict, base: Path, profile: str) -> Relay:
     model = table.get('model', DEFAULT_MODEL)
     if not isinstance(model, str) or not model:
         raise Refused('the policy field relay.model is not a model id')
-    cap = table.get('max_output_tokens', DEFAULT_MAX_OUTPUT_TOKENS)
-    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
-        raise Refused('the policy field relay.max_output_tokens is not a positive integer')
+    cap = _cap(table.get(CAP, DEFAULT_MAX_OUTPUT_TOKENS), f'the policy field relay.{CAP}')
     prices, lists = _prices(table.get('prices', {}))
     providers = lists['providers']
     host = '' if none else upstream
@@ -377,6 +378,7 @@ def _relay(raw: dict, base: Path, profile: str) -> Relay:
         prices=prices,
         providers=providers,
         efforts=lists['efforts'],
+        output_caps=lists[CAP],
     )
 
 
@@ -386,15 +388,21 @@ def is_router(upstream: str | None) -> bool:
     return host == ROUTER or host.endswith(f'.{ROUTER}')
 
 
+def _cap(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise Refused(f'{name} is not a positive integer')
+    return value
+
+
 def _prices(table: object) -> tuple[dict, dict]:
-    """Each model's price, and, by field of `MODEL_LISTS`, the names each model that has the field gives it."""
+    """Each model's price, and, by optional field, what each model that has the field gives it."""
     if not isinstance(table, dict):
         raise Refused('the policy field relay.prices is not a table of model prices')
-    found, lists = {}, {name: {} for name in MODEL_LISTS}
+    found, lists = {}, {name: {} for name in (*MODEL_LISTS, CAP)}
     for model, entry in table.items():
-        if not isinstance(entry, dict) or set(entry) - set(MODEL_LISTS) != set(PRICE_KEYS):
+        if not isinstance(entry, dict) or set(entry) - {*MODEL_LISTS, CAP} != set(PRICE_KEYS):
             raise Refused(f'the price of {model!r} in relay.prices needs exactly {" and ".join(PRICE_KEYS)}, and '
-                          'may name its providers and its efforts')
+                          f'may name its providers, its efforts and its {CAP}')
         values = []
         for key in PRICE_KEYS:
             value = entry[key]
@@ -408,6 +416,8 @@ def _prices(table: object) -> tuple[dict, dict]:
                 if not isinstance(names, list) or not names or not all(isinstance(n, str) and n.strip() for n in names):
                     raise Refused(f'relay.prices.{model}.{name} is not a list of {what}')
                 lists[name][model] = tuple(names)
+        if CAP in entry:
+            lists[CAP][model] = _cap(entry[CAP], f'relay.prices.{model}.{CAP}')
     return found, lists
 
 

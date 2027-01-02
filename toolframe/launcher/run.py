@@ -367,7 +367,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     pol = policy_mod.load(policy_file, environ)
     check_policy_record(pol, confirm)
     if call is not None:
-        pol = call_mod.apply(pol, call)
+        pol = call_mod.apply(pol, call, Path(os.path.realpath(workdir)))
         args = call_mod.arguments(pol.relay.model)
     check_bash(git_bash)
     facts = render.owner_facts(environ, git_bash)
@@ -404,6 +404,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
                           ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
                           prices=pol.relay.prices, max_output_tokens=pol.relay.max_output_tokens, state=pol.state_dir,
                           run=home.run, run_id=home.run_id, providers=pol.relay.providers,
+                          output_caps=pol.relay.output_caps,
                           **(call.relay_options(pol.relay) if call is not None else {}))
             url = relay.url
             key = (render.CAPABILITY_ENV, relay.capability)
@@ -674,6 +675,16 @@ def _pass_output(source, result) -> None:
                 out = None
 
 
+def last_look(watch: Watch) -> str | None:
+    """What changed by the end of a session: what the watch saw, or sees in one more look."""
+    if watch.changed.is_set():
+        return watch.change
+    try:
+        return watch.check()
+    except Exception as error:  # noqa: BLE001 - a look that fails says nothing held
+        return f'the watch failed: {type(error).__name__}: {error}'
+
+
 def _run_call(found: Plan, call: call_mod.Call, watch: Watch, log: Path, since: int) -> int:
     """opencode for a call: the task is its standard input, and nothing it started outlives it."""
     result, bridge_log = call.result, found.home.data / BRIDGE_LOG
@@ -705,7 +716,8 @@ def _run_call(found: Plan, call: call_mod.Call, watch: Watch, log: Path, since: 
             found.relay.stop()
         warn_unconnected(found, log, since)
         if result is not None and family is not None:
-            result.end(code, guard=change, refused=denied_since(bridge_log, bridge_since))
+            result.end(code, guard=change, refused=denied_since(bridge_log, bridge_since),
+                       confined=found.policy.real and last_look(watch) is None)
     if change is not None:
         evidence(found, stopped=change)
         say_stopped(change)

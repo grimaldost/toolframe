@@ -53,6 +53,9 @@ DEFAULT_HOSTS = ('github.com', 'pypi.org', 'files.pythonhosted.org')
 # Model clients the guard refuses beyond its built-in list: a paid model matrix runner and the account CLI.
 MODEL_CLIENTS = ('fathom', 'ant')
 FILL_IN = 'FILL-IN'
+CEILINGS = ('run_usd', 'day_usd', 'month_usd')
+# The relay's values as the policy is first recorded, so the first start shows every value of the package as added.
+UNSET = {'upstream': FILL_IN, **dict.fromkeys(CEILINGS, f'"{FILL_IN}"')}
 RIPGREP = Path('tools') / 'ripgrep' / 'rg.exe'
 GIT_TIMEOUT_S = 600
 VERSION_TIMEOUT_S = 60
@@ -379,7 +382,7 @@ def _relay_lines(key_file: Path, relay: dict | None) -> list[str]:
         f'model = {_q(FILL_IN)}      # the id of the model a session starts with, one of the tables below',
         *([f'max_output_tokens = {relay["max_output_tokens"]}   # the longest answer, in tokens']
           if 'max_output_tokens' in relay else []),
-        *(f'{name} = {relay[name]}' for name in ('run_usd', 'day_usd', 'month_usd')),
+        *(f'{name} = {relay[name]}' for name in CEILINGS),
         '',
         '# One table for each model a session may use, named after its id. The prices are in USD per million tokens, from',
         "# the model's page; the input price is the one of a cache write, when it has one, since it is the dearest. With a",
@@ -452,7 +455,7 @@ def policy_text(*, base: Path, profile: Path, environ: dict, plugin_roots: list[
         '',
         '# The relay keeps the provider key and stops spending at the ceilings below (USD; day and month in UTC).',
         '[relay]',
-        *_relay_lines(base / 'secrets' / KEY_FILE, relay if filled else None),
+        *_relay_lines(base / 'secrets' / KEY_FILE, relay if filled or relay is None else UNSET),
         '',
     ]
     return '\n'.join(lines)

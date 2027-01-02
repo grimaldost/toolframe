@@ -1,7 +1,7 @@
 """A start another program asks for, with no person in front: `toolframe run --task FILE`, and with it `--model`,
 `--effort`, `--run-usd`, `--workdir` and `--result`. What is asked is checked here, before the start's own checks,
-against what the owner confirmed in the policy: a call chooses among its models and efforts, and only lowers its run
-ceiling.
+against what the owner confirmed in the policy: a call chooses among its models and efforts, only lowers its run
+ceiling, and works in one folder, the only root its session has.
 
 The result's path is checked first and its file made, so every later refusal is written in it. The session must not be
 able to write there, and no file the launcher reads or watches may be taken for one.
@@ -103,16 +103,34 @@ def check_task(path: Path) -> bytes:
     return data
 
 
+def longest(relay: policy_mod.Relay, model: str) -> int:
+    """The longest answer the policy allows `model`, in tokens."""
+    return relay.output_caps.get(model, relay.max_output_tokens)
+
+
 def least_usd(relay: policy_mod.Relay, model: str, task: bytes) -> float:
     """What the first request of `task` may cost at worst: the relay reserves every byte of it as a token, and the
     longest answer."""
     price_in, price_out = relay.prices[model]
     written = len(json.dumps(task.decode('utf-8'), ensure_ascii=False).encode('utf-8'))
-    return ((written + ADDED_BYTES) * price_in + relay.max_output_tokens * price_out) / 1e6
+    return ((written + ADDED_BYTES) * price_in + longest(relay, model) * price_out) / 1e6
 
 
-def apply(pol: Policy, call: Call) -> Policy:
-    """The policy as this call narrows it: its model, its effort allowed, its run ceiling."""
+def one_root(pol: Policy, workdir: Path) -> Policy:
+    """The policy with the working folder as its only root: the session reaches no other folder of the owner's, and what
+    another task left in its own clone refuses nothing here."""
+    if not any(tree.within(workdir, root) for root in pol.start_roots):
+        raise Refused(f'the working folder {workdir} is outside the roots')
+    if not pol.real:
+        return replace(pol, test_roots=(workdir,))
+    targets = pol.feedback_targets_file
+    if targets is not None and not tree.within(targets, workdir):
+        targets = None  # a file of another folder
+    return replace(pol, roots=(workdir,), feedback_targets_file=targets)
+
+
+def apply(pol: Policy, call: Call, workdir: Path) -> Policy:
+    """The policy as this call narrows it: its model, its effort allowed, its run ceiling, its one root."""
     relay = pol.relay
     task = check_task(call.task)
     if relay.upstream is None:
@@ -137,9 +155,9 @@ def apply(pol: Policy, call: Call) -> Policy:
     least = least_usd(relay, model, task)
     if most < least:
         raise Refused(f'the run ceiling {most:g} USD does not cover the first request of this task, which may cost '
-                      f'{least:.4f} USD: every byte counted as a token, and an answer of {relay.max_output_tokens} '
+                      f'{least:.4f} USD: every byte counted as a token, and an answer of {longest(relay, model)} '
                       'tokens')
-    return replace(pol, relay=replace(relay, model=model, run_usd=most))
+    return replace(one_root(pol, workdir), relay=replace(relay, model=model, run_usd=most))
 
 
 def arguments(model: str) -> list[str]:

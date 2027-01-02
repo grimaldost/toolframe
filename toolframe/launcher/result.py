@@ -8,6 +8,9 @@ when it never opened) and `usage_limit.reset_at`. A result that cannot be writte
 - `stopped_by`: absent when opencode never opened. `guard`: the watch ended the session; `finished`: opencode exited
   with 0; else what left the last request unserved, when no later one was served: `spend_limit`, `usage_limit` or
   `provider_error`.
+- `confined`: the folder protections held from the start to the end: the file tools and the commands the guard reads
+  were kept to the working folder. Not a sandbox: a program the session ran had the account's own reach. It is false
+  until the session ends, and in the `test` profile.
 - `cost.complete`: what was really spent is no more than `amount`, `estimated` of which is counted at the worst case.
   It is false once a stopped answer was corrected from the provider's own record, which is an estimate.
 - `refused`: what the bridge's log says it denied in this session. The session can write to that log: it only informs.
@@ -35,7 +38,7 @@ class Result(Notes):
     def __init__(self, path: Path) -> None:
         """Make the file, which must not exist, as of a call that opened nothing."""
         self.path, self.lock = Path(path), threading.RLock()
-        self.data: dict = {'version': VERSION, 'started': False, 'exit_code': None}
+        self.data: dict = {'version': VERSION, 'started': False, 'exit_code': None, 'confined': False}
         self.relay = None
         self.wanted, self.providers = None, ()
         self.opened = self.guarded = False
@@ -157,10 +160,11 @@ class Result(Notes):
 
     # ---- the end
 
-    def end(self, exit_code: int | None, *, guard: str | None = None, refused: list[str] = ()) -> None:
+    def end(self, exit_code: int | None, *, guard: str | None = None, refused: list[str] = (),
+            confined: bool = False) -> None:
         """opencode ended, or the watch ended it for what `guard` says."""
         with self.lock:
-            self.data['exit_code'] = exit_code
+            self.data['exit_code'], self.data['confined'] = exit_code, confined and guard is None
             for text in refused:
                 self._add('refused', text)
             if guard is not None:

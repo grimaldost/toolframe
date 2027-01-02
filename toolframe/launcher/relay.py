@@ -340,6 +340,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     def __init__(self, *, upstream: str, key: str, ceilings: dict[str, float], prices: dict[str, tuple[float, float]],
                  max_output_tokens: int, state: Path, run: Path, run_id: str, providers: dict | None = None,
+                 output_caps: dict[str, int] | None = None,
                  only: str | None = None, effort: str | None = None, patience_s: float | None = None,
                  notes: Notes | None = None) -> None:
         """`only`, the one model this run may ask for; `effort`, the reasoning effort of its every request;
@@ -358,7 +359,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.capability = secrets.token_hex(32)
         self.ceilings = ceilings
         self.prices = dict(prices)
-        self.max_output_tokens = max_output_tokens
+        self.max_output_tokens, self.output_caps = max_output_tokens, dict(output_caps or {})
         self.providers = dict(providers or {})  # model -> the companies a router may send it to
         self.log_path = Path(run) / LOG
         self.run_id = run_id
@@ -619,7 +620,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.server.only not in (None, model):
             self.server.log(kind='POST', path=route, status=400, decision='refused-other-model')
             return self._error(400, f'this session runs on {self.server.only} alone', final=True)
-        parsed, limit = capped(parsed, self.server.max_output_tokens)
+        parsed, limit = capped(parsed, self.server.output_caps.get(model, self.server.max_output_tokens))
         if self.server.effort:
             parsed['reasoning'] = {'effort': self.server.effort}
         if model in self.server.providers:  # whatever the client asked for
