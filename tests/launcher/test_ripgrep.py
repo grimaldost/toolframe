@@ -120,7 +120,7 @@ def test_the_ripgrep_folder_comes_first_on_the_test_session_s_path(s):
 
 def test_the_ripgrep_folder_comes_ahead_of_the_system_folders_on_the_real_session_s_path(s):
     rg, digest = stand_in(s.tmp / 'tools' / 'ripgrep')
-    system = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32')
+    system = os.path.join(os.environ['SYSTEMROOT'], 'System32') if os.name == 'nt' else '/usr/bin'
     s.environ['PATH'] = os.pathsep.join([system, s.environ['PATH']])
     python = s.tmp / 'py' / 'python.exe'
     found = real_plan(s, python=str(python), ripgrep=str(rg), ripgrep_sha256=digest)

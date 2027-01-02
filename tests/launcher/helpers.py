@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -76,7 +77,7 @@ def git_env(tmp: Path) -> dict:
 
 
 def git(args: list[str], cwd: Path, env: dict) -> str:
-    done = subprocess.run(['git', *args], cwd=str(cwd), env=env, capture_output=True, text=True, check=False,
+    done = subprocess.run([shutil.which('git') or 'git', *args], cwd=str(cwd), env=env, capture_output=True, text=True, check=False,
                           stdin=subprocess.DEVNULL, timeout=60)
     assert done.returncode == 0, (args, done.stderr)
     return done.stdout

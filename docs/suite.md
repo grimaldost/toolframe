@@ -11,15 +11,17 @@ ruff, the build backend and a clone of craft-collection at the commit the commit
 | `replay-rest`, `replay-uv-1` to `-3` | no | yes | The committed list against a whole replay without cache: every row's calls, run both ways. The uv rule's 4,444 calls, most of the time, are divided in three |
 | `replay-partial` | no | yes | The other tests marked `committed_list`: replays of one entry, and runs that must fail |
 | `guard` | no | yes | The shell guard |
-| `launcher` | no | yes | The launcher: policy, rendered home, refusals, relay |
+| `launcher` | yes | yes | The launcher: policy, rendered home, refusals, relay |
 | `probes` | no | yes | The probes, their records and the checkers |
 
 `python -m tools.suite_part <part>` runs one part. Together the parts hold every test of the suite and every call of a
 whole replay, which `tests/test_suite_workflow.py` and `tests/parity/test_replay_parts.py` check.
 
-The launcher, the shell guard and the probes are Windows programs: they read Windows paths, Git Bash's mounts and the
-Windows process interface. Their tests are not run on Linux. In `bridge`, the file calls recorded on Windows are
-skipped on Linux.
+The shell guard and the probes are Windows programs: they read Windows paths, Git Bash's mounts and the Windows process
+interface. Their tests are not run on Linux. In `bridge`, the file calls recorded on Windows are skipped on Linux. So are,
+in `launcher`, the cases of a form only Windows has (a planted `.exe` or `.cmd`, the current folder before PATH), and the
+four of a plugin's own Python environment, which holds links there that a start refuses for now. The suite says that the
+launcher's parts hold on Linux, and not that a session runs there: `toolframe setup` still installs on Windows only.
 
 ## What does not run on GitHub
 

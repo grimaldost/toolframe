@@ -9,6 +9,8 @@ it is given outside the guard's read rules.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from tests.launcher.helpers import git, repo
@@ -16,7 +18,7 @@ from tests.launcher.test_home_writes import junction
 from tests.launcher.test_plan import GIT_BASH, Scratch
 from tests.launcher.test_repository_rules import instructions, norm, project, write
 from tests.launcher.test_repository_rules_choice import left_out, planned, printed_by
-from toolframe.launcher import rules
+from toolframe.launcher import rules, tree
 
 pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
 
@@ -111,12 +113,15 @@ def test_a_path_opencode_could_read_as_a_pattern_is_left_out(s, monkeypatch, cap
     assert 'pattern' in left_out(printed_by(found, monkeypatch, capsys), odd)
 
 
+ELSEWHERE = '\\\\?\\' if os.name == 'nt' else '/'  # with the path's own slash, two: what a share starts with
+
+
 def test_a_path_with_no_drive_letter_is_left_out(s, monkeypatch, capsys):
     # Stands in for a network share: the same local file, found under a path that starts with no drive letter.
     top = project(s)
     own = write(top / 'AGENTS.md')
-    monkeypatch.setattr(rules, 'located', lambda path, top: type(path)(f'\\\\?\\{path}') if path == own else None)
+    monkeypatch.setattr(rules, 'located', lambda path, top: type(path)(f'{ELSEWHERE}{path}') if path == own else None)
     found = planned(s, top)
     monkeypatch.undo()
     assert instructions(found) == []
-    assert 'drive letter' in left_out(printed_by(found, monkeypatch, capsys), own)
+    assert tree.ROOTED_WORDS in left_out(printed_by(found, monkeypatch, capsys), own)
