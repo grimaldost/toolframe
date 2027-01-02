@@ -57,12 +57,16 @@ def test_the_replay_exits_0_with_one_passing_record_per_listed_entry(replay):
 
 
 def as_beside_its_live_record(name: str, record: dict, committed: dict) -> dict:
-    """The live row's record as it would be with the live record the committed one cites; any other record as it is."""
-    if name != LIVE or os.environ.get('TOOLFRAME_RECORDS'):
+    """The record as it would be with the live records the committed ones cite: each entry with an acceptance check names
+    its record, which a machine without them leaves out, and only the live row is refused for that."""
+    if os.environ.get('TOOLFRAME_RECORDS') or 'acceptance_check' not in committed:
         return record
-    assert record.get('problems') == NO_LIVE_RECORD and record['acceptance_check']['record'] is None
-    return {**{key: value for key, value in record.items() if key != 'problems'}, 'verdict': 'pass',
-            'acceptance_check': committed['acceptance_check']}
+    assert record['acceptance_check'] == {**committed['acceptance_check'], 'record': None}, name
+    record = {**record, 'acceptance_check': committed['acceptance_check']}
+    if name == LIVE:
+        assert record.pop('problems', None) == NO_LIVE_RECORD and record['verdict'] == 'fail', name
+        record['verdict'] = 'pass'
+    return record
 
 
 def test_each_record_is_read_against_the_clone_at_its_commit_and_the_committed_adapter(replay, craft):
@@ -170,10 +174,15 @@ def test_the_committed_records_are_the_ones_this_run_writes(replay, craft, tmp_p
     committed = {path.name: json.loads(path.read_text(encoding='utf-8'))
                  for path in sorted((BRIDGE / 'allowed' / 'parity').glob('*.json'))}
     assert sorted(committed) == records_of(None)
+    different = {}  # every record that differs, each key's committed and written value
     for name in LISTED:
         written = as_beside_its_live_record(name, replay['records'][name], committed[name])
-        written = as_a_whole_run(written, committed[name], craft, tmp_path)
-        assert without_time(committed[name]) == without_time(written), name
+        written = without_time(as_a_whole_run(written, committed[name], craft, tmp_path))
+        expected = without_time(committed[name])
+        keys = {key for key in {*expected, *written} if expected.get(key) != written.get(key)}
+        if keys or set(expected) != set(written):
+            different[name] = {key: (expected.get(key), written.get(key)) for key in keys}
+    assert different == {}
 
 
 def test_the_committed_list_holds_one_row_per_record_as_the_hooks_files_write_the_entries(craft):
