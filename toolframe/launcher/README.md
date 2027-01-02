@@ -13,7 +13,9 @@ toolframe status [--home <dir> | --options <file>] [--policy <file>]
 
 `toolframe` is the package's console command, installed with `uv tool install` from a tag or a commit (for example
 `uv tool install --python 3.14.3 git+https://github.com/grimaldost/toolframe@<tag>`); each command also runs as
-`python -m toolframe.launcher <command>` from a checkout. The commands work the same from PowerShell and from Git
+`python -m toolframe.launcher <command>` from a checkout. From any other folder use the installed command, or `python -P
+-m`: with `-m` alone Python takes modules from the current folder first, so an `argparse.py` a session left in a clone
+would run in place of the launcher. The commands work the same from PowerShell and from Git
 Bash. An installed toolframe starts the `real` profile; the `test` profile needs a checkout, whose `probes` package
 builds the test homes.
 
@@ -364,7 +366,12 @@ was charged: the router's fee (`usage.cost`) plus what the provider bills (`usag
 Any other answer settles at the larger of its reported cost and its token counts at the model's prices, which counts
 tokens read from the provider's cache at the full input price, else at the reservation. An error the provider answers
 before generating anything (a wrong key, a rate limit, an overload) costs nothing; any other error without a cost stays
-at the reservation and is marked so that opencode, which repeats failed requests by itself, does not pay for it twice. The
+at the reservation and is marked so that opencode, which repeats failed requests by itself, does not pay for it twice.
+An answer streams to the session as the provider writes it; one the provider does not finish ends with an error the
+session shows, and is not sent again. Stopping an answer (Esc) closes the provider's connection too, which ends the
+generation and its billing with the providers OpenRouter lists as supporting it (Anthropic and OpenAI do; Amazon Bedrock
+and Google do not, and bill the whole answer); the ledger counts an answer stopped before its end at its reservation, more
+than it cost. The
 ledger (`<state_dir>/ledger.ndjson`, `state_dir` by default `<policy name>.relay-state` beside the policy file, never
 inside a root) carries the day and month totals across starts; a ledger that cannot be read or holds a bad line
 refuses the start, and the relay holds an exclusive lock on the state folder while it runs. The relay is also the session's proxy: a proxied request or a `CONNECT` to a host the policy does not

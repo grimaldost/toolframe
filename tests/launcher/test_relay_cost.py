@@ -198,7 +198,7 @@ def stream(*chunks: object, end: str = '\n\n') -> bytes:
     return (end.join(lines) + end).encode()
 
 
-TEXT = {'choices': [{'delta': {'content': 'a word'}}]}
+TEXT = {'choices': [{'delta': {'content': 'a word'}, 'finish_reason': 'stop'}]}
 
 
 @pytest.mark.parametrize('end', ['\n\n', '\r\n\r\n'], ids=['lf', 'crlf'])

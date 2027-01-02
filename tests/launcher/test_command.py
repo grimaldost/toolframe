@@ -202,6 +202,23 @@ def scratch_profile(tmp: Path) -> dict:
     return env
 
 
+def test_the_installed_command_takes_no_module_from_the_folder_it_is_called_in(installed, tmp_path):
+    """A daily start is made inside a clone, where a session can leave any file."""
+    marker = tmp_path / 'planted-ran.txt'
+    clone = tmp_path / 'clone'
+    clone.mkdir()
+    for name in ('argparse', 'json', 'pathlib', 'tomllib', 'http', 'socketserver'):
+        (clone / f'{name}.py').write_text(f'open({str(marker)!r}, "a").close()\n', encoding='utf-8')
+    env = scratch_profile(tmp_path)
+    done = subprocess.run([str(installed['exe']), 'status', '--policy', str(tmp_path / 'none.toml'), '--home',
+                           str(tmp_path / 'none')], cwd=clone, env=env, capture_output=True, text=True, timeout=120)
+    assert 'toolframe bridge status' in done.stdout, done.stdout + done.stderr
+    assert not marker.exists()
+    # The control: the same files do run where Python takes modules from the current folder.
+    subprocess.run([sys.executable, '-c', 'import argparse'], cwd=clone, env=env, capture_output=True, timeout=120)
+    assert marker.exists()
+
+
 @pytest.mark.parametrize('shell', sorted(SHELLS))
 def test_record_policy_and_run_and_status_run_from_the_shell(installed, shell, tmp_path):
     exe = installed['exe']

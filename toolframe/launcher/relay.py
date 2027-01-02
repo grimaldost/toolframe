@@ -18,10 +18,15 @@ key, and the session's proxy.
   and over by itself, and the owner would pay for both, so such an answer carries `x-should-retry: false`, which
   opencode obeys (read in its 2.2.5 binary), and settles at the reservation: an upstream that failed once the request
   went out, and an error status without `usage`. What was refused before any generation (`REFUSALS`) and an upstream
-  that could not be reached settle at 0, and the client may try again. Not covered: a 200 answer that holds an error,
-  or a stream that ends without its end, which opencode also repeats and no header stops. The one wait for an answer is
-  this relay's, `UPSTREAM_TIMEOUT_S` of silence; the rendered configuration turns opencode's own off
-  (`render.provider`).
+  that could not be reached settle at 0, and the client may try again. The one wait for an answer is this relay's,
+  `UPSTREAM_TIMEOUT_S` of silence; the rendered configuration turns opencode's own off (`render.provider`).
+- A streamed answer goes on event by event, and is settled before the client can know that it ended. One that ends
+  badly (cut, without a `finish_reason` opencode knows, or with an error inside) ends for the client with an error event
+  opencode shows and does not repeat (`stream.failure`), since no header on a 200 stops it from repeating.
+- A client that closes its connection, as opencode does when the owner stops an answer, closes the provider's too, at
+  any moment of the answer: with the providers whose cancellation OpenRouter supports, Anthropic and OpenAI among them,
+  that ends the generation and its billing. Unless the answer had already said what the whole of it cost, it settles at
+  the reservation.
 - The ledger: reservations and settlements are appended to `<state>/ledger.ndjson`, which the next start replays,
   so the day and month ceilings hold across runs. A ledger that exists and cannot be read, or holds a line that is
   not a ledger entry, refuses the start; the relay holds an exclusive lock on `<state>/relay.lock` for its life.
@@ -35,6 +40,7 @@ key's own credit limit at the provider is the hard cap.
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import http.client
 import http.server
@@ -50,12 +56,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from toolframe.launcher import stream
+
 ROUTE = '/v1/chat/completions'
 MAX_BODY = 32 * 1024 * 1024
 LEDGER = 'ledger.ndjson'
 LOG = 'relay-log.ndjson'
 LOCK = 'relay.lock'
 UPSTREAM_TIMEOUT_S = 600
+TAIL_S = 2  # how long an answer that ended in an error may still say what it cost
 # The provider's statuses that refuse a request before any generation. 502 is not one: OpenRouter also answers it when
 # the provider's answer was invalid or empty, and what it does not charge for then, the owner's own provider key may
 # be.
@@ -134,7 +143,7 @@ def totals(ledger: Path, now: datetime) -> tuple[float, float]:
 def usage_of(raw: bytes) -> dict | None:
     """`usage` of a JSON answer or of the last SSE chunk that carries one."""
     text = raw.decode('utf-8', errors='replace')
-    lines = re.split(r'\r\n|\n|\r', text)  # the line ends of an event stream, and no others
+    lines = stream.LINE_END.split(text)
     candidates = [text] + [line[5:].strip() for line in lines if line.startswith('data:')]
     found = None
     for item in candidates:
@@ -166,14 +175,18 @@ def cost_of(raw: bytes) -> float | None:
 
 
 def settled_cost(raw: bytes, price: tuple[float, float]) -> float | None:
-    """What the answer `raw` cost, in USD; None when it does not say.
+    """What the answer `raw` cost, in USD (`usage_cost`); None when it does not say."""
+    return usage_cost(usage_of(raw), price)
+
+
+def usage_cost(usage: dict | None, price: tuple[float, float]) -> float | None:
+    """What an answer with this `usage` cost, in USD; None when it does not say.
 
     On the owner's own provider key (`is_byok` true) `usage.cost` is the router's fee alone and the provider bills
     `cost_details.upstream_inference_cost`: the two are added, cache prices included. A provider's bill of 0 for an
     answer that counted tokens is not believed. Every other answer costs the larger of the reported `usage.cost` and
     the `usage` tokens at `price`; without that key `cost` holds the whole price and the upstream cost may repeat it,
     so the two are not added."""
-    usage = usage_of(raw)
     if not usage:
         return None
     reported = _number(usage.get('cost'))
@@ -333,8 +346,13 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
             pass
 
 
+class ClientLeft(Exception):
+    """The client's connection is closed: nothing more can be sent to it."""
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True  # each event leaves at once
     server: Relay
 
     def log_message(self, *args) -> None:
@@ -430,31 +448,125 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.settle(request, 0.0, kind='POST', path=route, status=502, decision='upstream-unreachable',
                                error=type(error).__name__)
             return self._error(502, 'the upstream cannot be reached; nothing was sent')
+        price = self.server.prices[model]
+        said, log = stream.Said(), {'kind': 'POST', 'path': route}
+
+        def gone() -> None:
+            self.close_connection = True
+            cost = self._known_cost(said, price)
+            self.server.settle(request, cost, **log, decision='client-left',
+                               settled_from='reservation' if cost is None else 'usage')
+
+        watch = stream.Watch(self.connection, connection.sock, gone)
         try:
             connection.request('POST', upstream.path.rstrip('/') + ROUTE, body=body, headers={
                 'Authorization': f'Bearer {self.server.key}',
                 'Content-Type': self.headers.get('Content-Type', 'application/json'),
             })
             answer = connection.getresponse()
-            raw = answer.read()
-            status = answer.status
             ctype = answer.getheader('Content-Type', 'application/json')
-            retry_after = answer.getheader('Retry-After', '')
-            connection.close()
+            events = ctype.split(';')[0].strip().lower() == 'text/event-stream'
+            streams = events and 200 <= answer.status < 300 and answer.status not in (204, 205)
+            if streams and self.request_version == 'HTTP/1.1':
+                log['status'] = answer.status
+                return self._pass_on(request, price, answer, ctype, said, watch, log)
+            raw = answer.read()
         except (OSError, http.client.HTTPException) as error:
-            connection.close()
-            self.server.settle(request, None, kind='POST', path=route, status=502, decision='upstream-failed',
+            if watch.stop():
+                return
+            self.server.settle(request, None, **{**log, 'status': 502}, decision='upstream-failed',
                                error=type(error).__name__)
             return self._error(502, 'the upstream stopped answering a request it may have billed; it is not sent again',
                                final=True)
-        cost = settled_cost(raw, self.server.prices[model])
-        source = 'usage' if cost is not None else 'refusal' if status in REFUSALS else 'reservation'
+        finally:
+            left = watch.stop()
+            connection.close()
+        if not left:
+            self._pass_whole(request, price, answer, raw, ctype, parsed.get('stream') is True and not events, log)
+
+    def _pass_whole(self, request: str, price: tuple[float, float], answer: http.client.HTTPResponse, raw: bytes,
+                    ctype: str, streamed: bool, log: dict) -> None:
+        """Settle and send on an answer that was read to its end; `streamed`, a request for a stream that got none."""
+        status, said = answer.status, stream.heard(raw)
+        good = 200 <= status < 300
+        if good and said.error is not None:
+            status = stream.error_code(said.error) or 502
+        odd = good and said.error is None and (streamed or not raw.strip())  # opencode would ask again for it
+        cost = None if said.usage and not said.counted() else settled_cost(raw, price)
+        source = ('usage' if cost is not None else
+                  'refusal' if status in REFUSALS and not said.generated else 'reservation')
         if source == 'refusal':
             cost = 0.0
-        self.server.settle(request, cost, kind='POST', path=route, status=status, decision='forwarded',
+        self.server.settle(request, cost, **log, status=502 if odd else status, decision='forwarded',
                            settled_from=source)
+        if odd:
+            return self._error(502, 'the upstream answered with something else than the stream it was asked for; it '
+                                    'may have been billed and is not sent again', final=True)
         failed = not 200 <= status < 300
-        self._reply(status, raw, ctype, final=failed and cost != 0, retry_after=retry_after if failed else '')
+        self._reply(status, raw, ctype, final=failed and cost != 0,
+                    retry_after=answer.getheader('Retry-After', '') if failed else '')
+
+    def _pass_on(self, request: str, price: tuple[float, float], answer: http.client.HTTPResponse, ctype: str,
+                 said: stream.Said, watch: stream.Watch, log: dict) -> None:
+        """Send on a streamed answer event by event, and settle it before the client can know that it ended."""
+        last, decision, broken, until = stream.DONE, 'forwarded', {}, None
+        try:
+            self._start_stream(answer.status, ctype)
+            for event in stream.events(answer, lambda: until is not None and time.monotonic() > until):
+                said.hear(event)
+                if said.error is not None and until is None:  # a `usage` may still follow: wait for it, but not long
+                    last, until = event, time.monotonic() + TAIL_S
+                    with contextlib.suppress(OSError):  # closed already, with the rest of the answer read
+                        watch.provider.settimeout(TAIL_S)
+                elif said.done and until is None:
+                    last = event
+                if said.done:
+                    break
+                if until is None:
+                    self._send_piece(event)
+        except ClientLeft:
+            watch.leave()
+        except (OSError, http.client.HTTPException) as error:
+            broken = {'error': type(error).__name__}
+        if watch.stop():
+            return
+        code = stream.error_code(said.error)
+        refused = said.error is not None and not said.generated and said.usage is None and code in REFUSALS
+        bad = said.error is not None or not said.finished
+        cost = 0.0 if refused else self._known_cost(said, price)
+        if refused:
+            last += stream.DONE
+        elif bad:
+            last, decision = stream.failure(code) + stream.DONE, 'stream-failed'
+        source = 'refusal' if refused else 'reservation' if cost is None else 'usage'
+        self.server.settle(request, cost, **log, decision=decision, **broken, settled_from=source)
+        try:
+            self._send_piece(last)
+            self._send_piece(b'')
+        except ClientLeft:
+            self.close_connection = True
+
+    @staticmethod
+    def _known_cost(said: stream.Said, price: tuple[float, float]) -> float | None:
+        """The cost a stream said, when it came with the end of the answer: a count some providers send as they go says
+        what it had cost by then."""
+        return usage_cost(said.counted(), price) if said.settled else None
+
+    def _start_stream(self, status: int, ctype: str) -> None:
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Transfer-Encoding', 'chunked')
+        try:
+            self.end_headers()
+        except OSError:
+            raise ClientLeft from None
+
+    def _send_piece(self, data: bytes) -> None:
+        """One chunk of a chunked body; the empty one ends it."""
+        try:
+            self.wfile.write(b'%x\r\n%s\r\n' % (len(data), data))
+        except OSError:
+            raise ClientLeft from None
 
     def handle_other(self) -> None:
         if self._proxied():
