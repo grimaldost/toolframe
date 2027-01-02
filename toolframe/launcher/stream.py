@@ -133,6 +133,15 @@ def heard_events(raw: bytes) -> Said:
     return said
 
 
+def without(event: bytes, clean: Callable[[object], object]) -> bytes:
+    """`event`, unchanged unless `clean` changes what its data holds."""
+    said = _data(event)
+    if said is None:
+        text = event.decode('utf-8', 'replace')
+        return event if clean(text) == text else clean(text).encode()
+    return event if clean(said) == said else b'data: ' + json.dumps(clean(said)).encode() + b'\n\n'
+
+
 def error_code(error: object) -> int | None:
     """The HTTP status an error object carries as its `code`, or None."""
     code = error.get('code') if isinstance(error, dict) else None
