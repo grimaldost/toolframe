@@ -636,6 +636,12 @@ Each loss id of harness-kit's opencode contract, marked carried (the launcher ho
 
 ## What the launcher does not hold
 
+- The variables stored in the owner's Windows account. In `real` the session inherits a closed list of variables, none of
+  them a secret, so `env` and a script that prints its environment show no key the owner exported. Windows also keeps the
+  account's own variables in the registry (`HKCU\Environment`), where every program of the account reads them: measured,
+  a program started with an empty environment reads one, and the guard passes `reg query` and the PowerShell and Python
+  forms. A key set with `setx` or in the system's dialog is within a session's reach: keep it in a file under an owner
+  secret or a forbidden root instead, which the file tools and the commands the guard reads are refused.
 - `grep` and `glob` inside the roots (measured): inside a folder that passes `external_directory`, a `grep` or a
   `glob` under a folder whose `grep` and `glob` are denied by path was not refused (it reached ripgrep): opencode keys
   their permission by the search, not by the folder. Outside the roots `external_directory` stops them (measured on
