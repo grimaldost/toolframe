@@ -15,9 +15,10 @@
   `${CLAUDE_PLUGIN_DATA}` expanded and nothing else, in the runner's environment plus those two variables, the
   payload on stdin. The listed entries of one call run at once. The command is found as an absolute file, or in an
   absolute folder of PATH, never in the current folder; an entry with no `args` is a start failure, since it would
-  run through a shell. One thing is added: `uv run --no-project` looks for a `.venv` or a `.python-version` in the
-  folder it runs in and above it, where a repository or the agent can leave one and so stand in for the entry, so an
-  entry of that form that names no Python runs with `--python` and the runner's own (`with_python`).
+  run through a shell. One form is not run as written: `uv run --no-project -- python <script>` starts the script with
+  the runner's own Python, without uv (`script_of`). uv takes its interpreter from a `.venv` or a `.python-version`,
+  and its cache, which names interpreters too, from a `uv.toml` or a `pyproject.toml`, in the folder it runs in or
+  above it: a repository or the agent can leave one there, and another Python would answer in place of the entry.
 - An entry's ending: exit 2 is a deny with its stderr as the reason; exit 0 with stdout JSON whose
   `hookSpecificOutput.permissionDecision` is `deny`, or whose `decision` is `block`, is a deny with its reason;
   `ask` is reported as `ask`; `allow`, no decision, empty or non-JSON stdout is no opinion; any other exit code, a
@@ -642,14 +643,15 @@ def find_command(command: str, path_value: str | None) -> str | None:
     return None
 
 
-def with_python(command: str, args: list[str]) -> list[str]:
-    """`args`, with the runner's own Python named to a `uv run --no-project` that names none."""
-    options = args[:args.index('--')] if '--' in args else args
-    if Path(command).stem.lower() != 'uv' or options[:1] != ['run'] or '--no-project' not in options:
-        return args
-    if any(re.match(r'-p|--python(=|$)', option) for option in options):
-        return args
-    return ['run', '--python', sys.executable, *args[1:]]
+def script_of(command: str, args: list[str]) -> list[str] | None:
+    """The script and its arguments of an entry written `uv run --no-project [--no-config] -- python <script> ...`,
+    the published hooks' form, or None for any other."""
+    if Path(command).stem.lower() != 'uv' or '--' not in args:
+        return None
+    options, rest = args[:args.index('--')], args[args.index('--') + 1:]
+    if options not in (['run', '--no-project'], ['run', '--no-project', '--no-config']):
+        return None
+    return rest[1:] if rest[:1] == ['python'] and len(rest) > 1 else None
 
 
 def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict, cwd: str | None,
@@ -664,17 +666,19 @@ def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict
         return read_ending(entry.id, {'start_error': f'an entry of type {entry.kind} cannot run here', 'ms': 0},
                            timeout_s, entry.event)
     if entry.args is None:
-        # Run through a shell, the command would be searched for in the current folder first; no published entry
-        # has this form.
+        # Run through a shell, the command would be searched for in the current folder first. A plugin that publishes
+        # this form has its entries refused.
         return read_ending(entry.id, {'start_error': 'an entry with no args would run through a shell, which the '
                                                      'bridge does not do', 'ms': 0}, timeout_s, entry.event)
     command = expand(entry.command, root_text, data_text)
+    args = [expand(arg, root_text, data_text) for arg in entry.args]
+    script = script_of(command, args)
     path_value = next((value for key, value in entry_env.items() if key.upper() == 'PATH'), os.defpath)
-    found = find_command(command, path_value)
+    found = sys.executable if script else find_command(command, path_value)
     if found is None:
         result = {'start_error': f'{command} was not found in an absolute folder of PATH', 'ms': 0}
     else:
-        argv = [found, *with_python(found, [expand(arg, root_text, data_text) for arg in entry.args])]
+        argv = [found, *(script or args)]
         result = run_one(argv, payload, env=entry_env, cwd=cwd, timeout_s=timeout_s)
     return read_ending(entry.id, result, timeout_s, entry.event)
 

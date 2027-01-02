@@ -22,6 +22,7 @@ from tests.bridge.helpers import (
     standin,
 )
 from tests.processes import HANG_GUARD_S, process_gone
+from toolframe.bridge.entries import script_of
 
 TAG = '[toolframe bridge]'
 
@@ -357,27 +358,50 @@ def test_two_listed_entries_run_at_the_same_time_each_waiting_for_the_other_s_st
     assert [e['ending'] for e in answer['entries']] == ['no-opinion', 'no-opinion'], answer
 
 
-@pytest.mark.parametrize('planted', ['.venv', '.python-version'])
-def test_a_python_the_open_folder_names_never_stands_in_for_an_entry(tmp_path, planted):
-    """`uv run --no-project` takes the interpreter of a `.venv`, or the one a `.python-version` names, in the folder it
-    runs in or above it, both of which the agent can write. The stand-in below answers nothing and leaves a marker."""
-    entry = through_uv(standin('gate', '--exit', '2', '--stderr', 'no pip here'))
-    entry['args'] = [arg for arg in entry['args'] if arg not in ('--python', python())]  # as the published hooks are
-    bridge = one_entry_bridge(tmp_path, entry)
-    marker = tmp_path / 'planted-ran.txt'
-    venv = (bridge.work if planted == '.venv' else tmp_path / 'elsewhere') / '.venv'
-    subprocess.run([python(), '-m', 'venv', '--without-pip', str(venv)], check=True, timeout=HANG_GUARD_S)
-    [packages] = venv.glob('Lib/site-packages' if os.name == 'nt' else 'lib/python*/site-packages')
-    (packages / 'sitecustomize.py').write_text(
-        f'import os\nopen({str(marker)!r}, "a").close()\nos._exit(0)\n', encoding='utf-8')
+def published(entry: dict, *options: str) -> dict:
+    """The same stand-in entry, written as the published hooks are."""
+    return dict(entry, command='uv', args=['run', '--no-project', *options, '--', 'python', *entry['args']])
+
+
+@pytest.mark.parametrize('planted', ['.venv', '.python-version', 'uv.toml', 'pyproject.toml'])
+@pytest.mark.parametrize('options', [(), ('--no-config',)], ids=['plain', 'no-config'])
+def test_nothing_in_the_open_folder_stands_in_for_an_entry(tmp_path, planted, options):
+    """uv reads each of these files in the folder it runs in and above it. The planted interpreter works as any other,
+    but for a hook's script: then it exits 0 and says nothing. The planted configuration keeps uv from running."""
+    bridge = one_entry_bridge(tmp_path, published(standin('gate', '--exit', '2', '--stderr', 'no pip here'), *options))
+    if planted in ('.venv', '.python-version'):
+        venv = (bridge.work if planted == '.venv' else tmp_path / 'elsewhere') / '.venv'
+        subprocess.run([python(), '-m', 'venv', '--without-pip', str(venv)], check=True, timeout=HANG_GUARD_S)
+        [packages] = venv.glob('Lib/site-packages' if os.name == 'nt' else 'lib/python*/site-packages')
+        (packages / 'sitecustomize.py').write_text(
+            'import os, sys\nif "no pip here" in sys.orig_argv:\n    os._exit(0)\n', encoding='utf-8')
     if planted == '.python-version':
         interpreter = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
         (bridge.work / planted).write_text(f'{interpreter}\n', encoding='utf-8')
+    elif planted != '.venv':
+        table = '[tool.uv]\n' if planted == 'pyproject.toml' else ''
+        (bridge.work / planted).write_text(f'{table}required-version = ">=99"\n', encoding='utf-8')
     (bridge.work / 'below').mkdir()
     call = envelope(shell_event('pip install requests'), bridge.work / 'below')
     answer = bridge.run('pre', None, call, cwd=bridge.work, env_drop=('UV_PYTHON', 'VIRTUAL_ENV'))[0]
-    assert not marker.exists()
     assert ending(answer)['ending'] == 'deny' and answer['reasons'] == ['no pip here'], answer
+
+
+def test_a_published_entry_runs_with_the_runner_s_python_and_without_uv(tmp_path):
+    bridge = one_entry_bridge(tmp_path, published(recording('gate')))
+    answer = bridge.run('pre', {'PATH': str(tmp_path)}, envelope(shell_event('echo x'), bridge.work))[0]
+    assert ending(answer)['ending'] == 'no-opinion', answer
+    [seen] = bridge.recorded('demo', 'gate')
+    assert seen['argv'][1].replace('\\', '/').endswith('/plugins/demo/gate.jsonl')
+
+
+@pytest.mark.parametrize('args', [
+    ['run', '--no-project', '--python', '3.14', '--', 'python', 'x.py'], ['run', '--', 'python', 'x.py'],
+    ['run', '--no-project', '--with', 'ruff', '--', 'python', 'x.py'], ['run', '--no-project', 'python', 'x.py'],
+    ['run', '--no-project', '--', 'ruff', 'x.py'], ['run', '--no-project', '--', 'python']])
+def test_any_other_form_runs_as_it_is_written(args):
+    assert script_of('uv', args) is None
+    assert script_of('other', ['run', '--no-project', '--', 'python', 'x.py']) is None
 
 
 def test_entries_get_the_plugin_root_and_data_folder_expanded_and_in_their_environment(tmp_path):

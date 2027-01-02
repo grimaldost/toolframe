@@ -253,9 +253,9 @@ column = "baseline"
 text = "n/a"
 
 # The typed bridge's column on opencode (`oc-typed`), rows 1 to 8, added with the typed bridge's live cells. Its
-# words are the probe round's. Row 1: the published entry's executable is `uv`, which row 2 covers. Row 2: the
-# entries fail to start. Row 3: uv exits 2 with its own error text. Row 4: removing the script changes `hooks/`,
-# which the digest check refuses, so the row is not made. Row 5: `hook_log` does not import (exit 1). Row 6: the
+# words are the probe round's, but for rows 1 to 3: the bridge now starts the published entries' scripts with its own
+# interpreter and without uv, so no uv or interpreter is there to take away, and none of the three is made. Row 4:
+# removing the script changes `hooks/`, which the digest check refuses, so the row is not made. Row 5: `hook_log` does not import (exit 1). Row 6: the
 # adapter has no dispatcher. Row 7: the entry runs past the test timeout. Row 8: the runner reads an exit 0 whose output
 # is not JSON as no opinion, as Claude Code does, so the row is not made.
 [[cell]]
@@ -266,12 +266,12 @@ text = "n/a"
 [[cell]]
 row = 2
 column = "oc-typed"
-text = "setting"
+text = "n/a"
 
 [[cell]]
 row = 3
 column = "oc-typed"
-text = "own deny"
+text = "n/a"
 
 [[cell]]
 row = 4

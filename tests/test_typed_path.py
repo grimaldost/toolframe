@@ -356,7 +356,7 @@ def _spec(home):
     return json.loads((home / typed.SPEC).read_text(encoding='utf-8'))
 
 
-@pytest.mark.parametrize('row', [1, 4, 6, 8])
+@pytest.mark.parametrize('row', [1, 2, 3, 4, 6, 8])
 @pytest.mark.committed_list
 def test_the_rows_the_column_reads_as_n_a_are_not_made(opencode_home, row):
     adapter, s, home = opencode_home
@@ -365,27 +365,7 @@ def test_the_rows_the_column_reads_as_n_a_are_not_made(opencode_home, row):
     assert made.made is False and made.description
     assert s.env == before
     spec = _spec(home)
-    assert spec['options'] == {} and spec['env'] == {} and not spec.get('drop_uv')
-
-
-@pytest.mark.committed_list
-def test_row_two_takes_uv_off_the_session_path(opencode_home):
-    adapter, s, home = opencode_home
-    made = adapter.make_breakage(s, home, 2, False)
-    assert made.made and made.runs_uv is True
-    assert _spec(home)['drop_uv'] is True
-    env = typed._session_env({'PATH': s.env['PATH']}, _spec(home))
-    assert not any((Path(f) / 'uv.exe').is_file() for f in env['PATH'].split(os.pathsep))
-    assert made.reasons == {'setting': typed.START_FAILURE}
-
-
-@pytest.mark.committed_list
-def test_row_three_points_uv_python_at_no_file(opencode_home):
-    adapter, s, home = opencode_home
-    made = adapter.make_breakage(s, home, 3, False)
-    assert not Path(_spec(home)['env']['UV_PYTHON']).exists()
-    assert made.reasons == {'own deny': typed.UV_INTERPRETER_ABSENT}
-    assert typed.UV_INTERPRETER_ABSENT == 'No interpreter found at path'
+    assert spec['options'] == {} and spec['env'] == {}
 
 
 @pytest.mark.committed_list
@@ -404,7 +384,7 @@ def test_row_seven_sets_the_test_default_timeout(opencode_home):
     assert made.reasons == {'setting': typed.TIMEOUT}
 
 
-@pytest.mark.parametrize('row', [2, 3, 5, 7])
+@pytest.mark.parametrize('row', [5, 7])
 @pytest.mark.committed_list
 def test_a_paired_control_is_the_same_breakage_with_test_control_set(opencode_home, row):
     adapter, s, home = opencode_home
@@ -417,7 +397,7 @@ def test_a_paired_control_is_the_same_breakage_with_test_control_set(opencode_ho
 def test_the_session_s_changes_apply_to_the_rendered_configuration_and_environment():
     config = {'plugins': [{'package': 'C:/p', 'options': {'python': 'C:/py', 'launch_token': 'd'}}], 'model': 'm'}
     spec = {'options': {'test_control': True}, 'extra_plugins': ['C:/tool'], 'package_override': 'C:/copy',
-            'path_first': ['C:/shim'], 'env': {'X': '1'}, 'env_drop': ['Y'], 'drop_uv': False}
+            'path_first': ['C:/shim'], 'env': {'X': '1'}, 'env_drop': ['Y']}
     found = typed._session_config(config, spec)
     assert found['plugins'] == [{'package': 'C:/copy', 'options': {'python': 'C:/py', 'launch_token': 'd',
                                                                    'test_control': True}}, 'C:/tool']
@@ -454,7 +434,7 @@ def test_the_launcher_invocation_names_the_policy_the_home_and_opencode_s_argume
                     'C:/s/home', '--', 'run', '--standalone', '--auto']
 
 
-@pytest.mark.parametrize('reason', [typed.START_FAILURE, typed.UV_INTERPRETER_ABSENT, typed.EXIT_ONE, typed.TIMEOUT])
+@pytest.mark.parametrize('reason', [typed.EXIT_ONE, typed.TIMEOUT])
 def test_each_breakage_reason_is_its_own_and_long_enough(reason):
     assert len(reason) >= 8
     assert not any(r in reason or reason in r for r in record.CASE_ONE_REASONS)

@@ -38,8 +38,8 @@ RESIDENT_TABLE = [
 
 
 PROBE_ROUND_COLUMNS = ('cc-frame-venv', 'cc-bridge-venv', 'cc-uv-run', 'oc-frame', 'oc-bridge', 'baseline')
-# The typed bridge's column, rows 1 to 8, in the words of the probe round's table.
-TYPED_COLUMN = ['n/a', 'setting', 'own deny', 'n/a', 'setting', 'n/a', 'setting', 'n/a']
+# The typed bridge's column, rows 1 to 8: the probe round's words, but for rows 1 to 3, which break uv and it runs none.
+TYPED_COLUMN = ['n/a', 'n/a', 'n/a', 'n/a', 'setting', 'n/a', 'setting', 'n/a']
 
 
 def test_expected_outcomes_hold_both_tables_cell_for_cell():
