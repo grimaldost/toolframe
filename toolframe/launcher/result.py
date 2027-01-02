@@ -1,0 +1,204 @@
+"""The result file of a session another program started: one JSON object, replaced whole at every change, so a session
+that is killed still says what it spent.
+
+A field that is not known is absent, never null or 0 in its place, but for `exit_code` (null while opencode runs, or
+when it never opened) and `usage_limit.reset_at`. A result that cannot be written ends no session.
+
+- `started`: a model answered at least once. It may be false with something spent.
+- `stopped_by`: absent when opencode never opened. `guard`: the watch ended the session; `finished`: opencode exited
+  with 0; else what left the last request unserved, when no later one was served: `spend_limit`, `usage_limit` or
+  `provider_error`.
+- `cost.complete`: what was really spent is no more than `amount`, `estimated` of which is counted at the worst case.
+  It is false once a stopped answer was corrected from the provider's own record, which is an estimate.
+- `refused`: what the bridge's log says it denied in this session. The session can write to that log: it only informs.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from toolframe.launcher.relay import Notes
+
+VERSION = 1
+REPLACE_S = 2.0  # how long a replace is tried while another program has the file open
+# What may follow a model's id in the name an answer gives it: a date or a version.
+DATED = re.compile(r'[-:@][0-9][0-9.\-]*')
+
+
+class Result(Notes):
+    def __init__(self, path: Path) -> None:
+        """Make the file, which must not exist, as of a call that opened nothing."""
+        self.path, self.lock = Path(path), threading.RLock()
+        self.data: dict = {'version': VERSION, 'started': False, 'exit_code': None}
+        self.relay = None
+        self.wanted, self.providers = None, ()
+        self.opened = self.guarded = False
+        self.last: tuple[str, str] | None = None  # what left the last request unserved, and the words for it
+        self.main: str | None = None  # the session of the first event, the main agent's
+        with open(self.path, 'x', encoding='utf-8'):
+            pass
+        self.write()
+
+    # ---- writing
+
+    def write(self) -> None:
+        with self.lock:
+            amount, estimated, complete = self.relay.spent() if self.relay is not None else (0, 0, True)
+            cost = {'amount': round(amount, 6), 'currency': 'USD', 'estimated': round(estimated, 6),
+                    'complete': complete}
+            whole = {**self.data, 'cost': cost}
+            beside = self.path.with_name(f'{self.path.name}.{os.getpid()}.tmp')
+            until = time.monotonic() + REPLACE_S
+            try:
+                beside.write_text(json.dumps(whole, ensure_ascii=False, indent=1) + '\n', encoding='utf-8',
+                                  errors='backslashreplace', newline='\n')
+                while True:
+                    try:
+                        return os.replace(beside, self.path)
+                    except PermissionError:
+                        if time.monotonic() > until:
+                            raise
+                        time.sleep(0.02)
+            except OSError:
+                beside.unlink(missing_ok=True)
+
+    def refuse(self, reason: str) -> None:
+        """The call was refused before opencode opened."""
+        with self.lock:
+            self.data['reason'] = reason
+            self.write()
+
+    def loss(self, line: str) -> None:
+        """A line the launcher printed, kept when it says what the session goes without."""
+        text = line.removeprefix('launcher: ')
+        if text.startswith('loss:'):
+            self._add('losses', text)
+
+    def _add(self, field: str, text: str) -> None:
+        with self.lock:
+            found = self.data.setdefault(field, [])
+            if text not in found:
+                found.append(text)
+
+    # ---- what the relay tells
+
+    def changed(self) -> None:
+        self.write()
+
+    def answered(self, said) -> None:
+        with self.lock:
+            self.data['started'] = True
+            self._who(said)
+            self.write()
+
+    def served(self, said) -> None:
+        with self.lock:
+            self._who(said)
+            self.last = None
+            self.data.pop('usage_limit', None)
+            usage = said.usage if isinstance(said.usage, dict) else {}
+            cached = usage.get('prompt_tokens_details')
+            for name, value in (('input', usage.get('prompt_tokens')), ('output', usage.get('completion_tokens')),
+                                ('cached', cached.get('cached_tokens') if isinstance(cached, dict) else None)):
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    tokens = self.data.setdefault('tokens', {})
+                    tokens[name] = tokens.get(name, 0) + value
+            self.write()
+
+    def unserved(self, kind: str, reason: str, reset_at: datetime | None = None) -> None:
+        with self.lock:
+            self.last = (kind, reason)
+            if kind == 'usage_limit':
+                self.data['usage_limit'] = {'reset_at': reset_at.isoformat(timespec='seconds') if reset_at else None}
+            if kind == 'spend_limit':
+                self._ceiling = reason
+            self.write()
+
+    _ceiling: str | None = None
+    _other: str | None = None
+
+    def _who(self, said) -> None:
+        if isinstance(said.model, str) and said.model:
+            self.data['model_reported'] = said.model
+            tail = said.model.removeprefix(self.wanted or '')
+            if said.model != self.wanted and not (said.model.startswith(self.wanted or '\0') and DATED.fullmatch(tail)):
+                self._other = self._other or said.model
+            self.data['model'] = self._other or self.wanted
+        if isinstance(said.provider, str) and said.provider:
+            same = [name for name in self.providers if name.casefold() == said.provider.casefold()]
+            self.data['provider'] = same[0] if same else said.provider
+
+    # ---- what opencode prints
+
+    def event(self, line: bytes) -> None:
+        """One line of opencode's `--format json` output."""
+        try:
+            found = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        part = found.get('part') if isinstance(found, dict) else None
+        if not isinstance(part, dict):
+            return
+        kind, session = found.get('type'), found.get('sessionID')
+        with self.lock:
+            self.main = self.main or session
+            if kind == 'text' and session == self.main and isinstance(part.get('text'), str):
+                self.data['last_message'] = part['text']
+            state = part.get('state')
+            said = state.get('error') if kind == 'tool_use' and isinstance(state, dict) else None
+            if isinstance(said, str) and said.startswith(DENIED):
+                self._add('refused', f'{part.get("tool")}: {said}')
+
+    # ---- the end
+
+    def end(self, exit_code: int | None, *, guard: str | None = None, refused: list[str] = ()) -> None:
+        """opencode ended, or the watch ended it for what `guard` says."""
+        with self.lock:
+            self.data['exit_code'] = exit_code
+            for text in refused:
+                self._add('refused', text)
+            if guard is not None:
+                self.data.update(stopped_by='guard', reason=guard)
+            elif exit_code == 0:
+                self.data['stopped_by'] = 'finished'
+                if self._ceiling:
+                    self._add('losses', f'loss: a request went unserved: {self._ceiling}')
+                if 'last_message' not in self.data:
+                    self._add('losses', 'loss: opencode gave no text this launcher could read')
+            elif self.last is not None:
+                self.data['stopped_by'], self.data['reason'] = self.last
+            else:
+                self.data['reason'] = f'opencode exited with {exit_code}'
+            self.write()
+
+
+# What opencode writes of a call its own permissions denied.
+DENIED = 'Permission denied'
+
+
+def denied_since(log: Path, since: int) -> list[str]:
+    """What the bridge's log, past its first `since` bytes, says the bridge denied: the tool and the reasons."""
+    found = []
+    try:
+        with open(log, 'rb') as handle:
+            handle.seek(since if handle.seek(0, os.SEEK_END) >= since else 0)
+            lines = handle.read().splitlines()
+    except OSError:
+        return []
+    for raw in lines:
+        try:
+            line = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(line, dict) and line.get('command') == 'pre' and line.get('decision') == 'deny':
+            entries = [e for e in line.get('entries') or [] if isinstance(e, dict) and e.get('ending') == 'deny']
+            why = [str(e.get('reason') or e.get('entry')) for e in entries]
+            why = why or [str(name) for name in line.get('refusals') or []]
+            found.append(f'{line.get("tool")}: {"; ".join(why)}')
+    return found

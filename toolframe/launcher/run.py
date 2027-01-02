@@ -30,6 +30,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -37,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from toolframe.launcher import (
+    call as call_mod,
     canary,
     gitcheck,
     homewrite,
@@ -50,8 +52,10 @@ from toolframe.launcher import (
 )
 from toolframe.launcher import confirm as confirm_mod
 from toolframe.launcher import policy as policy_mod
+from toolframe.launcher.family import Family
 from toolframe.launcher.policy import INSTALLATION, Policy, Refused
 from toolframe.launcher.relay import Relay, _lock, _unlock, read_key
+from toolframe.launcher.result import denied_since
 from toolframe.launcher.watch import Watch, project_candidates
 
 EXIT_REFUSED = 3
@@ -59,6 +63,9 @@ EXIT_STOPPED = 4
 GIT_BASH = Path(r'C:\Program Files\Git\bin\bash.exe')
 BRIDGE = INSTALLATION / 'toolframe' / 'bridge'
 HOME_LOCK = 'launcher.lock'
+BRIDGE_LOG = 'bridge-log.jsonl'
+# How long a call waits, once opencode ended, for the end of its output, which a program it left behind may hold open.
+OUTPUT_S = 5.0
 # The plugin and tool whose searches, paid for, write their runs under the folder `SEARCH_HOME` names, and without it at
 # the root of the plugin's own code.
 SEARCH_PLUGIN, SEARCH_TOOL, SEARCH_HOME = 'mantis-research', 'research', 'MANTIS_HOME'
@@ -94,6 +101,8 @@ class Plan:
     session_folders: list[Path] = field(default_factory=list)
     # The repository's rules files the configuration names, and those left out.
     rules: rules.Rules = field(default_factory=rules.Rules)
+    # What another program asked for, when one started the session.
+    call: call_mod.Call | None = None
     # The home's lock, held from the plan until the start ends.
     lock: object = field(default=None, repr=False)
 
@@ -353,9 +362,13 @@ def check_policy_record(pol: Policy, confirm: Callable[[str], None] | None = Non
 
 
 def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], environ: dict,
-         *, git_bash: Path = GIT_BASH, start_relay: bool = True, confirm: Callable[[str], None] | None = None) -> Plan:
+         *, git_bash: Path = GIT_BASH, start_relay: bool = True, confirm: Callable[[str], None] | None = None,
+         call: call_mod.Call | None = None) -> Plan:
     pol = policy_mod.load(policy_file, environ)
     check_policy_record(pol, confirm)
+    if call is not None:
+        pol = call_mod.apply(pol, call)
+        args = call_mod.arguments(pol.relay.model)
     check_bash(git_bash)
     facts = render.owner_facts(environ, git_bash)
     check_system_folder(facts)
@@ -390,7 +403,8 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
             relay = Relay(upstream=pol.relay.upstream, key=read_key(pol.relay.key_file),
                           ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
                           prices=pol.relay.prices, max_output_tokens=pol.relay.max_output_tokens, state=pol.state_dir,
-                          run=home.run, run_id=home.run_id, providers=pol.relay.providers)
+                          run=home.run, run_id=home.run_id, providers=pol.relay.providers,
+                          **(call.relay_options(pol.relay) if call is not None else {}))
             url = relay.url
             key = (render.CAPABILITY_ENV, relay.capability)
         else:
@@ -431,7 +445,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
     return Plan(policy=pol, home=home, facts=facts, workdir=workdir, env=env, config=config,
                 argv=[str(pol.opencode_bin), *args], relay=relay, removed=removed, repositories=repositories,
                 mcp_left_out=mcp_left_out, plugin_losses=plugin_losses, session_folders=where, rules=repository_rules,
-                lock=lock)
+                call=call, lock=lock)
 
 
 def env_file_notices(pol: Policy) -> list[str]:
@@ -513,12 +527,18 @@ def unconnected_servers(log: Path, since: int, allowed: dict) -> dict[str, str]:
     return said
 
 
+def say_loss(found: Plan, line: str) -> None:
+    """Print a line, and keep it in the result of a call when it says what the session goes without."""
+    print(line, file=sys.stderr, flush=True)
+    if found.call is not None and found.call.result is not None:
+        found.call.result.loss(line)
+
+
 def warn_unconnected(found: Plan, log: Path, since: int) -> None:
     """One line for each allowed MCP server the session did not end connected to, printed when the session has
     ended, since a line printed over the interface is lost."""
     for server, said in unconnected_servers(log, since, found.policy.mcp_servers).items():
-        print(f'launcher: loss: the MCP server {server} {said} (opencode\'s log: {log})', file=sys.stderr,
-              flush=True)
+        say_loss(found, f'launcher: loss: the MCP server {server} {said} (opencode\'s log: {log})')
 
 
 def canary_config(found: Plan) -> dict:
@@ -562,6 +582,8 @@ def _stopped(found: Plan, watch: Watch, change: str | None) -> int:
         found.relay.stop()
     evidence(found, stopped=change)
     say_stopped(change)
+    if found.call is not None and found.call.result is not None:
+        found.call.result.refuse(f'stopped before the session opened: {change}')
     return EXIT_STOPPED
 
 
@@ -588,7 +610,7 @@ def _start(found: Plan) -> int:
              rules=found.rules.instructions, rules_notes=list(found.rules.notes),
              rules_left_out=list(found.rules.left_out))
     for line in notices(found):
-        print(line, file=sys.stderr, flush=True)
+        say_loss(found, line)
     # The baseline is the state before the canary, and the watch runs while it does: a change made while the canary
     # runs stops the start as one made during the session does.
     watch = watched(found).start()
@@ -614,6 +636,8 @@ def _start(found: Plan) -> int:
         found.relay.start()
     log = Path(found.env['XDG_DATA_HOME']) / OPENCODE_LOG
     since = log_size(log)
+    if found.call is not None:
+        return _run_call(found, found.call, watch, log, since)
     proc = subprocess.Popen(found.argv, cwd=str(found.workdir), env=found.env)
     try:
         while True:
@@ -633,5 +657,58 @@ def _start(found: Plan) -> int:
         if found.relay is not None:
             found.relay.stop()
         warn_unconnected(found, log, since)
+    evidence(found, exit_code=code)
+    return code
+
+
+def _pass_output(source, result) -> None:
+    """Write each line opencode prints on as it came, and show it to `result`."""
+    out = getattr(sys.stdout, 'buffer', None)
+    for line in iter(source.readline, b''):
+        result.event(line)
+        if out is not None:
+            try:
+                out.write(line)
+                out.flush()
+            except (OSError, ValueError):  # nobody reads it any more; the session goes on
+                out = None
+
+
+def _run_call(found: Plan, call: call_mod.Call, watch: Watch, log: Path, since: int) -> int:
+    """opencode for a call: the task is its standard input, and nothing it started outlives it."""
+    result, bridge_log = call.result, found.home.data / BRIDGE_LOG
+    bridge_since, change, reader, family, code = log_size(bridge_log), None, None, None, None
+    try:
+        with open(call.task, 'rb') as task:
+            family = Family(found.argv, cwd=str(found.workdir), env=found.env, stdin=task,
+                            stdout=subprocess.PIPE if result is not None else None)
+        if result is not None:
+            reader = threading.Thread(target=_pass_output, args=(family.child.stdout, result), daemon=True)
+            reader.start()
+        while code is None:
+            try:
+                code = family.child.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                if watch.changed.is_set():
+                    change = watch.change
+                    family.end()
+                    code = family.child.wait(timeout=60)
+        if reader is not None:
+            reader.join(OUTPUT_S)
+    finally:
+        if family is not None:
+            family.end()
+        if reader is not None:
+            reader.join(OUTPUT_S)
+        watch.stop()
+        if found.relay is not None:
+            found.relay.stop()
+        warn_unconnected(found, log, since)
+        if result is not None and family is not None:
+            result.end(code, guard=change, refused=denied_since(bridge_log, bridge_since))
+    if change is not None:
+        evidence(found, stopped=change)
+        say_stopped(change)
+        return EXIT_STOPPED
     evidence(found, exit_code=code)
     return code

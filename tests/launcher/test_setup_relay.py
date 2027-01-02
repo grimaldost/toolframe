@@ -82,8 +82,8 @@ def filled(owner: Owner, pins: dict) -> dict:
 
 def unfilled(owner: Owner) -> dict:
     """The [relay] table of a text whose relay values are not filled in."""
-    return {'upstream': FILL_IN, 'key_file': setup.posix(key_file(owner)), 'model': FILL_IN, 'run_usd': 1,
-            'day_usd': 3, 'month_usd': 30, 'prices': TO_FILL}
+    return {'upstream': FILL_IN, 'key_file': setup.posix(key_file(owner)), 'model': FILL_IN, 'run_usd': 8,
+            'day_usd': 10, 'month_usd': 25, 'prices': TO_FILL}
 
 
 def listed(printed: str) -> list[str]:

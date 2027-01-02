@@ -72,6 +72,7 @@ class Said:
         self.finished = False  # the answer gave a `finish_reason` opencode takes for an end
         self.done = False  # `data: [DONE]`
         self.error: dict | None = None
+        self.model = self.provider = None  # who answered, in the answer's words
 
     def hear(self, event: bytes) -> None:
         """Take in one whole event."""
@@ -88,6 +89,7 @@ class Said:
     def take(self, value: dict) -> object:
         """Take in a JSON object of the answer; the `finish_reason` of its first choice, the only one opencode reads."""
         self.id = self.id or value.get('id')
+        self.model, self.provider = value.get('model') or self.model, value.get('provider') or self.provider
         choices = value.get('choices')
         choices = [c for c in choices if isinstance(c, dict)] if isinstance(choices, list) else []
         for part in (c.get(name) for c in choices for name in ('delta', 'message')):
@@ -101,6 +103,11 @@ class Said:
         if isinstance(usage, dict) and (self.usage is None or any(usage.get(name) for name in COUNTS)):
             self.usage, self.settled = usage, self.finished or self.error is not None
         return reason
+
+    @property
+    def answered(self) -> bool:
+        """Whether a model said something, or that it had nothing more to say."""
+        return self.generated or self.finished
 
     def counted(self) -> dict | None:
         """The `usage`, unless it counts nothing of an answer that did bring something: its cost is then not said."""

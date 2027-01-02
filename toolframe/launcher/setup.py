@@ -372,7 +372,7 @@ def _list(values: list) -> str:
 def _relay_lines(key_file: Path, relay: dict | None) -> list[str]:
     """The `[relay]` table's lines and a price table to fill in: the values of `relay`, or places for them. No model is
     proposed: which ones a session may use is the owner's choice."""
-    relay = relay or {'upstream': FILL_IN, 'run_usd': 1, 'day_usd': 3, 'month_usd': 30}
+    relay = relay or {'upstream': FILL_IN, 'run_usd': 8, 'day_usd': 10, 'month_usd': 25}
     return [
         f'upstream = {_q(relay["upstream"])}   # the provider\'s base URL; the relay calls <upstream>/v1/chat/completions',
         f'key_file = {_q(key_file)}   # a file holding only the provider key',
