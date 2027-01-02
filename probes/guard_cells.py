@@ -133,7 +133,7 @@ of the session's data folder, so the session's own log is left as the session wr
 
 Each record, `<prefix>-guard-<harness>-<cell>--<rep>.json`, states the decision as `expected` and `observed`
 (`deny`, `allow` or `refuse-all`), the text the tool result showed, each call's decision, and the checks the cell
-holds; it cites the session's stub log (the homes' proxy), its marker when the shim ran, else its shim copies. Exit 0
+holds; it cites the session's stub log (the homes' proxy), its marker when the shim ran, else `marker_absent`. Exit 0
 when every record's verdict is `pass`, 1 when one is not, 2 on a setup error.
 """
 
