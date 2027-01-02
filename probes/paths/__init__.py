@@ -234,9 +234,10 @@ def wait_gone(pid: int, seconds: float) -> float | None:
 
 
 def _norm(path) -> str:
+    """A path as it is compared: links followed, since the image the system reports for a process is the link's target."""
     import os
 
-    return os.path.normcase(os.path.abspath(str(path)))
+    return os.path.normcase(os.path.realpath(str(path)))
 
 
 def interpreter_images(python) -> set[str]:
