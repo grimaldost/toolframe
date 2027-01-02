@@ -54,8 +54,11 @@ not watched (a change made during a session is caught at the next start), and no
 engineering-discipline's `ruff_format` hook formats a Python file a session writes by running `uvx ruff`, in a project
 that declares ruff. With no `uvx` on the session's PATH the hook does nothing and says nothing, so the start says it in
 one line, `launcher: loss: no uvx on the session's PATH, ...`. uv's installer puts `uvx` beside `uv`; a folder that holds
-a copy of `uv` alone lacks it. The start does not look whether ruff itself can be fetched: with no package index within
-reach and nothing in uv's cache the file is left as written, with no notice.
+a copy of `uv` alone lacks it. The start does not look whether ruff itself can be fetched. With no package index within
+reach the file is left as written, with no notice: when nothing is in uv's cache, and also some minutes after ruff was
+cached, since `uvx ruff` asks the index again (measured with the network closed: it ran right after ruff was cached, and
+failed eleven minutes later). The policy `setup` writes names the package index's hosts, so this is a session without a
+network, or one whose owner took those hosts out.
 
 Plugin names, versions, hook entries, MCP server names, the list's entries and the paths of a repository's rules files
 come from files the launcher did not write. A refusal, a start's notices, `status` and the `launcher: stopped:` line,
