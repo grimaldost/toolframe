@@ -38,7 +38,6 @@ plugin_roots = [
 upstream = "https://provider.example.invalid"   # the relay calls <upstream>/v1/chat/completions
 key_file = "~/opencode-daily/secrets/provider-key.txt"
 model = "example-model"
-# providers = ["anthropic"]  # with a router as the upstream: the only companies it may send a request to
 max_output_tokens = 32000   # the longest answer, in tokens
 run_usd = 8                 # leave room for a request's reservation: every byte a token, plus the longest answer
 day_usd = 10
@@ -47,3 +46,4 @@ month_usd = 25
 [relay.prices.example-model]
 input_usd_per_mtok = 1.0
 output_usd_per_mtok = 4.0
+providers = ["example-company"]   # with a router as the upstream: the only companies it may send this model to

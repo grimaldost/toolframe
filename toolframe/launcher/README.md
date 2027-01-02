@@ -409,7 +409,7 @@ a loopback address, and the isolated environment of the test homes (no owner pat
 | `model_clients` | model clients the guard rules refuse beyond their built-in list |
 | `feedback_targets_file` | a registry inside a root, named in the session's `FEEDBACK_TARGETS_FILE` |
 | `opencode_bin` | the opencode 2.2.5 binary |
-| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok` and `output_usd_per_mtok`; required for the relay model when an upstream is set) and `providers` (the companies a router may send a request to, written into every request in place of what the session asked; required when the upstream is OpenRouter) |
+| `[relay]` | `upstream`, `endpoint`, `key_file`, `run_usd`, `day_usd`, `month_usd`, and optionally `model`, `max_output_tokens` (4096 by default) and `prices` (per model, `input_usd_per_mtok`, `output_usd_per_mtok` and `providers`, the companies a router may send that model to, written into its every request in place of what the session asked; a price is required for the relay model when an upstream is set, and the providers of every model when it is OpenRouter) |
 | `state_dir` | optional: the relay's ledger folder (default beside the policy file, never inside a root) |
 | `python` | required in `real`: the interpreter the adapter's runner uses; its folder comes first on the session's PATH and is a protected path (a file the session wrote there would shadow git, uv or bash), so it may not lie inside a root |
 | `ripgrep`, `ripgrep_sha256` | optional, in both profiles, together: the copy of `rg.exe` opencode's `grep` and `glob` run, and its SHA-256 (64 lowercase hex digits); a start refuses a copy that changed, or lies inside a root or the home; its folder goes on the session's PATH and is a protected path; without them the search does not work (see "ripgrep") |
@@ -532,16 +532,18 @@ Work in a real repository with a push credential waits for the separate-user wav
    loopback-only test path, needs one. git, uv and opencode are found on PATH by absolute entries only. It never
    overwrites an existing policy, it records only the text it has just written, and it stops at a plugins clone with
    local changes.
-4. Owner act: check the `[relay]` table setup wrote from `pins.toml`: the provider (`upstream`), the
-   company that serves the model and whose credit pays (`providers`), the model, its price per million tokens (the input price is a cache write's, the
-   dearest, since the reservation uses it), the longest answer (`max_output_tokens`), and the spend ceilings in USD,
-   `run_usd`, `day_usd` and `month_usd` (8, 10 and 25). A request is refused when its reservation, every byte of it
-   counted as a token plus the longest answer, would pass a ceiling, so a ceiling close to what a session really costs
-   cuts it in the middle: of 20 recorded tasks, one needed a run ceiling over four times its cost. setup records the
-   policy without these values, so the first start shows them and asks for the typed confirmation. The policy also
-   says where the provider key is kept (`[relay].key_file`, a file under `secrets/`, outside the roots). Read the
-   first item of "What the launcher does not hold" before listing more secrets: `grep` and `glob` reach any owner
-   secret the policy lists inside a root.
+4. Owner act: name the models in the `[relay]` table setup wrote: `model`, the one a session starts with, and a table
+   `[relay.prices."<model id>"]` for each one a session may use, with its two prices per million tokens (the input
+   price is a cache write's, the dearest, since the reservation uses it) and the companies that may serve it
+   (`providers`: the one whose credit pays). setup proposes no model. Then check what it filled in from `pins.toml`:
+   the provider (`upstream`), the longest answer (`max_output_tokens`), and the spend ceilings in USD, `run_usd`,
+   `day_usd` and `month_usd` (8, 10 and 25). A request is refused when its reservation, every byte of it counted as a
+   token plus the longest answer, would pass a ceiling, so a ceiling close to what a session really costs cuts it in
+   the middle: of 20 recorded tasks, one needed a run ceiling over four times its cost. setup records the policy
+   without these values, so the first start shows them and asks for the typed confirmation. The policy also says where
+   the provider key is kept (`[relay].key_file`, a file under `secrets/`, outside the roots). Read the first item of
+   "What the launcher does not hold" before listing more secrets: `grep` and `glob` reach any owner secret the policy
+   lists inside a root.
 5. Owner act: give the provider key a credit limit at the provider, and put it alone in the key file. The limit caps
    spend through that key only. On OpenRouter with the owner's own provider key, set that key's "Shared capacity
    fallback" to "Never use shared capacity for any model on this provider" (by default OpenRouter bills a request that

@@ -279,8 +279,9 @@ def test_a_global_git_file_inside_the_config_folder_is_named_and_the_policy_star
     path = owner.base / 'policy' / 'policy.toml'
     text = path.read_text(encoding='utf-8')
     text = text.replace('upstream = "FILL-IN"', 'upstream = "none"\nendpoint = "http://127.0.0.1:9"')
-    text = text.replace('model = "FILL-IN"', 'model = "stub-model"').replace('[relay.prices.FILL-IN]\n', '')
+    text = text.replace('model = "FILL-IN"', 'model = "stub-model"').replace('[relay.prices."FILL-IN"]\n', '')
     text = text.replace('input_usd_per_mtok = -1\n', '').replace('output_usd_per_mtok = -1\n', '')
+    text = text.replace('providers = ["FILL-IN"]\n', '')
     path.write_text(text, encoding='utf-8')
     policy_mod.record(path)
     work = repo(owner.base / 'daily' / 'r', owner.environ, remote='https://forge.invalid/r.git')

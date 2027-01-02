@@ -30,11 +30,14 @@ def real_cost(task: list) -> float:
 
 
 def written(tmp_path: Path) -> policy_mod.Policy:
-    """The policy `setup` writes with the package's own pinned relay values, read from the file."""
+    """The policy `setup` writes with the package's own pinned relay values, read from the file, with the model those
+    tasks ran on and its prices put in as the owner would."""
     owner = Owner(tmp_path / 'owner')
     owner.pins['relay'] = pins_mod.load().get('relay')
     found = owner.setup()
-    assert 'FILL-IN' not in found.policy.read_text(encoding='utf-8'), 'setup left the relay to fill in'
+    text = found.policy.read_text(encoding='utf-8').replace('FILL-IN', 'the-model')
+    text = text.replace('input_usd_per_mtok = -1', 'input_usd_per_mtok = 5.0')
+    found.policy.write_text(text.replace('output_usd_per_mtok = -1', 'output_usd_per_mtok = 20.0'), encoding='utf-8')
     return policy_mod.load(found.policy, owner.environ)
 
 

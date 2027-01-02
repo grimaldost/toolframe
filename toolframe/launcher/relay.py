@@ -302,7 +302,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
     request_queue_size = 64
 
     def __init__(self, *, upstream: str, key: str, ceilings: dict[str, float], prices: dict[str, tuple[float, float]],
-                 max_output_tokens: int, state: Path, run: Path, run_id: str, providers: tuple[str, ...] = ()) -> None:
+                 max_output_tokens: int, state: Path, run: Path, run_id: str, providers: dict | None = None) -> None:
         self.ledger = Path(state) / LEDGER
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self.state_lock = _lock(Path(state) / LOCK)
@@ -318,7 +318,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.ceilings = ceilings
         self.prices = dict(prices)
         self.max_output_tokens = max_output_tokens
-        self.providers = list(providers)
+        self.providers = dict(providers or {})  # model -> the companies a router may send it to
         self.log_path = Path(run) / LOG
         self.run_id = run_id
         self.run_total = 0.0
@@ -563,8 +563,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.log(kind='POST', path=route, status=400, decision='refused-unpriced-model')
             return self._error(400, 'the model has no price in the policy; the relay refuses unpriced models')
         parsed, limit = capped(parsed, self.server.max_output_tokens)
-        if self.server.providers:  # whatever the client asked for
-            parsed['provider'] = {'only': self.server.providers, 'allow_fallbacks': False}
+        if model in self.server.providers:  # whatever the client asked for
+            parsed['provider'] = {'only': list(self.server.providers[model]), 'allow_fallbacks': False}
         body = json.dumps(parsed).encode('utf-8')
         worst = self.server.worst_cost(model, len(body), limit)
         request, ceiling = self.server.reserve(worst)
