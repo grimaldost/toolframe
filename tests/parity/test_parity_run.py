@@ -2,11 +2,13 @@
 
 Each listed entry's calls run two ways, directly as the script's own tests run it and through the opencode plugin
 under Node, and the run writes one record per entry; these tests read those records against the clone itself, against
-the committed records and against the committed list.
+the committed records and against the committed list. With `TOOLFRAME_REPLAY_PART` the run makes one part of the replay,
+and the tests read that part's records.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -17,15 +19,15 @@ from pathlib import Path
 import pytest
 
 from tests.bridge import helpers
-from tests.parity.conftest import BRIDGE, RECORD_NAMES, listed_records
+from tests.parity.conftest import BRIDGE, PART, RECORD_NAMES, UV, records_of
 from toolframe.bridge import allowed, parity
-from toolframe.bridge.parity import classes, convert
+from toolframe.bridge.parity import classes, convert, engine
 
 pytestmark = pytest.mark.committed_list
 
 COUNT_KEYS = {'calls', 'equal', 'listed', *convert.SKIPS}
 # The whole replay runs with the wave the committed list's header declares, so it writes exactly the list's records.
-LISTED = listed_records()
+LISTED = records_of(PART)
 
 
 def explain(replay: dict) -> str:
@@ -48,9 +50,10 @@ def test_the_replay_exits_0_with_one_passing_record_per_listed_entry(replay):
         assert replay['code'] == 0, explain(replay)
         assert verdicts == dict.fromkeys(LISTED, 'pass')
     else:
-        assert verdicts == {**dict.fromkeys(LISTED, 'pass'), LIVE: 'fail'}, explain(replay)
-        assert replay['records'][LIVE]['problems'] == NO_LIVE_RECORD, explain(replay)
-        assert replay['code'] == 1, explain(replay)
+        refused = {LIVE: 'fail'} if LIVE in LISTED else {}
+        assert verdicts == {**dict.fromkeys(LISTED, 'pass'), **refused}, explain(replay)
+        assert all(replay['records'][name]['problems'] == NO_LIVE_RECORD for name in refused), explain(replay)
+        assert replay['code'] == len(refused), explain(replay)
 
 
 def as_beside_its_live_record(name: str, record: dict, committed: dict) -> dict:
@@ -91,6 +94,8 @@ def test_the_records_of_one_test_module_share_its_skip_counts(replay):
     def skips(name: str) -> dict:
         return {k: v for k, v in replay['records'][name]['counts'].items() if k.startswith('skip_')}
 
+    if 'session-workflow--series_guard-pre.json' not in LISTED:
+        pytest.skip(f'the part {PART} replays no module with two records')
     assert skips('session-workflow--series_guard-pre.json') == skips('session-workflow--series_guard-post.json')
     assert skips('session-workflow--owner_acts_gate-pre.json') == skips(
         'session-workflow--owner_acts_gate-prompt.json')
@@ -116,10 +121,11 @@ def test_every_listed_row_of_an_entry_still_differs_and_the_uv_rule_lists_none(r
         assert all(row['command'] and any(matched(row, loss) for loss in losses) for row in lost), name
         assert all(any(matched(row, loss) for row in lost) for loss in losses), name
         assert record['counts']['listed'] >= len(rows) + len(lost), name
-    uv = replay['records']['engineering-discipline--uv_enforce-pre.json']
-    assert uv['counts']['listed'] == 0 and uv['listed_rows'] == []
+    if UV in LISTED:
+        uv = replay['records'][UV]
+        assert uv['counts']['listed'] == 0 and uv['listed_rows'] == []
     for name in ('session-workflow--series_guard-pre.json', 'session-workflow--owner_acts_gate-pre.json'):
-        assert replay['records'][name]['listed_rows'], name
+        assert name not in LISTED or replay['records'][name]['listed_rows'], name
 
 
 def without_time(record: dict) -> dict:
@@ -147,12 +153,26 @@ def test_a_difference_in_any_result_of_a_record_is_not_left_out(key):
         assert set(without_time(record)) <= {*RESULT, 'acceptance_check'}, path.name
 
 
-def test_the_committed_records_are_the_ones_this_run_writes(replay):
+def as_a_whole_run(record: dict, committed: dict, craft: Path, folder: Path) -> dict:
+    """A slice's record as the whole run's would be: its counts are exactly its own batches', each call equal."""
+    if 'slice' not in record:
+        return record
+    numbers = itertools.count(1)
+    batches, _ = engine.uv_batches(craft, folder, lambda prefix: f'{prefix}_{next(numbers)}')
+    which = engine.part_name(PART)[1]
+    assert record['slice'] == '/'.join(map(str, which))
+    calls = sum(len(batch[2]) for batch in engine.in_slice(batches, which))
+    assert record['counts'] == {**dict.fromkeys(committed['counts'], 0), 'calls': calls, 'equal': calls}
+    return {**{key: value for key, value in record.items() if key != 'slice'}, 'counts': committed['counts']}
+
+
+def test_the_committed_records_are_the_ones_this_run_writes(replay, craft, tmp_path):
     committed = {path.name: json.loads(path.read_text(encoding='utf-8'))
                  for path in sorted((BRIDGE / 'allowed' / 'parity').glob('*.json'))}
-    assert sorted(committed) == LISTED
+    assert sorted(committed) == records_of(None)
     for name in LISTED:
         written = as_beside_its_live_record(name, replay['records'][name], committed[name])
+        written = as_a_whole_run(written, committed[name], craft, tmp_path)
         assert without_time(committed[name]) == without_time(written), name
 
 

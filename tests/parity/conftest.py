@@ -116,9 +116,21 @@ def craft() -> Path:
     return craft_root()
 
 
+# The part of the whole replay this run of the tests makes (`--part`; `tools/suite_part.py` sets it), or none: all of it.
+PART = os.environ.get('TOOLFRAME_REPLAY_PART')
+UV = 'engineering-discipline--uv_enforce-pre.json'
+
+
+def records_of(part: str | None) -> list[str]:
+    """The names of the records a replay of `part` writes, of the committed list's."""
+    if part is None:
+        return listed_records()
+    return [name for name in listed_records() if (name == UV) == (part != 'rest')]
+
+
 @pytest.fixture(scope='session')
 def replay(craft, tmp_path_factory) -> dict:
-    """One whole replay of the committed adapter against the clone, into a temporary folder, with the wave the
-    committed list's header declares (none: no cap)."""
+    """One whole replay of the committed adapter against the clone, or the part of it `PART` names, into a temporary
+    folder, with the wave the committed list's header declares (none: no cap)."""
     return run_parity(craft, BRIDGE, tmp_path_factory.mktemp('parity-out'),
-                      *replay_arguments(BRIDGE / 'allowed' / 'opencode.toml'))
+                      *replay_arguments(BRIDGE / 'allowed' / 'opencode.toml'), *(['--part', PART] if PART else []))

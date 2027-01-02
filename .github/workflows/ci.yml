@@ -1,7 +1,8 @@
 # The suite on GitHub: every test that needs no coding-agent harness, no live record and no network.
 #
 # The hook scripts the tests run come from a clone of craft-collection at the commit the committed list's parity
-# records name, so a change of the list and a change of the pin arrive together. What does not run here, and where it runs, is in docs/suite.md.
+# records name, so a change of the list and a change of the pin arrive together. The parts are `tools/suite_part.py`'s.
+# What does not run here, and where it runs, is in docs/suite.md.
 name: ci
 on:
   push:
@@ -34,11 +35,14 @@ jobs:
           - {part: launcher, os: windows-latest, python: '3.14'}
           - {part: parity, os: windows-latest, python: '3.14'}
           - {part: probes, os: windows-latest, python: '3.14'}
-          - {part: replay, os: windows-latest, python: '3.14'}
+          - {part: replay-rest, os: windows-latest, python: '3.14'}
+          - {part: replay-uv-1, os: windows-latest, python: '3.14'}
+          - {part: replay-uv-2, os: windows-latest, python: '3.14'}
+          - {part: replay-uv-3, os: windows-latest, python: '3.14'}
           - {part: replay-partial, os: windows-latest, python: '3.14'}
     name: ${{ matrix.part }} (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 60
     env:
       UV_PYTHON: ${{ matrix.python }}
       PYTHONDONTWRITEBYTECODE: '1'
@@ -80,20 +84,9 @@ jobs:
           PART: ${{ matrix.part }}
           UV_OFFLINE: '1'
         run: |
-          marked='not committed_list'
-          case "$PART" in
-            guard) paths=(tests/bridge/test_guard_*.py) ;;
-            bridge) paths=(tests/bridge --ignore-glob='*/test_guard_*.py') ;;
-            launcher) paths=(tests/launcher) ;;
-            parity) paths=(tests/parity) ;;
-            replay) paths=(tests/parity/test_parity_run.py) marked=committed_list ;;
-            replay-partial) paths=(tests --ignore=tests/parity/test_parity_run.py) marked=committed_list ;;
-            probes) paths=(tests --ignore=tests/bridge --ignore=tests/launcher --ignore=tests/parity) ;;
-          esac
           TOOLFRAME_CRAFT_COLLECTION="$(cd ../craft-collection && { pwd -W 2>/dev/null || pwd; })"
           export TOOLFRAME_CRAFT_COLLECTION
-          uv run --no-project --with 'pytest>=8' -- python -B -m pytest -q -rfEs --tb=short \
-            -m "$marked" "${paths[@]}"
+          uv run --no-project --with 'pytest>=8' -- python -B -m tools.suite_part "$PART" -q -rfEs --tb=short
 
   gate:
     if: always()
