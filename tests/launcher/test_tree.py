@@ -73,7 +73,7 @@ def test_the_removal_never_descends_a_junction_and_removes_a_linked_pycache_as_a
     assert not (root / 'hooks' / '__pycache__').exists()
 
 
-@pytest.mark.parametrize('path, base, inside', [('C:/a/b', 'C:/a', True), ('C:/A/B', 'c:/a', True),
+@pytest.mark.parametrize('path, base, inside', [('C:/a/b', 'C:/a', True), ('C:/A/B', 'c:/a', os.name == 'nt'),
                                                 ('C:/a-other', 'C:/a', False), ('C:/a', 'C:/a', True),
                                                 ('C:/a/../b', 'C:/a', False)])
 def test_within_compares_normalised_text(path, base, inside):

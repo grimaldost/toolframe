@@ -92,7 +92,8 @@ def decide(permissions: list[dict], action: str, resource: str) -> str | None:
 
 
 def posix(path: Path | str) -> str:
-    return os.path.abspath(str(path)).replace('\\', '/')
+    """A path with forward slashes; off Windows a backslash is a letter of a name, and stays."""
+    return os.path.abspath(str(path)).replace(os.sep, '/')
 
 
 def under(path: Path | str) -> list[str]:
