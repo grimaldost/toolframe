@@ -20,16 +20,17 @@ REPARSE = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
 PYCACHE = '__pycache__'
 NOT_SEARCHED = {'.git', '.venv', 'node_modules', PYCACHE}
 TEMPLATES = ('.example', '.sample', '.template', '.dist')
-# How a local path starts. A share (`\\server\share`) or a device form (`\\?\C:\...`) can name the same folder in a text
-# no comparison here sees as that folder.
-# How an absolute path of this system begins: a share, or a `\\\\?\\` form, is none.
+# How an absolute path of this system begins. A share (`\\server\share`) or a device form (`\\?\C:\...`) is none: it can
+# name the same folder in a text no comparison here sees as that folder.
 ROOTED = re.compile(r'[A-Za-z]:[\\/]' if os.name == 'nt' else r'/(?!/)')
 ROOTED_WORDS = 'starts with a drive letter' if os.name == 'nt' else 'starts with one slash'
 
 
 def norm(path: Path | str) -> str:
-    """A path's comparable form: absolute, normalised, forward slashes, case folded."""
-    return os.path.normpath(os.path.abspath(str(path))).replace('\\', '/').rstrip('/').casefold()
+    """A path's comparable form: absolute and normalised, and on Windows with forward slashes and case folded. Elsewhere
+    `/srv/Work` and `/srv/work` are two folders, and a backslash is a letter of a name."""
+    text = os.path.normpath(os.path.abspath(str(path)))
+    return (text.replace('\\', '/').casefold() if os.name == 'nt' else text).rstrip('/')
 
 
 def within(path: Path | str, base: Path | str) -> bool:
@@ -39,11 +40,11 @@ def within(path: Path | str, base: Path | str) -> bool:
 
 
 def check_form(path: Path | str, what: str) -> None:
-    """Refused unless `path` starts with a drive letter, where there are any: no other form can be compared here."""
+    """Refused unless `path` begins as an absolute path of this system does: no other form can be compared here."""
     from toolframe.launcher.policy import Refused
 
-    if os.name == 'nt' and not DRIVE.match(str(path)):
-        raise Refused(f'{what} {path} does not start with a drive letter: in another form its place cannot be checked')
+    if not ROOTED.match(str(path)):
+        raise Refused(f'{what} {path} is not a path that {ROOTED_WORDS}: in another form its place cannot be checked')
 
 
 def real(path: Path | str) -> Path:

@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from tests.launcher.helpers import link_folder
-from toolframe.launcher import tree
+from toolframe.launcher import render, tree
+from toolframe.launcher.policy import Refused
 
 
 def junction(link: Path, target: Path) -> Path:
@@ -96,6 +97,28 @@ class FakeEntry:
             st_file_attributes = self.attributes
 
         return Stat()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='on Windows each pair names one folder')
+@pytest.mark.parametrize('other', ['/srv/Work', '/srv/work\\..', '/srv/work\\inside', '/SRV/work/inside'])
+def test_a_folder_of_another_name_is_another_folder(other):
+    assert not tree.within(other, '/srv/work')
+    assert render.relative_forms(other, [Path('/srv/work')]) == []
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='elsewhere each pair names two folders')
+def test_on_windows_case_and_slashes_make_no_other_folder():
+    assert tree.within('C:/Srv/WORK/x', 'c:\\srv\\work')
+    assert render.relative_forms('C:/Srv/WORK/x', [Path('c:\\srv\\work')]) == ['x', 'x/*']
+
+
+FORMS = ['C:x', '\\\\?\\C:\\x', '/x'] if os.name == 'nt' else ['C:/x']
+
+
+@pytest.mark.parametrize('path', ['//server/share/x', 'x', '', *FORMS])
+def test_a_path_in_another_form_is_refused(path):
+    with pytest.raises(Refused, match=tree.ROOTED_WORDS):
+        tree.check_form(path, 'the home')
 
 
 def test_a_reparse_point_that_is_neither_a_link_nor_a_junction_is_found():

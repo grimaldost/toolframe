@@ -315,9 +315,9 @@ def relative_forms(path: Path | str, session_folders: list[Path]) -> list[str]:
     (measured: an absolute pattern never matched a `read` inside the session folder)."""
     found = []
     for folder in session_folders:
-        base, target = posix(folder).rstrip('/').lower(), posix(path).rstrip('/')
-        if target.lower().startswith(base + '/'):
-            relative = target[len(base) + 1:]
+        base, target = posix(folder).rstrip('/') + '/', posix(path).rstrip('/')
+        if os.path.normcase(target).startswith(os.path.normcase(base)):
+            relative = target[len(base):]
             found += [relative, relative + '/*']
     return found
 
