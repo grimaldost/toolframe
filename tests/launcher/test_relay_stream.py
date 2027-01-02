@@ -392,8 +392,9 @@ ENDINGS = {
     'refusal-after-a-usage': bad(BILL, failure(429), 429),
     'refusal-with-a-usage': bad(ROLE, failure(429, usage={'cost': COST}), 429, COST),
     'refusal-at-once': refused(failure(429)),
-    'refusal-after-the-role': refused(COMMENT + ROLE + failure(503)),
-    'refusal-after-empty-text-and-a-done': refused(EMPTY + failure(429), DONE),
+    'refusal-after-a-comment-and-a-done': refused(COMMENT + failure(429), DONE),
+    'refusal-after-the-role': bad(COMMENT + ROLE, failure(503), 503),  # a model may have reasoned, and not said so
+    'refusal-after-empty-text': bad(EMPTY, failure(429), 429),
     'finished-and-cut': finished(),
     'finished-and-cut-after-the-usage': finished(good=TEXT + FINISH + BILL, cost=COST),
     'finished-and-cut-inside-the-usage': finished(chunk(BILL[:30])),

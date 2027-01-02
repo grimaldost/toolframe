@@ -370,8 +370,12 @@ at the reservation and is marked so that opencode, which repeats failed requests
 An answer streams to the session as the provider writes it; one the provider does not finish ends with an error the
 session shows, and is not sent again. Stopping an answer (Esc) closes the provider's connection too, which ends the
 generation and its billing with the providers OpenRouter lists as supporting it (Anthropic and OpenAI do; Amazon Bedrock
-and Google do not, and bill the whole answer); the ledger counts an answer stopped before its end at its reservation, more
-than it cost. The
+and Google do not, and bill the whole answer). The ledger counts an answer stopped before its end at its reservation, more than it cost,
+until the provider's record of it says what it cost; the relay asks for that record over the next minute and, while
+there is none, at each start of the same month, so a first request right after a start may still be judged against the
+reservation. With the owner's own provider key the record is the router's estimate of the provider's bill, and the
+relay counts at least the output a fast model could have written unseen in that time (300 tokens a second, an
+assumption). An answer whose provider could not be stopped stays at its reservation. The
 ledger (`<state_dir>/ledger.ndjson`, `state_dir` by default `<policy name>.relay-state` beside the policy file, never
 inside a root) carries the day and month totals across starts; a ledger that cannot be read or holds a bad line
 refuses the start, and the relay holds an exclusive lock on the state folder while it runs. The relay is also the session's proxy: a proxied request or a `CONNECT` to a host the policy does not
