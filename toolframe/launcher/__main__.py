@@ -69,6 +69,11 @@ def parser(prog: str = 'python -m toolframe.launcher') -> argparse.ArgumentParse
     record = commands.add_parser('record-policy', help="show the policy and record its SHA-256 after a typed "
                                  'confirmation')
     record.add_argument('--policy', required=True, help='the policy file, or its name')
+    confine = commands.add_parser('confine', help='run a command that sees only the folders given, and no network '
+                                  '(Linux, with bubblewrap)')
+    confine.add_argument('--write', metavar='FOLDER', action='append', default=[], help='a folder it may change')
+    confine.add_argument('--read', metavar='FOLDER', action='append', default=[], help='a folder it may only read')
+    confine.add_argument('confined', nargs=argparse.REMAINDER, metavar='-- COMMAND')
     status = commands.add_parser('status', help="show the adapter's entries, losses and last decisions")
     where = status.add_mutually_exclusive_group()
     where.add_argument('--home', default=str(home),
@@ -256,6 +261,19 @@ def record_policy(path: Path) -> Path | None:
     return policy.record_bytes(path, data)
 
 
+def confine(args: argparse.Namespace) -> int:
+    """The command's own exit code; 125 when it was not started, since it would not have been confined."""
+    from toolframe.launcher import jail, policy
+
+    command = args.confined[1:] if args.confined[:1] == ['--'] else args.confined
+    try:
+        return jail.run([Path(folder) for folder in args.write], [Path(folder) for folder in args.read], command)
+    except (policy.Refused, OSError) as refusal:
+        text = ' '.join(policy.shown(str(refusal)).split())
+        print(f'confine: refused: {text}', file=sys.stderr, flush=True)
+        return jail.REFUSED
+
+
 def main(argv: list[str] | None = None, *, prog: str = 'python -m toolframe.launcher') -> int:
     from toolframe.launcher import programs
 
@@ -265,6 +283,8 @@ def main(argv: list[str] | None = None, *, prog: str = 'python -m toolframe.laun
         return status(args)
     if args.command == 'setup':
         return setup(args)
+    if args.command == 'confine':
+        return confine(args)
     from toolframe.launcher import policy, run
 
     try:

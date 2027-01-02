@@ -137,6 +137,12 @@ def remove_pycache(root: Path | str) -> list[Path]:
     return sorted(removed)
 
 
+def env_name(name: str) -> bool:
+    """Whether a file of this name holds secrets by custom: `.env` and `.env.*`, a template apart."""
+    name = name.casefold()
+    return (name == '.env' or name.startswith('.env.')) and not name.endswith(TEMPLATES)
+
+
 def env_files(root: Path | str, seconds: float = 3.0) -> tuple[list[Path], int, bool]:
     """The `.env` and `.env.*` files under `root`, no link followed; how many folders could not be opened; and whether
     the search ended before `seconds` ran out. The folders nearest the root are read first. A template (`.env.example`)
@@ -160,7 +166,7 @@ def env_files(root: Path | str, seconds: float = 3.0) -> tuple[list[Path], int, 
             if entry.is_dir(follow_symlinks=False):
                 if name not in NOT_SEARCHED and not _is_reparse(entry):
                     queue.append(Path(entry.path))
-            elif (name == '.env' or name.startswith('.env.')) and not name.endswith(TEMPLATES):
+            elif env_name(name):
                 out.append(Path(entry.path))
     return sorted(out, key=lambda path: (len(path.parts), str(path))), unopened, not queue
 
