@@ -70,7 +70,7 @@ def replay(pol: policy_mod.Policy, tmp: Path, *, tasks: list = TASKS, run_usd: f
     with Provider(b'') as provider:
         for number, task in enumerate(tasks, 1):
             one = relay_mod.Relay(
-                upstream=provider.url, key='scratch-provider-key-not-real', prices=table.prices,
+                upstream=provider.url, key='made-up-7d0f3c9ab25e41f6', prices=table.prices,
                 ceilings={'run': table.run_usd if run_usd is None else run_usd, 'day': table.day_usd,
                           'month': table.month_usd},
                 max_output_tokens=table.max_output_tokens, state=pol.state_dir, run=tmp / 'runs' / str(number),

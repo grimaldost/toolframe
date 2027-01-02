@@ -15,7 +15,7 @@ import pytest
 from toolframe.launcher.policy import Refused
 from toolframe.launcher.relay import Relay, cost_of, totals
 
-KEY = 'scratch-provider-key-not-real'
+KEY = 'made-up-7d0f3c9ab25e41f6'
 
 
 class Upstream(http.server.HTTPServer):

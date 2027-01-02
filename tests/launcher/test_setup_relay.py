@@ -139,7 +139,7 @@ def test_the_policy_loads_once_a_model_is_named_before_and_after_the_key_file_ex
             upstream='https://openrouter.ai/api', run_usd=8.0, day_usd=10.0, month_usd=25.0, endpoint=None,
             key_file=key_file(owner), model=MODEL, max_output_tokens=32000, prices={MODEL: (0.75, 3.5)},
             providers={MODEL: ('example-company',)})
-        key_file(owner).write_text('scratch-provider-key-not-real\n', encoding='utf-8')
+        key_file(owner).write_text('made-up-7d0f3c9ab25e41f6\n', encoding='utf-8')
 
 
 # ---- the record, and the change the owner is shown
@@ -248,7 +248,7 @@ def test_the_typed_word_records_the_policy_as_written_and_is_asked_once(owner, m
 def test_a_start_with_the_key_in_place_refuses_before_it_renders_or_opens_the_ledger(owner, monkeypatch):
     owner.setup()
     choose(owner)
-    key_file(owner).write_text('scratch-provider-key-not-real\n', encoding='utf-8')
+    key_file(owner).write_text('made-up-7d0f3c9ab25e41f6\n', encoding='utf-8')
     path = policy_file(owner)
     before = files(path)
     monkeypatch.setattr(sys, 'stdin', io.StringIO('record\n'))
