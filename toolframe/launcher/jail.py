@@ -177,7 +177,7 @@ def check_folders(write: list[Path], read: list[Path]) -> tuple[list[Path], list
 def options(writes: list[Path], reads: list[Path], hidden: list[Path], tmp: Path, empty: Path, cwd: Path,
             ) -> tuple[list[str], dict[str, str]]:
     """What `bwrap` is told, but for the command, and the mounts that have to be there then: `ro` or `rw` by point."""
-    told = ['--unshare-all', '--unshare-user', '--disable-userns', '--cap-drop', 'ALL', '--die-with-parent',
+    told = ['--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',
             '--new-session', '--hostname', 'confined']
     wanted = {'/': 'ro', '/usr': 'ro', WHERE: 'ro', '/tmp': 'rw'}
     told += ['--ro-bind', '/usr', '/usr']
@@ -384,10 +384,10 @@ def _start(told: list[str], wanted: dict[str, str], spec: dict) -> int:
 
 def _remove(folder: Path) -> None:
     """Remove a folder the command wrote in, of whatever permissions it left."""
-    def open_it(function, path, _) -> None:
-        for place in (os.path.dirname(path), path):
-            if not os.path.islink(place):
-                os.chmod(place, 0o700)
-        function(path)
-
-    shutil.rmtree(folder, onexc=open_it)
+    left = [str(folder)]
+    while left:
+        place = left.pop()
+        os.chmod(place, 0o700)
+        with os.scandir(place) as entries:
+            left += [entry.path for entry in entries if entry.is_dir(follow_symlinks=False)]
+    shutil.rmtree(folder)
