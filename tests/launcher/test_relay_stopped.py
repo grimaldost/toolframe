@@ -4,8 +4,7 @@ stays. The same at the next start, for what an earlier run left at its reservati
 
 A real relay between a scripted loopback provider and a client that leaves. Prices are (5, 20) USD per million prompt
 and completion tokens and an answer has at most 32,000 tokens, so a request reserves a little over 0.64 USD; the
-record of `record()` says 0.21, and its tokens at the policy's prices are 0.06, or 0.0725 with the prompt's as a
-cache write, on the owner's own key. Waits poll for what must happen, with
+record of `record()` says 0.21, and its tokens at the policy's prices are 0.06. Waits poll for what must happen, with
 a limit against hangs; only `unchanged` watches, for a moment, that nothing does."""
 
 from __future__ import annotations
@@ -250,8 +249,8 @@ def test_a_usable_record_corrects_the_cost_on_the_day_of_the_stop(tmp_path, monk
         'byok': ({}, 0.21), 'no-byok': ({**own, 'total_cost': 0.1}, 0.1),
         'no-byok-no-bill': ({**own, 'total_cost': 0.1, 'upstream_inference_cost': MISSING}, 0.1),
         'no-byok-bad-bill': ({**own, 'total_cost': 0.1, 'upstream_inference_cost': math.nan}, 0.1),
-        'no-byok-tokens': (own, 0.06), 'byok-tokens': ({'upstream_inference_cost': 0.03}, 0.0825),
-        'zeros': ({'total_cost': 0, 'upstream_inference_cost': 0}, 0.0725),
+        'no-byok-tokens': (own, 0.06), 'byok-tokens': ({'upstream_inference_cost': 0.03}, 0.07),
+        'zeros': ({'total_cost': 0, 'upstream_inference_cost': 0}, 0.06),
         'no-fee': ({'total_cost': 0, 'upstream_inference_cost': 0.1}, 0.1),
         'no-completion': ({**own, 'native_tokens_completion': 0}, 0.05),
         'high-cost': ({'total_cost': 5}, RESERVED), 'high-tokens': ({'native_tokens_prompt': 10 ** 9}, RESERVED)}
@@ -431,12 +430,12 @@ def test_the_next_start_asks_once_for_each_request_still_at_an_estimate(tmp_path
 
 
 def test_on_the_owner_s_own_key_what_was_not_shown_is_counted_by_the_time_it_lasted(tmp_path):
-    """A hundred seconds at 300 tokens a second are 0.60, the prompt 0.0625 and the fee 0.01. Without that time, nothing
+    """A hundred seconds at 300 tokens a second are 0.60, the prompt 0.05 and the fee 0.01. Without that time, nothing
     is known."""
     when, own = earlier(), {'is_byok': False, 'total_cost': 0.1}
-    want = {'a-1': (record('gen-a-1'), 100.0, 0.6725),
+    want = {'a-1': (record('gen-a-1'), 100.0, 0.66),
             'b-1': (record('gen-b-1', upstream_inference_cost=0.9), 100.0, 0.91),
-            'c-1': (record('gen-c-1', native_tokens_completion=0), 100.0, 0.6725),
+            'c-1': (record('gen-c-1', native_tokens_completion=0), 100.0, 0.66),
             'd-1': (record('gen-d-1', **own), 100.0, 0.1), 'e-1': (record('gen-e-1', **own), MISSING, 0.1),
             'f-1': (record('gen-f-1'), MISSING, None), 'g-1': (record('gen-g-1'), -1, None)}
     lines = [left(name, when, 5.0, seconds=lasted) for name, (_, lasted, _) in want.items()]
@@ -457,8 +456,8 @@ def test_the_time_a_stopped_answer_lasted_is_measured_and_counted(tmp_path, monk
         walk_away(found, provider, before_leaving=lambda: time.sleep(1))
         first, second = until(lambda: len(settles(found)) == 2 and settles(found))
         assert 1 <= first['seconds'] <= time.monotonic() - began
-        assert second['usd'] == pytest.approx(min(0.0725 + 0.2 * first['seconds'], first['usd']))
-        assert second['usd'] > 0.27
+        assert second['usd'] == pytest.approx(min(0.06 + 0.2 * first['seconds'], first['usd']))
+        assert second['usd'] > 0.26
 
 
 def test_an_answer_whose_provider_went_on_keeps_its_reservation_and_is_not_asked_for_again(tmp_path):

@@ -378,6 +378,8 @@ def _relay_lines(key_file: Path, relay: dict | None) -> list[str]:
         f'upstream = {_q(relay["upstream"])}   # the provider\'s base URL; the relay calls <upstream>/v1/chat/completions',
         f'key_file = {_q(key_file)}   # a file holding only the provider key',
         f'model = {_q(relay["model"])}      # the model id',
+        *([f'providers = [{", ".join(map(_q, relay["providers"]))}]   # the only companies the router may use']
+          if relay.get('providers') else []),
         *([f'max_output_tokens = {relay["max_output_tokens"]}   # the longest answer, in tokens']
           if 'max_output_tokens' in relay else []),
         *(f'{name} = {relay[name]}' for name in ('run_usd', 'day_usd', 'month_usd')),

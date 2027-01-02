@@ -219,6 +219,31 @@ def test_prices_and_the_output_cap_load(tmp_path):
     assert found.relay.prices == {'stub-model': (3.0, 15.0)} and found.relay.max_output_tokens == 1000
 
 
+def routed(tmp_path: Path, upstream: str, **fields) -> policy.Relay:
+    table = {'upstream': upstream, 'run_usd': 1, 'day_usd': 1, 'month_usd': 1, 'key_file': str(tmp_path / 'k'),
+             'model': 'a/b', 'prices': {'a/b': {'input_usd_per_mtok': 1.0, 'output_usd_per_mtok': 1.0}}, **fields}
+    return policy._relay({'relay': table}, tmp_path, 'real')
+
+
+@pytest.mark.parametrize('host', ['openrouter.ai', 'OpenRouter.AI', 'openrouter.ai.', 'eu.openrouter.ai',
+                                  'openrouter.ai:443'])
+def test_a_router_needs_the_providers_it_may_use(tmp_path, host):
+    for fields in ({}, {'providers': []}):
+        with pytest.raises(policy.Refused, match='relay.providers names no provider'):
+            routed(tmp_path, f'https://{host}/api', **fields)
+    assert routed(tmp_path, f'https://{host}/api', providers=['anthropic']).providers == ('anthropic',)
+
+
+def test_another_upstream_needs_no_providers(tmp_path):
+    assert routed(tmp_path, 'https://notopenrouter.ai/api').providers == ()
+
+
+@pytest.mark.parametrize('bad', ['anthropic', [''], [' '], [1], {'only': ['anthropic']}])
+def test_providers_that_are_not_names_are_refused(tmp_path, bad):
+    with pytest.raises(policy.Refused, match='not a list of provider names'):
+        routed(tmp_path, 'https://openrouter.ai/api', providers=bad)
+
+
 def test_the_state_folder_defaults_beside_the_policy(tmp_path):
     found = policy.load(make_test_policy(tmp_path), ENV)
     assert found.state_dir == tmp_path / 'policy.relay-state'

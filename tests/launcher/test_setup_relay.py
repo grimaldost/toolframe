@@ -21,8 +21,8 @@ from toolframe.launcher import policy as policy_mod
 from toolframe.launcher import run, setup
 from toolframe.launcher.policy import Refused
 
-PINNED = {'upstream': 'https://openrouter.ai/api', 'model': 'anthropic/claude-opus-5.6', 'input_usd_per_mtok': 5.0,
-          'output_usd_per_mtok': 20.0, 'max_output_tokens': 32000, 'run_usd': 8, 'day_usd': 10, 'month_usd': 25}
+PINNED = {'upstream': 'https://openrouter.ai/api', 'model': 'anthropic/claude-opus-5.6', 'providers': ['anthropic'],
+          'input_usd_per_mtok': 5.0, 'output_usd_per_mtok': 20.0, 'max_output_tokens': 32000, 'run_usd': 8, 'day_usd': 10, 'month_usd': 25}
 OTHER = {'upstream': 'https://provider.example.invalid/v9', 'model': 'example/other-model:fast',
          'input_usd_per_mtok': 0.75, 'output_usd_per_mtok': 3.5, 'max_output_tokens': 12345, 'run_usd': 2.5,
          'day_usd': 7, 'month_usd': 41}
@@ -61,7 +61,7 @@ def filled(owner: Owner, pins: dict) -> dict:
     """The [relay] table a policy written with `pins` holds."""
     return {'upstream': pins['upstream'], 'key_file': setup.posix(key_file(owner)), 'model': pins['model'],
             'max_output_tokens': pins['max_output_tokens'], 'run_usd': pins['run_usd'], 'day_usd': pins['day_usd'],
-            'month_usd': pins['month_usd'],
+            'month_usd': pins['month_usd'], **({'providers': pins['providers']} if 'providers' in pins else {}),
             'prices': {pins['model']: {'input_usd_per_mtok': pins['input_usd_per_mtok'],
                                        'output_usd_per_mtok': pins['output_usd_per_mtok']}}}
 
@@ -130,7 +130,7 @@ def test_the_policy_loads_before_and_after_the_key_file_exists(owner):
         assert found == policy_mod.Relay(
             upstream='https://openrouter.ai/api', run_usd=8.0, day_usd=10.0, month_usd=25.0, endpoint=None,
             key_file=key_file(owner), model='anthropic/claude-opus-5.6', max_output_tokens=32000,
-            prices={'anthropic/claude-opus-5.6': (5.0, 20.0)})
+            prices={'anthropic/claude-opus-5.6': (5.0, 20.0)}, providers=('anthropic',))
         key_file(owner).write_text('scratch-provider-key-not-real\n', encoding='utf-8')
 
 
@@ -170,6 +170,7 @@ def test_the_owner_is_shown_every_value_as_added_and_nothing_outside_the_relay_s
     for name in ('upstream', 'model', 'max_output_tokens', 'run_usd', 'day_usd', 'month_usd', 'input_usd_per_mtok',
                  'output_usd_per_mtok'):
         assert len([line for line in added if line.startswith(f'{name} = ')]) == 1, (name, diff)
+    assert len([line for line in added if line.startswith('providers = ')]) == ('providers' in pins), diff
     # Comments included: up to the [relay] table the two texts are the same.
     texts = [data.decode('utf-8') for data in (policy_mod.recorded_copy(path).read_bytes(), path.read_bytes())]
     heads = [text.split('\n[relay]\n')[0] for text in texts]

@@ -390,7 +390,7 @@ def plan(policy_file: Path, home_dir: Path, workdir: Path, args: list[str], envi
             relay = Relay(upstream=pol.relay.upstream, key=read_key(pol.relay.key_file),
                           ceilings={'run': pol.relay.run_usd, 'day': pol.relay.day_usd, 'month': pol.relay.month_usd},
                           prices=pol.relay.prices, max_output_tokens=pol.relay.max_output_tokens, state=pol.state_dir,
-                          run=home.run, run_id=home.run_id)
+                          run=home.run, run_id=home.run_id, providers=pol.relay.providers)
             url = relay.url
             key = (render.CAPABILITY_ENV, relay.capability)
         else:

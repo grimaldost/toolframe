@@ -71,7 +71,6 @@ RECORD_TIMEOUT_S = 30
 MAX_RECORD = 1024 * 1024
 RECORD_WAITS_S = (1, 4, 15, 40)  # before each question for a stopped answer's record, which may not exist at first
 LEAVING_S = 1  # how long a stop waits for the answers the session left open to be settled
-CACHE_WRITE = 1.25  # the input price's factor for what goes into a five-minute cache, what opencode asks for by default
 # An assumption, above what the model of `pins.toml` is known to write; a policy that names a faster one needs more.
 # What replaces it: the tokens a second of a whole answer of that model, and, in the record of a second one stopped
 # while it reasoned, whether the reasoning by then is counted.
@@ -237,9 +236,9 @@ def record_cost(found: dict, price: tuple[float, float], seconds: object) -> flo
 
     Only `cancelled` true says that the provider stopped: otherwise it may have gone on, and bill more than the record
     holds. It never counts less than its tokens at `price`. On the owner's own provider key the provider bills by
-    itself, beside the router's fee, and the record holds an estimate of that bill. It has no cache counts, so the
-    prompt is taken for a cache write; and it may miss reasoning that was never shown, so the output is at least what a
-    fast model writes in the `seconds` the answer lasted."""
+    itself, beside the router's fee, and the record holds an estimate of that bill, which may miss reasoning that was
+    never shown: the output is then at least what a fast model writes in the `seconds` the answer lasted. The input
+    price of a policy is a cache write's, so the prompt counts as one."""
     byok = found.get('is_byok')
     fee, bill = _number(found.get('total_cost')), _number(found.get('upstream_inference_cost')) if byok else 0.0
     prompt, completion = _number(found.get('native_tokens_prompt')), _number(found.get('native_tokens_completion'))
@@ -249,7 +248,7 @@ def record_cost(found: dict, price: tuple[float, float], seconds: object) -> flo
     if completion is None or unseen is None:
         return None
     completion = max(completion, unseen * UNSEEN_TOKENS_PER_S)
-    least = (prompt * (CACHE_WRITE if byok else 1) * price[0] + completion * price[1]) / 1e6
+    least = (prompt * price[0] + completion * price[1]) / 1e6
     return _number(fee + max(bill, least) if byok else max(fee, least))
 
 
@@ -303,7 +302,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
     request_queue_size = 64
 
     def __init__(self, *, upstream: str, key: str, ceilings: dict[str, float], prices: dict[str, tuple[float, float]],
-                 max_output_tokens: int, state: Path, run: Path, run_id: str) -> None:
+                 max_output_tokens: int, state: Path, run: Path, run_id: str, providers: tuple[str, ...] = ()) -> None:
         self.ledger = Path(state) / LEDGER
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self.state_lock = _lock(Path(state) / LOCK)
@@ -319,6 +318,7 @@ class Relay(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.ceilings = ceilings
         self.prices = dict(prices)
         self.max_output_tokens = max_output_tokens
+        self.providers = list(providers)
         self.log_path = Path(run) / LOG
         self.run_id = run_id
         self.run_total = 0.0
@@ -563,6 +563,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.log(kind='POST', path=route, status=400, decision='refused-unpriced-model')
             return self._error(400, 'the model has no price in the policy; the relay refuses unpriced models')
         parsed, limit = capped(parsed, self.server.max_output_tokens)
+        if self.server.providers:  # whatever the client asked for
+            parsed['provider'] = {'only': self.server.providers, 'allow_fallbacks': False}
         body = json.dumps(parsed).encode('utf-8')
         worst = self.server.worst_cost(model, len(body), limit)
         request, ceiling = self.server.reserve(worst)
