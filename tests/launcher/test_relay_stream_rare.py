@@ -137,6 +137,7 @@ BILLED_REFUSALS = {
     'text-in-the-same-event': (event({'content': 'a'}, **REFUSED), None),
     'text-as-a-message': (b'data: {"choices": [{"message": {"content": "a"}}]}\n\n' + failure(429), None),
     'a-usage-after-it': (failure(429) + BILL, COST),
+    'after-data-that-is-not-json': (b'data: {"id": 1\n\n' + failure(429), None),
 }
 
 
