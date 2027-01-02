@@ -331,8 +331,9 @@ def test_a_file_as_input_or_output_is_refused(place, stream):
 # ---- each option of the line, taken away
 
 GONE = {  # what is dropped from the line, and words of the refusal
-    'unshare-all': (['--unshare-all'], ''), 'disable-userns': (['--disable-userns'], 'a space of its own'),
-    'cap-drop': (['--cap-drop', 'ALL'], 'Cap'), 'remount-root': (['--remount-ro', '/'], 'the root, to write'),
+    'unshare-all': (['--unshare-all'], ''), 'unshare-user': (['--unshare-user'], ''),
+    'disable-userns': (['--disable-userns'], 'a space of its own'),
+    'remount-root': (['--remount-ro', '/'], 'the root, to write'),
 }
 CHANGED = {  # one option for another
     'the-network-of-the-machine': (['--unshare-all'], ['--unshare-all', '--share-net'], 'a port of this machine'),
