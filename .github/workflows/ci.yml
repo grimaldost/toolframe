@@ -1,0 +1,88 @@
+# The suite on GitHub: every test that needs no coding-agent harness, no live record and no network.
+#
+# The hook scripts the tests run come from a clone of craft-collection at the commit the committed list
+# (`toolframe/bridge/allowed/opencode.toml`) was recorded on, so a change of the list and a change of the pin
+# arrive together. What does not run here, and where it runs, is in docs/suite.md.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  CRAFT_COLLECTION_SHA: af19e1cd8ddf534253142fd3780c7d9a6b7c83c4
+  # The date the test dependencies resolve as of: the repository has no lock file.
+  UV_EXCLUDE_NEWER: '2026-12-15T00:00:00Z'
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.14']
+        part: [guard, bridge, launcher, parity, probes]
+    name: ${{ matrix.part }} (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: toolframe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: grimaldost/craft-collection
+          ref: ${{ env.CRAFT_COLLECTION_SHA }}
+          path: craft-collection
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.12.19'
+          enable-cache: false
+      - name: The interpreter and pytest
+        working-directory: toolframe
+        run: |
+          uv python install "$UV_PYTHON"
+          uv run --no-project --with 'pytest>=8' -- python -m pytest --version
+          node --version
+      - name: The suite's ${{ matrix.part }} part
+        working-directory: toolframe
+        env:
+          PART: ${{ matrix.part }}
+          UV_OFFLINE: '1'
+        run: |
+          case "$PART" in
+            guard) paths=(tests/bridge/test_guard_*.py) ;;
+            bridge) paths=(tests/bridge --ignore-glob='*/test_guard_*.py') ;;
+            launcher) paths=(tests/launcher) ;;
+            parity) paths=(tests/parity) ;;
+            probes) paths=(tests --ignore=tests/bridge --ignore=tests/launcher --ignore=tests/parity) ;;
+          esac
+          TOOLFRAME_CRAFT_COLLECTION="$(cd ../craft-collection && { pwd -W 2>/dev/null || pwd; })"
+          export TOOLFRAME_CRAFT_COLLECTION
+          uv run --no-project --with 'pytest>=8' -- python -B -m pytest -q -rs --tb=short \
+            -m 'not committed_list' "${paths[@]}"
+
+  gate:
+    if: always()
+    needs: [suite]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Fail when a part failed or was cancelled
+        if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+        run: exit 1
