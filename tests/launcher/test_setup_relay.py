@@ -21,11 +21,12 @@ from toolframe.launcher import policy as policy_mod
 from toolframe.launcher import run, setup
 from toolframe.launcher.policy import Refused
 
-PINNED = {'upstream': 'https://openrouter.ai/api', 'model': 'anthropic/claude-opus-5.6', 'input_usd_per_mtok': 5.0,
-          'output_usd_per_mtok': 20.0, 'max_output_tokens': 32000, 'run_usd': 8, 'day_usd': 10, 'month_usd': 25}
-OTHER = {'upstream': 'https://provider.example.invalid/v9', 'model': 'example/other-model:fast',
-         'input_usd_per_mtok': 0.75, 'output_usd_per_mtok': 3.5, 'max_output_tokens': 12345, 'run_usd': 2.5,
-         'day_usd': 7, 'month_usd': 41}
+PINNED = {'upstream': 'https://openrouter.ai/api', 'max_output_tokens': 32000, 'run_usd': 8, 'day_usd': 10,
+          'month_usd': 25}
+OTHER = {'upstream': 'https://provider.example.invalid/v9', 'max_output_tokens': 12345, 'run_usd': 2.5, 'day_usd': 7,
+         'month_usd': 41}
+# What the owner chooses: setup proposes no model.
+MODEL = 'example/other-model:fast'
 FILL_IN = 'FILL-IN'
 
 
@@ -57,26 +58,32 @@ def files(path: Path) -> list[bytes | None]:
             for p in (path, policy_mod.hash_record(path), policy_mod.recorded_copy(path))]
 
 
+def choose(owner: Owner) -> None:
+    """The owner names a model, its prices and its providers in the written policy."""
+    path = policy_file(owner)
+    text = path.read_text(encoding='utf-8')
+    for old, new in ((f'model = "{FILL_IN}"', f'model = "{MODEL}"'),
+                     (f'[relay.prices."{FILL_IN}"]', f'[relay.prices."{MODEL}"]'),
+                     ('input_usd_per_mtok = -1', 'input_usd_per_mtok = 0.75'),
+                     ('output_usd_per_mtok = -1', 'output_usd_per_mtok = 3.5'),
+                     (f'providers = ["{FILL_IN}"]', 'providers = ["example-company"]')):
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    path.write_bytes(text.encode('utf-8'))
+
+
+TO_FILL = {FILL_IN: {'input_usd_per_mtok': -1, 'output_usd_per_mtok': -1, 'providers': [FILL_IN]}}
+
+
 def filled(owner: Owner, pins: dict) -> dict:
     """The [relay] table a policy written with `pins` holds."""
-    return {'upstream': pins['upstream'], 'key_file': setup.posix(key_file(owner)), 'model': pins['model'],
-            'max_output_tokens': pins['max_output_tokens'], 'run_usd': pins['run_usd'], 'day_usd': pins['day_usd'],
-            'month_usd': pins['month_usd'],
-            'prices': {pins['model']: {'input_usd_per_mtok': pins['input_usd_per_mtok'],
-                                       'output_usd_per_mtok': pins['output_usd_per_mtok']}}}
+    return {'key_file': setup.posix(key_file(owner)), 'model': FILL_IN, **pins, 'prices': TO_FILL}
 
 
 def unfilled(owner: Owner) -> dict:
     """The [relay] table of a text whose relay values are not filled in."""
     return {'upstream': FILL_IN, 'key_file': setup.posix(key_file(owner)), 'model': FILL_IN, 'run_usd': 1,
-            'day_usd': 3, 'month_usd': 30,
-            'prices': {FILL_IN: {'input_usd_per_mtok': -1, 'output_usd_per_mtok': -1}}}
-
-
-def without_key_file(table: dict) -> dict:
-    """`table` as it parses when its `[relay]` line and its key file are left out: the prices under their own table."""
-    found = {key: value for key, value in table.items() if key not in ('key_file', 'prices')}
-    return {**found, 'relay': {'prices': table['prices']}}
+            'day_usd': 3, 'month_usd': 30, 'prices': TO_FILL}
 
 
 def listed(printed: str) -> list[str]:
@@ -94,7 +101,7 @@ def run_setup(owner: Owner) -> tuple[setup.Result, str]:
 # ---- the pinned values
 
 
-def test_the_package_pins_the_relay_s_provider_model_price_cap_and_ceilings():
+def test_the_package_pins_the_router_the_cap_and_the_ceilings_and_no_model():
     assert pins_mod.load().get('relay') == PINNED
 
 
@@ -114,23 +121,24 @@ def test_a_pins_file_without_a_relay_table_has_none_and_one_with_it_has_its_valu
 
 
 @pytest.mark.parametrize('pins', [PINNED, OTHER], ids=['the-package-s', 'others'])
-def test_the_policy_holds_the_pinned_values_and_nothing_to_fill_in(owner, pins):
+def test_the_policy_holds_the_pinned_values_and_only_the_models_to_fill_in(owner, pins):
     owner.pins['relay'] = dict(pins)
     assert owner.setup().policy_written
     assert owner.policy()['relay'] == filled(owner, pins)
-    text = policy_file(owner).read_text(encoding='utf-8')
-    assert FILL_IN not in text and '_per_mtok = -1' not in text
+    with pytest.raises(Refused, match='relay.prices'):
+        policy_mod.load(policy_file(owner), owner.environ)
 
 
-def test_the_policy_loads_before_and_after_the_key_file_exists(owner):
+def test_the_policy_loads_once_a_model_is_named_before_and_after_the_key_file_exists(owner):
     owner.setup()
+    choose(owner)
     assert not key_file(owner).exists()
     for _ in range(2):
         found = policy_mod.load(policy_file(owner), owner.environ).relay
         assert found == policy_mod.Relay(
             upstream='https://openrouter.ai/api', run_usd=8.0, day_usd=10.0, month_usd=25.0, endpoint=None,
-            key_file=key_file(owner), model='anthropic/claude-opus-5.6', max_output_tokens=32000,
-            prices={'anthropic/claude-opus-5.6': (5.0, 20.0)})
+            key_file=key_file(owner), model=MODEL, max_output_tokens=32000, prices={MODEL: (0.75, 3.5)},
+            providers={MODEL: ('example-company',)})
         key_file(owner).write_text('scratch-provider-key-not-real\n', encoding='utf-8')
 
 
@@ -146,6 +154,7 @@ def test_the_record_holds_the_same_text_with_the_relay_s_values_not_filled_in(ow
     assert before.pop('relay') == unfilled(owner)
     now.pop('relay')
     assert before == now
+    choose(owner)
     assert policy_mod.changed(policy_mod.load(path, owner.environ))
 
 
@@ -160,16 +169,17 @@ def test_the_owner_is_shown_every_value_as_added_and_nothing_outside_the_relay_s
     owner.pins['relay'] = dict(pins)
     owner.setup()
     path = policy_file(owner)
+    choose(owner)
     diff = policy_mod.change(path, path.read_bytes())
     # The change is against the recorded copy, not the whole file shown for want of one.
     assert diff.splitlines()[0] == '--- policy.toml (as recorded)', diff
     removed, added = sides(diff)
-    # Read as TOML, the added lines are the pinned values, whole, and the removed ones what was not filled in.
-    assert tomllib.loads('\n'.join(added)) == without_key_file(filled(owner, pins)), diff
-    assert tomllib.loads('\n'.join(removed)) == without_key_file(unfilled(owner)), diff
-    for name in ('upstream', 'model', 'max_output_tokens', 'run_usd', 'day_usd', 'month_usd', 'input_usd_per_mtok',
-                 'output_usd_per_mtok'):
+    # Read as TOML, the added lines are the pinned values and the owner's choices, whole.
+    table = {'input_usd_per_mtok': 0.75, 'output_usd_per_mtok': 3.5, 'providers': ['example-company']}
+    assert tomllib.loads('\n'.join(added)) == {**pins, 'model': MODEL, 'relay': {'prices': {MODEL: table}}}, diff
+    for name in (*pins, *table, 'model'):
         assert len([line for line in added if line.startswith(f'{name} = ')]) == 1, (name, diff)
+    assert not [line for line in removed if line.startswith('key_file')], diff
     # Comments included: up to the [relay] table the two texts are the same.
     texts = [data.decode('utf-8') for data in (policy_mod.recorded_copy(path).read_bytes(), path.read_bytes())]
     heads = [text.split('\n[relay]\n')[0] for text in texts]
@@ -181,6 +191,7 @@ def test_the_owner_is_shown_every_value_as_added_and_nothing_outside_the_relay_s
 
 def test_the_record_check_asks_and_a_refusal_records_nothing(owner):
     owner.setup()
+    choose(owner)
     path = policy_file(owner)
     before, asked = files(path), []
 
@@ -196,6 +207,7 @@ def test_the_record_check_asks_and_a_refusal_records_nothing(owner):
 
 def test_without_a_terminal_the_record_check_refuses_and_records_nothing(owner, monkeypatch):
     owner.setup()
+    choose(owner)
     path = policy_file(owner)
     before = files(path)
     monkeypatch.setattr(sys, 'stdin', io.StringIO('record\n'))
@@ -207,6 +219,7 @@ def test_without_a_terminal_the_record_check_refuses_and_records_nothing(owner, 
 @pytest.mark.parametrize('typed', ['\n', 'yes\n', ''], ids=['enter', 'another-word', 'nothing'])
 def test_another_answer_at_the_terminal_refuses_and_records_nothing(owner, monkeypatch, typed):
     owner.setup()
+    choose(owner)
     path = policy_file(owner)
     before = files(path)
     monkeypatch.setattr(sys, 'stdin', Terminal(typed))
@@ -217,6 +230,7 @@ def test_another_answer_at_the_terminal_refuses_and_records_nothing(owner, monke
 
 def test_the_typed_word_records_the_policy_as_written_and_is_asked_once(owner, monkeypatch, capsys):
     owner.setup()
+    choose(owner)
     path = policy_file(owner)
     written = path.read_bytes()
     pol = policy_mod.load(path, owner.environ)
@@ -233,6 +247,7 @@ def test_the_typed_word_records_the_policy_as_written_and_is_asked_once(owner, m
 @pytest.mark.skipif(not run.GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
 def test_a_start_with_the_key_in_place_refuses_before_it_renders_or_opens_the_ledger(owner, monkeypatch):
     owner.setup()
+    choose(owner)
     key_file(owner).write_text('scratch-provider-key-not-real\n', encoding='utf-8')
     path = policy_file(owner)
     before = files(path)
@@ -247,18 +262,15 @@ def test_a_start_with_the_key_in_place_refuses_before_it_renders_or_opens_the_le
 # ---- what is left to the owner
 
 
-def test_only_the_key_and_a_look_at_the_values_are_left_to_the_owner(owner):
+def test_the_models_a_look_at_the_values_and_the_key_are_left_to_the_owner(owner):
     found, printed = run_setup(owner)
-    assert len(found.left) == 2, found.left
-    (key,) = [item for item in found.left if setup.posix(key_file(owner)) in item.replace('\\', '/')]
-    (look,) = [item for item in found.left if item != key]
-    assert 'key' in key and 'credit limit' in key
-    assert 'check' in look.lower() and setup.posix(policy_file(owner)) in look.replace('\\', '/')
-    for item in found.left:
-        assert FILL_IN not in item and not re.search(r'\bfill\b', item, re.IGNORECASE), item
-        assert not item.startswith(('the provider:', 'the model:', 'the price:')), item
+    assert [item.split(':')[0] for item in found.left] == ['the models', 'the values', 'the key']
+    models, look, key = (item.replace('\\', '/') for item in found.left)
+    assert 'relay.prices' in models and 'providers' in models
+    assert setup.posix(key_file(owner)) in key and 'credit limit' in key
+    assert 'check' in look and setup.posix(policy_file(owner)) in look and 'openrouter.ai' in look
     items = listed(printed)
-    assert len(items) == 2 and all(any(item in line for line in items) for item in found.left), printed
+    assert len(items) == 3 and all(any(item in line for line in items) for item in found.left), printed
 
 
 # ---- without the pinned values, and with a policy already there
@@ -301,4 +313,5 @@ def test_setup_run_again_before_the_first_start_leaves_the_values_unconfirmed(ow
     before = files(path)
     owner.setup()
     assert files(path) == before
+    choose(owner)
     assert policy_mod.changed(policy_mod.load(path, owner.environ))

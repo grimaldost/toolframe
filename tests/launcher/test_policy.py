@@ -219,6 +219,34 @@ def test_prices_and_the_output_cap_load(tmp_path):
     assert found.relay.prices == {'stub-model': (3.0, 15.0)} and found.relay.max_output_tokens == 1000
 
 
+def routed(tmp_path: Path, upstream: str, *models: dict) -> policy.Relay:
+    """The relay of a policy with one priced model for each of `models`, the fields beside its price."""
+    prices = {f'a/{n}': {'input_usd_per_mtok': 1.0, 'output_usd_per_mtok': 1.0, **more} for n, more in enumerate(models)}
+    table = {'upstream': upstream, 'run_usd': 1, 'day_usd': 1, 'month_usd': 1, 'key_file': str(tmp_path / 'k'),
+             'model': 'a/0', 'prices': prices}
+    return policy._relay({'relay': table}, tmp_path, 'real')
+
+
+@pytest.mark.parametrize('host', ['openrouter.ai', 'OpenRouter.AI', 'openrouter.ai.', 'eu.openrouter.ai',
+                                  'openrouter.ai:443'])
+def test_with_a_router_each_model_needs_its_providers(tmp_path, host):
+    one, two = {'providers': ['one']}, {'providers': ['two', 'three']}
+    with pytest.raises(policy.Refused, match="'a/1' in relay.prices names no providers.*add providers = "):
+        routed(tmp_path, f'https://{host}/api', one, {})
+    assert routed(tmp_path, f'https://{host}/api', one, two).providers == {'a/0': ('one',), 'a/1': ('two', 'three')}
+
+
+def test_another_upstream_needs_no_providers_and_keeps_those_named(tmp_path):
+    found = routed(tmp_path, 'https://notopenrouter.ai/api', {}, {'providers': ['one']})
+    assert found.providers == {'a/1': ('one',)} and set(found.prices) == {'a/0', 'a/1'}
+
+
+@pytest.mark.parametrize('bad', ['one', [], [''], [' '], [1], {'only': ['one']}])
+def test_providers_that_are_not_names_are_refused(tmp_path, bad):
+    with pytest.raises(policy.Refused, match='relay.prices.a/0.providers is not a list of company names'):
+        routed(tmp_path, 'https://provider.invalid', {'providers': bad})
+
+
 def test_the_state_folder_defaults_beside_the_policy(tmp_path):
     found = policy.load(make_test_policy(tmp_path), ENV)
     assert found.state_dir == tmp_path / 'policy.relay-state'

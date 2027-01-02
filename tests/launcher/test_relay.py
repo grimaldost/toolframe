@@ -64,10 +64,10 @@ CAP = 1000
 
 
 def relay(tmp_path: Path, upstream: Upstream, *, run=1.0, day=10.0, month=100.0, run_id='r1', prices=None,
-          cap=CAP) -> Relay:
+          cap=CAP, providers=None) -> Relay:
     return Relay(upstream=upstream.url, key=KEY, ceilings={'run': run, 'day': day, 'month': month},
                  prices=PRICES if prices is None else prices, max_output_tokens=cap, state=tmp_path / 'state',
-                 run=tmp_path / 'runs' / run_id, run_id=run_id).start()
+                 run=tmp_path / 'runs' / run_id, run_id=run_id, providers=providers).start()
 
 
 def post(found: Relay, capability: str | None = None, body: dict | None = None, path: str = '/v1/chat/completions',
@@ -315,3 +315,26 @@ def test_an_upstream_that_cannot_be_reached_costs_nothing_and_may_be_tried_again
     assert status == 502 and 'x-should-retry' not in headers
     assert found.run_total == 0.0
     assert log(found)[-1]['decision'] == 'upstream-unreachable'
+
+
+@pytest.mark.parametrize('asked', [None, {}, {'only': ['other']}, {'order': ['other'], 'allow_fallbacks': True}, 'other'])
+def test_every_request_names_the_providers_of_its_model_whatever_it_asked(tmp_path, upstream, asked):
+    found = relay(tmp_path, upstream, providers={'stub-model': ('one', 'two')})
+    try:
+        body = {'model': 'stub-model', 'messages': [], **({} if asked is None else {'provider': asked})}
+        assert post(found, body=body)[0] == 200
+        assert upstream.seen[0]['body']['provider'] == {'only': ['one', 'two'], 'allow_fallbacks': False}
+    finally:
+        found.stop()
+
+
+def test_each_model_goes_to_its_own_providers_and_one_that_names_none_as_it_came(tmp_path, upstream):
+    found = relay(tmp_path, upstream, prices={'a': (1.0, 1.0), 'b': (1.0, 1.0), 'c': (1.0, 1.0)},
+                  providers={'a': ('one',), 'b': ('two',)})
+    try:
+        for model in 'abc':
+            assert post(found, body={'model': model, 'messages': []})[0] == 200
+        sent = [(item['body'].get('provider') or {}).get('only') for item in upstream.seen]
+        assert sent == [['one'], ['two'], None]
+    finally:
+        found.stop()

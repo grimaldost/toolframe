@@ -46,3 +46,4 @@ month_usd = 25
 [relay.prices.example-model]
 input_usd_per_mtok = 1.0
 output_usd_per_mtok = 4.0
+providers = ["example-company"]   # with a router as the upstream: the only companies it may send this model to
