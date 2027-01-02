@@ -356,6 +356,7 @@ def test_a_forbidden_root_is_not_protected_without_the_guard_option(tmp_path):
     assert pre(bridge, write(str(forbidden / 'f.txt')))['decision'] == 'none'
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths')
 def test_the_rule_runs_under_the_guard_option_with_no_file_modify_row(tmp_path):
     bridge = shell_only(tmp_path, real_guard=True)
     answer = pre(bridge, write(str(bridge.data / 'x.txt')))
@@ -429,6 +430,7 @@ def test_a_dangling_junction_into_a_protected_folder_is_refused(tmp_path, which)
     assert answer['reasons'] == [PROTECTED], (which, answer)
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='the guard reads Windows paths')
 def test_a_relative_path_with_no_agent_folder_refuses_the_call(tmp_path):
     bridge = watching(tmp_path)
     data = envelope(write('rel.txt'), bridge.work)

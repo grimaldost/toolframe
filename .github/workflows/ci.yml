@@ -1,0 +1,99 @@
+# The suite on GitHub: every test that needs no coding-agent harness, no live record and no network.
+#
+# The hook scripts the tests run come from a clone of craft-collection at the commit the committed list's parity
+# records name, so a change of the list and a change of the pin arrive together. The parts are `tools/suite_part.py`'s.
+# What does not run here, and where it runs, is in docs/suite.md.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  CRAFT_COLLECTION_SHA: af19e1cd8ddf534253142fd3780c7d9a6b7c83c4
+  # The date the test dependencies resolve as of: the repository has no lock file.
+  UV_EXCLUDE_NEWER: '2026-12-15T00:00:00Z'
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The launcher, the shell guard and the probes are Windows programs; the bridge and its replay run on both.
+        include:
+          - {part: bridge, os: ubuntu-latest, python: '3.14'}
+          - {part: parity, os: ubuntu-latest, python: '3.14'}
+          - {part: bridge, os: ubuntu-latest, python: '3.12'}
+          - {part: guard, os: windows-latest, python: '3.14'}
+          - {part: bridge, os: windows-latest, python: '3.14'}
+          - {part: launcher, os: windows-latest, python: '3.14'}
+          - {part: parity, os: windows-latest, python: '3.14'}
+          - {part: probes, os: windows-latest, python: '3.14'}
+          - {part: replay-rest, os: windows-latest, python: '3.14'}
+          - {part: replay-uv-1, os: windows-latest, python: '3.14'}
+          - {part: replay-uv-2, os: windows-latest, python: '3.14'}
+          - {part: replay-uv-3, os: windows-latest, python: '3.14'}
+          - {part: replay-partial, os: windows-latest, python: '3.14'}
+    name: ${{ matrix.part }} (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: toolframe
+          fetch-depth: 0  # a test compares the bridge with its first version, read from the history
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: grimaldost/craft-collection
+          ref: ${{ env.CRAFT_COLLECTION_SHA }}
+          path: craft-collection
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.12.19'
+          enable-cache: false
+      # What the suite takes from the network is fetched here; the suite itself runs with uv offline. The
+      # interpreter is named by its own file, links followed, since tests compare it with a process's image.
+      - name: The interpreter, pytest, the build backend and the tool a hook runs
+        working-directory: toolframe
+        run: |
+          uv python install "$UV_PYTHON"
+          uv run --no-project --with 'pytest>=8' -- python -m pytest --version
+          uvx ruff --version
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheel"
+          node --version
+          python=$(uv run --no-project -- python -c 'import os, sys; print(os.path.realpath(sys._base_executable))')
+          echo "TOOLFRAME_PYTHON=$python" | tee -a "$GITHUB_ENV"
+      - name: The suite's ${{ matrix.part }} part
+        working-directory: toolframe
+        env:
+          PART: ${{ matrix.part }}
+          UV_OFFLINE: '1'
+        run: |
+          TOOLFRAME_CRAFT_COLLECTION="$(cd ../craft-collection && { pwd -W 2>/dev/null || pwd; })"
+          export TOOLFRAME_CRAFT_COLLECTION
+          uv run --no-project --with 'pytest>=8' -- python -B -m tools.suite_part "$PART" -q -rfEs --tb=short
+
+  gate:
+    if: always()
+    needs: [suite]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Fail when a part failed or was cancelled
+        if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+        run: exit 1

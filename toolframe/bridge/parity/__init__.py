@@ -2,7 +2,7 @@
 through the bridge's plugin, compared by the entry's parity class.
 
     python -m toolframe.bridge.parity --craft <craft-collection root> --adapter <a bridge folder> --out <folder>
-        [--write] [--entry <entry id> ...] [--no-cache] [--accept-count-change]
+        [--write] [--entry <entry id> ...] [--part uv-K/N | rest] [--no-cache] [--accept-count-change]
 
 The entries and their classes (`classes.py`): the thirteen hook entries of craft-collection's four plugins that are
 not written losses, each with its parity classes (`decision`, `output`, `state`), its named acceptance check when it
@@ -76,6 +76,11 @@ fixes each record's counts: a run whose counts differ from those of the record u
 the same plugin version and hooks digest fails. At a new plugin version or hooks digest the committed record is the
 previous release's: fewer replayed calls than it, a larger skip class, or more listed calls, fails unless
 `--accept-count-change` is given, and the record then names the previous counts as `accepted_count_change`.
+
+`--part` divides a whole run among machines: `uv-K/N` runs slice K of N of the uv rule's calls, most of the time a whole
+run takes, and `rest` runs every other entry. The list is the whole one in every part, so a call meets the entries it
+meets in a whole run. The record of a slice says so (`slice`) and its counts are compared with no earlier record: that
+the slices hold every call once is the tests' to check (`tests/parity/test_replay_parts.py`).
 
 The cache (`cache.py`): a passing record is reused only when its key is equal; a hit writes a fresh record with
 `cached_from` and the current `craft_collection_sha`. `--no-cache` reuses nothing.

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import ntpath
+import os
 import re
 from pathlib import Path
 
@@ -33,6 +34,9 @@ def partner(before: Path) -> Path | None:
     """The completed `execute.after` of the same call, when one was recorded."""
     name = before.name.replace('-before.json', '-after-completed.json')
     return FOLDER / name if (FOLDER / name).is_file() else None
+
+
+recorded_on_windows = pytest.mark.skipif(os.name != 'nt', reason='the calls were recorded on Windows, with its paths')
 
 
 @pytest.fixture
@@ -63,6 +67,7 @@ def test_the_recorded_file_events_are_scrubbed_and_there_are_write_edit_and_patc
         assert data['payload']['sessionID'] == '<session-id>' and data['payload']['messageID'] == '<message-id>'
 
 
+@recorded_on_windows
 @pytest.mark.parametrize('path', recorded('execute.before'), ids=lambda p: p.stem)
 def test_a_recorded_file_call_gives_the_operations_with_the_paths_opencode_wrote(bridge, path):
     if json.loads(path.read_text(encoding='utf-8'))['payload']['input'].get('patchText') == UNREADABLE_TEXT:
@@ -92,6 +97,7 @@ def test_a_recorded_file_call_gives_the_operations_with_the_paths_opencode_wrote
             assert ntpath.normcase(applied['target']) in written, (applied, operations)
 
 
+@recorded_on_windows
 def test_the_paths_measured_from_a_subfolder_resolve_as_opencode_resolved_them(bridge):
     case = bridge.folder / 'case'
     want = {
@@ -111,6 +117,7 @@ def test_an_absolute_recorded_path_is_kept_as_given(bridge):
     assert got['tool_profile']['input']['operations'] == [{'kind': 'write', 'path': data['payload']['input']['path']}]
 
 
+@recorded_on_windows
 def test_the_recorded_move_gives_an_edit_and_a_move_and_the_added_file_a_write(bridge):
     _, got = replay(bridge, FOLDER / 'patch-04-patch-before.json', 'pre')
     work = bridge.folder / 'case' / 'work'

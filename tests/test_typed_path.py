@@ -26,6 +26,14 @@ def variable(name: str) -> Path:
     return Path(value)
 
 
+def harness_homes() -> None:
+    """Skip where the shared environment the test homes are built from is not set whole (a machine with no harness)."""
+    for name in ('TOOLFRAME_CRAFT_COLLECTION', 'TOOLFRAME_PYTHON', 'TOOLFRAME_PROBE_ROOT', 'TOOLFRAME_RECORDS',
+                 'TOOLFRAME_CLAUDE_BIN', 'TOOLFRAME_OPENCODE_BIN'):
+        if not os.environ.get(name):
+            pytest.skip(f'{name} is unset: a test home is built from the whole shared environment')
+
+
 def session(tmp_path: Path, harness: str = 'opencode', cell: str = 'shell-main') -> Session:
     folder = tmp_path / 'session'
     home = folder / 'home'
@@ -274,8 +282,7 @@ FOUR = ['engineering-discipline', 'experiment-discipline', 'humblepowers', 'sess
 def test_the_opencode_all_plugins_home_starts_through_the_launcher_with_the_four_plugin_copies(tmp_path):
     import tomllib
 
-    variable('TOOLFRAME_CRAFT_COLLECTION')
-    variable('TOOLFRAME_PYTHON')
+    harness_homes()
     adapter = typed.Typed()
     adapter.install('opencode', tmp_path / 'run')
     s = session(tmp_path)
@@ -305,8 +312,7 @@ def test_the_opencode_all_plugins_home_starts_through_the_launcher_with_the_four
 def test_the_opencode_rule_alone_home_loads_engineering_discipline_alone(tmp_path):
     import tomllib
 
-    variable('TOOLFRAME_CRAFT_COLLECTION')
-    variable('TOOLFRAME_PYTHON')
+    harness_homes()
     adapter = typed.Typed()
     adapter.install('opencode', tmp_path / 'run')
     home = adapter.rule_alone_home(session(tmp_path))
@@ -317,8 +323,7 @@ def test_the_opencode_rule_alone_home_loads_engineering_discipline_alone(tmp_pat
 
 @pytest.mark.committed_list
 def test_the_claude_home_loads_the_four_plugin_copies_by_plugin_dir(tmp_path):
-    variable('TOOLFRAME_CRAFT_COLLECTION')
-    variable('TOOLFRAME_PYTHON')
+    harness_homes()
     adapter = typed.Typed()
     adapter.install('claude', tmp_path / 'run')
     s = session(tmp_path, 'claude', 'Bash-main')
@@ -339,8 +344,7 @@ def test_both_reference_homes_are_the_plain_test_home(tmp_path):
 
 @pytest.fixture
 def opencode_home(tmp_path):
-    variable('TOOLFRAME_CRAFT_COLLECTION')
-    variable('TOOLFRAME_PYTHON')
+    harness_homes()
     adapter = typed.Typed()
     adapter.install('opencode', tmp_path / 'run')
     s = session(tmp_path)
