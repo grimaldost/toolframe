@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import ROOT, git, git_env, plugin_root, repo, write_policy
+from tests.launcher.helpers import ROOT, git, git_env, link_folder, plugin_root, program, repo, write_policy
 from tests.processes import HANG_GUARD_S, process_gone
 from toolframe.launcher import policy as policy_mod, render, run, token
 from toolframe.launcher.policy import Refused
@@ -290,8 +290,7 @@ def test_the_canary_kills_its_opencode_when_aborted(tmp_path):
                       f'pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n'
                       f'time.sleep(20)\n'
                       f'pathlib.Path({str(marker)!r}).write_text("slept out")\n', encoding='utf-8')
-    binary = tmp_path / 'slow.cmd'
-    binary.write_text(f'@"{sys.executable}" -I "{script}"\r\n', encoding='utf-8')
+    binary = program(tmp_path / 'slow', sys.executable, '-I', script)
     config = {'providers': {'stub': {'settings': {}}}}
     abort = threading.Event()
 
@@ -455,17 +454,14 @@ def test_plugin_roots_under_more_than_one_parent_are_refused(s):
         s.plan(s.test_policy(plugin_roots=[str(s.roots[0]), str(other)]))
 
 
-@pytest.mark.skipif(os.name != 'nt', reason='junctions are a Windows form')
 def test_junctions_under_a_plugin_root_refuse_the_start_and_leave_their_targets_intact(s):
-    import _winapi
-
     first, second = s.tmp / 'first', s.tmp / 'second'
     for target, inner in ((first, '__pycache__'), (second, 'x')):
         (target / inner).mkdir(parents=True)
         (target / inner / 'sentinel.txt').write_text('keep', encoding='utf-8')
-    _winapi.CreateJunction(str(first), str(s.roots[0] / 'linked'))
+    link_folder(s.roots[0] / 'linked', first)
     (s.roots[1] / 'hooks').mkdir()
-    _winapi.CreateJunction(str(second), str(s.roots[1] / 'hooks' / '__pycache__'))
+    link_folder(s.roots[1] / 'hooks' / '__pycache__', second)
     with pytest.raises(Refused, match='reparse point'):
         s.plan(s.test_policy())
     assert (first / '__pycache__' / 'sentinel.txt').read_text(encoding='utf-8') == 'keep'
@@ -960,8 +956,7 @@ def test_a_link_at_a_rendered_folder_of_the_home_refuses_the_start(s, rel):
     target.mkdir()
     (target / 'opencode.json').write_text('owner content', encoding='utf-8')
     link = s.home / rel if rel else s.home
-    link.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True)
+    link_folder(link, target)
     with pytest.raises(Refused, match='link or a junction'):
         s.plan(s.test_policy())
     assert sorted(p.name for p in target.iterdir()) == ['opencode.json']
@@ -990,8 +985,7 @@ def test_a_link_at_the_registries_folder_refuses_the_start(s):
     elsewhere.mkdir()
     home = s.tmp / 'realhome'
     (home).mkdir()
-    subprocess.run(['cmd', '/c', 'mklink', '/J', str(home / 'registries'), str(elsewhere)], check=True,
-                   capture_output=True)
+    link_folder(home / 'registries', elsewhere)
     with pytest.raises(Refused, match='registries'):
         s.plan(s.real_policy(), home=home, workdir=s.tmp / 'daily')
     assert not (elsewhere / 'feedback-targets.toml').exists()

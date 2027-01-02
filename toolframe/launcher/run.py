@@ -321,8 +321,8 @@ def check_search_home(pol: Policy, plugins: list[dict], environ: dict, watched: 
     if not value:
         state = 'not set' if value is None else 'empty'
         raise Refused(f"{why}, and it is {state} in the launcher's environment: set it to {wanted}")
-    if not Path(value).is_absolute() or not tree.DRIVE.match(value):
-        raise Refused(f"{why}, and its value '{value}' is not an absolute path that starts with a drive letter: set it "
+    if not Path(value).is_absolute() or not tree.ROOTED.match(value):
+        raise Refused(f"{why}, and its value '{value}' is not an absolute path that {tree.ROOTED_WORDS}: set it "
                       f'to {wanted}')
     for folder in watched:
         if any(tree.within(path, base) for path in (value, tree.real(value)) for base in (folder, tree.real(folder))):

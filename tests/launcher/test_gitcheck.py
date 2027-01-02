@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import ROOT, git, git_env, plugin_root, repo, write_policy
+from tests.launcher.helpers import ROOT, git, git_env, link_folder, plugin_root, repo, write_policy
 from toolframe.launcher import gitcheck, policy
 from toolframe.launcher.policy import Refused
 
@@ -251,13 +251,10 @@ def test_a_malformed_git_file_under_a_root_is_refused(tmp_path, env):
         gitcheck.check(load(tmp_path), work, env)
 
 
-@pytest.mark.skipif(os.name != 'nt', reason='junctions are a Windows form')
 def test_a_reparse_point_under_a_root_is_refused(tmp_path, env):
-    import _winapi
-
     work = repo(tmp_path / 'daily' / 'r', env, remote=HTTPS)
     (tmp_path / 'target').mkdir()
-    _winapi.CreateJunction(str(tmp_path / 'target'), str(tmp_path / 'daily' / 'linked'))
+    link_folder(tmp_path / 'daily' / 'linked', tmp_path / 'target')
     with pytest.raises(Refused, match='reparse point'):
         gitcheck.check(load(tmp_path), work, env)
 

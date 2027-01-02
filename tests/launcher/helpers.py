@@ -11,6 +11,30 @@ STUB = 'http://127.0.0.1:9'
 ROOT = 'C:' if os.name == 'nt' else ''
 
 
+def program(path: Path, *words: object) -> Path:
+    """A program this system can start, at `path` with the system's own ending, that runs the command line `words`."""
+    line = ' '.join(f'"{word}"' for word in words)
+    if os.name == 'nt':
+        path = path.with_suffix('.cmd')
+        path.write_text(f'@{line}\r\n', encoding='utf-8', newline='')
+    else:
+        path.write_text(f'#!/bin/sh\nexec {line}\n', encoding='utf-8')
+        path.chmod(0o755)
+    return path
+
+
+def link_folder(link: Path, target: Path) -> Path:
+    """A junction on Windows, which any user may make; a symbolic link elsewhere."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == 'nt':
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    return link
+
+
 def toml_value(value) -> str:
     if isinstance(value, bool):
         return 'true' if value else 'false'

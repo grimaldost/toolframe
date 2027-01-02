@@ -22,7 +22,9 @@ NOT_SEARCHED = {'.git', '.venv', 'node_modules', PYCACHE}
 TEMPLATES = ('.example', '.sample', '.template', '.dist')
 # How a local path starts. A share (`\\server\share`) or a device form (`\\?\C:\...`) can name the same folder in a text
 # no comparison here sees as that folder.
-DRIVE = re.compile(r'[A-Za-z]:[\\/]')
+# How an absolute path of this system begins: a share, or a `\\\\?\\` form, is none.
+ROOTED = re.compile(r'[A-Za-z]:[\\/]' if os.name == 'nt' else r'/(?!/)')
+ROOTED_WORDS = 'starts with a drive letter' if os.name == 'nt' else 'starts with one slash'
 
 
 def norm(path: Path | str) -> str:

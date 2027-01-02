@@ -439,6 +439,7 @@ def test_a_cache_copy_with_another_hash_is_not_pinned_and_is_left_with_the_reaso
     assert setup.posix(owner.ripgrep_cache) in item and 'not the pinned SHA-256' in item
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='only Windows starts a .cmd by its bare name')
 def test_an_rg_cmd_on_path_is_refused_and_left_with_the_reason(owner, tmp_path):
     folder = on_path(owner, tmp_path / 'ripgrep-on-path')
     (folder / 'rg.cmd').write_text('@echo ripgrep 99.0.0\r\n', encoding='ascii')
@@ -449,6 +450,7 @@ def test_an_rg_cmd_on_path_is_refused_and_left_with_the_reason(owner, tmp_path):
     assert 'rg.cmd' in item and 'not a real executable' in item
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='it copies a program of Windows')
 def test_a_path_executable_that_is_not_ripgrep_is_refused_and_left_with_the_reason(owner, tmp_path):
     folder = on_path(owner, tmp_path / 'ripgrep-on-path')
     system = Path(os.environ.get('SYSTEMROOT', r'C:\Windows')) / 'System32' / 'whoami.exe'

@@ -174,7 +174,7 @@ def installed(tmp_path_factory):
     done = subprocess.run([uv, 'tool', 'install', '--offline', '--python', python, str(source)], env=env,
                           capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
     assert done.returncode == 0, done.stdout + done.stderr
-    exe = tmp / 'bin' / 'toolframe.exe'
+    exe = tmp / 'bin' / ('toolframe.exe' if os.name == 'nt' else 'toolframe')
     assert exe.is_file(), list((tmp / 'bin').iterdir())
     return {'exe': exe, 'tmp': tmp}
 

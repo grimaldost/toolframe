@@ -53,6 +53,7 @@ def synced(root: Path, environ: dict) -> Path:
     return root
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='only Windows looks for a program in the current folder')
 def test_this_process_would_look_in_the_current_folder():
     import _winapi
 
@@ -141,6 +142,7 @@ def test_a_uv_inside_a_root_refuses_the_start(s, marker_exe):
     assert ran(bin_folder) == []
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='the planted programs are .cmd files')
 def test_a_program_is_resolved_from_absolute_path_entries_only(tmp_path, monkeypatch):
     from toolframe.launcher import programs
 
