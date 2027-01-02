@@ -645,10 +645,15 @@ def find_command(command: str, path_value: str | None) -> str | None:
     return None
 
 
+# What a published hook may tell uv: none of them matters to a script started without uv, which reads no such file.
+UV_OPTIONS = frozenset({'--no-project', '--no-config', '--no-env-file'})
+
+
 def script_of(command: str, args: list[str], root: str) -> tuple[list[str], str | None] | None:
     """Of an entry written in one of the published hooks' forms, `uv run [--directory <root>] --no-project [--no-config]
-    -- python <script> ...` with its options in any order: the script with its arguments, and the folder `--directory`
-    runs it in, which is the plugin's own `root`. None for any other form, another folder included."""
+    [--no-env-file] -- python <script> ...` with its options in any order, each once: the script with its arguments, and
+    the folder `--directory` runs it in, which is the plugin's own `root`. None for any other form, another folder
+    included."""
     if Path(command).stem.lower() != 'uv' or '--' not in args:
         return None
     options, rest = args[:args.index('--')], args[args.index('--') + 1:]
@@ -659,19 +664,27 @@ def script_of(command: str, args: list[str], root: str) -> tuple[list[str], str 
         options = options[:at] + options[at + 2:]
         if os.path.normcase(os.path.normpath(folder)) != os.path.normcase(os.path.normpath(root)):
             return None
-    if options[:1] != ['run'] or sorted(options[1:]) not in (['--no-project'], ['--no-config', '--no-project']):
+    given = options[1:]
+    known = '--no-project' in given and len(set(given)) == len(given) and UV_OPTIONS.issuperset(given)
+    if options[:1] != ['run'] or not known:
         return None
     return (rest[1:], folder) if rest[:1] == ['python'] and len(rest) > 1 else None
 
 
 def run_entry(entry: Entry, *, root: Path, data: Path, payload: bytes, env: dict, cwd: str | None,
               timeout_s: float) -> dict:
+    """Run one entry. `cwd` is the folder the session opened: the entry runs in it unless its form names the plugin's
+    own, and is told it as `CLAUDE_PROJECT_DIR`, as Claude Code does; one the runner inherited is never passed on."""
     root_text, data_text = str(root), str(data)
     try:
         Path(data).mkdir(parents=True, exist_ok=True)
     except OSError:
         pass  # A data folder that cannot be made is the entry's to find.
     entry_env = dict(no_current_folder_search(env), CLAUDE_PLUGIN_ROOT=root_text, CLAUDE_PLUGIN_DATA=data_text)
+    for name in [name for name in entry_env if name.upper() == 'CLAUDE_PROJECT_DIR']:
+        del entry_env[name]
+    if cwd:
+        entry_env['CLAUDE_PROJECT_DIR'] = str(cwd)
     if entry.kind != 'command':
         return read_ending(entry.id, {'start_error': f'an entry of type {entry.kind} cannot run here', 'ms': 0},
                            timeout_s, entry.event)

@@ -361,6 +361,8 @@ def test_two_listed_entries_run_at_the_same_time_each_waiting_for_the_other_s_st
 # The options of the published hooks, as their files hold them: craft-collection's so far, its next ones, and keel's.
 FORMS = {'no-project': ['--no-project'], 'directory': ['--directory', '${CLAUDE_PLUGIN_ROOT}', '--no-project'],
          'directory-no-config': ['--directory', '${CLAUDE_PLUGIN_ROOT}', '--no-project', '--no-config'],
+         'directory-no-env-file': ['--directory', '${CLAUDE_PLUGIN_ROOT}', '--no-env-file', '--no-project'],
+         'directory-all': ['--no-env-file', '--no-config', '--directory', '${CLAUDE_PLUGIN_ROOT}', '--no-project'],
          'no-config': ['--no-project', '--no-config']}
 published_forms = pytest.mark.parametrize('form', FORMS)
 
@@ -403,12 +405,33 @@ def test_a_published_entry_runs_without_uv_and_in_the_folder_its_form_names(tmp_
     assert seen['argv'][1].replace('\\', '/').endswith('/plugins/demo/gate.jsonl')
     folder = tmp_path / 'roots' / 'demo' if form.startswith('directory') else bridge.work
     assert os.path.samefile(seen['cwd'], folder)
+    assert os.path.samefile(seen['env']['CLAUDE_PROJECT_DIR'], bridge.work)
+
+
+@pytest.mark.parametrize('event, command', [('PreToolUse', 'pre'), ('PostToolUse', 'post')])
+def test_an_entry_is_told_the_folder_the_session_opened(tmp_path, event, command):
+    """Not the one a command asks to run in, nor one the runner inherited."""
+    bridge = one_entry_bridge(tmp_path, recording('gate'), event=event)
+    (bridge.work / 'below').mkdir()
+    getattr(bridge, command)('echo x', workdir='below', env_extra={'CLAUDE_PROJECT_DIR': str(tmp_path)})
+    [seen] = bridge.recorded('demo', 'gate')
+    assert os.path.samefile(seen['env']['CLAUDE_PROJECT_DIR'], bridge.work)
+
+
+def test_without_a_folder_no_inherited_one_is_passed_on(tmp_path):
+    bridge = one_entry_bridge(tmp_path, recording('gate'))
+    bridge.run('pre', {'CLAUDE_PROJECT_DIR': str(tmp_path)}, envelope(shell_event('echo x'), tmp_path / 'absent'))
+    [seen] = bridge.recorded('demo', 'gate')
+    assert seen['env']['CLAUDE_PROJECT_DIR'] is None
 
 
 @pytest.mark.parametrize('args', [
     ['run', '--directory', '/elsewhere', '--no-project', '--', 'python', 'x.py'],
     ['run', '--no-project', '--directory', '--', 'python', 'x.py'],
     ['run', '--no-project', '--python', '3.14', '--', 'python', 'x.py'], ['run', '--', 'python', 'x.py'],
+    ['run', '--no-env-file', '--', 'python', 'x.py'],
+    ['run', '--no-project', '--no-project', '--', 'python', 'x.py'],
+    ['run', '--no-project', '--env-file', '.env', '--', 'python', 'x.py'],
     ['run', '--no-project', '--with', 'ruff', '--', 'python', 'x.py'], ['run', '--no-project', 'python', 'x.py'],
     ['run', '--no-project', '--', 'ruff', 'x.py'], ['run', '--no-project', '--', 'python']])
 def test_any_other_form_runs_as_it_is_written(args):

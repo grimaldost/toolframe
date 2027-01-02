@@ -684,7 +684,8 @@ class Run:
         module = self.entries_module
         root, store = str(plugin.root), str(data / plugin.name)
         Path(store).mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, CLAUDE_PLUGIN_ROOT=root, CLAUDE_PLUGIN_DATA=store)
+        env = dict(os.environ, CLAUDE_PLUGIN_ROOT=root, CLAUDE_PLUGIN_DATA=store,
+                   CLAUDE_PROJECT_DIR=str(folder))
         command = module.find_command(module.expand(entry.command, root, store), env.get('PATH'))
         if command is None:
             return None, b'', f'{entry.command} was not found'.encode()

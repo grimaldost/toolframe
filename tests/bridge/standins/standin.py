@@ -90,8 +90,8 @@ def main() -> int:
             'pid': os.getpid(),
             'started': started,
             'met': met,
-            'env': {name: os.environ.get(name) for name in ('CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA',
-                                                            'NoDefaultCurrentDirectoryInExePath')},
+            'env': {name: os.environ.get(name) for name in (
+                'CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA', 'CLAUDE_PROJECT_DIR', 'NoDefaultCurrentDirectoryInExePath')},
         }
         with open(args.record, 'a', encoding='utf-8') as handle:
             handle.write(json.dumps(line) + '\n')
