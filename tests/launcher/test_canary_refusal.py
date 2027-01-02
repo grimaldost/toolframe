@@ -12,6 +12,7 @@ import os
 import sys
 from pathlib import Path
 
+from tests.launcher.helpers import program
 from toolframe.launcher import canary
 
 STAND_IN = r'''
@@ -41,8 +42,7 @@ def run_canary(tmp_path: Path, scenario: dict, **kwargs) -> tuple[dict, Path]:
     script.write_text(STAND_IN, encoding='utf-8')
     spec = tmp_path / 'scenario.json'
     spec.write_text(json.dumps({**scenario, 'data': str(data)}), encoding='utf-8')
-    binary = tmp_path / 'opencode.cmd'
-    binary.write_text(f'@"{sys.executable}" -I -B "{script}" "{spec}"\r\n', encoding='utf-8')
+    binary = program(tmp_path / 'opencode', sys.executable, '-I', '-B', script, spec)
     config = {'providers': {'stub': {'settings': {}}},
               'plugins': [{'options': {'data_folder': data.as_posix()}}]}
     result = canary.run(binary=binary, config=config, folder=folder, env=dict(os.environ), model='stub-model',

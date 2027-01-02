@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.launcher.helpers import ROOT
 from tests.launcher.test_plan import Scratch, effect
 from tests.launcher.test_session_additions import path_entries
 from toolframe.launcher import policy as policy_mod
@@ -53,9 +54,9 @@ def test_the_policy_names_ripgrep_and_its_sha256_in_both_profiles(s, profile):
 
 
 @pytest.mark.parametrize('fields, reason', [
-    ({'ripgrep': 'C:/Users/me/tools/ripgrep/rg.exe'}, 'names ripgrep and no ripgrep_sha256'),
+    ({'ripgrep': ROOT + '/Users/me/tools/ripgrep/rg.exe'}, 'names ripgrep and no ripgrep_sha256'),
     ({'ripgrep_sha256': '0' * 64}, 'names ripgrep_sha256 and no ripgrep'),
-    ({'ripgrep': 'C:/Users/me/tools/ripgrep/rg.exe', 'ripgrep_sha256': 'ABC'}, '64 lowercase hex'),
+    ({'ripgrep': ROOT + '/Users/me/tools/ripgrep/rg.exe', 'ripgrep_sha256': 'ABC'}, '64 lowercase hex'),
     ({'ripgrep': 'tools/rg.exe', 'ripgrep_sha256': '0' * 64}, 'absolute'),
 ])
 def test_ripgrep_without_its_hash_or_with_a_malformed_one_is_refused(s, fields, reason):
@@ -119,7 +120,7 @@ def test_the_ripgrep_folder_comes_first_on_the_test_session_s_path(s):
 
 def test_the_ripgrep_folder_comes_ahead_of_the_system_folders_on_the_real_session_s_path(s):
     rg, digest = stand_in(s.tmp / 'tools' / 'ripgrep')
-    system = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32')
+    system = os.path.join(os.environ['SYSTEMROOT'], 'System32') if os.name == 'nt' else '/usr/bin'
     s.environ['PATH'] = os.pathsep.join([system, s.environ['PATH']])
     python = s.tmp / 'py' / 'python.exe'
     found = real_plan(s, python=str(python), ripgrep=str(rg), ripgrep_sha256=digest)

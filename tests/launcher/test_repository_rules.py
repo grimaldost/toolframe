@@ -193,13 +193,20 @@ def test_a_folder_named_like_a_rules_file_is_never_named(s):
     assert instructions(planned(s, top / 'src')) == [norm(own)]
 
 
+def readable(path: Path, yes: bool) -> None:
+    if os.name != 'nt':
+        return path.chmod(0o644 if yes else 0)
+    icacls = Path(os.environ.get('SYSTEMROOT', r'C:\Windows')) / 'System32' / 'icacls.exe'
+    change = ['/remove:d', '*S-1-1-0'] if yes else ['/deny', '*S-1-1-0:(RD)']
+    subprocess.run([str(icacls), str(path), *change], capture_output=True, check=True, timeout=60)
+
+
 def test_a_file_that_cannot_be_read_is_left_out_and_the_start_says_so(s, monkeypatch, capsys):
     # Its size and attributes can still be read; its text cannot, by a deny entry in its access list for everyone.
     top = project(s)
     closed = write(top / 'AGENTS.md')
     own = write(top / 'src' / 'AGENTS.md')
-    icacls = Path(os.environ.get('SYSTEMROOT', r'C:\Windows')) / 'System32' / 'icacls.exe'
-    subprocess.run([str(icacls), str(closed), '/deny', '*S-1-1-0:(RD)'], capture_output=True, check=True, timeout=60)
+    readable(closed, False)
     try:
         with pytest.raises(PermissionError):
             closed.read_bytes()
@@ -211,8 +218,7 @@ def test_a_file_that_cannot_be_read_is_left_out_and_the_start_says_so(s, monkeyp
     finally:
         # The start replaced this module's `Popen` with its stand-in, which `subprocess.run` would use.
         monkeypatch.undo()
-        subprocess.run([str(icacls), str(closed), '/remove:d', '*S-1-1-0'], capture_output=True, check=True,
-                       timeout=60)
+        readable(closed, True)
 
 
 def test_a_hard_link_goes_in_as_the_regular_file_it_is(s):

@@ -22,7 +22,7 @@ from tests.launcher.test_home_writes import junction
 from tests.launcher.test_plan import GIT_BASH, Scratch
 from tests.launcher.test_setup import Owner
 from toolframe.launcher import policy as policy_mod
-from toolframe.launcher import render, run
+from toolframe.launcher import render, run, tree
 
 pytestmark = pytest.mark.skipif(not GIT_BASH.is_file(), reason='Git Bash is not installed where the launcher fixes it')
 
@@ -151,7 +151,7 @@ def test_a_path_that_does_not_start_with_a_drive_letter_refuses_the_start(s, mon
     # A right folder, so only the form is at fault: written in one of these, a watched folder is not told from another.
     folder = str(s.tmp / 'mantis')
     s.environ[VARIABLE] = form.format(folder.replace(':', '$') if 'localhost' in form else folder)
-    assert 'drive letter' in refused(s, monkeypatch, capsys, 'test', mcp_servers=SEARCH, **LISTED)
+    assert tree.ROOTED_WORDS in refused(s, monkeypatch, capsys, 'test', mcp_servers=SEARCH, **LISTED)
 
 
 @pytest.mark.parametrize('value', ['mantis', '.\\mantis', 'C:mantis', '\\mantis'],
@@ -216,7 +216,7 @@ def test_the_folder_the_policy_s_comment_gives_as_an_example_is_a_right_one(tmp_
     declare(root, NAME)
     file = owner.base / 'policy' / 'policy.toml'
     text = file.read_text(encoding='utf-8')
-    (example,) = re.findall(r'^# ([A-Za-z]:/.*mantis.*)$', text, re.MULTILINE)
+    (example,) = re.findall(r'^# ((?:[A-Za-z]:)?/.*mantis.*)$', text, re.MULTILINE)
     text = text[:text.index('\n[relay]\n')].replace('# session_env = ["MANTIS_HOME"]', 'session_env = ["MANTIS_HOME"]')
     text = text.replace('plugin_roots = [', f'plugin_roots = ["{root.as_posix()}", ', 1)
     file.write_text(f'{text}\n[mcp_servers]\n{NAME} = ["research"]\n\n[relay]\nupstream = "none"\n'

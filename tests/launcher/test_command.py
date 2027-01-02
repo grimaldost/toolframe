@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.launcher.helpers import plugin_root, write_policy
+from tests.launcher.helpers import ROOT, plugin_root, write_policy
 
 INSTALLATION = Path(__file__).resolve().parents[2]
 COMMANDS = ('setup', 'run', 'record-policy', 'status')
@@ -174,7 +174,7 @@ def installed(tmp_path_factory):
     done = subprocess.run([uv, 'tool', 'install', '--offline', '--python', python, str(source)], env=env,
                           capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
     assert done.returncode == 0, done.stdout + done.stderr
-    exe = tmp / 'bin' / 'toolframe.exe'
+    exe = tmp / 'bin' / ('toolframe.exe' if os.name == 'nt' else 'toolframe')
     assert exe.is_file(), list((tmp / 'bin').iterdir())
     return {'exe': exe, 'tmp': tmp}
 
@@ -228,7 +228,7 @@ def test_record_policy_and_run_and_status_run_from_the_shell(installed, shell, t
     plugins = tmp_path / 'plugins'
     policy = write_policy(tmp_path / 'policy.toml', {'profile': 'test', 'test_roots': [str(probes)],
                                                       'plugin_roots': [str(plugin_root(plugins, 'alpha'))],
-                                                      'opencode_bin': 'C:/Users/me/opencode.exe'})
+                                                      'opencode_bin': ROOT + '/Users/me/opencode.exe'})
     done = shell_run(shell, f'& {quoted(exe)} --help' if shell == 'powershell' else f'{quoted(exe)} --help',
                      cwd=tmp_path, env=env)
     assert done.returncode == 0, done.stderr
@@ -309,5 +309,5 @@ def test_run_and_status_default_to_the_folders_setup_creates(monkeypatch, tmp_pa
     assert Path(run.policy) == base / 'policy' / 'policy.toml' and Path(run.home) == base / 'home'
     status = launcher_parser().parse_args(['status'])
     assert Path(status.home) == base / 'home' and status.options is None
-    named = launcher_parser().parse_args(['run', '--policy', 'C:/p.toml', '--home', 'C:/h', '--', 'run', 'x'])
-    assert named.policy == 'C:/p.toml' and named.home == 'C:/h' and named.opencode_args == ['--', 'run', 'x']
+    named = launcher_parser().parse_args(['run', '--policy', ROOT + '/p.toml', '--home', ROOT + '/h', '--', 'run', 'x'])
+    assert named.policy == ROOT + '/p.toml' and named.home == ROOT + '/h' and named.opencode_args == ['--', 'run', 'x']

@@ -8,17 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.launcher.helpers import link_folder
 from toolframe.launcher import tree
-
-pytestmark = pytest.mark.skipif(os.name != 'nt', reason='junctions are a Windows form')
 
 
 def junction(link: Path, target: Path) -> Path:
-    import _winapi
-
-    link.parent.mkdir(parents=True, exist_ok=True)
-    _winapi.CreateJunction(str(target), str(link))
-    return link
+    return link_folder(link, target)
 
 
 def sentinel_folder(tmp_path: Path, name: str, inner: str = '__pycache__') -> Path:

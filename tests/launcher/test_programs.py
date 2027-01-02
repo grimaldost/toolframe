@@ -53,6 +53,7 @@ def synced(root: Path, environ: dict) -> Path:
     return root
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='only Windows looks for a program in the current folder')
 def test_this_process_would_look_in_the_current_folder():
     import _winapi
 
@@ -141,6 +142,7 @@ def test_a_uv_inside_a_root_refuses_the_start(s, marker_exe):
     assert ran(bin_folder) == []
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='the planted programs are .cmd files')
 def test_a_program_is_resolved_from_absolute_path_entries_only(tmp_path, monkeypatch):
     from toolframe.launcher import programs
 
@@ -183,7 +185,8 @@ def test_the_command_line_sets_the_variable_in_its_own_process_at_entry(tmp_path
 # ---- opencode's own runtime looks in the folder it starts a program in: such files refuse the start
 
 
-@pytest.mark.parametrize('name', ['rg.exe', 'git.cmd', 'GIT.EXE', 'uv.bat', 'bash.exe', 'node.com'])
+@pytest.mark.parametrize('name', ['rg.exe', 'git.cmd', 'uv.bat', 'bash.exe', 'node.com',
+                                  *(['GIT.EXE'] if os.name == 'nt' else [])])
 def test_a_file_named_like_a_program_in_the_working_folder_refuses_the_start(s, name):
     (s.work / name).write_text('stand-in\n', encoding='utf-8')
     with pytest.raises(Refused, match='a program the session starts by name'):
@@ -226,9 +229,11 @@ def formatting_session(s, *, uvx: bool):
     plugin root that carries the formatter."""
     tools = s.tmp / 'uv-folder'
     tools.mkdir()
-    for name in ('uv.exe', *(['uvx.exe'] if uvx else [])):
-        (tools / name).write_bytes(b'')
-    kept = [p for p in s.environ['PATH'].split(os.pathsep) if p and not (Path(p) / 'uv.exe').is_file()]
+    ending = '.exe' if os.name == 'nt' else ''
+    for name in ('uv', *(['uvx'] if uvx else [])):
+        (tools / f'{name}{ending}').write_bytes(b'')
+        (tools / f'{name}{ending}').chmod(0o755)
+    kept = [p for p in s.environ['PATH'].split(os.pathsep) if p and not (Path(p) / f'uv{ending}').is_file()]
     s.environ['PATH'] = os.pathsep.join([str(tools), *kept])
     found = s.plan(s.test_policy())
     assert programs.resolve('uv', found.env)

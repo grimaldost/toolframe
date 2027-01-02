@@ -124,8 +124,8 @@ def _path_refusal(path: Path, session_folders: list[Path], closed: list[Path], p
                                    for folder in session_folders if tree.within(path, folder))]
     if any(render.decide(permissions, 'read', form) == 'deny' for form in forms):
         return "the session's read rules deny it"
-    if not tree.DRIVE.match(str(path)):
-        return 'its path does not start with a drive letter'
+    if not tree.ROOTED.match(str(path)):
+        return f'its path is not one that {tree.ROOTED_WORDS}'
     if PATTERN.search(str(path)):
         return ('its path holds a character opencode could read as a pattern (* ? [ ] { }, or ! @ + before a '
                 'parenthesis)')

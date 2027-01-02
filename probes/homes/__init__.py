@@ -213,12 +213,15 @@ def git_command_folder(git: Path | None) -> Path | None:
 def tool_folders(environ: Mapping[str, str] | None = None) -> dict[str, Path | None]:
     """The folders of git and pwsh found on this process's PATH, and the system folders.
 
-    The Windows folder itself is left out: it holds the Python launcher (`py.exe`) where one is installed.
+    The Windows folder itself is left out: it holds the Python launcher (`py.exe`) where one is installed. Elsewhere the
+    system has one folder, `/usr/bin`, under the same name as the first of Windows'.
     """
     environ = os.environ if environ is None else environ
-    root = system_root(environ)
     git = git_command_folder(_which('git', environ))
     pwsh = _which('pwsh', environ)
+    if os.name != 'nt':
+        return {'git': git, 'pwsh': pwsh.parent if pwsh else None, 'system32': Path('/usr/bin')}
+    root = system_root(environ)
     return {
         'git': git,
         'pwsh': pwsh.parent if pwsh else None,
@@ -292,7 +295,9 @@ def harness_path(
                 if Path(folder).resolve().is_relative_to(value):
                     raise SetupError(f'the {name} folder {folder} lies under {variable}, an owner path, and cannot '
                                      'be on a session PATH')
-        what = forbidden_on_path(folder)
+        # Off Windows the system's one folder holds its python, and may hold a pip: the shim's comes before it.
+        system = os.name != 'nt' and Path(folder) == found['system32']
+        what = None if system else forbidden_on_path(folder)
         if what:
             raise SetupError(f'{folder} holds {what} and cannot be on a session PATH')
         if folder not in folders:

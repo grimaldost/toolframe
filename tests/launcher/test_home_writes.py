@@ -15,21 +15,16 @@ from pathlib import Path
 
 import pytest
 
+from tests.launcher.helpers import link_folder
 from tests.launcher.test_plan import Scratch
 from toolframe.launcher import token
 from toolframe.launcher.policy import Refused
-
-pytestmark = pytest.mark.skipif(os.name != 'nt', reason='junctions are a Windows form')
 
 REFUSAL = r'a link or a junction \(a reparse point\)'
 
 
 def junction(link: Path, target: Path) -> Path:
-    import _winapi
-
-    link.parent.mkdir(parents=True, exist_ok=True)
-    _winapi.CreateJunction(str(target), str(link))
-    return link
+    return link_folder(link, target)
 
 
 def owner_folder(tmp: Path, name: str, files: dict[str, bytes]) -> Path:

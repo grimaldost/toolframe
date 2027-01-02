@@ -3,10 +3,37 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 STUB = 'http://127.0.0.1:9'
+# What an absolute path of this system begins with, before its first slash.
+ROOT = 'C:' if os.name == 'nt' else ''
+
+
+def program(path: Path, *words: object) -> Path:
+    """A program this system can start, at `path` with the system's own ending, that runs the command line `words`."""
+    line = ' '.join(f'"{word}"' for word in words)
+    if os.name == 'nt':
+        path = path.with_suffix('.cmd')
+        path.write_text(f'@{line}\r\n', encoding='utf-8', newline='')
+    else:
+        path.write_text(f'#!/bin/sh\nexec {line}\n', encoding='utf-8')
+        path.chmod(0o755)
+    return path
+
+
+def link_folder(link: Path, target: Path) -> Path:
+    """A junction on Windows, which any user may make; a symbolic link elsewhere."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == 'nt':
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    return link
 
 
 def toml_value(value) -> str:
@@ -50,7 +77,7 @@ def git_env(tmp: Path) -> dict:
 
 
 def git(args: list[str], cwd: Path, env: dict) -> str:
-    done = subprocess.run(['git', *args], cwd=str(cwd), env=env, capture_output=True, text=True, check=False,
+    done = subprocess.run([shutil.which('git') or 'git', *args], cwd=str(cwd), env=env, capture_output=True, text=True, check=False,
                           stdin=subprocess.DEVNULL, timeout=60)
     assert done.returncode == 0, (args, done.stderr)
     return done.stdout
