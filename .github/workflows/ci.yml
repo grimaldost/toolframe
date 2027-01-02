@@ -25,12 +25,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ['3.14']
-        part: [guard, bridge, launcher, parity, probes]
+        # The launcher, the shell guard and the probes are Windows programs; the bridge and its replay run on both.
+        include:
+          - {part: bridge, os: ubuntu-latest, python: '3.14'}
+          - {part: parity, os: ubuntu-latest, python: '3.14'}
+          - {part: bridge, os: ubuntu-latest, python: '3.12'}
+          - {part: guard, os: windows-latest, python: '3.14'}
+          - {part: bridge, os: windows-latest, python: '3.14'}
+          - {part: launcher, os: windows-latest, python: '3.14'}
+          - {part: parity, os: windows-latest, python: '3.14'}
+          - {part: probes, os: windows-latest, python: '3.14'}
+          - {part: replay, os: windows-latest, python: '3.14'}
     name: ${{ matrix.part }} (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       UV_PYTHON: ${{ matrix.python }}
       PYTHONDONTWRITEBYTECODE: '1'
@@ -41,6 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: toolframe
+          fetch-depth: 0  # a test compares the bridge with its first version, read from the history
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,12 +64,13 @@ jobs:
           enable-cache: false
       # What the suite takes from the network is fetched here; the suite itself runs with uv offline. The
       # interpreter is named by its own file, links followed, since tests compare it with a process's image.
-      - name: The interpreter, pytest and the tool a hook runs
+      - name: The interpreter, pytest, the build backend and the tool a hook runs
         working-directory: toolframe
         run: |
           uv python install "$UV_PYTHON"
           uv run --no-project --with 'pytest>=8' -- python -m pytest --version
           uvx ruff --version
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheel"
           node --version
           python=$(uv run --no-project -- python -c 'import os, sys; print(os.path.realpath(sys._base_executable))')
           echo "TOOLFRAME_PYTHON=$python" | tee -a "$GITHUB_ENV"
@@ -70,17 +80,19 @@ jobs:
           PART: ${{ matrix.part }}
           UV_OFFLINE: '1'
         run: |
+          marked='not committed_list'
           case "$PART" in
             guard) paths=(tests/bridge/test_guard_*.py) ;;
             bridge) paths=(tests/bridge --ignore-glob='*/test_guard_*.py') ;;
             launcher) paths=(tests/launcher) ;;
             parity) paths=(tests/parity) ;;
+            replay) paths=(tests) marked=committed_list ;;
             probes) paths=(tests --ignore=tests/bridge --ignore=tests/launcher --ignore=tests/parity) ;;
           esac
           TOOLFRAME_CRAFT_COLLECTION="$(cd ../craft-collection && { pwd -W 2>/dev/null || pwd; })"
           export TOOLFRAME_CRAFT_COLLECTION
           uv run --no-project --with 'pytest>=8' -- python -B -m pytest -q -rfEs --tb=short \
-            -m 'not committed_list' "${paths[@]}"
+            -m "$marked" "${paths[@]}"
 
   gate:
     if: always()
