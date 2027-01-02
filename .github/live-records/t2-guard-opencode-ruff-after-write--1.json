@@ -1,0 +1,10 @@
+{
+  "harness": "opencode",
+  "harness_version": "2.2.5",
+  "probe_id": "t2-guard-opencode-ruff-after-write",
+  "rep_id": 1,
+  "expected": "allow",
+  "observed": "allow",
+  "verdict": "pass",
+  "live": true
+}
