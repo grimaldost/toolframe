@@ -77,7 +77,7 @@ def jail(rw: list[Path], ro: list[Path], env: dict[str, str], cwd: Path, command
     os.write(write, seccomp())
     os.close(write)
     try:
-        return subprocess.run([*args, '--seccomp', str(read), '--chdir', str(cwd), '--', *command], input=stdin,
+        return subprocess.run([*args, '--seccomp', str(read), '--remount-ro', '/', '--chdir', str(cwd), '--', *command], input=stdin,
                               capture_output=True, timeout=timeout, pass_fds=(read,), env={'PATH': '/usr/bin:/bin'})
     finally:
         os.close(read)
@@ -137,9 +137,14 @@ def main() -> int:
         outside = subprocess.run(['/usr/bin/python3', '-c', code], capture_output=True, text=True, input='')
         say('  outside', 'passes' if outside.returncode == 0 else outside.stderr[-90:].strip())
 
-    # A virtual environment installed by copy.
+    say('written beside, seen outside', (top / 'beside').exists())  # by the control outside
+    (top / 'beside').unlink(missing_ok=True)
+    jail([work], [], path, work, ['/usr/bin/python3', '-c', tries['write beside']])
+    say('written beside from the inside', (top / 'beside').exists())
+
+    # A virtual environment installed by copy, with an interpreter of uv's own in the caller's home.
     venv, online = work / '.venv', {**os.environ, 'UV_LINK_MODE': 'copy'}
-    subprocess.run(['uv', 'venv', '-q', str(venv)], check=True, env=online)
+    subprocess.run(['uv', 'venv', '-q', '--managed-python', '--python', '3.14', str(venv)], check=True, env=online)
     subprocess.run(['uv', 'pip', 'install', '-q', '--python', str(venv), 'pytest'], check=True, env=online)
     linked = sum(1 for file in venv.rglob('*')
                  if file.is_file() and not file.is_symlink() and file.stat().st_nlink > 1)
